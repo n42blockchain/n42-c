@@ -138,7 +138,7 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false) {
         }
         if (!record.lock || record.lock->view < record.marks.committed ||
             record.height > record.lock->view ||
-            !voter.import_block || (!replay && voter.import_block(tail) != record.lock->block)) return {};
+            (!replay && (!voter.import_block || voter.import_block(tail) != record.lock->block))) return {};
         append(record.lock_qc, *qc);
         append(record.block, tail);
     } else if (record.marks.committed) return {};
@@ -268,6 +268,16 @@ std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, u
     record->voted_block = h.hash;
     if (!save(*this, *record)) return {};
     return vote_message(VotePhase::prepare, chain_id, genesis, view, h.hash);
+}
+
+// Candidate only. The proposal path must replay the journal before entering the view.
+Data RoundOne::commit_candidate(uint64_t current) const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return {};
+    auto record = load(*this, true);
+    if (!record || record->marks.committed != current || !record->lock ||
+        record->lock->view != current || record->tip == record->lock->block) return {};
+    return std::move(record->block);
 }
 
 std::optional<Data> RoundOne::reserve_commit(uint64_t current, Bytes prepare_qc, Bytes block,
@@ -413,7 +423,7 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {
     DirectoryLock guard(directory);
     if (!guard.acquire() || std::ranges::find(keys, voter_key) == keys.end()) return {};
     auto record = load(*this, true);
-    if (!record) return {};
+    if (!record || (record->lock && !import_block)) return {};
     Certificate tip{0, genesis, 0};
     for (uint64_t n = 1; n <= record->height; ++n) {
         auto bytes = read_checked(decision_path(*this, n));

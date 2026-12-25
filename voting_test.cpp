@@ -462,11 +462,12 @@ int main(int argc, char** argv) {
                 CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
                 unsigned id = 3;
                 for (std::string name : {"late-prepared", "late-prepared-commit", "prepared-first", "early-child",
-                                         "held-child", "timeout-child", "collector-child", "pending-child"}) {
+                                         "held-child", "timeout-child", "collector-child", "pending-child", "delivered-child"}) {
                     auto current = name.starts_with("late-prepared") ? 2u : 1u;
                     bool early_prepare = current == 2 || name == "prepared-first";
                     bool held = !early_prepare && name != "early-child";
-                    bool pending = name == "pending-child", collecting = name == "collector-child";
+                    bool delivered = name == "delivered-child";
+                    bool pending = delivered || name == "pending-child", collecting = name == "collector-child";
                     bool timed_out = name == "timeout-child" || collecting;
                     auto receiver = wire;
                     receiver.directory = dir / name;
@@ -531,11 +532,17 @@ int main(int argc, char** argv) {
                         auto commit_vote = reopen().handle_consensus(proof, first_block, 1, h.time, sign);
                         CHECK(commit_vote && !commit_vote->vote.empty());
                     }
+                    if (delivered || name == "held-child") {
+                        active.pending_commit_view = 0;
+                        auto jump = active.vote_peers(routes, id + 2, 1, h.time, {});
+                        CHECK(jump && jump->view == 2 && jump->vote.empty() && jump->replay_after == 1);
+                        CHECK(reopen().recover().value().block == genesis);
+                    }
                     auto parent_decide = packet(7, parent.hash, justify);
                     parent_decide[5] = 1;
                     CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(parent_decide)))));
                     CHECK(reply(id + 2, first_block));
-                    CHECK(active.vote_peers(routes, id + 2, held && !timed_out ? 1 : 2, h.time, {}));
+                    CHECK(active.vote_peers(routes, id + 2, name == "pending-child" ? 1 : 2, h.time, {}));
                     auto tip = reopen().recover().value();
                     CHECK(tip.block == parent.hash);
                     CHECK(reply(id + 4, block));
