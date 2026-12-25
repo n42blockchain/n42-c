@@ -233,7 +233,8 @@ int main(int argc, char** argv) {
     std::ifstream file(path), rows(prefix + ".txt");
     auto genesis = parse_genesis_json(std::string(std::istreambuf_iterator<char>{file}, {}));
     auto head = "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96";
-    if (!dial(argv[2], path.c_str(), head)) return 1;
+    bool emit = std::string_view(argv[2]) == "--emit-range";
+    if (!emit && !dial(argv[2], path.c_str(), head)) return 1;
     Data status{0}, ahead{0}, answer;
     Hash chain;
     size_t last{};
@@ -259,6 +260,7 @@ int main(int argc, char** argv) {
         return true;
     };
     if (!genesis || !verify_recording(*genesis, rows, unhex(head), encode)) return 1;
+    if (emit) return std::fwrite(answer.data(), 1, answer.size(), stdout) != answer.size();
     auto run = [&](int expected, size_t split = 0, bool mux = false, bool noise = false, Bytes reverse = {}, bool duplicate_key = false) {
         int a[2], b[2], c[2], out[2];
         if (split && socketpair(AF_UNIX, SOCK_STREAM, 0, c)) return false;
