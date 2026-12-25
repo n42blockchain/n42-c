@@ -1051,6 +1051,36 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(refused, g).enter_commit(4, current == 1 ? decision : final_qc, block) == 4);
                     CHECK(ProfileVoter(refused, g).recover().value().block == h.hash);
                 }
+                // A late view 4 proposal can reveal a normal view 3 parent QC in view 5.
+                for (bool commit : {false, true}) {
+                    RoundOne receiver = late;
+                    receiver.directory = dir / (commit ? "late-commit" : "late-prepare");
+                    CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                    auto reopen = [&] { return ProfileVoter(receiver, g); };
+                    auto high = commit ? final_qc : future(VotePhase::prepare, h.hash);
+                    secret = secrets[proposer];
+                    auto offer = packet(1, other.hash, high,
+                        sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, 4, other.hash)), commit ? Bytes(qc) : Bytes{});
+                    offer[5] = 4;
+                    auto forged = offer;
+                    forged[53 + high.size() + 8] ^= 1;
+                    CHECK(!reopen().handle_consensus(forged, block, 5, h.time, {}));
+                    CHECK(!reopen().handle_consensus(offer, conflict, 5, h.time, {}));
+                    unsigned char id = commit ? 33 : 31;
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
+                    CHECK(other_script.send_all(frame(id, 2, hello)));
+                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    unsigned signatures = 0;
+                    auto result = reopen().vote_peer(other_peer, id, 5, h.time,
+                        [&](Bytes bytes) { ++signatures; return sign(bytes); });
+                    CHECK(result && result->view == 5 && result->vote.empty() && !signatures);
+                    CHECK(reopen().recover().value().block == genesis);
+                    CHECK(!reopen().enter_commit(5, rival_qc, conflict));
+                    CHECK(reopen().reserve_timeout(5).value().high_qc == high);
+                    CHECK(reopen().enter_commit(5, final_qc, block) == 5);
+                    CHECK(reopen().recover().value().block == h.hash);
+                }
                 // AM48 §1.2: Prepared outside the voting view carries an independent lock.
                 for (unsigned current : {2, 4}) {
                     RoundOne receiver = late;

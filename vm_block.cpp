@@ -677,7 +677,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         if (qc.empty()) return {};
         if (std::ranges::equal(qc, start)) qc = {};
         // AM36 item 5 and AM48 §1.2: process the highest independent proof before voting.
-        bool refused = qc.size() >= 8 && load_little_u64(qc.data()) >= view;
+        bool refused = qc.size() >= 8 && (view < current || load_little_u64(qc.data()) >= view);
         if (refused || attached) {
             auto domain = vote_message(VotePhase::proposal, local.chain_id, local.genesis, view, requested);
             if (!verify_bls_signature(keys[*proposer], domain, signature)) return {};
