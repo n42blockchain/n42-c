@@ -144,10 +144,16 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     std::ofstream(history) << headers;
     fs::rename(checkpoints / "5.chk", temp / "saved");
     ok = ok && run(1, "auto", true) && !fs::exists(last) && bytes(history) == headers;
+    std::ofstream(resumed) << "keep";
+    ok = ok && run(1, "auto") && bytes(resumed) == "keep";
     fs::rename(temp / "saved", checkpoints / "5.chk");
+    ok = ok && run(0, "auto") && bytes(resumed) == bytes(path) && !fs::exists(last) &&
+         bytes(history) == headers &&
+         boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 5;
     ok = ok && run(0, "auto", true) && bytes(last) == bytes(path) && bytes(history) == verified &&
          boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 5;
     std::ofstream(resumed) << "keep";
+    ok = ok && run(1, "auto") && bytes(resumed) == "keep" && bytes(history) == verified;
     std::ofstream(history) << headers.substr(headers.find('\n') + 1);
     ok = ok && run(1, "5") && bytes(resumed) == "keep";
     auto altered = verified;

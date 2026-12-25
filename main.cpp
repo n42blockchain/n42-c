@@ -39,6 +39,7 @@ int main(int argc, char** argv) try {
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT OUTPUT\n"
+                     "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
 #endif
         return 2;
@@ -64,7 +65,7 @@ int main(int argc, char** argv) try {
         n42::Accounts confirmed;
         uint64_t height{};
         const bool automatic = resume && !suffix && std::string_view(argv[6]) == "auto";
-        const bool infer_height = extend && std::string_view(argv[6]) == "auto";
+        const bool infer_height = suffix && std::string_view(argv[6]) == "auto";
         std::optional<n42::Checkpoint> saved;
         if (resume && !automatic && !infer_height) {
             std::string_view arg(argv[6]);
@@ -74,9 +75,10 @@ int main(int argc, char** argv) try {
         std::istringstream snapshot;
         const std::filesystem::path directory(argc > 5 ? argv[5] : "");
         auto checkpoint = directory;
-        if (extend || (suffix && std::filesystem::is_directory(directory))) {
+        const bool full_history = extend || infer_height;
+        if (full_history || (suffix && std::filesystem::is_directory(directory))) {
             std::ifstream history(checkpoint / "headers.txt");
-            if (extend && !history) return 1;
+            if (full_history && !history) return 1;
             std::string combined, line;
             uint64_t count{};
             while ((infer_height || count < height) && std::getline(history, line)) {
@@ -88,7 +90,7 @@ int main(int argc, char** argv) try {
                 std::cerr << "Missing checkpoint headers\n";
                 return 1;
             }
-            if (extend && (history.peek() != std::char_traits<char>::eof() || history.bad())) {
+            if (full_history && (history.peek() != std::char_traits<char>::eof() || history.bad())) {
                 std::cerr << "Checkpoint history must end at the supplied height\n";
                 return 1;
             }

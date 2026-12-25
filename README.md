@@ -209,6 +209,15 @@ awk '$1 == "block" { ++n } n > 5' "$D/requests.txt" > "$D_OUT/tail.txt"
 
 Directory mode buffers the first H lines of `headers.txt` and the supplied recording together in memory. It rechecks the combined chain against the trusted head and loads `H.chk` against the parent state roots. It ignores later cached headers and exports a single checkpoint without extending the cache. Use a separate output path.
 
+If the cache ends at height 5, the following command produces the same JSON and checkpoint as the explicit height example. It reads the cache without updating it.
+
+```sh
+EXPORT_DIR=$(mktemp -d)
+./build/vm/n42-c resume-suffix "$D/requests-genesis.json" "$D_OUT/tail.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" auto "$EXPORT_DIR/height6.chk"
+```
+
+With `auto`, the directory must contain a nonempty `headers.txt`. Its row count sets H. The suffix must start at H + 1 and `H.chk` must pass verification. There is no fallback to earlier checkpoints. If the cache already includes header 6, use explicit height 5 for this tail.
+
 ### Extend a checkpoint directory from a suffix
 
 Use `checkpoint-suffix` with a single writer when `headers.txt` ends exactly at height H and `H.chk` is valid. Include the previous unconfirmed tip as the first complete block (H + 1). For a directory confirmed through height 5, use the tail above.
