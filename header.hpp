@@ -13,7 +13,7 @@ struct Certificate {
 };
 
 struct Header {
-    std::array<unsigned char, 32> hash, parent, state_root;
+    std::array<unsigned char, 32> hash, parent, state_root, rewards_root;
     Address maker;
     std::vector<unsigned char> extra;
     uint64_t view;

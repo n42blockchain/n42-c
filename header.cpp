@@ -88,6 +88,7 @@ std::optional<Header> decode_header(Bytes encoded) {
     std::ranges::copy(fields[0], h.parent.begin());
     std::ranges::copy(fields[2], h.maker.begin());
     std::ranges::copy(fields[3], h.state_root.begin());
+    std::ranges::copy(fields[16], h.rewards_root.begin());
     h.number = number(fields[8]);
     h.extra.assign(fields[12].begin(), fields[12].end());
     if (h.number && !parse_extra(h)) return {};
