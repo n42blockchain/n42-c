@@ -89,8 +89,8 @@ int main(int argc, char** argv) try {
         std::istringstream snapshot;
         const std::filesystem::path directory(argc > 5 ? argv[5] : "");
         auto checkpoint = directory;
-        const auto retry_full = extend ? "Retry with checkpoint-recording from block 1 using auto\n"
-                                       : "Retry with resume-recording from block 1 using auto\n";
+        const auto retry_full = incremental ? "Retry with checkpoint-recording from block 1 using auto\n"
+                                            : "Retry with resume-recording from block 1 using auto\n";
         auto header_error = [&] {
             std::cerr << "Cannot verify headers.txt at height " << failed_row;
             if (unexpected_height) std::cerr << ": found block " << *unexpected_height;
@@ -211,6 +211,7 @@ int main(int argc, char** argv) try {
                 else
                     failure = "Cannot save execution checkpoint at height " + std::to_string(h.number) + "\n";
                 if (extend) failure += "Retry the entire suffix from block " + std::to_string(height + 1) + "\n";
+                else if (h.number > 1) failure += retry_full;
                 return false;
             };
         }

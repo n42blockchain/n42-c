@@ -48,7 +48,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 rlimit limit{max_size, max_size};
                 if (setrlimit(RLIMIT_FSIZE, &limit)) _exit(127);
             }
-            if (height && !std::freopen((temp / "result").c_str(), "w", stdout)) _exit(127);
+            if ((height || incremental) && !std::freopen((temp / "result").c_str(), "w", stdout)) _exit(127);
             if (from_stdin && !std::freopen((temp / "error").c_str(), "w", stderr)) _exit(127);
             if (from_stdin) {
                 if (batch[0] >= 0) {
@@ -594,6 +594,20 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     close_batch();
     feed_pipe(full, true);
     ok = ok && run(0, nullptr, true) && bytes(temp / "error").empty() && cache() == clean;
+    close_batch();
+    // Interrupt a fresh rebuild before replacing the damaged fourth checkpoint.
+    for (const auto& entry : unusable) std::ofstream(entry.first) << entry.second;
+    auto partial = unusable;
+    for (int i = 1; i <= 3; ++i) {
+        auto file = checkpoints / (std::to_string(i) + ".chk");
+        partial.at(file) = clean.at(file);
+    }
+    feed_pipe(full, true);
+    ok = ok && run(1, nullptr, true, clean.at(fourth).size() - 1) && bytes(temp / "result").empty() &&
+         cache() == partial && bytes(temp / "error") == "Cannot save execution checkpoint at height 4\n" + retry_repair;
+    close_batch();
+    feed_pipe(full, true);
+    ok = ok && recover(3, true) && bytes(temp / "result") == full_report && cache() == clean;
     close_batch();
     from_stdin = false;
     fs::remove_all(checkpoints);

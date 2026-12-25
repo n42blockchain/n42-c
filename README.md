@@ -213,6 +213,8 @@ This prints the same JSON as the height 5 resume example and writes `6.chk`. The
 
 If no confirmed checkpoint passes, `checkpoint-recording` with `auto` exits without writing files or printing JSON. It reports `Retry checkpoint-recording from block 1 without auto to rebuild from genesis`. Resend the full recording with the same trusted head. The VM test damages all six `requests` checkpoints and `headers.txt`, checks that the failed attempt leaves them unchanged, then rebuilds all seven files byte for byte against a clean replay.
 
+If a checkpoint write fails after height 1, the command suggests retrying with `auto`. Fix the storage error and resend the full recording from block 1 with the same trusted head. The VM test limits file size to one byte less than `4.chk` during a genesis rebuild. Only checkpoints 1–3 are replaced. The retry resumes at 3 and reproduces all seven files byte for byte. This tests a short write, not power loss.
+
 Both forms of `checkpoint-recording` accept `-` for the full recording on standard input. To recover after a failed suffix replay, send all blocks starting at 1 and close the pipe.
 
 ```sh
