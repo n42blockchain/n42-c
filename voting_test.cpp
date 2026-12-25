@@ -324,8 +324,9 @@ int main(int argc, char** argv) {
             auto proposal = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, h.hash));
             // Bare E16 messages. The block travels separately.
             auto packet = [&](unsigned char kind, const Hash& hash, Bytes certificate, Bytes signature = {},
-                              Bytes attachment = {}) {
-                Data out{kind, 0, 0, 0, 0, view};
+                              Bytes attachment = {}, unsigned char at = 0) {
+                if (!at) at = view;
+                Data out{kind, 0, 0, 0, 0, at};
                 out.resize(13);
                 auto field = [&](Bytes bytes) {
                     append(out, Data{static_cast<unsigned char>(bytes.size()), 0, 0, 0});
@@ -334,7 +335,7 @@ int main(int argc, char** argv) {
                 field(hash);
                 if (kind == 1 || kind == 4 || kind == 7) field(certificate);
                 if (!signature.empty()) {
-                    append(out, Data{static_cast<unsigned char>(kind == 1 ? proposer : 2), 0, 0, 0});
+                    append(out, Data{static_cast<unsigned char>(kind == 1 ? at / 10 : 2), 0, 0, 0});
                     field(signature);
                     field(attachment);
                     if (kind == 1) field(Hash{});
@@ -1279,17 +1280,19 @@ int main(int argc, char** argv) {
                     proof[0] = at;
                     return proof;
                 };
-                // AM48 §§1.2–1.3: Prepared or NewView raises the lock. Only a future HighQC advances us before quorum.
+                // AM48 §§1.2–1.3: Proposal, Prepared or NewView raises the lock. Only a future HighQC advances us before quorum.
                 auto final12 = future(VotePhase::commit, h.hash, 12);
                 auto rival12 = future(VotePhase::commit, other.hash, 12);
-                struct LockDelivery { unsigned char current, stream; bool prepared; };
-                for (auto [current, stream, prepared] : {
+                struct LockDelivery { unsigned char current, stream; bool prepared; unsigned char proposal = 0; };
+                for (auto [current, stream, prepared, carrier] : {
                         LockDelivery{10, 85, false}, LockDelivery{11, 87, false},
                         LockDelivery{12, 89, false}, LockDelivery{13, 91, false},
-                        LockDelivery{12, 95, true}, LockDelivery{13, 97, true}}) {
+                        LockDelivery{12, 95, true}, LockDelivery{13, 97, true},
+                        LockDelivery{12, 105, false, 12}, LockDelivery{13, 107, false, 12},
+                        LockDelivery{14, 111, false, 14}}) {
                     RoundOne waiting = late;
-                    waiting.directory = dir / ((prepared ? "timeout-prepared-" : "timeout-new-view-") +
-                        std::to_string(current));
+                    auto prefix = carrier ? "timeout-proposal-" : prepared ? "timeout-prepared-" : "timeout-new-view-";
+                    waiting.directory = dir / (prefix + std::to_string(current));
                     CHECK(fs::create_directory(waiting.directory) && waiting.initialize({}));
                     auto reopen = [&] { return ProfileVoter(waiting, g); };
                     auto high = prepared || current % 2 == 0 ? future(VotePhase::prepare, h.hash, 12) : final12;
@@ -1297,6 +1300,13 @@ int main(int argc, char** argv) {
                     std::ranges::copy(high, carried.end() - high.size());
                     auto message = prepared ? packet(4, h.hash, high) : announce(1, 10, carried);
                     if (prepared) message[5] = 12;
+                    if (carrier) {
+                        secret = secrets[1];
+                        auto sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, carrier, other.hash));
+                        message = current == 12 ? packet(1, other.hash, qc, sig, high, carrier)
+                                                : packet(1, other.hash, high, sig, {}, carrier);
+                        secret = secrets[3];
+                    }
                     auto notice = encode_consensus_gossip(message);
                     unsigned char id = stream;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));

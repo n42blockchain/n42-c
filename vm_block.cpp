@@ -311,6 +311,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     Hash hash{};
     Data block;
     for (unsigned count = 1; count < quorum_size(keys.size());) {
+        Data proposal_qc;
         auto item = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& pub) {
             if (pub.replay_after == current) return true;
             auto decoded = decode_consensus_gossip(pub.packet);
@@ -320,19 +321,20 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 // Route by either proof's view. The handler verifies both proofs and the leader.
                 if (pub.replay_after) return false;
                 const bool higher = load_little_u64(bare.data() + 5) > current;
-                auto advances = [&](Bytes proof) {
-                    if (proof.size() < 8) return false;
-                    auto view = load_little_u64(proof.data());
-                    return view > current || (higher && view == current);
+                auto proof_view = [](Bytes proof) -> uint64_t {
+                    return proof.size() < 8 ? 0 : load_little_u64(proof.data());
                 };
                 auto input = bare.subspan(13);
                 Bytes proposed, justify, signature, prepared;
                 if (!read_field(input, proposed) || !read_field(input, justify)) return false;
-                if (advances(justify)) return true;
                 if (input.size() < 4) return false;
                 input = input.subspan(4); // Proposer index.
-                return read_field(input, signature) && read_field(input, prepared) &&
-                    advances(prepared);
+                if (!read_field(input, signature) || !read_field(input, prepared)) return false;
+                auto proof = proof_view(prepared) > proof_view(justify) ? prepared : justify;
+                if (higher) return proof_view(proof) >= current;
+                if (proof_view(proof) <= highest) return false;
+                proposal_qc.assign(proof.begin(), proof.end());
+                return true;
             }
             if (bare[0] == 6) {
                 if (load_little_u64(bare.data() + 5) > current) return true;
@@ -397,10 +399,17 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             // Keep a held child for replay. Decide can advance without a TC.
             if (item->replay_after && !item->retain()) return {};
             auto jump = handle_consensus(bare, block, current, 0, {}, [&](const Hash& parent) {
-                return item->source.get().proposal_block(lookup_stream, parent);
+                block = item->source.get().proposal_block(lookup_stream, parent);
+                return block;
             });
             if (!jump) return {};
             if (bare[0] == 7) return TimeoutResult{jump->view, {}};
+            if (jump->view == current && !proposal_qc.empty()) {
+                // AM48 §1.2: the handler persisted the highest proof. Keep collecting Timeout shares.
+                highest = load_little_u64(proposal_qc.data());
+                high = std::move(proposal_qc);
+                continue;
+            }
             if (jump->view <= current) return {};
             if (item->replay_after && jump->view != current + 1) return {};
             if (!item->replay_after && jump->replay_after) {
