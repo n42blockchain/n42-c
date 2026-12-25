@@ -422,7 +422,7 @@ std::optional<Data> ProfileVoter::collect_peer(PeerSocket& socket, Bytes local_v
 std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
     Bytes local_vote) const {
     const auto quorum = quorum_size(keys.size());
-    if (peers.empty() || peers.size() > std::max(1u, quorum - 1)) return {};
+    if (peers.empty() || peers.size() > std::max<size_t>(1, keys.size() - 1)) return {};
     auto first = decode_consensus_gossip(local_vote);
     if (!is_vote(first)) return {};
     auto index = boost::endian::load_little_u32(first.data() + 49);

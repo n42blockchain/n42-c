@@ -353,6 +353,10 @@ int main(int argc, char** argv) {
             PeerSocket other_peer(other_pair[0], genesis), other_script(other_pair[1]);
             const bool split = view == 10 || view == 14;
             if (split) CHECK(!connect_peer(other_peer, other_script, other_pair[1]));
+            int idle_pair[2];
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, idle_pair));
+            PeerSocket idle_peer(idle_pair[0], genesis), idle_script(idle_pair[1]);
+            if (view == 14) CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
             // An early Timeout must survive the proposal, both vote batches and Decide.
             Data left_timeout, right_timeout, own_timeout, notice;
             if (view == 2) {
@@ -611,7 +615,9 @@ int main(int argc, char** argv) {
                             collector.collect_peer(client_peer, reply) ||
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
-                    std::array peers{std::ref(client_peer), std::ref(other_peer)};
+                    // Keep all three remote routes in view 14, even though only two votes are needed.
+                    std::array routes{std::ref(client_peer), std::ref(other_peer), std::ref(idle_peer)};
+                    auto peers = std::span(routes).first(view == 14 ? 3 : 2);
                     if (view == 10 || view == 11) {
                         // n42-ra also relays the last TC in subsequent views.
                         auto attached = decode_consensus_gossip(right->vote);
@@ -677,7 +683,7 @@ int main(int argc, char** argv) {
                         return recv(fd, &extra, 1, MSG_DONTWAIT) < 0;
                     };
                     if (!result || result != expected || !certificate(pair[1]) ||
-                        (split && !certificate(other_pair[1]))) return Data{};
+                        (split && !certificate(other_pair[1])) || (view == 14 && !certificate(idle_pair[1]))) return Data{};
                     return decode_consensus_gossip(*result);
                 };
                 auto collected = collect(offer, first->vote);
@@ -841,6 +847,8 @@ int main(int argc, char** argv) {
             close(pair[1]);
             close(other_pair[0]);
             close(other_pair[1]);
+            close(idle_pair[0]);
+            close(idle_pair[1]);
             secret = secrets[proposer];
             if (view == 11) {
                 // A stale TC can still relay a future PrepareQC.

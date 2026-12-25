@@ -59,7 +59,7 @@ public:
         uint32_t lookup_stream, uint64_t current, const std::function<codec::Data(codec::Bytes)>& sign) const;
     // Complete one quorum from our signed packet and consecutive peer votes.
     std::optional<codec::Data> collect_peer(PeerSocket& socket, codec::Bytes local_vote) const;
-    // Read one matching vote per connection in turn, then publish to all of them.
+    // Collect a signer quorum across ready connections, then publish on all open routes.
     std::optional<codec::Data> collect_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         codec::Bytes local_vote) const;
     // Bind the decoder to the subscribed topic, never infer it from packet contents.
