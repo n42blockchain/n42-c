@@ -720,12 +720,19 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     const bool preparing = votes.front()[0] == 2;
     std::optional<Data> certificate;
     const auto view = boost::endian::load_little_u64(votes.front().data() + 5);
+    Data locked;
     while (votes.size() < quorum) {
         auto packet = next_consensus(peers, local, view, finalized, [&](Bytes bare, bool) {
-            // A CommitQC can arrive even before Prepared. Without the body leave it queued.
-            if (bare.size() >= 49 && ((preparing && bare[0] == 4) ||
-                (bare[0] == 7 && (!preparing || !block.empty()))) &&
+            if (bare.size() >= 49 && ((preparing && bare[0] == 4) || bare[0] == 7) &&
                 std::ranges::equal(bare.subspan(5, 44), Bytes(votes.front()).subspan(5, 44))) {
+                // Leave an early Decide queued unless we can replay its block.
+                if (preparing && bare[0] == 7 && block.empty()) {
+                    Hash hash;
+                    std::ranges::copy(bare.subspan(17, 32), hash.begin());
+                    locked = local.locked_block(hash);
+                    if (locked.empty()) return false;
+                    block = locked;
+                }
                 certificate.emplace(bare.begin(), bare.end());
                 return true;
             }

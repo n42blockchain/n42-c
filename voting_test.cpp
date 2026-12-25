@@ -471,22 +471,28 @@ int main(int argc, char** argv) {
                         idle_script.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
                         idle_script.send_all(frame(id, 4, response));
                 };
-                // A Decide can arrive after our Timeout without any peer Timeout shares.
-                for (std::string name : {"timeout-decide", "timeout-e17", "locked-decide", "locked-e17"}) {
+                // A Decide can overtake Vote or Timeout collection after restart.
+                for (std::string name : {"collect-decide", "collect-e17", "timeout-decide", "timeout-e17",
+                                         "locked-decide", "locked-e17"}) {
+                    bool collecting = name.starts_with("collect-");
                     bool wrapped = name.ends_with("-e17");
-                    bool locked = name.starts_with("locked-");
+                    bool locked = collecting || name.starts_with("locked-");
                     auto receiver = wire;
                     receiver.directory = dir / name;
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
-                    CHECK(reopen().handle_consensus(first_offer, first_block, 1, parent.time, sign));
-                    if (locked) CHECK(reopen().reserve_commit(1, prior_qc, first_block));
+                    auto first = reopen().handle_consensus(first_offer, first_block, 1, parent.time, sign);
+                    CHECK(first && !first->vote.empty());
+                    if (collecting) CHECK(reopen().adopt_prepare(1, prior_qc, first_block));
+                    else if (locked) CHECK(reopen().reserve_commit(1, prior_qc, first_block));
+                    auto local_vote = encode_consensus_gossip(first->vote);
                     if (!wrapped) {
                         auto wrong = packet(7, parent.hash, prior_qc);
                         wrong[5] = 1;
                         CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(wrong)))));
                         if (!locked) CHECK(reply(id, first_block));
-                        CHECK(!reopen().timeout_peers(routes, id, 1, sign));
+                        if (collecting) CHECK(!reopen().collect_peer(idle_peer, local_vote));
+                        else CHECK(!reopen().timeout_peers(routes, id, 1, sign));
                         CHECK(reopen().recover().value().block == genesis);
                         id += 2;
                     }
@@ -494,14 +500,21 @@ int main(int argc, char** argv) {
                     proof[5] = 1;
                     auto payload = wrapped ? old_decision : encode_consensus_gossip(proof);
                     CHECK(idle_script.send_all(frame(2, 0, publication(wrapped ? decisions : topic, payload))));
-                    // The peer no longer serves the block after the CommitVote.
+                    // The peer no longer serves the block once locked.
                     if (!locked) CHECK(reply(id, first_block));
-                    unsigned signatures = 0;
-                    auto next = reopen().timeout_peers(routes, id, 1, [&](Bytes bytes) {
-                        ++signatures;
-                        return sign(bytes);
-                    });
-                    CHECK(next && next->view == 2 && next->tc.empty() && signatures == 1);
+                    if (collecting) {
+                        auto result = reopen().collect_peer(idle_peer, local_vote);
+                        CHECK(result && decode_consensus_gossip(*result) == proof);
+                        CHECK(received(idle_pair[1], frame(1, 0, publication(topic, *result))));
+                        CHECK(received(idle_pair[1], frame(1, 0, publication(decisions, old_decision))));
+                    } else {
+                        unsigned signatures = 0;
+                        auto next = reopen().timeout_peers(routes, id, 1, [&](Bytes bytes) {
+                            ++signatures;
+                            return sign(bytes);
+                        });
+                        CHECK(next && next->view == 2 && next->tc.empty() && signatures == 1);
+                    }
                     CHECK(reopen().recover().value().block == parent.hash);
                     CHECK(!reopen().reserve_commit(1, prior_qc, first_block));
                     auto vote = reopen().handle_consensus(offer, block, view, h.time, sign);
