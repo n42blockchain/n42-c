@@ -74,7 +74,7 @@ With both fixture sets, CTest runs 25 tests. The checks cover the following case
 | Area | Evidence |
 | --- | --- |
 | Genesis | Three configuration digests, two recorded genesis hashes, 51 rejected JSON files |
-| Scheduling | 264 cases for leader selection, epoch boundaries and timeout rotation |
+| Scheduling | 282 cases for leader selection, epochs, timeout rotation, vote order and watermark merges |
 | Headers | 29 cases across decoding, parent links, gas and time checks, BLS seals, commit certificates and body rewards |
 | Execution results | 10 reference roots for rewards and receipts, three V10 transfer receipts, balances and gas exhaustion |
 | State updates | Eight state roots and three roots across a 2,048-slot boundary, including replacements and deletions |
@@ -87,7 +87,7 @@ Run `ctest --test-dir build -R replay -V` to check the recorded chains. This tes
 
 The in-memory account map stores balances, nonces, code and storage. Its change set updates the state tree, including deleted accounts and cleared slots. Reversible batches can be undone in reverse order, including across twig boundaries. Persistent historical reads are pending. Pre-vote checks apply before a validator signs a proposal. Importing a certified block requires separate execution checks.
 
-The first linked block must carry the genesis state root, gas used, receipt root, bloom and requests hash, with a zero evidence root. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. For live proposals, `proposal_header_ok` checks that the parent matches the supplied justify certificate, the header view is after the justify view and at most the proposal view, and the same leader owns both views. The caller must verify the proposal and justify signatures separately. This check does not implement vote locks or establish full block validity.
+The first linked block must carry the genesis state root, gas used, receipt root, bloom and requests hash, with a zero evidence root. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. For live proposals, `proposal_header_ok` checks that the parent matches the supplied justify certificate, the header view is after the justify view and at most the proposal view, and the same leader owns both views. The caller must verify the proposal and justify signatures separately. Vote watermarks check the current view against previous votes, commits, timeouts and the restart floor. A signer must persist advances before signing. This check does not implement vote locks or establish full block validity.
 
 ### Restore the QMDB tree
 

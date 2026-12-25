@@ -9,7 +9,7 @@ using namespace n42;
 int main(int argc, char** argv) {
     if (argc == 2) {
         std::ifstream file(argv[1]);
-        unsigned count = 0;
+        unsigned count = 0, votes = 0, merges = 0;
         for (std::string line; std::getline(file, line);) {
             std::istringstream row(line);
             std::string kind;
@@ -25,11 +25,24 @@ int main(int argc, char** argv) {
             } else if (kind == "after") {
                 CHECK(row >> a >> b >> v >> expected);
                 CHECK(after_timeout(a, b, v) == expected);
+            } else if (kind == "vote") {
+                VoteWatermarks marks;
+                std::string phase;
+                bool allowed;
+                CHECK(row >> phase >> marks.voted >> marks.committed >> marks.timed_out >> a >> v >> std::boolalpha >> allowed);
+                CHECK(phase == "round1" || phase == "commit");
+                CHECK((phase == "round1" ? marks.may_vote(a, v) : marks.may_commit(a, v)) == allowed);
+                ++votes;
+            } else if (kind == "merge") {
+                VoteWatermarks left, right, merged;
+                for (auto x : {&left, &right, &merged}) CHECK(row >> x->voted >> x->committed >> x->timed_out);
+                CHECK(left.merge(right) == merged && right.merge(left) == merged);
+                ++merges;
             } else continue;
             ++count;
         }
         std::cout << count << " shared cases\n";
-        CHECK(count >= 264);
+        CHECK(count >= 282 && votes == 16 && merges == 2);
         return 0;
     }
     CHECK(leader(7, 8, 56) == 0);
@@ -39,6 +52,12 @@ int main(int argc, char** argv) {
     CHECK(epoch(1, 1) == (Epoch{0, false}));
     CHECK(!after_timeout(8, 200, UINT64_MAX));
     CHECK(after_timeout(8, 10, 8) == 11);
+    VoteWatermarks marks{2, 1, 3, 5};
+    CHECK(!marks.may_vote(5, 5) && !marks.may_commit(5, 5));
+    CHECK(marks.may_vote(6, 6) && marks.may_commit(6, 6));
+    CHECK(!marks.may_vote(6, 7) && !marks.may_commit(6, 7));
+    CHECK(!marks.may_vote(UINT64_MAX, UINT64_MAX) && !marks.may_commit(UINT64_MAX, UINT64_MAX));
+    CHECK(marks.merge({}).floor == 5 && VoteWatermarks{}.merge(marks).floor == 5);
     constexpr uint64_t limit = 20'000'000;
     CHECK(next_fee(1'000'000'000, limit / 2, limit) == 1'000'000'000);
     CHECK(next_fee(1'000'000'000, limit, limit) == 1'125'000'000);

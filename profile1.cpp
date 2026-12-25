@@ -3,6 +3,20 @@
 #include <limits>
 
 namespace n42 {
+bool VoteWatermarks::may_vote(uint64_t current, uint64_t view) const {
+    return view > voted && may_commit(current, view);
+}
+
+bool VoteWatermarks::may_commit(uint64_t current, uint64_t view) const {
+    return view == current && view != UINT64_MAX && view >= voted &&
+           view > committed && view > timed_out && view > floor;
+}
+
+VoteWatermarks VoteWatermarks::merge(const VoteWatermarks& other) const {
+    return {std::max(voted, other.voted), std::max(committed, other.committed),
+            std::max(timed_out, other.timed_out), std::max(floor, other.floor)};
+}
+
 std::optional<uint64_t> leader(uint64_t members, uint64_t tenure, uint64_t view) {
     if (!members) return std::nullopt;
     return view / std::max<uint64_t>(1, tenure) % members;
