@@ -151,7 +151,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peer(PeerSocket&
     auto message = socket.next_publication(local.genesis);
     if (!message || !(lookup_stream & 1)) return {};
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
-        return PeerStream(socket, lookup_stream).block_by_hash(local.genesis, hash);
+        return socket.proposal_block(lookup_stream, hash);
     }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
     if (result && !result->vote.empty() && !socket.publish_vote(result->vote)) return {};
     return result;

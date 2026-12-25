@@ -37,6 +37,8 @@ enum : unsigned char { data = 0, update = 1, ping = 2 };
 enum : unsigned char { syn = 1, ack = 2, fin = 4, reset = 8 };
 
 bool answer_status(PeerStream& reply, Bytes request, Bytes local);
+Data read_push(Bytes request, const Hash& genesis);
+void put_length(Data& out, size_t n);
 
 bool send_header(PeerSocket& socket, unsigned char kind, unsigned char flags, uint32_t id, uint32_t value) {
     uint32_t words[]{htonl((uint32_t(kind) << 16) | flags), htonl(id), htonl(value)};
@@ -51,7 +53,7 @@ bool PeerStream::write(Bytes bytes, bool finish) {
 }
 
 bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
-    auto slots = std::span(inbound).first(gossip_genesis ? 3 : 2);
+    auto slots = std::span(inbound).first(gossip_genesis ? 4 : 2);
     auto slot = std::ranges::find(slots, stream, &Inbound::id);
     if (stream == gossip_in && (flags & (reset | fin))) return false;
     if (flags & reset) {
@@ -74,14 +76,19 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
     constexpr std::string_view identify = "\x0f/ipfs/id/1.0.0\n";
     constexpr std::string_view status = "\x19/rpc/status/1/ssz_snappy\n";
     constexpr std::string_view mesh = "\x0f/meshsub/1.2.0\n";
+    constexpr std::string_view push = "\x1d/rpc/block_push/1/ssz_snappy\n";
     PeerStream reply(*this, stream);
     auto& matched = slot->matched;
     while (!bytes.empty()) {
         if (matched == hello.size()) slot->status = bytes.front() == status.front();
+        if (gossip_genesis && matched == hello.size() && bytes.front() == push.front()) {
+            if (std::ranges::any_of(slots, &Inbound::push)) return reject();
+            slot->push = true;
+        }
         bool first = matched < hello.size();
         // Identify and meshsub share the length and leading slash.
         if (gossip_genesis && matched == hello.size() + 2 && bytes.front() == 'm') slot->mesh = true;
-        auto line = first ? hello : slot->status ? status : slot->mesh ? mesh : identify;
+        auto line = first ? hello : slot->push ? push : slot->status ? status : slot->mesh ? mesh : identify;
         auto pos = first ? matched : matched - hello.size();
         if (pos == line.size()) break;
         if (bytes.front() != line[pos]) return reject();
@@ -90,13 +97,29 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
         if (pos + 1 == line.size() && !reply.write({reinterpret_cast<const unsigned char*>(line.data()), line.size()}))
             return false;
     }
-    if (matched != hello.size() + (slot->status ? status : identify).size())
+    if (matched != hello.size() + (slot->push ? push : slot->status ? status : identify).size())
         return !(flags & fin) || reject();
+    if (slot->push) {
+        // Same compressed budget as read_chunk, plus digest, optional code and framing.
+        if (slot->request.size() + bytes.size() > (128 << 20) + 65536 + 19) return reject();
+        append(slot->request, bytes);
+        if (flags & fin) {
+            auto block = read_push(slot->request, *gossip_genesis);
+            auto header = block_header(block);
+            if (!header) return reject();
+            pushed_hash = header->hash;
+            pushed = std::move(block);
+            *slot = {};
+            return reply.write(Data{0}, true);
+        }
+    }
     if (slot->mesh) {
         if ((flags & fin) || (gossip_in && gossip_in != stream)) return false;
         gossip_in = stream;
         if (incoming.size() + bytes.size() > 2 << 20) return false;
         append(incoming, bytes);
+    }
+    if (slot->mesh || slot->push) {
         slot->consumed += bytes.size();
         if (slot->consumed < 128 << 10) return true;
         auto count = slot->consumed;
@@ -113,8 +136,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
     }
     if (!bytes.empty()) return reject();
     *slot = {};
-    Data info{0};
-    append(info, identity_field);
+    Data info = identity_field;
     auto field = [&](unsigned char tag, std::string_view text) {
         info.push_back(tag);
         info.push_back(text.size());
@@ -122,11 +144,16 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
     };
     field(26, "/ipfs/id/1.0.0");
     field(26, "/rpc/status/1/ssz_snappy");
-    if (gossip_genesis) field(26, "/meshsub/1.2.0");
+    if (gossip_genesis) {
+        field(26, "/meshsub/1.2.0");
+        field(26, "/rpc/block_push/1/ssz_snappy");
+    }
     field(42, "/n42/1.0.0");
     field(50, "n42-c");
-    info.front() = info.size() - 1;
-    return reply.write(info, true);
+    Data message;
+    put_length(message, info.size());
+    append(message, info);
+    return reply.write(message, true);
 }
 
 bool PeerStream::next_frame() {
@@ -138,6 +165,7 @@ bool PeerStream::next_frame() {
         consumed = 0;
     }
     // Bound control traffic between data frames. Never treat transport EOF as FIN.
+    unsigned push_frames = 0;
     for (int i = 0; i < 128; ++i) {
         uint32_t words[3];
         if (!socket.receive({reinterpret_cast<unsigned char*>(words), sizeof words})) return false;
@@ -154,6 +182,13 @@ bool PeerStream::next_frame() {
             auto before = socket.incoming.size();
             if (!socket.receive(payload) || !socket.respond(stream, flags, payload)) return false;
             if (!id && socket.incoming.size() > before) return true;
+            // A large push can span many data frames. Count them separately from control traffic.
+            if (!payload.empty() && std::ranges::any_of(socket.inbound, [&](const auto& slot) {
+                    return slot.id == stream && slot.push;
+                })) {
+                if (++push_frames > 16384) return false;
+                --i;
+            }
             continue;
         }
         if (stream == socket.gossip_out) {
@@ -358,16 +393,31 @@ bool same_chain(Bytes remote, Bytes local) {
            std::ranges::equal(remote.first(64), local.first(64));
 }
 
+struct Reader {
+    Bytes remaining;
+    bool read(std::span<unsigned char> out) {
+        if (remaining.size() < out.size()) return false;
+        std::ranges::copy(remaining.first(out.size()), out.begin());
+        remaining = remaining.subspan(out.size());
+        return true;
+    }
+};
+
+Data read_push(Bytes request, const Hash& genesis) {
+    // N42-rs sends the digest directly. n42-ra includes the block response code.
+    auto digest = Bytes(genesis).first(4);
+    for (size_t skip : {0, 1}) {
+        if (request.size() < skip + 4 || (skip && request.front()) ||
+            !std::ranges::equal(request.subspan(skip, 4), digest)) continue;
+        Reader input{request.subspan(skip + 4)};
+        auto block = read_chunk(input, 64 << 20);
+        if (!block.empty() && input.remaining.empty()) return block;
+    }
+    return {};
+}
+
 bool answer_status(PeerStream& reply, Bytes request, Bytes local) {
-    struct Reader {
-        Bytes remaining;
-        bool read(std::span<unsigned char> out) {
-            if (remaining.size() < out.size()) return false;
-            std::ranges::copy(remaining.first(out.size()), out.begin());
-            remaining = remaining.subspan(out.size());
-            return true;
-        }
-    } input{request};
+    Reader input{request};
     if (!same_chain(read_chunk(input, status_size), local) || !input.remaining.empty()) return false;
     Data response{0};
     append(response, frame(local));
@@ -576,6 +626,12 @@ std::optional<uint64_t> PeerStream::status() {
     uint64_t head = 0;
     for (size_t i = 0; i < 8; ++i) head |= uint64_t(remote[64 + i]) << (8 * i);
     return head;
+}
+
+Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash) {
+    if (!gossip_genesis || !(stream & 1)) return {};
+    if (!pushed.empty() && pushed_hash == hash) return std::move(pushed);
+    return PeerStream(*this, stream).block_by_hash(*gossip_genesis, hash);
 }
 
 Data PeerStream::block_by_hash(const Hash& genesis, const Hash& hash) {

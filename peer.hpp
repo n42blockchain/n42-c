@@ -21,16 +21,17 @@ class PeerSocket {
     codec::Data identity_field, remote_key;
     codec::Data local_status;
     std::optional<codec::Hash> gossip_genesis;
-    codec::Data consensus_topic, incoming;
+    codec::Data consensus_topic, incoming, pushed;
+    codec::Hash pushed_hash{};
     size_t cursor{}, rpc_end{};
     uint32_t gossip_in{}, gossip_out{}, credit{};
     bool send_gossip(codec::Bytes rpc);
     struct Inbound {
         uint32_t id{};
         size_t matched{}, consumed{};
-        bool status{}, mesh{};
+        bool status{}, mesh{}, push{};
         codec::Data request;
-    } inbound[3]; // Identify, status and optional GossipSub.
+    } inbound[4]; // Identify, status, optional GossipSub and one block push.
     friend std::optional<uint64_t> peer_status(PeerSocket&, const codec::Hash&, uint64_t, bool);
     bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes);
     friend class PeerStream;
@@ -43,6 +44,7 @@ public:
         bool decisions;
     };
     std::optional<Publication> next_publication(const codec::Hash& genesis);
+    codec::Data proposal_block(uint32_t stream, const codec::Hash& hash);
     bool publish_vote(codec::Bytes packet);
     PeerSocket(const PeerSocket&) = delete;
     PeerSocket& operator=(const PeerSocket&) = delete;

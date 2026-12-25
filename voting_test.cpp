@@ -306,18 +306,41 @@ int main(int argc, char** argv) {
                 chunk(answer, rival ? conflict : block);
                 auto id = stream;
                 stream += 2;
+                auto push = line("/rpc/block_push/1/ssz_snappy");
+                bool pushed = id == 3 && view != 18;
+                bool rejected = view == 10 || view == 11 || view == 13;
+                bool hit = view == 14 ? rival : pushed && !rejected;
+                if (pushed) {
+                    Data request;
+                    if (view == 2) request.push_back(0); // n42-ra block response prefix
+                    append(request, Bytes(genesis).first(4));
+                    chunk(request, view == 14 ? conflict : block);
+                    if (view == 10) request[0] ^= 1;
+                    if (view == 11) request.back() ^= 1;
+                    if (view == 13) request.push_back(0);
+                    Data frames = frame(4, 1, hello);
+                    append(frames, frame(4, 0, push));
+                    size_t split = view == 1 ? 130 : 2;
+                    for (size_t i = 0; i < split; ++i)
+                        append(frames, frame(4, 0, Bytes(request).subspan(i, 1)));
+                    append(frames, frame(4, 4, Bytes(request).subspan(split)));
+                    if (!script.send_all(frames)) std::abort();
+                }
                 if (!rival && (!script.send_all(frame(2, 0, Bytes(rpc).first(1))) ||
                     !script.send_all(frame(2, 0, Bytes(rpc).subspan(1))))) std::abort();
-                if (!script.send_all(frame(id, 2, hello)) || !script.send_all(frame(id, 0, by_hash))) std::abort();
-                // Queue a conflicting proposal before the first body arrives.
+                if (!hit && (!script.send_all(frame(id, 2, hello)) || !script.send_all(frame(id, 0, by_hash)))) std::abort();
+                // Queue a conflicting proposal, interleaved with the lookup on a miss.
                 if (id == 3 && view != 15 && view != 17 &&
                     !script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(rival_offer)))))
                     std::abort();
-                if (!script.send_all(frame(id, 4, answer))) std::abort();
+                if (!hit && !script.send_all(frame(id, 4, answer))) std::abort();
                 auto result = ProfileVoter(wire, g).vote_peer(client_peer, id, view, other.time,
                     [&](Bytes bytes) { ++calls; return sign(bytes); });
-                if (!expect(frame(id, 1, {}, 1)) || !expect(frame(id, 0, hello)) ||
-                    !expect(frame(id, 0, by_hash)) || !expect(frame(id, 4, rival ? other.hash : h.hash))) std::abort();
+                if (pushed && (!expect(frame(4, 2, {}, 1)) || !expect(frame(4, 0, hello)) ||
+                    !expect(frame(4, 0, push)) || !expect(rejected ? frame(4, 8, {}, 1) : frame(4, 4, Data{0}))))
+                    std::abort();
+                if (!hit && (!expect(frame(id, 1, {}, 1)) || !expect(frame(id, 0, hello)) ||
+                    !expect(frame(id, 0, by_hash)) || !expect(frame(id, 4, rival ? other.hash : h.hash)))) std::abort();
                 if (result && !result->vote.empty() && !expect(frame(1, 0, publication(topic, result->vote))))
                     std::abort();
                 unsigned char extra;
