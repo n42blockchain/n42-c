@@ -19,6 +19,11 @@ struct RoundOne {
         codec::Bytes block, std::span<const codec::Data> keys) const;
     bool verify_decide(codec::Bytes commit_qc, std::span<const codec::Data> keys) const;
 
+    // Publish a direct successor of the committed tip. Replay before voting on restart.
+    bool decide(codec::Bytes commit_qc, std::span<const codec::Data> keys) const;
+    // Returns the order certificate (view zero for genesis). Stage importer effects until success.
+    std::optional<Certificate> recover(std::span<const codec::Data> keys) const;
+
     // Provision once for a new signer. Never initialize during recovery.
     bool initialize(VoteWatermarks marks) const;
 

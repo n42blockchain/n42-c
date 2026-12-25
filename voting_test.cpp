@@ -46,7 +46,8 @@ int main() {
     parent.limit = 20000000;
     parent.fee = 100;
     Certificate justify{0, parent.hash, 1}, lock = justify;
-    auto proposal = [&](unsigned time) {
+    Hash state_root{}, requests{};
+    auto proposal = [&](unsigned time, const Header* previous = nullptr, Bytes certificate = {}) {
         std::array<Data, 24> fields;
         for (auto i : {0, 1, 3, 4, 5, 13, 16, 19, 20, 23}) fields[i].resize(32);
         fields[0][0] = 9;
@@ -62,10 +63,20 @@ int main() {
         fields[12].resize(108);
         fields[14].resize(8);
         fields[15] = {88};
+        if (previous) {
+            std::ranges::copy(previous->hash, fields[0].begin());
+            std::ranges::copy(state_root, fields[3].begin());
+            std::ranges::copy(receipts_root({}), fields[5].begin());
+            std::ranges::copy(requests, fields[20].begin());
+            fields[8] = fields[22] = {2};
+            fields[12][4] = 8;
+            fields[12].insert(fields[12].begin() + 12, certificate.begin(), certificate.end());
+            fields[15] = {77};
+        }
         std::array<Bytes, 24> spans;
         std::copy(fields.begin(), fields.end(), spans.begin());
         auto seal = sign(seal_hash(spans));
-        std::copy(seal.begin(), seal.end(), fields[12].begin() + 12);
+        std::copy(seal.begin(), seal.end(), fields[12].end() - 96);
         Data payload;
         for (auto& field : fields) append(payload, rlp(field));
         return list(payload);
@@ -149,8 +160,16 @@ int main() {
     auto commit = [&] { return voter.reserve_commit(6, qc, block, keys); };
     CHECK(!commit());
     unsigned imports = 0;
+    Data second_block;
+    Header second{};
+    std::vector<Hash> history;
     voter.import_block = [&, block](Bytes raw) -> std::optional<Hash> {
-        if (!std::ranges::equal(raw, block) || !links(first, parent, 0, 1000) ||
+        bool next = !second_block.empty() && std::ranges::equal(raw, second_block);
+        if (next && (!links(second, first, 0, 1000) || !verify_seal(second, key) ||
+            !verify_commit_qc(second, keys, voter.chain_id, voter.genesis) ||
+            second.qc->block != first.hash || second.tx_root != transaction_root({}) ||
+            !check_rewards(second, {}, {}))) return {};
+        if ((!next && !std::ranges::equal(raw, block)) || !links(first, parent, 0, 1000) ||
             first.tx_root != transaction_root({}) || !check_rewards(first, {}, {})) return {};
 #ifdef N42_WITH_VM
         Accounts accounts;
@@ -162,10 +181,15 @@ int main() {
         }
         StateTree state;
         state.apply(changes({}, accounts));
-        if (!execute_block(accounts, state, first, voter.chain_id, {}, {})) return {};
+        auto result = execute_block(accounts, state, first, voter.chain_id, {}, {}, next ? &second : nullptr);
+        if (!result) return {};
+        state_root = state.root();
+        requests = result->requests;
+        if (next && !execute_block(accounts, state, second, voter.chain_id, {}, {})) return {};
 #endif
         ++imports;
-        return first.hash;
+        history.push_back(next ? second.hash : first.hash);
+        return history.back();
     };
     qc[150] = 0;
     CHECK(!commit());
@@ -200,7 +224,7 @@ int main() {
     std::ranges::copy(conflict.hash, commit_message.begin() + 56);
     std::ranges::copy(conflict.hash, decide.begin() + 12);
     std::ranges::copy(sign(commit_message), decide.begin() + 48);
-    CHECK(!voter.verify_decide(decide, keys));
+    CHECK(!voter.verify_decide(decide, keys) && !voter.decide(decide, keys));
     auto importer = voter.import_block;
     voter.import_block = {};
     CHECK(!vote(7, first));
@@ -220,11 +244,54 @@ int main() {
     decide = qc;
     std::ranges::copy(sign(commit_message), decide.begin() + 48);
     CHECK(voter.verify_decide(decide, keys));
+    CHECK(voter.recover(keys).value().view == 0);
+    CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "decision-1", 1) == 0);
+    CHECK(!voter.decide(decide, keys));
+    CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+    CHECK(voter.recover(keys).value().view == 0);
+    CHECK(voter.decide(decide, keys) && voter.decide(decide, keys));
+    CHECK(voter.recover(keys).value().block == first.hash);
+    justify = {7, conflict.hash, 1};
+    CHECK(!vote(8, decode_header(proposal(3, &conflict)).value()));
+    justify = *decode_qc(decide);
+    auto make_second = [&] {
+        auto bytes = proposal(3, &first, decide);
+        second = decode_header(bytes).value();
+        append(bytes, Data{0xc0, 0xc0, 0xc0});
+        second_block = list(bytes);
+    };
+#ifdef N42_WITH_VM
+    state_root[0] ^= 1;
+    make_second();
+    CHECK(!voter.import_block(second_block));
+    state_root[0] ^= 1;
+#endif
+    make_second();
+    CHECK(voter.import_block(second_block) == second.hash);
+    prepared = vote(8, second);
+    CHECK(prepared && !vote(8, conflict));
+    qc[0] = 8;
+    std::ranges::copy(second.hash, qc.begin() + 12);
+    std::ranges::copy(sign(*prepared), qc.begin() + 48);
+    auto message = voter.reserve_commit(8, qc, second_block, keys);
+    CHECK(message && voter.recover(keys).value().block == first.hash);
+    decide = qc;
+    std::ranges::copy(sign(*message), decide.begin() + 48);
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) _exit(voter.decide(decide, keys) ? 0 : 1);
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    history.clear();
+    auto tip = voter.recover(keys);
+    CHECK(tip && tip->view == 8 && tip->block == second.hash);
+    CHECK((history == std::vector<Hash>{first.hash, second.hash}));
+    fs::remove(dir / "decision-1");
+    CHECK(!voter.recover(keys));
     std::fstream file(dir / "round1", std::ios::in | std::ios::out | std::ios::binary);
     file.seekp(80);
     file.put(42);
     file.close();
-    CHECK(file && !vote(8, first));
+    CHECK(file && !voter.recover(keys));
     fs::remove_all(dir);
     std::cout << "Verified Round-1, durable CommitVote, Decide, restart, conflicts and storage failures\n";
 }

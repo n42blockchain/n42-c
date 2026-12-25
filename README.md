@@ -4,7 +4,7 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. The library can reserve durable Round-1 votes and CommitVotes for an external signer and check paired certificates locally. Continuous sync, general EVM execution, network voting and an RPC server are pending. Keep real keys and funds out of tests.
+**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. The library can reserve durable Round-1 votes and CommitVotes for an external signer and replay locally committed blocks from disk. Continuous sync, general EVM execution, network voting and an RPC server are pending. Keep real keys and funds out of tests.
 
 ## Build
 
@@ -160,9 +160,13 @@ For the local two-phase path, set `import_block` to a trusted, idempotent local 
 
 Call `reserve_commit` with the current view, encoded PrepareQC, raw block (up to 64 MiB) and committee keys. This path requires a matching local Round-1 reservation. It verifies the quorum bitmap and aggregate signature in the Round-1 domain, applies `may_commit` and checks the imported hash. It syncs the PrepareQC, block and CommitVote watermark together in `round1` before returning the 120-byte CommitVote message. Later reservations reload and re-import the saved block or fail closed. Round-1 checks both the supplied lock and the saved lock.
 
-`verify_decide` checks a CommitQC against the saved PrepareQC, including both signatures, view and block hash. This verifies the order of that block only. It does not persist the CommitQC or certify execution. Execution needs a committed descendant that carries the checked results. There is no general restart manager, timeout journal, highQC adoption, network vote exchange or RPC finality. Do not use this path as a live validator.
+`verify_decide` checks a CommitQC against the saved PrepareQC without publishing a decision. Call `decide` to verify both signatures, view and block hash and commit the next block in order from genesis. It syncs the block and both certificates in `decision-H` before publishing height H and its hash in `round1`. Retrying the same decision is safe while the lock is unchanged. After the first decision, new Round-1 reservations require a direct child of the committed tip. Finish each decision before advancing the lock.
 
-Run `ctest --test-dir build -R '^voting$' -V`. The disposable one-member chain exercises signed conflicting proposals, both vote phases, restart, lock enforcement, Decide verification, short writes, directory sync failure and corruption. Its importer checks a known empty genesis child. The VM and sanitizer builds also execute that block with test system contracts containing STOP. These are local tests. They do not simulate power loss or exercise mixed-client voting.
+On restart, call `recover(keys)` before voting, building or serving. Stage importer effects until success. Recovery checks each published file, certificate pair and parent link from genesis, reimports the blocks in order and checks any outstanding lock. It returns the committed tip certificate, or view zero with the genesis hash if no decision was published. A missing or damaged published file stops recovery. Ignore files above the published height. After a storage error, stop and recover before continuing.
+
+A CommitQC certifies block order. The importer must check the parent's execution results against the child header. Only a committed child certifies those results. Recovery returns no execution state or RPC finality tag. There is no gap filling, late Decide handling, timeout journal, highQC adoption or network vote exchange. Do not use this path as a live validator.
+
+Run `ctest --test-dir build -R '^voting$' -V`. A disposable one-member chain exercises signed conflicts, both vote phases, two decisions, restart, short writes, directory sync failure and missing history. Its importer recognizes two synthetic empty blocks. The VM and sanitizer builds execute both with STOP system contracts, check the first block's results against the committed child and reject a changed state root. These local tests do not simulate power loss or exercise mixed-client voting.
 
 ## Verify an offline recording
 
@@ -511,7 +515,7 @@ Create `.git/n42-run/STOP` to stop after the current segment. Remove it before r
 ## Roadmap
 
 1. Read-only Profile 1 sync and restart demonstrated against local n42-ra members as described above.
-2. Complete HotStuff-2 voting and crash recovery. Local reservations now persist the PrepareQC and block before CommitVote. Persist the verified CommitQC and recover the committed chain, then check execution finality with a committed child on a throwaway chain. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
+2. Complete HotStuff-2 voting and crash recovery. Local decisions now persist both certificates and replay a consecutive chain. Connect the voter to full proposal import and durable execution state, then integrate highQC adoption, timeouts and network votes. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
 3. Benchmark a journal against account snapshots. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
 4. Build Ethereum execution and consensus layers with separate fork rules, state commitments and interoperability tests.
 

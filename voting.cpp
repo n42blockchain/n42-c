@@ -36,6 +36,8 @@ struct Record {
     Hash voted_block{};
     Data prepare{}, block{};
     std::optional<Certificate> lock{};
+    uint64_t height{};
+    Hash tip{};
 };
 
 constexpr size_t max_block = 64 << 20; // Same bound as the Profile 1 range reader.
@@ -51,6 +53,12 @@ bool save(const RoundOne& voter, const Record& record) {
     append(bytes, record.voted_block);
     if (record.lock) {
         append(bytes, rlp(record.prepare));
+        if (record.height) {
+            Data head(8);
+            store_little_u64(head.data(), record.height);
+            append(head, record.tip);
+            append(bytes, rlp(head));
+        }
         append(bytes, record.block);
     }
     append(bytes, keccak(bytes));
@@ -58,34 +66,70 @@ bool save(const RoundOne& voter, const Record& record) {
         {reinterpret_cast<const char*>(bytes.data()), bytes.size()}) == PublishResult::synced;
 }
 
-std::optional<Record> load(const RoundOne& voter) {
-    auto prefix = identity(voter);
-    const auto base = prefix.size() + 4 * 8 + 32;
-    std::ifstream file(voter.directory / "round1", std::ios::binary | std::ios::ate);
+std::optional<Data> read_checked(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto length = static_cast<size_t>(file.tellg());
     Hash checksum;
-    if (length < base + checksum.size() || length > base + checksum.size() + 1024 + max_block) return {};
+    if (length <= checksum.size() || length > max_block + 2048) return {};
     Data bytes(length - checksum.size());
     file.seekg(0);
     if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
         !file.read(reinterpret_cast<char*>(checksum.data()), checksum.size()) ||
-        file.peek() != EOF || file.bad() || checksum != keccak(bytes) ||
-        !std::equal(prefix.begin(), prefix.end(), bytes.begin())) return {};
+        file.peek() != EOF || file.bad() || checksum != keccak(bytes)) return {};
+    return bytes;
+}
+
+std::optional<Record> load(const RoundOne& voter, bool replay = false) {
+    auto prefix = identity(voter);
+    const auto base = prefix.size() + 4 * 8 + 32;
+    auto data = read_checked(voter.directory / "round1");
+    if (!data || data->size() < base || !std::equal(prefix.begin(), prefix.end(), data->begin())) return {};
+    Bytes bytes = *data;
     auto p = bytes.data() + prefix.size();
     Record record{{load_little_u64(p), load_little_u64(p + 8),
                    load_little_u64(p + 16), load_little_u64(p + 24)}};
     std::copy_n(p + 32, 32, record.voted_block.begin());
-    Bytes tail = Bytes(bytes).subspan(base);
+    Bytes tail = bytes.subspan(base);
     if (record.marks.committed) {
         auto qc = take(tail);
-        if (!qc || tail.empty() || tail.size() > max_block) return {};
+        if (!qc || tail.empty()) return {};
+        // Legacy entries start directly with the block RLP list.
+        if (tail.front() < 0xc0) {
+            auto head = take(tail);
+            if (!head || head->size() != 40) return {};
+            record.height = load_little_u64(head->data());
+            if (!record.height || record.height > record.marks.committed) return {};
+            std::copy_n(head->begin() + 8, 32, record.tip.begin());
+        }
+        if (tail.empty() || tail.size() > max_block) return {};
         record.lock = decode_qc(*qc);
         if (!record.lock || record.lock->view != record.marks.committed ||
-            !voter.import_block || voter.import_block(tail) != record.lock->block) return {};
+            !voter.import_block || (!replay && voter.import_block(tail) != record.lock->block)) return {};
         append(record.prepare, *qc);
         append(record.block, tail);
     } else if (!tail.empty()) return {};
     return record;
+}
+
+std::optional<Header> block_header(Bytes raw) {
+    auto fields = take(raw, true);
+    if (!fields || !raw.empty()) return {};
+    auto header = take(*fields, true);
+    if (!header) return {};
+    return decode_header(list(*header));
+}
+
+std::optional<Certificate> paired(const RoundOne& voter, Bytes prepare, Bytes commit,
+                                  std::span<const Data> keys) {
+    auto cert = verify_qc(commit, keys, voter.chain_id, voter.genesis, VotePhase::commit);
+    if (!cert) return {};
+    auto lock = verify_qc(prepare, keys, voter.chain_id, voter.genesis, VotePhase::prepare);
+    if (!lock || lock->view != cert->view || lock->block != cert->block) return {};
+    return cert;
+}
+
+auto decision_path(const RoundOne& voter, uint64_t height) {
+    return voter.directory / ("decision-" + std::to_string(height));
 }
 }
 
@@ -110,6 +154,7 @@ std::optional<Data> RoundOne::reserve(const Header& h, uint64_t current, uint64_
     if (!guard.acquire()) return {};
     auto record = load(*this);
     if (!record || !record->marks.may_vote(current, view) ||
+        (record->height && (h.number != record->height + 1 || h.parent != record->tip)) ||
         (record->lock && !deferred_lock_ok(h, justify, *record->lock, ancestors))) return {};
     record->marks.voted = view;
     record->voted_block = h.hash;
@@ -140,13 +185,57 @@ std::optional<Data> RoundOne::reserve_commit(uint64_t current, Bytes prepare_qc,
 }
 
 bool RoundOne::verify_decide(Bytes commit_qc, std::span<const Data> keys) const {
-    auto cert = verify_qc(commit_qc, keys, chain_id, genesis, VotePhase::commit);
-    if (!cert) return false;
     DirectoryLock guard(directory);
     if (!guard.acquire()) return false;
     auto record = load(*this);
-    return record && record->lock && record->lock->view == cert->view &&
-           record->lock->block == cert->block &&
-           verify_qc(record->prepare, keys, chain_id, genesis, VotePhase::prepare);
+    return record && record->lock && paired(*this, record->prepare, commit_qc, keys);
+}
+
+bool RoundOne::decide(Bytes commit_qc, std::span<const Data> keys) const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return false;
+    auto record = load(*this);
+    if (!record || !record->lock || !paired(*this, record->prepare, commit_qc, keys)) return false;
+    auto h = block_header(record->block);
+    if (!h || h->hash != record->lock->block || !h->number) return false;
+    bool retry = h->number == record->height && h->hash == record->tip;
+    if (!retry && (h->number != record->height + 1 ||
+        h->parent != (record->height ? record->tip : genesis))) return false;
+
+    Data bytes = rlp(record->prepare);
+    append(bytes, rlp(commit_qc));
+    append(bytes, record->block);
+    append(bytes, keccak(bytes));
+    if (save_headers(decision_path(*this, h->number),
+        {reinterpret_cast<const char*>(bytes.data()), bytes.size()}) != PublishResult::synced) return false;
+    record->height = h->number;
+    record->tip = h->hash;
+    return save(*this, *record);
+}
+
+std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire() || std::ranges::find(keys, voter_key) == keys.end()) return {};
+    auto record = load(*this, true);
+    if (!record) return {};
+    Certificate tip{0, genesis, 0};
+    for (uint64_t n = 1; n <= record->height; ++n) {
+        auto bytes = read_checked(decision_path(*this, n));
+        if (!bytes) return {};
+        Bytes raw = *bytes;
+        auto prepare = take(raw);
+        auto commit = take(raw);
+        if (!prepare || !commit || raw.size() > max_block) return {};
+        auto cert = paired(*this, *prepare, *commit, keys);
+        auto h = block_header(raw);
+        if (!cert || !h || h->number != n || h->hash != cert->block || h->parent != tip.block ||
+            cert->view <= tip.view || cert->view > record->marks.committed ||
+            import_block(raw) != cert->block) return {};
+        tip = *cert;
+    }
+    if (record->height && tip.block != record->tip) return {};
+    if (record->lock && (!verify_qc(record->prepare, keys, chain_id, genesis, VotePhase::prepare) ||
+        (record->lock->block != tip.block && import_block(record->block) != record->lock->block))) return {};
+    return tip;
 }
 }
