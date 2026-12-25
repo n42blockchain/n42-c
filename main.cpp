@@ -246,6 +246,7 @@ int main(int argc, char** argv) try {
                 if (extend)
                     std::cerr << "If headers.txt ends at height " << result->blocks - 1
                               << ", retry from block " << result->blocks << " with auto\n";
+                else if (result->blocks > 1) std::cerr << retry_full;
                 if (extend && height != result->blocks - 1)
                     std::cerr << "If headers.txt ends at height " << height
                               << ", retry from block " << height + 1 << " with auto\n";

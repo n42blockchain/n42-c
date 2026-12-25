@@ -640,6 +640,20 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         ok = ok && recover(height, true) && bytes(temp / "error").empty() && cache() == clean;
         close_batch();
     }
+    // Both header histories share the same six synced checkpoints after repair.
+    for (const auto& entry : original) std::ofstream(entry.first) << entry.second;
+    fail_sync = "headers.txt";
+    feed_pipe(full, true);
+    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() && cache() == clean &&
+         bytes(temp / "error") == "Replaced headers.txt but directory sync failed\n" + retry_repair;
+    close_batch();
+    fail_sync = nullptr;
+    for (bool restore_old : {false, true}) {
+        if (restore_old) std::ofstream(history) << four_headers;
+        feed_pipe(full, true);
+        ok = ok && recover(6, true) && bytes(temp / "error").empty() && cache() == clean;
+        close_batch();
+    }
     from_stdin = false;
     fs::remove_all(checkpoints);
     fs::create_directory(checkpoints);
