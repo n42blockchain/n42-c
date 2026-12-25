@@ -317,15 +317,21 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             if (bare.size() < 13) return false;
             if (bare[0] == 1) {
                 // Route by either proof's view. The handler verifies both proofs and the leader.
-                if (pub.replay_after || load_little_u64(bare.data() + 5) <= current) return false;
+                if (pub.replay_after) return false;
+                const bool higher = load_little_u64(bare.data() + 5) > current;
+                auto advances = [&](Bytes proof) {
+                    if (proof.size() < 8) return false;
+                    auto view = load_little_u64(proof.data());
+                    return view > current || (higher && view == current);
+                };
                 auto input = bare.subspan(13);
                 Bytes proposed, justify, signature, prepared;
                 if (!read_field(input, proposed) || !read_field(input, justify)) return false;
-                if (justify.size() >= 8 && load_little_u64(justify.data()) >= current) return true;
+                if (advances(justify)) return true;
                 if (input.size() < 4) return false;
                 input = input.subspan(4); // Proposer index.
                 return read_field(input, signature) && read_field(input, prepared) &&
-                    prepared.size() >= 8 && load_little_u64(prepared.data()) >= current;
+                    advances(prepared);
             }
             if (bare[0] == 4 || bare[0] == 6) return load_little_u64(bare.data() + 5) > current;
             if (bare[0] == 7) return load_little_u64(bare.data() + 5) >= current;
