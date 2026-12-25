@@ -45,5 +45,20 @@ int main() {
     if (restore_tree(damaged, roots)) return 1;
     journal.pop_back();
     if (restore_tree(journal, roots)) return 1;
+    Accounts accounts;
+    auto& contract = accounts[{}];
+    contract.code = {0x60, 1, 0};
+    contract.storage[{}] = Hash{1};
+    auto genesis = changes({}, accounts);
+    StateTree original;
+    original.apply(genesis);
+    std::array<Hash, 1> trusted{original.root()};
+    auto bytes = encode_batch(genesis);
+    if (!restore_tree(bytes, trusted, &accounts)) return 1;
+    contract.code[1] = 2;
+    if (restore_tree(bytes, trusted, &accounts)) return 1;
+    contract.code[1] = 1;
+    contract.storage.clear();
+    if (restore_tree(bytes, trusted, &accounts)) return 1;
     std::cout << "Restored three QMDB batches and continued across a twig boundary\n";
 }

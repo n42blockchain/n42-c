@@ -31,6 +31,9 @@ int main(int argc, char** argv) {
     Data journal;
     std::vector<Hash> roots;
     auto verify = [&] {
+        auto snapshot = write_accounts(*accounts);
+        auto decoded = read_accounts(boost::json::parse(boost::json::serialize(snapshot)).as_object());
+        if (!decoded || changes({}, *decoded) != changes({}, *accounts)) return false;
         auto batch = changes(before, *accounts);
         append(journal, encode_batch(batch));
         roots.push_back(fixed<32>(root));
@@ -84,5 +87,16 @@ int main(int argc, char** argv) {
     if (changes(old, Accounts{{{}, Account{}}}) != deleted) return 1;
     cleared[{}].storage[{}] = {};
     if (!changes(cleared, Accounts{{{}, Account{1, {}, {}, {}}}}).empty()) return 1;
-    std::cout << count << " account state roots\n";
+    Accounts edge;
+    auto& a = edge[{}];
+    a.nonce = UINT64_MAX;
+    a.balance = std::numeric_limits<Fee>::max();
+    a.code = {0, 255, 0};
+    a.storage[{}] = Hash{1};
+    a.storage[Hash{1}] = {};
+    edge[Address{1}].storage[{}] = Hash{1}; // Empty accounts discard even stale storage.
+    auto snapshot = write_accounts(edge);
+    auto decoded = read_accounts(snapshot);
+    if (snapshot.size() != 1 || !decoded || changes({}, *decoded) != changes({}, edge)) return 1;
+    std::cout << count << " account state roots and JSON snapshots\n";
 }

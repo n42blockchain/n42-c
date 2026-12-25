@@ -1,5 +1,7 @@
 #include "allocation.hpp"
 #include "vm_block.hpp"
+#include "journal.hpp"
+#include "json_input.hpp"
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -25,7 +27,10 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
     const auto faucet = fixed<20>(std::string(hs.at("devFaucetAddress").as_string()).substr(2));
     auto accounts = read_accounts(json.at("alloc").as_object()).value();
     StateTree state;
-    state.apply(changes({}, accounts));
+    auto initial = changes({}, accounts);
+    state.apply(initial);
+    auto journal = encode_batch(initial);
+    std::vector<Hash> roots{state.root()};
     std::string line;
     while (std::getline(blocks, line) && line != "genesis " + network) {}
     unsigned executed = 0;
@@ -59,6 +64,7 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
             if (execute_block(accounts, state, h, chain, invalid, rewards) || hash != state.root() ||
                 !changes(old, accounts).empty()) return false;
         }
+        auto previous = accounts;
         auto result = execute_block(accounts, state, h, chain, raw, rewards);
         if (!result || result->receipts.size() != raw.size()) {
             std::cerr << "Cannot execute " << name << '\n';
@@ -83,6 +89,20 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
                       << " gas " << result->used << " receipts " << (receipts == "-" ||
                           receipts_root(result->receipts) == fixed<32>(receipts)) << '\n';
             return false;
+        }
+        append(journal, encode_batch(changes(previous, accounts)));
+        roots.push_back(fixed<32>(root));
+        if (i == (count + 1) / 2) {
+            auto snapshot = parse_genesis_json(boost::json::serialize(write_accounts(accounts)));
+            if (!snapshot) return false;
+            auto loaded = read_accounts(*snapshot);
+            if (!loaded || loaded->empty()) return false;
+            auto restored = restore_tree(journal, roots, &*loaded);
+            if (!restored) return false;
+            ++accounts.begin()->second.nonce;
+            if (restore_tree(journal, roots, &accounts)) return false;
+            accounts = std::move(*loaded);
+            state = std::move(*restored);
         }
     }
     std::cout << network << ": " << count << " blocks, " << executed << " transactions\n";

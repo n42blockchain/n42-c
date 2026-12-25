@@ -15,5 +15,6 @@ struct Account {
 
 using Accounts = std::map<Address, Account>;
 std::optional<Accounts> read_accounts(const boost::json::object& alloc);
+boost::json::object write_accounts(const Accounts& accounts);
 StateTree::Batch changes(const Accounts& before, const Accounts& after);
 }

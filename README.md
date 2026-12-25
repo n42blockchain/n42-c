@@ -77,7 +77,7 @@ The header cases exercise separate checks. An application must supply trusted co
 
 Append the bytes from `encode_batch` for each final write set, starting with genesis. Each RLP batch holds sorted entries of the form `[key, value]` for a write or `[key]` for a deletion. Keep an empty batch for a block with no writes.
 
-Pass the concatenated bytes and one trusted root per batch to `restore_tree`. It verifies every intermediate root and rejects incomplete batches, duplicate or unordered keys, and trailing data. The account test restores after four batches and continues through all eight reference roots. The caller handles file storage. Restoring this tree alone does not recover contract bytecode or the execution account map.
+Pass the concatenated bytes and one trusted root per batch to `restore_tree`. It verifies every intermediate root and rejects incomplete batches, duplicate or unordered keys, and trailing data. The account test restores after four batches and continues through all eight reference roots. For an execution checkpoint, save the JSON object returned by `write_accounts` alongside the journal. Use `read_accounts` to decode it and pass the account map to `restore_tree`. The restore checks every live account and storage value, including each contract code hash. The VM tests reload snapshots in all six suites and continue execution where blocks remain. The caller handles file writes, durability and trusted roots. A journal alone cannot restore contract code.
 
 ## Ethereum header checks
 

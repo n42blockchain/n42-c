@@ -14,7 +14,9 @@ Data encode_batch(const StateTree::Batch& batch) {
     return list(payload);
 }
 
-std::optional<StateTree> restore_tree(Bytes journal, std::span<const Hash> roots) {
+std::optional<StateTree> restore_tree(Bytes journal, std::span<const Hash> roots,
+                                      const Accounts* snapshot) {
+    StateTree::Batch live;
     StateTree tree;
     for (const auto& root : roots) {
         auto payload = take(journal, true);
@@ -36,9 +38,15 @@ std::optional<StateTree> restore_tree(Bytes journal, std::span<const Hash> roots
             }
         }
         tree.apply(batch);
+        if (snapshot) {
+            for (auto& [key, value] : batch) {
+                if (value) live[key] = std::move(value);
+                else live.erase(key);
+            }
+        }
         if (tree.root() != root) return {};
     }
-    if (!journal.empty()) return {};
+    if (!journal.empty() || (snapshot && changes({}, *snapshot) != live)) return {};
     return tree;
 }
 }
