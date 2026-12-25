@@ -510,7 +510,8 @@ int main(int argc, char** argv) {
                 }
                 for (std::string name : {"late-prepared", "late-prepared-commit", "prepared-first", "early-child",
                                          "held-child", "timeout-child", "collector-child", "pending-child", "delivered-child",
-                                         "closed-collector", "closed-collector-voted"}) {
+                                         "closed-collector", "closed-collector-voted",
+                                         "fresh-timeout-child", "fresh-timeout-commit"}) {
                     auto current = name.starts_with("late-prepared") ? 2u : 1u;
                     bool early_prepare = current == 2 || name == "prepared-first";
                     bool held = !early_prepare && name != "early-child";
@@ -547,7 +548,7 @@ int main(int argc, char** argv) {
                         active.pending_commit_view = 1;
                     }
                     if (collecting) active.collecting_commit_view = 1;
-                    auto child = held || (early_prepare && name != "late-prepared-commit")
+                    auto child = (held && name != "fresh-timeout-commit") || (early_prepare && name != "late-prepared-commit")
                         ? packet(1, h.hash, prior_qc, proposal) : offer;
                     if (current == 2) {
                         CHECK(!reopen().adopt_prepare(current, prior_qc, first_block));
@@ -555,17 +556,22 @@ int main(int argc, char** argv) {
                     }
                     CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(child)))));
                     CHECK(reply(id, first_block));
-                    auto learned = active.vote_peers(routes, id, current, h.time, {});
-                    CHECK(learned && learned->view == (held ? 1 : 2) && learned->vote.empty() && learned->replay_after == 1);
-                    CHECK(reopen().recover().value().block == genesis);
-                    if (timed_out) {
-                        id += 2;
-                        CHECK(reply(id, first_block));
+                    bool fresh = name.starts_with("fresh-timeout");
+                    if (!fresh) {
+                        auto learned = active.vote_peers(routes, id, current, h.time, {});
+                        CHECK(learned && learned->view == (held ? 1 : 2) && learned->vote.empty() && learned->replay_after == 1);
+                        CHECK(reopen().recover().value().block == genesis);
+                        if (timed_out) {
+                            id += 2;
+                            CHECK(reply(id, first_block));
+                        }
+                    }
+                    if (timed_out || fresh) {
                         auto jump = active.timeout_peers(routes, id, 1, sign);
                         CHECK(jump && jump->view == 2 && jump->tc.empty());
                         CHECK(reopen().recover().value().block == genesis);
                         auto retry = reopen().reserve_timeout(1);
-                        CHECK(retry && retry->high_qc == prior_qc);
+                        CHECK(retry && retry->high_qc == (name == "fresh-timeout-commit" ? justify : prior_qc));
                         CHECK(!reopen().reserve_commit(1, prior_qc, first_block));
                     }
                     if (closed) {

@@ -315,6 +315,14 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             auto decoded = decode_consensus_gossip(pub.packet);
             Bytes bare = pub.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
             if (bare.size() < 13) return false;
+            if (bare[0] == 1) {
+                // Route by justify view only. The consensus handler verifies both proofs and the leader.
+                auto input = bare.subspan(13);
+                Bytes proposed, justify;
+                return !pub.replay_after && load_little_u64(bare.data() + 5) > current &&
+                    read_field(input, proposed) && read_field(input, justify) && justify.size() >= 8 &&
+                    load_little_u64(justify.data()) >= current;
+            }
             if (bare[0] == 4 || bare[0] == 6) return load_little_u64(bare.data() + 5) > current;
             if (bare[0] == 7) return load_little_u64(bare.data() + 5) >= current;
             return bare[0] == 5 &&
@@ -336,13 +344,19 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             if (!next) return {};
             return TimeoutResult{next->view, Data(proof.begin(), proof.end())};
         }
-        if (item->replay_after || bare[0] == 4 || bare[0] == 7) {
+        if (bare[0] == 1 || bare[0] == 4 || bare[0] == 7) {
             // Keep a held child for replay. Prepared and Decide can advance without a TC.
             if (item->replay_after && !item->retain()) return {};
             auto jump = handle_consensus(bare, block, current, 0, {}, [&](const Hash& parent) {
                 return item->source.get().proposal_block(lookup_stream, parent);
             });
-            if (!jump || jump->view != (item->replay_after ? current : view) + 1) return {};
+            if (!jump || jump->view <= current) return {};
+            if (bare[0] != 1 && jump->view != view + 1) return {};
+            if (item->replay_after && jump->view != current + 1) return {};
+            if (!item->replay_after && jump->replay_after) {
+                item->replay_after = jump->replay_after;
+                if (!item->retain()) return {};
+            }
             return TimeoutResult{jump->view, {}};
         }
         if (!view) return {};
