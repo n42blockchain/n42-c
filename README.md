@@ -4,7 +4,7 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI runs offline. The library checks individual protocol rules. It cannot yet sync a chain, execute EVM transactions, vote or serve RPC requests. Keep real keys and funds out of tests.
+**Development status** — The CLI runs offline. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. Chain sync, general EVM execution, voting and RPC are pending. Keep real keys and funds out of tests.
 
 ## Build
 
@@ -54,14 +54,14 @@ cmake --build build --parallel 4
 ctest --test-dir build -V
 ```
 
-With both fixture sets, CTest runs 18 tests. The checks cover the following cases.
+With both fixture sets, CTest runs 19 tests. The checks cover the following cases.
 
 | Area | Evidence |
 | --- | --- |
 | Genesis | Three configuration digests, two recorded genesis hashes, 51 rejected JSON files |
 | Scheduling | 264 cases for leader selection, epoch boundaries and timeout rotation |
 | Headers | 29 cases across decoding, parent links, gas and time checks, BLS seals, commit certificates and body rewards |
-| Execution results | 10 reference roots for rewards and receipts |
+| Execution results | 10 reference roots for rewards and receipts, three V10 transfer receipts, balances and gas exhaustion |
 | State updates | Eight state roots and three roots across a 2,048-slot boundary, including replacements and deletions |
 | Transactions | Envelope types 0, 1, 2 and 4, sender recovery, eight transaction roots and a 1,000-item trie |
 | Pre-vote checks | 16 gas and fee cases plus 126 batch verdicts covering balances, nonces and authorization conflicts |
