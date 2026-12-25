@@ -231,6 +231,13 @@ static void finish_vote(Data& vote, uint32_t index, Bytes signature) {
     store_little_u32(vote.data() + 1, vote.size() - 5);
 }
 
+std::optional<Certificate> ProfileVoter::verify_high(Bytes qc, VotePhase& phase) const {
+    phase = VotePhase::prepare;
+    if (auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, phase)) return cert;
+    phase = VotePhase::commit;
+    return verify_qc(qc, keys, local.chain_id, local.genesis, phase);
+}
+
 std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t lookup_stream,
     uint64_t current, const std::function<Data(Bytes)>& sign) const {
@@ -308,13 +315,9 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         bits |= bit;
         ++count;
         if (std::ranges::equal(qc, start)) continue;
-        auto phase = VotePhase::prepare;
-        auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, phase);
-        if (!cert) {
-            phase = VotePhase::commit;
-            cert = verify_qc(qc, keys, local.chain_id, local.genesis, phase);
-            if (!cert) return {};
-        }
+        VotePhase phase;
+        auto cert = verify_high(qc, phase);
+        if (!cert) return {};
         if (cert->view > highest) {
             highest = cert->view;
             high.assign(qc.begin(), qc.end());
@@ -324,14 +327,9 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             if (count < quorum_size(keys.size())) {
                 // An outstanding lock allows only the same body for a later QC.
                 if (block.empty()) block = source->proposal_block(lookup_stream, hash);
-                auto voter = local;
-                if (block.empty() || !replay(voter, block)) return {};
-                if (highest > current) {
-                    auto next = voter.enter_verified(current, *cert, qc, block, phase, keys);
-                    if (!next) return {};
-                    return TimeoutResult{*next, {}};
-                }
-                if (!voter.adopt_verified(*cert, qc, block, phase)) return {};
+                auto next = adopt_high(current, *cert, qc, block, phase);
+                if (!next) return {};
+                if (*next > current) return TimeoutResult{*next, {}};
             }
         }
     }
@@ -456,12 +454,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         if (!next) return {};
         return ConsensusResult{*next, {}};
     }
-    if (!lookup || bare.size() < 49 || (bare[0] != 1 && bare[0] != 4 && bare[0] != 7) ||
-        boost::endian::load_little_u32(bare.data() + 1) != bare.size() - 5 ||
-        boost::endian::load_little_u32(bare.data() + 13) != 32) return {};
-    Hash hash;
-    std::ranges::copy(bare.subspan(17, 32), hash.begin());
-    auto result = handle_consensus(bare, lookup(hash), current, now, sign);
+    if (!lookup) return {};
+    auto result = handle_consensus(bare, {}, current, now, sign, lookup);
     if (result && !result->vote.empty()) result->vote = encode_consensus_gossip(result->vote);
     return result;
 }
@@ -630,12 +624,22 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) con
     return result;
 }
 
+std::optional<uint64_t> ProfileVoter::adopt_high(uint64_t current, const Certificate& cert, Bytes qc,
+    Bytes block, VotePhase phase) const {
+    auto voter = local;
+    if (!current || current == UINT64_MAX || block.empty() || !replay(voter, block)) return {};
+    if (cert.view > current) return voter.enter_verified(current, cert, qc, block, phase, keys);
+    if (!voter.adopt_verified(cert, qc, block, phase)) return {};
+    return current;
+}
+
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Bytes message, Bytes block,
-    uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
+    uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign,
+    const std::function<Data(const Hash&)>& lookup) const {
     using namespace boost::endian;
     if (message.size() < 13 || message.size() > 5 + 8192 ||
         load_little_u32(message.data() + 1) != message.size() - 5 ||
-        block.empty() || block.size() > 64 << 20) return {};
+        (block.empty() && !lookup) || block.size() > 64 << 20) return {};
     auto kind = message[0];
     auto view = load_little_u64(message.data() + 5);
     auto input = message.subspan(13);
@@ -643,10 +647,20 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
     if (!view || view == UINT64_MAX || !read_field(input, hash) || hash.size() != 32 ||
         !read_field(input, qc)) return {};
 
+    Hash requested;
+    std::ranges::copy(hash, requested.begin());
+    Data fetched;
+    auto load_block = [&](const Hash& id) {
+        if (block.empty()) {
+            fetched = lookup(id);
+            block = fetched;
+        }
+        return !block.empty() && block.size() <= 64 << 20;
+    };
     std::optional<Data> reserved;
     if (kind == 1) {
-        if (!sign || current != view || input.size() < 4 ||
-            leader(keys.size(), tenure, view) != load_little_u32(input.data())) return {};
+        auto proposer = leader(keys.size(), tenure, view);
+        if (input.size() < 4 || proposer != load_little_u32(input.data())) return {};
         input = input.subspan(4);
         Bytes signature, prepared, transactions;
         if (!read_field(input, signature) || signature.size() != 96 ||
@@ -658,6 +672,18 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         start[8] = 32;
         if (qc.empty()) return {};
         if (std::ranges::equal(qc, start)) qc = {};
+        // AM36 item 5: refuse the proposal, but process its independently signed justify.
+        if (qc.size() >= 8 && load_little_u64(qc.data()) >= view) {
+            auto domain = vote_message(VotePhase::proposal, local.chain_id, local.genesis, view, requested);
+            if (!verify_bls_signature(keys[*proposer], domain, signature)) return {};
+            VotePhase phase;
+            auto cert = verify_high(qc, phase);
+            if (!cert || !load_block(cert->block)) return {};
+            auto next = adopt_high(current, *cert, qc, block, phase);
+            if (!next) return {};
+            return ConsensusResult{*next, {}};
+        }
+        if (!sign || current != view || !load_block(requested)) return {};
         auto h = block_header(block);
         if (!h || !std::ranges::equal(hash, h->hash)) return {};
         reserved = reserve(block, current, view, qc, signature, now);
@@ -665,6 +691,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         if ((kind != 4 && kind != 7) || !input.empty()) return {};
         auto cert = decode_qc(qc);
         if (!cert || cert->view != view || !std::ranges::equal(hash, cert->block)) return {};
+        if (!load_block(requested)) return {};
         if (kind == 7) {
             auto next = enter_commit(current, qc, block);
             if (!next) return {};
@@ -856,8 +883,8 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
     Bytes justify, std::optional<Bytes> signature, uint64_t now) const {
     Certificate parent{0, local.genesis, 0};
     if (!justify.empty()) {
-        auto qc = verify_qc(justify, keys, local.chain_id, local.genesis, VotePhase::prepare);
-        if (!qc) qc = verify_qc(justify, keys, local.chain_id, local.genesis, VotePhase::commit);
+        VotePhase phase;
+        auto qc = verify_high(justify, phase);
         if (!qc) return {};
         parent = *qc;
     }

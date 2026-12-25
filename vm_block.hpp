@@ -27,6 +27,9 @@ class ProfileVoter {
     std::optional<codec::Data> encode_certificate(codec::Bytes certificate, codec::Data* decisions) const;
     std::optional<codec::Data> reserve_round(const Header& h, codec::Bytes block, uint64_t view,
         codec::Bytes justify, std::optional<codec::Bytes> signature, uint64_t now) const;
+    std::optional<Certificate> verify_high(codec::Bytes qc, VotePhase& phase) const;
+    std::optional<uint64_t> adopt_high(uint64_t current, const Certificate& cert, codec::Bytes qc,
+        codec::Bytes block, VotePhase phase) const;
     struct Confirmed;
     struct BuildContext;
     std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {},
@@ -46,7 +49,7 @@ public:
     }
     struct ConsensusResult {
         uint64_t view;
-        codec::Data vote; // Empty after Decide or NewView.
+        codec::Data vote; // Empty for state updates without a vote.
     };
     std::optional<ConsensusResult> propose_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         codec::Bytes block, uint64_t current, codec::Bytes justify, uint64_t now,
@@ -86,7 +89,8 @@ public:
     std::optional<codec::Data> collect_votes(std::span<const codec::Data> votes) const;
     // Decompressed E16 bare messages. Sign only after a durable reservation.
     std::optional<ConsensusResult> handle_consensus(codec::Bytes message, codec::Bytes block,
-        uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;
+        uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign,
+        const std::function<codec::Data(const codec::Hash&)>& lookup = {}) const;
     std::optional<codec::Data> reserve(codec::Bytes block, uint64_t current, uint64_t view,
         codec::Bytes justify, codec::Bytes signature, uint64_t now) const;
     std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare, codec::Bytes block) const;

@@ -1017,6 +1017,35 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(early, g).enter_commit(4, final_qc, block) == 4);
                     CHECK(ProfileVoter(early, g).recover().value().block == h.hash);
                 }
+                // AM36: reject view 1, but import the block certified by its justify.
+                for (unsigned current : {1, 2, 3, 4}) {
+                    RoundOne refused = late;
+                    refused.directory = dir / ("refused-" + std::to_string(current));
+                    CHECK(fs::create_directory(refused.directory) && refused.initialize({}));
+                    auto high = current == 1 ? qc : current == 2 ? final_qc : future(VotePhase::prepare, h.hash);
+                    secret = secrets[proposer];
+                    auto offer = packet(1, other.hash, high,
+                        sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, other.hash)));
+                    auto damaged = offer;
+                    damaged[53 + 48] ^= 1; // Justify aggregate signature.
+                    CHECK(!ProfileVoter(refused, g).handle_consensus(damaged, block, current, h.time, {}));
+                    CHECK(!ProfileVoter(refused, g).handle_consensus(offer, conflict, current, h.time, {}));
+                    unsigned char id = 9 + current * 2;
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
+                    CHECK(other_script.send_all(frame(id, 2, hello)));
+                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    unsigned signatures = 0;
+                    auto result = ProfileVoter(refused, g).vote_peer(other_peer, id, current, h.time,
+                        [&](Bytes bytes) { ++signatures; return sign(bytes); });
+                    CHECK(result && result->view == (current == 2 ? 4 : current) && result->vote.empty());
+                    CHECK(!signatures && ProfileVoter(refused, g).recover().value().block == genesis);
+                    CHECK(!ProfileVoter(refused, g).enter_commit(4, rival_qc, conflict));
+                    CHECK(ProfileVoter(refused, g).reserve_timeout(result->view).value().high_qc == high);
+                    CHECK(ProfileVoter(refused, g).enter_commit(4, current == 1 ? decision : final_qc, block) == 4);
+                    CHECK(ProfileVoter(refused, g).recover().value().block == h.hash);
+                }
+                secret = secrets[3];
                 CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
                 auto next = ProfileVoter(lagging, g).timeout_peers(routes, stream, 2, sign);
                 CHECK(next && next->view == 10);
