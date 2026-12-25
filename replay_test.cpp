@@ -681,6 +681,13 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
             for (bool lost : {false, true}) {
                 if (lost) ok = ok && fs::remove(history);
                 if (ok) fs::resize_file(last, 1);
+                const auto truncated = cache();
+                read_only = true;
+                feed_pipe(full, true);
+                ok = ok && run(0, "auto") && bytes(temp / "result") == height_five_report &&
+                     bytes(temp / "error").empty() && cache() == truncated && !fs::exists(resumed);
+                close_batch();
+                read_only = false;
                 retry_headers(5);
             }
         }
