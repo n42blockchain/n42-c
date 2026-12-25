@@ -663,9 +663,13 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         if (!tip) return {};
         Data block;
         if (timeout->high && timeout->high->block != tip->block) {
-            if (!lookup) return {};
-            block = lookup(timeout->high->block);
-            if (block.empty() || !replay(voter, block)) return {};
+            // Recovery above already replayed any outstanding lock.
+            block = local.locked_block(timeout->high->view, false);
+            if (block.empty()) {
+                if (!lookup) return {};
+                block = lookup(timeout->high->block);
+                if (block.empty() || !replay(voter, block)) return {};
+            } else if (!voter.import_block || voter.import_block(block) != timeout->high->block) return {};
         }
         auto next = voter.enter_timeout(current, tc, keys, tenure, epoch_length, block);
         if (!next) return {};

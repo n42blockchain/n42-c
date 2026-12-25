@@ -1311,11 +1311,21 @@ int main(int argc, char** argv) {
                 CHECK(fs::create_directory(joining.directory) && joining.initialize({}));
                 auto restart = [&] { return ProfileVoter(joining, g); };
                 auto peer_notice = encode_consensus_gossip(announce(1, 10, rotation->tc));
-                CHECK(other_script.send_all(frame(2, 0, publication(topic, peer_notice))));
-                CHECK(other_script.send_all(frame(69, 2, hello)));
-                CHECK(other_script.send_all(frame(69, 0, by_hash)));
-                CHECK(other_script.send_all(frame(69, 4, answer)));
+                // Restart after CommitVote. The NewView sender no longer serves the locked block.
                 secret = secrets[3];
+                auto first_vote = restart().handle_consensus(offer, block, 1, h.time, sign);
+                CHECK(first_vote && !first_vote->vote.empty());
+                CHECK(!restart().handle_consensus(rival_offer, conflict, 1, other.time, sign));
+                auto commit_vote = restart().handle_consensus(prepared, block, 1, h.time, sign);
+                CHECK(commit_vote && !commit_vote->vote.empty());
+                CHECK(restart().recover().value().block == genesis);
+                auto conflicting_tc = rotation->tc;
+                std::ranges::copy(rival, conflicting_tc.end() - rival.size());
+                auto conflicting_notice = encode_consensus_gossip(announce(1, 10, conflicting_tc));
+                secret = secrets[3];
+                CHECK(other_script.send_all(frame(2, 0, publication(topic, conflicting_notice))));
+                CHECK(!restart().vote_peer(other_peer, 67, 2, h.time, {}));
+                CHECK(other_script.send_all(frame(2, 0, publication(topic, peer_notice))));
                 unsigned signed_count = 0;
                 auto joined = restart().timeout_peers(partial, 69, 2, [&](Bytes bytes) {
                     ++signed_count;
