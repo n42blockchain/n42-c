@@ -216,6 +216,7 @@ int main(int argc, char** argv) {
             auto offer = packet(1, h.hash, justify.empty() ? start : justify, proposal);
             auto prepared = packet(4, h.hash, qc);
             auto decide = packet(7, h.hash, decision);
+            Data published;
             auto rival_offer = packet(1, other.hash, justify.empty() ? start : justify,
                 sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, other.hash)));
             secret = secrets[2];
@@ -278,10 +279,10 @@ int main(int argc, char** argv) {
                         invalid[2] = encode_consensus_gossip(changed);
                         if (leader.collect_gossip(invalid)) return Data{};
                     }
-                    return decode_consensus_gossip(leader.collect_gossip(votes).value_or(Data{}));
+                    return decode_consensus_gossip(leader.collect_gossip(votes, &published).value_or(Data{}));
                 };
                 auto collected = collect(offer, first->vote);
-                CHECK(collected == prepared);
+                CHECK(collected == prepared && published.empty());
                 prepared = std::move(collected);
                 CHECK(!gossip(encode_consensus_gossip(rival_offer), conflict, other.hash));
                 CHECK(!receive(offer, block));
@@ -298,7 +299,7 @@ int main(int argc, char** argv) {
                     auto second = receive(prepared, block);
                     CHECK(second && decode_consensus_gossip(second->vote) == packet(3, h.hash, {}, sign(*commit)));
                     collected = collect(prepared, second->vote);
-                    CHECK(collected == decide);
+                    CHECK(collected == decide && !published.empty());
                     decide = std::move(collected);
                 }
                 CHECK(!receive(prepared, block));
@@ -313,8 +314,41 @@ int main(int argc, char** argv) {
             CHECK(ProfileVoter(wire, g).recover().value().block == parent.hash);
             CHECK(ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
             CHECK(ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
-            auto final = receive(decide, block);
+            // E17 repeats the bare decision inside a chain-bound v4 envelope.
+            Data envelope{'N','4','2','H','2','V','4'};
+            for (unsigned i = 0; i < 8; ++i) envelope.push_back(vm.chain_id >> (8 * i));
+            append(envelope, genesis);
+            append(envelope, Hash{});
+            for (unsigned i = 0; i < 4; ++i) envelope.push_back(decide.size() >> (8 * i));
+            append(envelope, decide);
+            if (published.empty()) published = encode_consensus_gossip(envelope);
+            CHECK(decode_consensus_gossip(published) == envelope);
+            CHECK(!receive(envelope, block));
+            unsigned lookups = 0;
+            auto deliver = [&](Bytes compressed, Bytes body) {
+                return ProfileVoter(wire, g).handle_gossip(compressed, [&](const Hash& hash) {
+                    ++lookups;
+                    return hash == h.hash ? Data(body.begin(), body.end()) : Data{};
+                }, view, h.time, {}, ProfileVoter::Topic::decisions);
+            };
+            CHECK(!deliver(encode_consensus_gossip(decide), block));
+            for (auto offset : {0, 7, 15, 47, 79, 83, 84}) {
+                malformed = envelope;
+                malformed[offset] ^= offset == 83 ? 3 : 1; // Prepared cannot use the Decide topic.
+                CHECK(!deliver(encode_consensus_gossip(malformed), block));
+            }
+            CHECK(!lookups);
+            CHECK(!deliver(published, {}));
+            CHECK(!deliver(published, conflict));
+            malformed = envelope;
+            malformed[83 + 53 + 48] ^= 1;
+            CHECK(!deliver(encode_consensus_gossip(malformed), block));
+            CHECK(ProfileVoter(wire, g).recover().value().block == parent.hash);
+            auto final = deliver(published, block);
             CHECK(final && final->view == view + 1 && final->vote.empty());
+            CHECK(receive(decide, block));
+            CHECK(ProfileVoter(a, g).handle_gossip(published, lookup, view + 1, h.time, {},
+                ProfileVoter::Topic::decisions));
             CHECK(ProfileVoter(wire, g).recover().value().block == h.hash);
             secret = secrets[proposer];
             if (view == 11) {

@@ -136,15 +136,32 @@ static bool read_field(Bytes& input, Bytes& field) {
     return true;
 }
 
+// Profile 1 fixes changesHash to zero. The following field holds the entire bare message.
+static Data decision_prefix(const RoundOne& local) {
+    Data prefix{'N','4','2','H','2','V','4'};
+    prefix.resize(15);
+    boost::endian::store_little_u64(prefix.data() + 7, local.chain_id);
+    append(prefix, local.genesis);
+    append(prefix, Hash{});
+    return prefix;
+}
+
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes packet,
     const std::function<Data(const Hash&)>& lookup, uint64_t current, uint64_t now,
-    const std::function<Data(Bytes)>& sign) const {
-    auto bare = decode_consensus_gossip(packet);
+    const std::function<Data(Bytes)>& sign, Topic topic) const {
+    auto decoded = decode_consensus_gossip(packet);
+    Bytes bare = decoded;
+    if (topic == Topic::decisions) {
+        auto prefix = decision_prefix(local);
+        if (bare.size() < prefix.size() || !std::ranges::equal(bare.first(prefix.size()), prefix)) return {};
+        auto input = bare.subspan(prefix.size());
+        if (!read_field(input, bare) || !input.empty() || bare.empty() || bare[0] != 7) return {};
+    }
     if (!lookup || bare.size() < 49 || (bare[0] != 1 && bare[0] != 4 && bare[0] != 7) ||
         boost::endian::load_little_u32(bare.data() + 1) != bare.size() - 5 ||
         boost::endian::load_little_u32(bare.data() + 13) != 32) return {};
     Hash hash;
-    std::ranges::copy(Bytes(bare).subspan(17, 32), hash.begin());
+    std::ranges::copy(bare.subspan(17, 32), hash.begin());
     auto result = handle_consensus(bare, lookup(hash), current, now, sign);
     if (result && !result->vote.empty()) result->vote = encode_consensus_gossip(result->vote);
     return result;
@@ -153,7 +170,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
 // Bare header, view, hash field, signer, signature field and empty TC.
 static constexpr size_t vote_size = 5 + 8 + 36 + 4 + 100 + 4;
 
-std::optional<Data> ProfileVoter::collect_gossip(std::span<const Data> packets) const {
+std::optional<Data> ProfileVoter::collect_gossip(std::span<const Data> packets, Data* decisions) const {
+    if (decisions) decisions->clear();
     if (packets.size() > keys.size()) return {};
     std::vector<Data> votes;
     for (Bytes packet : packets) {
@@ -163,6 +181,15 @@ std::optional<Data> ProfileVoter::collect_gossip(std::span<const Data> packets) 
     }
     auto result = collect_votes(votes);
     if (!result) return {};
+    if (decisions && result->front() == 7) {
+        auto envelope = decision_prefix(local);
+        auto offset = envelope.size();
+        envelope.resize(offset + 4);
+        boost::endian::store_little_u32(envelope.data() + offset, result->size());
+        append(envelope, *result);
+        *decisions = encode_consensus_gossip(envelope);
+        if (decisions->empty()) return {};
+    }
     return encode_consensus_gossip(*result);
 }
 
