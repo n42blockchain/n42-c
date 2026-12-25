@@ -22,9 +22,13 @@ static Hash pair_hash(const Hash& left, const Hash& right) {
     return digest(bytes);
 }
 
-static Hash reduce(std::span<Hash> nodes) {
-    for (size_t n = nodes.size(); n > 1; n /= 2)
-        for (size_t i = 0; i < n; i += 2) nodes[i / 2] = pair_hash(nodes[i], nodes[i + 1]);
+static Hash reduce(std::span<Hash> nodes, std::span<const Hash> empty = {}) {
+    size_t n = nodes.size();
+    for (size_t level = 0; n > 1 || level < empty.size(); ++level) {
+        for (size_t i = 0; i + 1 < n; i += 2) nodes[i / 2] = pair_hash(nodes[i], nodes[i + 1]);
+        if (n % 2) nodes[n / 2] = pair_hash(nodes[n - 1], empty[level]);
+        n = (n + 1) / 2;
+    }
     return nodes.front();
 }
 
@@ -65,9 +69,15 @@ Hash StateTree::root() const {
     for (size_t i = 0; i < twigs.size(); ++i) {
         auto leaves = twigs[i].leaves_root;
         if (i + 1 == twigs.size() && !pending.empty()) {
+            // Only the rightmost unpaired node needs an empty sibling at each height.
+            static const auto empty = [] {
+                std::array<Hash, std::countr_zero(capacity)> hashes{};
+                for (size_t j = 1; j < hashes.size(); ++j)
+                    hashes[j] = pair_hash(hashes[j - 1], hashes[j - 1]);
+                return hashes;
+            }();
             auto partial = pending;
-            partial.resize(capacity);
-            leaves = reduce(partial);
+            leaves = reduce(partial, empty);
         }
         roots[i] = pair_hash(leaves, digest(twigs[i].bitmap));
     }

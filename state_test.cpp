@@ -36,8 +36,16 @@ int main(int argc, char** argv) {
     StateTree tree;
     if (StateTree::key(key(7)) != key(7)) return 1;
     if (tree.root() != Hash{}) return 1;
-    for (size_t i = 0; i < 2050; ++i) tree.apply({{key(i), little(i)}});
-    if (hex(tree.root()) != first) return 1;
+    // Snapshots from the full zero-padded reduction before and across a twig boundary.
+    auto fill = [&](size_t count) {
+        for (size_t i = tree.slots(); i < count; ++i) tree.apply({{key(i), little(i)}});
+        return hex(tree.root());
+    };
+    if (fill(13) != "1aa3e1e9c2ee973ed4c0f755148d48dac97aea9448b28d34867a7a87ccf2d50e" ||
+        fill(2047) != "2742219b44b3ab0262d119093cd2ccf04bf8f4341bc98b8a5b7e0357b2fe6a3f" ||
+        fill(2048) != "a1da96c136ab4ae5f772167d3a2ac2bf72d4a629f4fe22311f3f06f8de078178" ||
+        fill(2049) != "34ff8213cc77e7494114de2c41bbf3d570d82d50713d5b516292607555e0b601" ||
+        fill(2050) != first) return 1;
     for (auto i : {7, 2048}) tree.apply({{key(i), little(1000000 + i)}});
     if (hex(tree.root()) != updated) return 1;
     for (auto i : {9, 2049, 9}) tree.apply({{key(i), std::nullopt}});

@@ -65,6 +65,12 @@ With both fixture sets, CTest runs 11 tests. The checks cover the following case
 
 The header cases exercise separate checks. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. The tests do not establish full block validity.
 
+## State root benchmark
+
+On Apple Silicon with Clang `-O3`, caching empty subtrees reduced median root computation time for 13 leaves from 178.2 to 2.4 µs. With 2,047 leaves it went from 183.9 to 178.8 µs. This measures QMDB root computation alone.
+
+For each size, insert sequential 64-bit little-endian values starting at zero, using the value padded on the right to 32 bytes as the key. Warm up with 20 calls to `StateTree::root()`, then time 500 calls. Take the median of five runs alternating the old and new builds. All 4,101 intermediate roots matched the [previous implementation](https://github.com/n42blockchain/n42-c/blob/306568e/state.cpp).
+
 ## Roadmap
 
 1. Replay recorded N42 blocks through an EVM. Match deferred gas, receipts, rewards and QMDB state roots at every height.
