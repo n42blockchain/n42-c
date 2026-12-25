@@ -1574,10 +1574,12 @@ int main(int argc, char** argv) {
                         CHECK(child && child->packet == notice && child->replay_after == 12);
                     }
                 }
-                // A higher Proposal with CommitQC(1) can interrupt even an open commit collector.
+                // A higher Proposal or Timeout with CommitQC(1) can interrupt either collector.
+                for (bool timeout : {false, true})
                 for (bool committing : {false, true}) {
                     auto receiver = late;
-                    receiver.directory = dir / (committing ? "child-during-commit" : "child-during-vote");
+                    receiver.directory = dir / (std::string(timeout ? "timeout2-" : "child-") +
+                        (committing ? "during-commit" : "during-vote"));
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
                     secret = secrets[3];
@@ -1590,20 +1592,21 @@ int main(int argc, char** argv) {
                     }
                     secret = secrets[0];
                     auto sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, 2, other.hash));
-                    auto pending = encode_consensus_gossip(packet(1, other.hash, qc, sig, {}, 2));
-                    auto child = encode_consensus_gossip(packet(1, other.hash, decision, sig, {}, 2));
+                    auto pending = timeout ? own_timeout : encode_consensus_gossip(packet(1, other.hash, qc, sig, {}, 2));
+                    auto notice = timeout ? right_timeout : encode_consensus_gossip(packet(1, other.hash, decision, sig, {}, 2));
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, pending))));
-                    CHECK(other_script.send_all(frame(2, 0, publication(topic, child))));
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
                     auto result = reopen().collect_peer(other_peer, encode_consensus_gossip(vote->vote),
                                                         committing ? Bytes{} : Bytes(block));
-                    CHECK(result == child);
+                    CHECK(result == notice);
                     CHECK(reopen().recover().value().block == genesis);
                     CHECK(!reopen().reserve_commit(1, qc, block));
                     CHECK(!reopen().enter_commit(2, rival, conflict));
                     CHECK(reopen().handle_consensus(decide, block, 2, h.time, {}));
                     CHECK(reopen().recover().value().block == h.hash);
                     auto saved = other_peer.next_publication(genesis);
-                    CHECK(saved && saved->packet == child && saved->replay_after == 1);
+                    CHECK(saved && saved->packet == notice);
+                    CHECK(timeout ? saved->inspected_timeout : saved->replay_after == 1);
                     auto deferred = other_peer.next_publication(genesis);
                     CHECK(deferred && deferred->packet == pending);
                 }

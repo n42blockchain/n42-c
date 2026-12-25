@@ -733,7 +733,17 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         bool view_change = false;
         uint64_t timeout_view = 0;
         auto packet = next_consensus(peers, local, view, finalized, [&](Bytes bare, bool) {
-            if (view != UINT64_MAX && timeout_with_qc(bare, view + 1)) {
+            // AM48 B+: a higher carrier can interrupt on CommitQC(V), but
+            // keep PrepareQC(V) queued until collection closes.
+            auto interrupts = [&](Bytes proof) {
+                auto at = proof_view(proof);
+                return at > view || (at == view && boost::endian::load_little_u64(bare.data() + 5) > view &&
+                    verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit).has_value());
+            };
+            if (timeout_with_qc(bare, view)) {
+                auto input = bare.subspan(13);
+                Bytes proof;
+                if (!read_field(input, proof) || !interrupts(proof)) return false;
                 timeout_view = boost::endian::load_little_u64(bare.data() + 5);
                 return true;
             }
@@ -742,12 +752,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 return view_change;
             }
             if (bare.size() >= 13 && bare[0] == 1) {
-                auto proof = proposal_proof(bare);
-                view_change = proof_view(proof) > view;
-                // AM48 B+: leave PrepareQC(V) queued while collecting. Only a higher
-                // Proposal carrying CommitQC(V) can interrupt this round on QC(V).
-                if (proof_view(proof) == view && boost::endian::load_little_u64(bare.data() + 5) > view)
-                    view_change = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit).has_value();
+                view_change = interrupts(proposal_proof(bare));
                 return view_change;
             }
             if (bare.size() >= 49 && (bare[0] == 4 || bare[0] == 7) &&
