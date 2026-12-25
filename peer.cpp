@@ -743,7 +743,7 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
         if (!decision && !std::ranges::equal(topic, consensus_topic)) continue;
         if (packet.empty() || packet.size() > 65536) return {};
         fields = 0;
-        return Publication{Data(packet.begin(), packet.end()), decision};
+        return Publication{Data(packet.begin(), packet.end()), decision, *this};
     }
     return {};
 }

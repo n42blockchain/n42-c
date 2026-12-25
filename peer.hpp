@@ -49,6 +49,7 @@ public:
     struct Publication {
         codec::Data packet;
         bool decisions;
+        std::reference_wrapper<PeerSocket> source;
     };
 private:
     std::vector<Publication> deferred;

@@ -155,22 +155,36 @@ static bool is_vote(Bytes bare) {
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peer(PeerSocket& socket,
     uint32_t lookup_stream, uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
+    auto peer = std::ref(socket);
+    return vote_peers({&peer, 1}, lookup_stream, current, now, sign);
+}
+
+std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
+    std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t lookup_stream,
+    uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
+    if (!(lookup_stream & 1)) return {};
+    auto routed = [&] {
+        return std::ranges::any_of(peers, [](PeerSocket& peer) { return peer.can_publish(); });
+    };
     bool needs_vote = false;
-    auto message = socket.next_publication(local.genesis, [&](const PeerSocket::Publication& packet) {
+    auto message = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& packet) {
         if (packet.decisions) return true;
         auto bare = decode_consensus_gossip(packet.packet);
         if (is_vote(bare)) return false;
         needs_vote = !bare.empty() && (bare.front() == 1 || bare.front() == 4);
         return true;
     });
-    if (!message || !(lookup_stream & 1) || (needs_vote && !socket.can_publish())) return {};
+    if (!message || (needs_vote && !routed())) return {};
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
-        auto block = socket.proposal_block(lookup_stream, hash);
+        auto block = message->source.get().proposal_block(lookup_stream, hash);
         // A PRUNE can arrive during lookup. Do not consume a vote without a route.
-        if (needs_vote && !socket.can_publish()) return Data{};
+        if (needs_vote && !routed()) return Data{};
         return block;
     }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
-    if (result && !result->vote.empty() && !socket.publish_vote(result->vote)) return {};
+    if (result && !result->vote.empty()) {
+        for (PeerSocket& peer : peers)
+            if (peer.can_publish() && !peer.publish_vote(result->vote)) return {};
+    }
     return result;
 }
 

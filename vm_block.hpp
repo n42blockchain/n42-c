@@ -36,6 +36,10 @@ public:
     };
     std::optional<ConsensusResult> vote_peer(PeerSocket& socket, uint32_t lookup_stream,
         uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;
+    // Use a lookup stream ID fresh on every selected connection.
+    std::optional<ConsensusResult> vote_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
+        uint32_t lookup_stream, uint64_t current, uint64_t now,
+        const std::function<codec::Data(codec::Bytes)>& sign) const;
     // Complete one quorum from our signed packet and consecutive peer votes.
     std::optional<codec::Data> collect_peer(PeerSocket& socket, codec::Bytes local_vote) const;
     // Read one matching vote per connection in turn, then publish to all of them.
