@@ -27,6 +27,24 @@ std::optional<BeaconBlockHeader> decode_beacon_header(codec::Bytes bytes) {
     return h;
 }
 
+SignedBeaconHeaderBytes encode_signed_beacon_header(const SignedBeaconBlockHeader& header) {
+    SignedBeaconHeaderBytes bytes;
+    auto message = encode_beacon_header(header.message);
+    std::ranges::copy(message, bytes.begin());
+    std::ranges::copy(header.signature, bytes.begin() + message.size());
+    return bytes;
+}
+
+std::optional<SignedBeaconBlockHeader> decode_signed_beacon_header(codec::Bytes bytes) {
+    if (bytes.size() != SignedBeaconHeaderBytes{}.size()) return {};
+    constexpr auto size = BeaconHeaderBytes{}.size();
+    auto message = decode_beacon_header(bytes.first(size));
+    if (!message) return {};
+    SignedBeaconBlockHeader header{*message, {}};
+    std::ranges::copy(bytes.subspan(size), header.signature.begin());
+    return header;
+}
+
 static codec::Hash hash_pair(const unsigned char* chunks) {
     codec::Hash root;
     if (!SHA256(chunks, 64, root.data())) throw std::runtime_error("SHA256 unavailable");

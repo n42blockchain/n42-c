@@ -8,6 +8,15 @@ struct BeaconBlockHeader {
     bool operator==(const BeaconBlockHeader&) const = default;
 };
 
+struct SignedBeaconBlockHeader {
+    BeaconBlockHeader message;
+    std::array<unsigned char, 96> signature;
+};
+
+using SignedBeaconHeaderBytes = std::array<unsigned char, 208>;
+SignedBeaconHeaderBytes encode_signed_beacon_header(const SignedBeaconBlockHeader& header);
+std::optional<SignedBeaconBlockHeader> decode_signed_beacon_header(codec::Bytes bytes);
+
 using BeaconHeaderBytes = std::array<unsigned char, 112>;
 BeaconHeaderBytes encode_beacon_header(const BeaconBlockHeader& header);
 std::optional<BeaconBlockHeader> decode_beacon_header(codec::Bytes bytes);
