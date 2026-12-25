@@ -503,7 +503,14 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     }
     check_read_only("3", damaged_cache, "");
     check_read_only("auto", damaged_cache, "");
+    // Skip a valid contracts snapshot above the last usable requests checkpoint.
+    if (ok) fs::copy_file(temp / "contracts" / "6.chk", last, fs::copy_options::overwrite_existing);
+    const auto mixed = cache();
+    check_read_only("auto", mixed, "");
     read_only = false;
+    feed_pipe(full, true);
+    ok = ok && recover(3) && bytes(temp / "result") == full_report && cache() == mixed;
+    close_batch();
     ok = ok && recover(3, true) && bytes(history) == verified && bytes(fourth) == source &&
          bytes(fifth) == before && !fs::exists(checkpoints / "7.chk");
     fs::remove_all(checkpoints);

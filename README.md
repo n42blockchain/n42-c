@@ -187,6 +187,8 @@ If no checkpoint passes for any confirmed height, read-only `auto` exits with an
 
 At an explicit height, read-only `resume-recording` reports `Cannot verify execution checkpoint at height 3` if it cannot load or validate the height 3 checkpoint. The VM test substitutes a valid `contracts` checkpoint at that height while the other five files remain damaged. Both explicit height 3 and `auto` reject it for `requests` and succeed after restoring the original file. The check uses the recorded state roots. It cannot distinguish chains with identical root histories.
 
+With a `contracts` snapshot at height 6 and damaged files at 5 and 4, `auto` falls back to the valid `requests` checkpoint at height 3. The VM test pipes the full recording into both forms of `resume-recording`. Both reports match explicit height 3 and the cache stays unchanged. The exported height 6 checkpoint matches full replay byte for byte.
+
 Read-only replay still requires the full recording and trusted head. It leaves damaged checkpoints untouched. Both forms of `resume-recording` accept `-` for standard input. To export the last confirmed checkpoint without updating the source directory, use a separate output path.
 
 ```sh
