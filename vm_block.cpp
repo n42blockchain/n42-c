@@ -629,7 +629,7 @@ std::optional<uint64_t> ProfileVoter::adopt_high(uint64_t current, const Certifi
     Bytes block, VotePhase phase, uint64_t carrier) const {
     auto voter = local;
     if (!current || current == UINT64_MAX || block.empty() || !replay(voter, block)) return {};
-    if (cert.view > current || (cert.view == current && carrier > current && phase == VotePhase::commit))
+    if (cert.view > current || (cert.view == current && carrier > current))
         return voter.enter_verified(current, cert, qc, block, phase, keys);
     if (!voter.adopt_verified(cert, qc, block, phase)) return {};
     return current;
@@ -701,8 +701,6 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 phase = VotePhase::prepare;
             }
             if (cert) {
-                // Only PrepareQC(current) needs the AM48 B+ hold decision.
-                if (view > current && cert->view == current && phase == VotePhase::prepare) return {};
                 if (!load_block(cert->block)) return {};
                 auto next = adopt_high(current, *cert, qc, block, phase, view);
                 if (!next) return {};

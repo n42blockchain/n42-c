@@ -1052,9 +1052,14 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(refused, g).recover().value().block == h.hash);
                 }
                 // A view 4 proposal can reveal a view 3 parent QC before or after its round.
-                for (unsigned current : {2, 3, 5}) for (bool commit : {false, true}) {
+                struct Carrier { unsigned current; bool commit, locked; unsigned char id; };
+                for (auto [current, commit, locked, id] : {
+                    Carrier{5, false, false, 31}, Carrier{5, true, false, 33},
+                    Carrier{2, false, false, 35}, Carrier{2, true, false, 37},
+                    Carrier{3, true, true, 39}, Carrier{3, true, false, 41},
+                    Carrier{3, false, false, 43}, Carrier{3, false, true, 45}}) {
                     RoundOne receiver = late;
-                    receiver.directory = dir / ((commit ? "parent-commit-" : "parent-prepare-") + std::to_string(current));
+                    receiver.directory = dir / ("parent-" + std::to_string(id));
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
                     auto high = commit ? final_qc : future(VotePhase::prepare, h.hash);
@@ -1066,18 +1071,21 @@ int main(int argc, char** argv) {
                     forged[53 + high.size() + 8] ^= 1;
                     CHECK(!reopen().handle_consensus(forged, block, current, h.time, {}));
                     CHECK(!reopen().handle_consensus(offer, conflict, current, h.time, {}));
-                    if (current == 3 && !commit) {
-                        CHECK(!reopen().handle_consensus(offer, block, current, h.time, {}));
-                        CHECK(reopen().adopt_prepare(current, high, block));
-                        std::ranges::copy(final_qc, offer.begin() + 53);
-                    }
-                    if (current == 3 && commit) {
+                    if (current == 3) {
+                        if (locked) {
+                            high = future(VotePhase::prepare, h.hash);
+                            CHECK(reopen().adopt_prepare(current, high, block));
+                        }
+                        if (!commit) {
+                            CHECK(!reopen().handle_consensus(offer, block, current, h.time, {}));
+                            CHECK(reopen().reserve_timeout(current).value().high_qc == (locked ? high : Data{}));
+                            CHECK(!reopen().enter_prepare(current, high, block));
+                        }
                         CHECK(!setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1));
                         CHECK(!reopen().handle_consensus(offer, block, current, h.time, {}));
                         CHECK(!unsetenv("N42_TEST_FAIL_DIR_SYNC"));
                         CHECK(reopen().recover().value().block == genesis);
                     }
-                    unsigned char id = (current == 3 ? 39 : current == 2 ? 35 : 31) + 2 * commit;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));
