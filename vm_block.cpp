@@ -537,18 +537,19 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         return std::ranges::any_of(peers, [](PeerSocket& peer) { return peer.can_publish(); });
     };
     bool needs_vote = false, retain_share = false, retry_timeout = false;
-    uint64_t decision_view = 0;
+    uint64_t proof_view = 0;
     Data parent;
     auto message = next_consensus(peers, local, current, finalized, [&](Bytes bare, bool decisions) {
         if (bare.size() >= 13 && bare[0] == 7) {
-            decision_view = boost::endian::load_little_u64(bare.data() + 5);
+            proof_view = boost::endian::load_little_u64(bare.data() + 5);
             return true;
         }
         if (decisions) return true;
         if (timeout_with_qc(bare, finalized + 1)) {
             auto view = boost::endian::load_little_u64(bare.data() + 5);
             retain_share = view >= current;
-            retry_timeout = view > current && boost::endian::load_little_u64(bare.data() + 17) == current;
+            proof_view = boost::endian::load_little_u64(bare.data() + 17);
+            retry_timeout = view > current && proof_view == current;
             return true;
         }
         if (!bare.empty() && bare[0] == 5) return false;
@@ -586,8 +587,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
             message->held_for_collection = retry_timeout && collecting_commit_view == current;
             if (!message->retain_timeout()) return Data{};
         }
-        if (decision_view) {
-            auto locked = local.locked_block(decision_view, false);
+        if (proof_view) {
+            auto locked = local.locked_block(proof_view, false);
             if (!locked.empty()) return locked;
         }
         auto block = message->source.get().proposal_block(lookup_stream, hash);

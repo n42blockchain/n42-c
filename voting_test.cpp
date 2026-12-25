@@ -1182,7 +1182,8 @@ int main(int argc, char** argv) {
                 }
                 // A higher Timeout carries QC(1), but its signature belongs to TC(2).
                 for (std::string_view mode : {"higher-prepare", "higher-commit", "higher-delivered",
-                                              "higher-closed", "higher-closed-voted", "higher-pending"}) {
+                                              "higher-closed", "higher-closed-voted", "higher-pending",
+                                              "higher-restarted"}) {
                     bool commit = mode == "higher-commit";
                     bool collecting = mode.starts_with("higher-closed");
                     bool voted = mode != "higher-closed";
@@ -1197,6 +1198,13 @@ int main(int argc, char** argv) {
                     unsigned char id = commit ? 65 : 61;
                     if (mode == "higher-delivered") id = 111;
                     if (mode == "higher-pending") id = 131;
+                    bool restarted = mode == "higher-restarted";
+                    if (restarted) {
+                        id = 137;
+                        CHECK(!reopen().handle_consensus(rival_offer, conflict, 1, other.time, sign));
+                        auto vote = reopen().handle_consensus(prepared, block, 1, h.time, sign);
+                        CHECK(vote && !vote->vote.empty());
+                    }
                     if (collecting) id = voted ? 123 : 117;
                     auto& carrier = commit ? right_timeout : prepare_timeout;
                     auto forged = decode_consensus_gossip(carrier);
@@ -1209,7 +1217,8 @@ int main(int argc, char** argv) {
                             other_script.send_all(frame(stream_id, 0, by_hash)) &&
                             other_script.send_all(frame(stream_id, 4, answer));
                     };
-                    CHECK(supply(id));
+                    // After restart the sender no longer serves the durable CommitVote body.
+                    if (!restarted) CHECK(supply(id));
                     unsigned signatures = 0;
                     auto count_sign = [&](Bytes bytes) { ++signatures; return sign(bytes); };
                     auto active = reopen();
@@ -1242,7 +1251,7 @@ int main(int argc, char** argv) {
                             auto jump = reopen().vote_peer(other_peer, id + 4, 1, h.time, count_sign);
                             CHECK(jump && jump->view == 2 && jump->vote.empty() && signatures == 1);
                         }
-                    } else if (commit) {
+                    } else if (commit || restarted) {
                         CHECK(result && result->view == 2 && result->vote.empty());
                     } else if (!collecting) {
                         CHECK(!result && reopen().recover().value().block == genesis);
