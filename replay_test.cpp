@@ -464,6 +464,24 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     head.back() = '7';
     ok = ok && run(1, "auto") && bytes(temp / "result").empty() && cache() == original;
     head = full_head;
+    // Heights 4–6 are already damaged. Restore only height 3 for the retry.
+    for (const char* name : {"1.chk", "2.chk", "3.chk"}) std::ofstream(checkpoints / name) << "bad";
+    auto damaged_cache = cache();
+    feed_pipe(full, true);
+    ok = ok && run(1, "auto") && bytes(temp / "result").empty() &&
+         bytes(temp / "error") == "No valid confirmed execution checkpoint\n"
+                                  "Restore a verified checkpoint and retry the full recording from block 1\n" &&
+         cache() == damaged_cache && bytes(resumed) == "keep";
+    close_batch();
+    const auto third = checkpoints / "3.chk";
+    if (ok) {
+        damaged_cache.at(third) = original.at(third);
+        std::ofstream(third) << original.at(third);
+    }
+    feed_pipe(full, true);
+    ok = ok && run(0, "auto") && bytes(temp / "result") == full_report &&
+         bytes(temp / "error").empty() && cache() == damaged_cache && bytes(resumed) == "keep";
+    close_batch();
     read_only = false;
     ok = ok && recover(3, true) && bytes(history) == verified && bytes(fourth) == source &&
          bytes(fifth) == before && !fs::exists(checkpoints / "7.chk");

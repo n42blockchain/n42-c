@@ -144,6 +144,8 @@ int main(int argc, char** argv) try {
                 }
                 if (!saved) {
                     std::cerr << "No valid confirmed execution checkpoint\n";
+                    if (height && !incremental && !export_checkpoint)
+                        std::cerr << "Restore a verified checkpoint and retry the full recording from block 1\n";
                     return 1;
                 }
                 roots.clear();

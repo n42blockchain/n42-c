@@ -183,6 +183,8 @@ For read-only replay, omit the output path after the height or `auto`. With the 
 ./build/vm/n42-c resume-recording "$D/requests-genesis.json" "$D/requests.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" auto
 ```
 
+If no checkpoint passes for any confirmed height, read-only `auto` exits with an error and prints no JSON. Restore a verified checkpoint from the same chain and resend the full recording from block 1. The VM test damages all six checkpoints, restores only `3.chk` and retries through a pipe. The report matches explicit height 3 with export. Neither attempt changes the cache.
+
 Read-only replay still requires the full recording and trusted head. It leaves damaged checkpoints untouched. Both forms of `resume-recording` accept `-` for standard input. To export the last confirmed checkpoint without updating the source directory, use a separate output path.
 
 ```sh
