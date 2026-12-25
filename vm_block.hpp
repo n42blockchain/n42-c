@@ -29,7 +29,7 @@ class ProfileVoter {
         codec::Bytes justify, std::optional<codec::Bytes> signature, uint64_t now) const;
     std::optional<Certificate> verify_high(codec::Bytes qc, VotePhase& phase) const;
     std::optional<uint64_t> adopt_high(uint64_t current, const Certificate& cert, codec::Bytes qc,
-        codec::Bytes block, VotePhase phase) const;
+        codec::Bytes block, VotePhase phase, uint64_t carrier = 0) const;
     struct Confirmed;
     struct BuildContext;
     std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {},

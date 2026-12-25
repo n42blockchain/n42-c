@@ -165,16 +165,19 @@ bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, 
 std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint64_t target,
     const std::optional<Certificate>& high, Bytes qc, Bytes block, std::span<const Data> keys,
     VotePhase phase = VotePhase::prepare) {
-    // AM48 1.2–1.3: a stale TC is only a QC source. A current-view lock cannot force entry.
-    if (!current || (target <= current && (!high || high->view <= current)) ||
+    // AM48 1.2–1.3: only direct CommitQC entry may advance on QC(current), never a stale TC.
+    bool current_commit = !target && phase == VotePhase::commit && high && high->view == current;
+    if (!current || (!current_commit && target <= current && (!high || high->view <= current)) ||
         std::ranges::find(keys, voter.voter_key) == keys.end()) return {};
     if (high) target = std::max(target, high->view + 1);
     DirectoryLock guard(voter.directory);
     if (!guard.acquire()) return {};
     auto record = load(voter);
     if (!record || !record->marks.may_vote(target, target)) return {};
-    // Preserve a matching published lock in its original domain.
-    if (phase == VotePhase::commit && high && record->height && record->tip == high->block) {
+    // Preserve a matching published lock or the PrepareQC for this round.
+    if (phase == VotePhase::commit && high &&
+        ((record->height && record->tip == high->block) ||
+         (current_commit && record->lock && record->lock->view == current))) {
         if (!record->lock || record->lock->block != high->block || record->lock->view != high->view ||
             !verify_qc(record->lock_qc, keys, voter.chain_id, voter.genesis, record->phase) ||
             (!block.empty() && !std::ranges::equal(block, record->block))) return {};

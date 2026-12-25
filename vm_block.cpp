@@ -626,10 +626,11 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) con
 }
 
 std::optional<uint64_t> ProfileVoter::adopt_high(uint64_t current, const Certificate& cert, Bytes qc,
-    Bytes block, VotePhase phase) const {
+    Bytes block, VotePhase phase, uint64_t carrier) const {
     auto voter = local;
     if (!current || current == UINT64_MAX || block.empty() || !replay(voter, block)) return {};
-    if (cert.view > current) return voter.enter_verified(current, cert, qc, block, phase, keys);
+    if (cert.view > current || (cert.view == current && carrier > current && phase == VotePhase::commit))
+        return voter.enter_verified(current, cert, qc, block, phase, keys);
     if (!voter.adopt_verified(cert, qc, block, phase)) return {};
     return current;
 }
@@ -700,10 +701,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 phase = VotePhase::prepare;
             }
             if (cert) {
-                // QC(current) on a higher-view carrier needs separate entry and B+ handling.
-                if (view > current && cert->view == current) return {};
+                // Only PrepareQC(current) needs the AM48 B+ hold decision.
+                if (view > current && cert->view == current && phase == VotePhase::prepare) return {};
                 if (!load_block(cert->block)) return {};
-                auto next = adopt_high(current, *cert, qc, block, phase);
+                auto next = adopt_high(current, *cert, qc, block, phase, view);
                 if (!next) return {};
                 return ConsensusResult{*next, {}};
             }
