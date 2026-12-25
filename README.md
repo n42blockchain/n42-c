@@ -81,7 +81,7 @@ Pass the concatenated bytes and one trusted root per batch to `restore_tree`. It
 
 ## Ethereum header checks
 
-The execution layer checks canonical RLP fields for a caller-selected header format from Frontier through Prague. Tests reconstruct Mainnet, Sepolia and Holesky genesis headers using the supplied state roots. Holesky matches [Geth v1.15.11](https://github.com/ethereum/go-ethereum/blob/v1.15.11/params/config.go#L29). Later fork extensions use synthetic fields.
+The execution layer checks canonical RLP fields for a caller-selected header format from Frontier through Prague. Tests reconstruct Mainnet, Sepolia and Holesky genesis headers using the supplied state roots. Holesky matches [Geth v1.15.11](https://github.com/ethereum/go-ethereum/blob/v1.15.11/params/config.go#L29). Using the N42-rs payload fixtures, the test rebuilds transaction and withdrawal roots and verifies one Shanghai and five Prague block hashes. It rejects nonempty ommers, nonzero difficulty and nonzero nonces for these formats. Cancun has a layout check only.
 
 The consensus layer encodes and decodes a 112-byte SSZ `BeaconBlockHeader` and computes its tree root. Tests reject truncated and oversized headers. Three cases use independent fastssz v1.0.0 reference roots. These checks do not verify signatures, select a fork or execute an Ethereum block.
 

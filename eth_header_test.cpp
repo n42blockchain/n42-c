@@ -1,4 +1,5 @@
 #include "eth_header.hpp"
+#include "trie.hpp"
 #include <algorithm>
 #include <boost/json.hpp>
 #include <boost/endian/conversion.hpp>
@@ -39,16 +40,60 @@ static bool check(const std::filesystem::path& path, EthFork fork, std::string_v
     if (eth_header_hash(list(fields), fork)) return false;
     fields[height] = 0x80;
     field(Hash{});
-    if (eth_header_hash(list(fields), fork)) return false;
-    if (fork == EthFork::Frontier) return true;
-    // Synthetic fork extensions check field boundaries only.
-    if (!eth_header_hash(list(fields), EthFork::Shanghai)) return false;
-    field(0); field(0);
-    if (eth_header_hash(list(fields), EthFork::Cancun)) return false;
-    field(Hash{});
-    if (!eth_header_hash(list(fields), EthFork::Cancun)) return false;
-    field(Hash{});
-    return eth_header_hash(list(fields), EthFork::Prague).has_value();
+    return !eth_header_hash(list(fields), fork);
+}
+
+// Beacon API uses decimal strings and snake_case, Engine API uses hex and camelCase.
+static bool payload(const std::filesystem::path& path, EthFork fork) {
+    std::ifstream in(path);
+    auto doc = boost::json::parse(in);
+    const bool prague = fork == EthFork::Prague;
+    const auto& p = prague ? doc.at("newPayload").at("payload") : doc.at("execution_payload");
+    auto bytes = [&](const char* snake, const char* camel) {
+        return unhex(p.at(prague ? camel : snake).as_string());
+    };
+    auto number = [](const boost::json::value& v) { return std::stoull(v.as_string().c_str(), nullptr, 0); };
+    std::vector<Data> txs, withdrawals;
+    for (auto& tx : p.at("transactions").as_array()) txs.push_back(unhex(tx.as_string()));
+    for (auto& w : p.at("withdrawals").as_array()) {
+        auto item = rlp(number(w.at("index")));
+        append(item, rlp(number(w.at(prague ? "validatorIndex" : "validator_index"))));
+        append(item, rlp(unhex(w.at("address").as_string())));
+        append(item, rlp(number(w.at("amount"))));
+        withdrawals.push_back(list(item));
+    }
+    Data fields;
+    auto field = [&](const auto& value) { append(fields, rlp(value)); };
+    field(bytes("parent_hash", "parentHash"));
+    const auto ommers = fields.size();
+    field(keccak(list({}))); field(bytes("fee_recipient", "feeRecipient"));
+    field(bytes("state_root", "stateRoot")); field(transaction_root(txs));
+    field(bytes("receipts_root", "receiptsRoot")); field(bytes("logs_bloom", "logsBloom"));
+    const auto difficulty = fields.size();
+    field(0); field(number(p.at(prague ? "blockNumber" : "block_number")));
+    field(number(p.at(prague ? "gasLimit" : "gas_limit")));
+    field(number(p.at(prague ? "gasUsed" : "gas_used")));
+    field(number(p.at("timestamp"))); field(bytes("extra_data", "extraData"));
+    field(bytes("prev_randao", "prevRandao")); field(Data(8));
+    const auto nonce = fields.size() - 1;
+    field(number(p.at(prague ? "baseFeePerGas" : "base_fee_per_gas")));
+    field(transaction_root(withdrawals));
+    if (prague) {
+        const auto& sidecar = doc.at("newPayload").at("sidecar");
+        field(number(p.at("blobGasUsed"))); field(number(p.at("excessBlobGas")));
+        field(unhex(sidecar.at("cancun").at("fields").at("parent_beacon_block_root").as_string()));
+        if (!eth_header_hash(list(fields), EthFork::Cancun)) return false;
+        if (!sidecar.at("prague").at("fields").at("requests").as_array().empty()) return false;
+        field(unhex("0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    }
+    auto hash = eth_header_hash(list(fields), fork);
+    if (!hash || !std::ranges::equal(*hash, bytes("block_hash", "blockHash"))) return false;
+    for (auto pos : {ommers + 1, difficulty, nonce}) {
+        auto changed = fields;
+        changed[pos] = 1;
+        if (eth_header_hash(list(changed), fork)) return false;
+    }
+    return true;
 }
 
 int main(int argc, char** argv) {
@@ -62,5 +107,15 @@ int main(int argc, char** argv) {
     // Holesky matches go-ethereum v1.15.11 params/config.go, not gov5's constant.
     if (!check(dir / "holesky.json", EthFork::London,
                "0xb5f7f912443c940f21fd611f12828d75b534364ed9e95ca4e307729a4661bde4")) return 3;
-    std::cout << "Ethereum Mainnet, Sepolia and Holesky genesis hashes verified\n";
+    auto fixtures = dir.parent_path().parent_path().parent_path() / "n42";
+    if (!payload(fixtures / "alloy-rpc-types-beacon/src/examples/relay_single_payload.json", EthFork::Shanghai))
+        return 4;
+    unsigned count = 0;
+    for (auto& entry : std::filesystem::directory_iterator(fixtures / "alloy-rpc-types-engine/testdata/payload")) {
+        if (entry.path().extension() != ".json") continue;
+        if (!payload(entry.path(), EthFork::Prague)) return 5;
+        ++count;
+    }
+    if (count != 5) return 6;
+    std::cout << "3 genesis hashes, 1 Shanghai and 5 Prague payload hashes verified\n";
 }
