@@ -7,6 +7,7 @@
 #include "system_calls.hpp"
 #include <algorithm>
 #include <boost/json.hpp>
+#include <boost/endian/conversion.hpp>
 
 namespace n42 {
 using namespace codec;
@@ -122,6 +123,77 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
         return {};
     };
     return tip;
+}
+
+static bool read_field(Bytes& input, Bytes& field) {
+    if (input.size() < 4) return false;
+    auto length = boost::endian::load_little_u32(input.data());
+    if (length > input.size() - 4) return false;
+    field = input.subspan(4, length);
+    input = input.subspan(4 + length);
+    return true;
+}
+
+std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Bytes message, Bytes block,
+    uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
+    using namespace boost::endian;
+    if (message.size() < 13 || message.size() > 5 + 8192 ||
+        load_little_u32(message.data() + 1) != message.size() - 5 ||
+        block.empty() || block.size() > 64 << 20) return {};
+    auto kind = message[0];
+    auto view = load_little_u64(message.data() + 5);
+    auto input = message.subspan(13);
+    Bytes hash, qc;
+    if (!view || view == UINT64_MAX || !read_field(input, hash) || hash.size() != 32 ||
+        !read_field(input, qc)) return {};
+
+    std::optional<Data> reserved;
+    if (kind == 1) {
+        if (!sign || current != view || input.size() < 4 ||
+            leader(keys.size(), tenure, view) != load_little_u32(input.data())) return {};
+        input = input.subspan(4);
+        Bytes signature, prepared, transactions;
+        if (!read_field(input, signature) || signature.size() != 96 ||
+            !read_field(input, prepared) || !read_field(input, transactions) ||
+            !std::ranges::equal(transactions, Hash{}) || !input.empty()) return {};
+        if (!prepared.empty() && !verify_qc(prepared, keys, local.chain_id, local.genesis, VotePhase::prepare))
+            return {};
+        Data start(52);
+        start[8] = 32;
+        if (qc.empty()) return {};
+        if (std::ranges::equal(qc, start)) qc = {};
+        auto h = block_header(block);
+        if (!h || !std::ranges::equal(hash, h->hash)) return {};
+        reserved = reserve(block, current, view, qc, signature, now);
+    } else {
+        if ((kind != 4 && kind != 7) || !input.empty()) return {};
+        auto cert = decode_qc(qc);
+        if (!cert || cert->view != view || !std::ranges::equal(hash, cert->block)) return {};
+        if (kind == 7) {
+            auto next = enter_commit(current, qc, block);
+            if (!next) return {};
+            return ConsensusResult{*next, {}};
+        }
+        if (!sign || current != view) return {};
+        reserved = reserve_commit(current, qc, block);
+    }
+    if (!reserved) return {};
+    // Both votes carry the validated view and hash, signer index, signature and empty TC.
+    Data vote{static_cast<unsigned char>(kind == 1 ? 2 : 3)};
+    vote.resize(5);
+    append(vote, message.subspan(5, 44));
+    auto signature = sign(*reserved);
+    if (!verify_bls_signature(local.voter_key, *reserved, signature)) return {};
+    auto put = [&](uint32_t value) {
+        vote.resize(vote.size() + 4);
+        store_little_u32(vote.data() + vote.size() - 4, value);
+    };
+    put(std::ranges::find(keys, local.voter_key) - keys.begin());
+    put(signature.size());
+    append(vote, signature);
+    put(0);
+    store_little_u32(vote.data() + 1, vote.size() - 5);
+    return ConsensusResult{view, std::move(vote)};
 }
 
 std::optional<Data> ProfileVoter::reserve(Bytes block, uint64_t current, uint64_t view,

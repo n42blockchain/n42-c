@@ -77,6 +77,8 @@ int main(int argc, char** argv) {
         RoundOne late{dir / "late", vm.chain_id, genesis, unhex(members[3].at("blsKey").as_string())};
         CHECK(fs::create_directory(late.directory) && late.initialize({}));
         auto follower = [&] { return ProfileVoter(late, g); };
+        RoundOne wire{dir / "wire", vm.chain_id, genesis, unhex(members[2].at("blsKey").as_string())};
+        CHECK(fs::create_directory(wire.directory) && wire.initialize({}));
         Data tc;
         Hash requests = parent.requests_hash;
         Hash evidence{};
@@ -184,6 +186,85 @@ int main(int argc, char** argv) {
             CHECK(commit && voter().recover().value().block == parent.hash);
             auto decision = quorum(*commit, h.hash);
             auto proposal = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, h.hash));
+            // Bare E16 messages. The block travels separately.
+            auto packet = [&](unsigned char kind, const Hash& hash, Bytes certificate, Bytes signature = {}) {
+                Data out{kind, 0, 0, 0, 0, view};
+                out.resize(13);
+                auto field = [&](Bytes bytes) {
+                    append(out, Data{static_cast<unsigned char>(bytes.size()), 0, 0, 0});
+                    append(out, bytes);
+                };
+                field(hash);
+                if (kind == 1 || kind == 4 || kind == 7) field(certificate);
+                if (!signature.empty()) {
+                    append(out, Data{static_cast<unsigned char>(kind == 1 ? proposer : 2), 0, 0, 0});
+                    field(signature);
+                    field({});
+                    if (kind == 1) field(Hash{});
+                }
+                out[1] = out.size() - 5;
+                out[2] = (out.size() - 5) >> 8;
+                return out;
+            };
+            Data start(52);
+            start[8] = 32;
+            auto offer = packet(1, h.hash, justify.empty() ? start : justify, proposal);
+            auto prepared = packet(4, h.hash, qc);
+            auto decide = packet(7, h.hash, decision);
+            auto rival_offer = packet(1, other.hash, justify.empty() ? start : justify,
+                sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, other.hash)));
+            secret = secrets[2];
+            unsigned calls = 0;
+            auto receive = [&](Bytes message, Bytes body) {
+                return ProfileVoter(wire, g).handle_consensus(message, body, view, other.time,
+                    [&](Bytes bytes) { ++calls; return sign(bytes); });
+            };
+            auto malformed = offer;
+            malformed.pop_back();
+            CHECK(!receive(malformed, block));
+            malformed = offer;
+            malformed[53 + (justify.empty() ? start.size() : justify.size())] ^= 1;
+            CHECK(!receive(malformed, block));
+            CHECK(!receive(offer, conflict));
+            CHECK(!receive(prepared, block));
+            CHECK(!calls);
+            if (view == 15) {
+                CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
+                CHECK(!receive(offer, block));
+                CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+                CHECK(!calls);
+            } else if (view != 17) {
+                auto first = receive(offer, block);
+                CHECK(first && first->view == view && first->vote == packet(2, h.hash, {}, sign(*prepare)));
+                CHECK(!receive(rival_offer, conflict));
+                CHECK(!receive(offer, block));
+                CHECK(calls == 1);
+                if (view == 11) {
+                    CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
+                    CHECK(!receive(prepared, block));
+                    CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+                } else if (view == 13) {
+                    secret = secrets[0];
+                    CHECK(!receive(prepared, block));
+                    secret = secrets[2];
+                } else {
+                    auto second = receive(prepared, block);
+                    CHECK(second && second->vote == packet(3, h.hash, {}, sign(*commit)));
+                }
+                CHECK(!receive(prepared, block));
+                CHECK(calls == (view == 11 ? 1 : 2));
+            }
+            malformed = decide;
+            malformed[5] ^= 1;
+            CHECK(!receive(malformed, block));
+            malformed = decide;
+            malformed[17] ^= 1;
+            CHECK(!receive(malformed, block));
+            CHECK(ProfileVoter(wire, g).recover().value().block == parent.hash);
+            auto final = receive(decide, block);
+            CHECK(final && final->view == view + 1 && final->vote.empty());
+            CHECK(ProfileVoter(wire, g).recover().value().block == h.hash);
+            secret = secrets[proposer];
             if (view == 11) {
                 // A stale TC can still relay a future PrepareQC.
                 std::ranges::copy(qc, tc.end() - qc.size());

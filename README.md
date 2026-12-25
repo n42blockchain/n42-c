@@ -4,7 +4,7 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. The VM library validates local Profile 1 proposals before releasing vote messages to an external signer. It replays committed blocks and outstanding locks from disk. Continuous sync, general EVM execution, network voting and an RPC server are pending. Keep real keys and funds out of tests.
+**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. The VM library handles bare Profile 1 consensus messages and reserves votes durably before calling an external signer. It replays committed blocks and outstanding locks from disk. Continuous sync, general EVM execution, network voting and an RPC server are pending. Keep real keys and funds out of tests.
 
 ## Build
 
@@ -205,6 +205,14 @@ Both entry paths sync the lock, body and vote floor through the last skipped vie
 For a Decide that arrives before the local CommitVote, call `enter_commit(current, commit_qc, block)`. It verifies the commit-domain quorum and replays the complete direct successor, including the deferred parent results. Under AM48 §1.2 it returns the greater of the current view and the certificate view plus one. It releases no vote. The caller supplies the trusted current view and tracks the returned view.
 
 The voter syncs `decision-H` first, then publishes the tip, lock, block and vote floor through the preceding view together in `round1`. It retains a matching PrepareQC if available. Otherwise an empty PrepareQC field precedes the genuine CommitQC in both files. Recovery verifies the lock in its original domain. After a storage error, recover and retry the same certificate and body before advancing the lock.
+
+### Handle bare consensus messages with the VM
+
+Call `ProfileVoter::handle_consensus(message, block, current, now, sign)` with a decompressed E16 bare message from `hotstuff_consensus` and the matching full block obtained separately. The caller tracks the current view and supplies local time in seconds. The handler checks the length prefix, block hash and message fields. It accepts payloads up to 8 KiB. A Proposal requires a canonical Start or a parent QC, the scheduled proposer and a zero transaction hint. An optional attached PrepareQC is verified but does not change the lock.
+
+A current-view Proposal or Prepared goes through `reserve` or `reserve_commit` respectively. Only after success does the handler call `sign` with the E10 bytes. It checks the returned BLS signature against the configured voter key and returns the current view and a bare Vote or CommitVote with no TC. A failed signer can consume the reservation. Decide uses `enter_commit` and returns the resulting view with an empty vote. An empty optional result authorizes no publication. Follow the recovery rules above on storage errors.
+
+The local nine-block test also passes bare messages through fresh voter instances. It compares both signed replies byte for byte, rejects malformed and conflicting messages, checks that directory sync failures suppress signing in both phases and rejects a signature from another member. It recovers every decision, including one with neither local vote. The test constructs quorums locally. There is no Snappy or gossip transport, envelope handling, vote collection or network publication on this path. The mixed voting experiment above predates this handler.
 
 Each operation reads the local history into memory and replays from genesis. Only a direct successor is supported. An outstanding uncommitted lock permits only the same body. Execution state is temporary and the VM coverage limits below apply. The mobile registry root participates in the header hash but is not independently recomputed.
 
@@ -557,7 +565,7 @@ Create `.git/n42-run/STOP` to stop after the current segment. Remove it before r
 ## Roadmap
 
 1. Read-only Profile 1 sync and restart demonstrated against local n42-ra members as described above.
-2. Complete HotStuff-2 voting and crash recovery. Local VM voting validates raw proposals and replays certificates and block bodies from genesis. Local timeouts and in-place PrepareQC adoption are journalled. Local TCs and standalone future PrepareQCs can raise the lock and durable vote floor together. Local Decide messages can advance the view and finalize a block without a local PrepareQC. Integrate network proposals, votes and decisions. Persist confirmed execution state for the voter. Test C++ as a voting member alongside N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
+2. Complete HotStuff-2 voting and crash recovery. Local VM voting validates raw proposals and replays certificates and block bodies from genesis. Local timeouts and in-place PrepareQC adoption are journalled. Local TCs and standalone future PrepareQCs can raise the lock and durable vote floor together. Local Decide messages can advance the view and finalize a block without a local PrepareQC. The VM handles decompressed bare Proposal, Prepared and Decide messages and returns signed votes. Connect this path to gossip, block delivery and vote collection. Persist confirmed execution state for the voter. Test C++ as a voting member alongside N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
 3. Benchmark a journal against account snapshots. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
 4. Build Ethereum execution and consensus layers with separate fork rules, state commitments and interoperability tests.
 

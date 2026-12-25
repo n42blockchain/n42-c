@@ -28,6 +28,13 @@ class ProfileVoter {
 public:
     // Throws on invalid trusted genesis or signer configuration.
     ProfileVoter(RoundOne voter, const boost::json::object& config);
+    struct ConsensusResult {
+        uint64_t view;
+        codec::Data vote; // Empty after Decide.
+    };
+    // Decompressed E16 bare messages. Sign only after a durable reservation.
+    std::optional<ConsensusResult> handle_consensus(codec::Bytes message, codec::Bytes block,
+        uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;
     std::optional<codec::Data> reserve(codec::Bytes block, uint64_t current, uint64_t view,
         codec::Bytes justify, codec::Bytes signature, uint64_t now) const;
     std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare, codec::Bytes block) const;
