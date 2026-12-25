@@ -22,16 +22,6 @@ static Hash pair_hash(const Hash& left, const Hash& right) {
     return digest(bytes);
 }
 
-static Hash reduce(std::span<Hash> nodes, std::span<const Hash> empty = {}) {
-    size_t n = nodes.size();
-    for (size_t level = 0; n > 1 || level < empty.size(); ++level) {
-        for (size_t i = 0; i + 1 < n; i += 2) nodes[i / 2] = pair_hash(nodes[i], nodes[i + 1]);
-        if (n % 2) nodes[n / 2] = pair_hash(nodes[n - 1], empty[level]);
-        n = (n + 1) / 2;
-    }
-    return nodes.front();
-}
-
 Hash StateTree::key(std::span<const unsigned char> name) {
     Hash result;
     if (name.size() != result.size()) return digest(name);
@@ -49,6 +39,7 @@ StateTree::Undo StateTree::apply_reversible(const Batch& batch) {
     undo.before = version;
     undo.after = version = std::make_shared<Version>();
     undo.slots = next;
+    undo.frontier = frontier;
     undo.previous.reserve(batch.size());
     write(batch, &undo);
     return undo;
@@ -68,22 +59,18 @@ void StateTree::write(const Batch& batch, Undo* undo) {
             active.erase(old);
         }
         if (!value) continue;
-        if (pending.empty()) twigs.emplace_back();
-        const size_t i = pending.size();
+        const size_t i = next % capacity;
+        if (!i) twigs.emplace_back();
         twigs.back().bitmap[1 + i / 8] |= 1 << (i % 8);
         active.emplace(key, next++);
         Data leaf{1};
         append(leaf, key);
         append(leaf, *value);
-        pending.push_back(digest(leaf));
-        // Filled twigs never change their leaves, only their live bits.
-        if (pending.size() == capacity) {
-            // Reduction overwrites the pre-existing prefix only when its twig fills.
-            if (undo && next - capacity < undo->slots)
-                undo->tail.assign(pending.begin(), pending.begin() + undo->slots % capacity);
-            twigs.back().leaves_root = reduce(pending);
-            pending.clear();
-        }
+        auto node = digest(leaf);
+        const auto level = std::countr_one(i);
+        for (int j = 0; j < level; ++j) node = pair_hash(frontier[j], node);
+        if (i + 1 == capacity) twigs.back().leaves_root = node;
+        else frontier[level] = node;
     }
 }
 
@@ -101,8 +88,7 @@ bool StateTree::rollback(Undo&& undo) {
     }
     next = undo.slots;
     twigs.resize((next + capacity - 1) / capacity);
-    if (!undo.tail.empty()) pending = std::move(undo.tail);
-    else pending.resize(next % capacity);
+    frontier = undo.frontier;
     version = std::move(undo.before);
     undo = {};
     return true;
@@ -113,19 +99,23 @@ Hash StateTree::root() const {
     std::vector<Hash> roots(std::bit_ceil(twigs.size()));
     for (size_t i = 0; i < twigs.size(); ++i) {
         auto leaves = twigs[i].leaves_root;
-        if (i + 1 == twigs.size() && !pending.empty()) {
+        if (i + 1 == twigs.size() && next % capacity) {
             // Only the rightmost unpaired node needs an empty sibling at each height.
             static const auto empty = [] {
-                std::array<Hash, std::countr_zero(capacity)> hashes{};
+                Frontier hashes{};
                 for (size_t j = 1; j < hashes.size(); ++j)
                     hashes[j] = pair_hash(hashes[j - 1], hashes[j - 1]);
                 return hashes;
             }();
-            auto partial = pending;
-            leaves = reduce(partial, empty);
+            const auto count = next % capacity;
+            leaves = {};
+            for (size_t j = 0; j < frontier.size(); ++j)
+                leaves = (count >> j) & 1 ? pair_hash(frontier[j], leaves) : pair_hash(leaves, empty[j]);
         }
         roots[i] = pair_hash(leaves, digest(twigs[i].bitmap));
     }
-    return reduce(roots);
+    for (size_t n = roots.size(); n > 1; n /= 2)
+        for (size_t i = 0; i < n; i += 2) roots[i / 2] = pair_hash(roots[i], roots[i + 1]);
+    return roots.front();
 }
 }

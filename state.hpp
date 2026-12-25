@@ -1,5 +1,6 @@
 #pragma once
 #include "codec.hpp"
+#include <bit>
 #include <map>
 #include <memory>
 #include <optional>
@@ -12,7 +13,9 @@ class StateTree {
         std::array<unsigned char, 1 + capacity / 8> bitmap{3};
     };
     std::vector<Twig> twigs;
-    std::vector<codec::Hash> pending;
+    // Each set bit in next % capacity names one completed subtree of the open twig.
+    using Frontier = std::array<codec::Hash, std::countr_zero(capacity)>;
+    Frontier frontier{};
     std::map<codec::Hash, size_t> active;
     size_t next = 0;
     struct Version {};
@@ -26,7 +29,7 @@ public:
         std::shared_ptr<Version> before, after;
         size_t slots = 0;
         std::vector<std::pair<codec::Hash, size_t>> previous;
-        std::vector<codec::Hash> tail;
+        Frontier frontier;
     };
     static codec::Hash key(std::span<const unsigned char> name);
     void apply(const Batch& batch);
