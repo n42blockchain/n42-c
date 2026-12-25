@@ -229,6 +229,8 @@ The VM test also truncates `6.chk` to one byte after the directory sync fails in
 
 With the old headers through 4 restored, the test also appends invalid bytes to `5.chk` and truncates `6.chk`. In read-only `auto` mode, both `resume-recording` with the full recording and `resume-suffix` with only blocks 5–7 resume at 4 and recheck blocks 5 and 6. Neither changes the cache or creates an export. Both reports match the height 4 export byte for byte because blocks 1–4 of `requests` contain no transactions. Starting from the same damaged cache, the test runs two independent repairs with `auto`. It sends the full recording to `checkpoint-recording` and only blocks 5–7 to `checkpoint-suffix`. Both produce the height 4 report and restore all six checkpoints and `headers.txt` byte for byte against clean replay.
 
+Before the suffix repair, the test closes the pipe without the final reward row of block 7. `checkpoint-suffix` exits with status 1, prints no JSON and leaves all seven files unchanged. Its message `Suffix must start at block 5` gives the retry point even when the first block was correct. Resend blocks 5–7 in full.
+
 Both forms of `checkpoint-recording` accept `-` for the full recording on standard input. To recover after a failed suffix replay, send all blocks starting at 1 and close the pipe.
 
 ```sh

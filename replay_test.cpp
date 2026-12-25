@@ -708,6 +708,11 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                     for (const auto& entry : truncated) std::ofstream(entry.first) << entry.second;
                     ok = ok && cache() == truncated;
                     suffix = true;
+                    feed_pipe(longer_tail.substr(0, longer_tail.rfind("reward ")), true);
+                    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() &&
+                         bytes(temp / "error") == invalid + "Suffix must start at block 5\n" &&
+                         cache() == truncated;
+                    close_batch();
                     retry_headers(height, report);
                     suffix = false;
                 }
