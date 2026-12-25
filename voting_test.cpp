@@ -1290,12 +1290,15 @@ int main(int argc, char** argv) {
                         LockDelivery{12, 95, true}, LockDelivery{13, 97, true},
                         LockDelivery{12, 105, false, 12}, LockDelivery{13, 107, false, 12},
                         LockDelivery{14, 111, false, 14}, LockDelivery{15, 113, false, 16},
-                        LockDelivery{16, 117, false, 17}}) {
+                        LockDelivery{16, 117, false, 17}, LockDelivery{17, 119, false},
+                        LockDelivery{18, 123, false}}) {
                     // Drain outgoing requests and timeouts from the preceding case.
                     unsigned char sent[4096];
                     while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
                     RoundOne waiting = late;
-                    auto prefix = carrier ? "timeout-proposal-" : prepared ? "timeout-prepared-" : "timeout-new-view-";
+                    const bool future_timeout = current >= 17;
+                    auto prefix = future_timeout ? "timeout-future-share-" : carrier ? "timeout-proposal-" :
+                        prepared ? "timeout-prepared-" : "timeout-new-view-";
                     waiting.directory = dir / (prefix + std::to_string(current));
                     CHECK(fs::create_directory(waiting.directory) && waiting.initialize({}));
                     auto reopen = [&] { return ProfileVoter(waiting, g); };
@@ -1313,12 +1316,17 @@ int main(int argc, char** argv) {
                         secret = secrets[3];
                     }
                     auto notice = encode_consensus_gossip(message);
+                    if (future_timeout) {
+                        auto share = decode_consensus_gossip(retime(right_timeout, 20, 1));
+                        std::ranges::copy(high, share.begin() + 17);
+                        notice = encode_consensus_gossip(share);
+                    }
                     unsigned char id = stream;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));
                     CHECK(other_script.send_all(frame(id, 4, answer)));
-                    if (current == 13 || current == 15) {
+                    if (current == 13 || current == 15 || current == 17) {
                         // The QC and one remote share cannot complete the TC.
                         auto valid = retime(right_timeout, current, 1);
                         CHECK(other_script.send_all(frame(2, 0, publication(topic, valid))));
@@ -1340,7 +1348,7 @@ int main(int argc, char** argv) {
                         ++signatures;
                         return sign(bytes);
                     });
-                    const unsigned target = current < 12 ? 13 : 20;
+                    unsigned target = current < 12 ? 13 : 20;
                     CHECK(next && next->view == target && signatures == 1);
                     if (current < 12) CHECK(next->tc == carried);
                     else {
@@ -1352,6 +1360,14 @@ int main(int argc, char** argv) {
                     CHECK(!reopen().reserve_timeout(11));
                     CHECK(!reopen().enter_commit(target, rival12, conflict));
                     CHECK(reopen().reserve_timeout(target).value().high_qc == high);
+                    if (future_timeout) {
+                        // The retained Timeout(20) completes TC(20) without retransmission.
+                        auto share = retime(left_timeout, 20, 0);
+                        CHECK(other_script.send_all(frame(2, 0, publication(topic, share))));
+                        auto rotated = reopen().timeout_peers(partial, id + 2, 20, sign);
+                        CHECK(rotated && rotated->view == 30 && rotated->tc.size() > 114 && rotated->tc[114] == 0x0b);
+                        target = rotated->view;
+                    }
                     auto final = packet(7, h.hash, final12);
                     final[5] = 12;
                     CHECK(reopen().handle_consensus(final, block, target, h.time, {}));

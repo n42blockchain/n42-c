@@ -353,8 +353,10 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 auto view = load_little_u64(bare.data() + 5);
                 return view > finalized && view >= highest;
             }
-            return bare[0] == 5 &&
-                (load_little_u64(bare.data() + 5) <= current || higher_timeout(bare, current));
+            if (bare[0] != 5) return false;
+            // A future share can also raise the lock without advancing the view.
+            return load_little_u64(bare.data() + 5) <= current || higher_timeout(bare, current) ||
+                (bare.size() >= 25 && load_little_u64(bare.data() + 17) > highest);
         });
         if (!item) return {};
         auto decoded = decode_consensus_gossip(item->packet);
@@ -443,9 +445,9 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         VotePhase phase;
         auto cert = verify_high(qc, phase);
         if (!cert) return {};
-        if (view > current) {
-            // The local timeout ended the B+ hold. Keep this share for its own TC.
-            if (!item->retain_timeout()) return {};
+        // Keep the verified share for its own TC even when we only adopt its QC in place.
+        if (view > current && !item->retain_timeout()) return {};
+        if (view > current && cert->view >= current) {
             if (block.empty()) block = item->source.get().proposal_block(lookup_stream, cert->block);
             auto next = adopt_high(current, *cert, qc, block, phase, view);
             if (!next) return {};
