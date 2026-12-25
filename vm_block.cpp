@@ -275,6 +275,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         if (!cert) return {};
         highest = cert->view;
     }
+    const auto finalized = reserved->high_qc_finalized ? highest : 0;
     auto index = std::ranges::find(keys, local.voter_key) - keys.begin();
     auto signature = sign(reserved->message);
     if (!verify_bls_signature(local.voter_key, reserved->message, signature)) return {};
@@ -345,7 +346,11 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                     load_little_u64(high_qc.data()) > highest;
             }
             if (bare[0] == 4) return load_little_u64(bare.data() + 5) > highest;
-            if (bare[0] == 7) return load_little_u64(bare.data() + 5) >= current;
+            if (bare[0] == 7) {
+                // A late Decide can finish an outstanding lock without advancing the view.
+                auto view = load_little_u64(bare.data() + 5);
+                return view > finalized && view >= highest;
+            }
             return bare[0] == 5 &&
                 (load_little_u64(bare.data() + 5) <= current || higher_timeout(bare, current));
         });
@@ -394,8 +399,9 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             auto jump = handle_consensus(bare, block, current, 0, {}, [&](const Hash& parent) {
                 return item->source.get().proposal_block(lookup_stream, parent);
             });
-            if (!jump || jump->view <= current) return {};
-            if (bare[0] != 1 && jump->view != view + 1) return {};
+            if (!jump) return {};
+            if (bare[0] == 7) return TimeoutResult{jump->view, {}};
+            if (jump->view <= current) return {};
             if (item->replay_after && jump->view != current + 1) return {};
             if (!item->replay_after && jump->replay_after) {
                 item->replay_after = jump->replay_after;

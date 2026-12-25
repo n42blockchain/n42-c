@@ -344,7 +344,7 @@ std::optional<TimeoutVote> RoundOne::reserve_timeout(uint64_t current, std::span
     record->marks.timed_out = current;
     if (!save(*this, *record)) return {};
     return TimeoutVote{vote_message(VotePhase::timeout, chain_id, genesis, current, {}),
-                       std::move(record->lock_qc)};
+                       std::move(record->lock_qc), record->lock && record->lock->block == record->tip};
 }
 
 std::optional<uint64_t> RoundOne::enter_commit(uint64_t current, Bytes commit, Bytes block,

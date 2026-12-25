@@ -70,7 +70,7 @@ public:
         const std::function<codec::Data(codec::Bytes)>& sign) const;
     struct TimeoutResult {
         uint64_t view;
-        codec::Data tc; // Empty on early entry without a timeout quorum.
+        codec::Data tc; // Empty without a TC. A late Decide returns the current view.
     };
     std::optional<TimeoutResult> timeout_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint32_t lookup_stream, uint64_t current, const std::function<codec::Data(codec::Bytes)>& sign) const;

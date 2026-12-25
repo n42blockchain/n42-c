@@ -10,6 +10,7 @@ std::optional<Header> block_header(codec::Bytes raw);
 
 struct TimeoutVote {
     codec::Data message, high_qc;
+    bool high_qc_finalized = false;
 };
 
 struct RoundOne {

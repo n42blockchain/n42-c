@@ -1339,15 +1339,17 @@ int main(int argc, char** argv) {
                 // A future QC alone advances the view, without a TC or a decision.
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
-                // Prepared(3), Decide(3) or a Proposal with QC(3) can finish Timeout(2) without a single remote timeout share.
+                // A late Decide finishes Timeout(5) in place. Future proofs advance Timeout(2) to view 4.
                 struct Delivery {
                     const char* name;
                     unsigned char id;
                     bool wrapped, prepare;
                     Bytes justify = {};
-                    unsigned char carrier = 0;
+                    unsigned char carrier = 0, current = 2;
                 };
-                for (auto [name, id, wrapped, prepare, justify, carrier] : {
+                for (auto [name, id, wrapped, prepare, justify, carrier, current] : {
+                        Delivery{"late-decide", 101, false, false, {}, 0, 5},
+                        Delivery{"late-e17", 103, true, false, {}, 0, 5},
                         Delivery{"future-decide", 71, false, false},
                         Delivery{"future-e17", 73, true, false},
                         Delivery{"future-prepared", 75, false, true},
@@ -1359,6 +1361,9 @@ int main(int argc, char** argv) {
                     early.directory = dir / name;
                     CHECK(fs::create_directory(early.directory) && early.initialize({}));
                     auto reopen = [&] { return ProfileVoter(early, g); };
+                    const bool late_decision = current > 3;
+                    auto lock = late_decision && wrapped ? future(VotePhase::prepare, h.hash) : Data{};
+                    if (!lock.empty()) CHECK(reopen().adopt_prepare(current, lock, block));
                     auto high = prepare ? future(VotePhase::prepare, h.hash) : final_qc;
                     auto proof = packet(prepare ? 4 : 7, h.hash, high);
                     proof[5] = 3;
@@ -1378,18 +1383,20 @@ int main(int argc, char** argv) {
                     CHECK(other_script.send_all(frame(id, 4, answer)));
                     secret = secrets[3];
                     unsigned signatures = 0;
-                    auto next = reopen().timeout_peers(partial, id, 2, [&](Bytes bytes) {
+                    auto next = reopen().timeout_peers(partial, id, current, [&](Bytes bytes) {
                         ++signatures;
                         return sign(bytes);
                     });
-                    CHECK(next && next->view == 4 && next->tc.empty() && signatures == 1);
+                    const unsigned target = late_decision ? current : 4;
+                    CHECK(next && next->view == target && next->tc.empty() && signatures == 1);
                     // Drain outgoing timeouts and lookup requests between scripted rounds.
                     unsigned char sent[4096];
                     while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
                     CHECK(reopen().recover().value().block == (prepare ? genesis : h.hash));
-                    CHECK(!reopen().reserve_timeout(2));
-                    CHECK(!reopen().enter_commit(4, rival_qc, conflict));
-                    CHECK(reopen().reserve_timeout(4).value().high_qc == high);
+                    CHECK(!reopen().reserve_timeout(late_decision ? current - 1 : current));
+                    CHECK(!reopen().enter_commit(target, rival_qc, conflict));
+                    CHECK(reopen().reserve_timeout(target).value().high_qc ==
+                        (lock.empty() ? high : lock));
                     if (prepare) {
                         auto final = packet(7, h.hash, final_qc);
                         final[5] = 3;
