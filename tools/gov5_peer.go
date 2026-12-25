@@ -57,13 +57,24 @@ func request(s io.Reader, size uint64) []byte {
 
 func main() {
 	const prefix = "../n42-ra/testdata/recorded/requests"
-	const head = "follow:7:0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96"
+	const head = "7:0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96"
 	if len(os.Args) != 2 {
 		panic("expected the VM build directory")
 	}
 	dir := os.Args[1]
 	bodies, err := exec.Command(dir+"/peer_sync_test", prefix, "--emit-range").Output()
 	check(err)
+	store, err := os.MkdirTemp("", "n42-peer-")
+	check(err)
+	defer os.RemoveAll(store)
+	modules.N42Init()
+	kv.ChaindataTablesCfg = modules.N42TableCfg
+	run(dir, prefix, bodies, "follow:"+head, 1, 6, 3, "")
+	run(dir, prefix, bodies, "6:0x1bc690862bb9e7ef6662157371ecb02e951ce443301f9835a6849795f8e3924b", 1, 6, 2, store)
+	run(dir, prefix, bodies, head, 6, 7, 1, store)
+}
+
+func run(dir, prefix string, bodies []byte, target string, start, height, checked uint64, store string) {
 	key, pub, err := crypto.GenerateEd25519Key(rand.Reader)
 	check(err)
 	raw, err := pub.Raw()
@@ -81,7 +92,10 @@ func main() {
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, dir+"/n42-c", "peer-sync", prefix+"-genesis.json", fmt.Sprintf("noise:0x%x", raw), head)
+	cmd := exec.CommandContext(ctx, dir+"/n42-c", "peer-sync", prefix+"-genesis.json", fmt.Sprintf("noise:0x%x", raw), target)
+	if store != "" {
+		cmd.Args = append(cmd.Args, "--store", store)
+	}
 	var out bytes.Buffer
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = client, &out, os.Stderr
 	check(cmd.Start())
@@ -101,8 +115,6 @@ func main() {
 		return s
 	}
 
-	modules.N42Init()
-	kv.ChaindataTablesCfg = modules.N42TableCfg
 	db := memdb.New(os.TempDir())
 	defer db.Close()
 	input := bytes.NewReader(bodies)
@@ -127,7 +139,7 @@ func main() {
 			return nil
 		}))
 	}
-	for i := uint64(1); i <= 6; i++ {
+	for i := uint64(1); i <= height; i++ {
 		appendBlock(i)
 	}
 	serveStatus := func() {
@@ -190,12 +202,15 @@ func main() {
 		}))
 		check(s.Close())
 	}
-	serve(1, 6)
-	appendBlock(7)
-	serveStatus()
-	serve(7, 1)
+	serve(start, height-start+1)
+	if store == "" {
+		appendBlock(7)
+		serveStatus()
+		serve(7, 1)
+		height++
+	}
 	check(cmd.Wait())
-	if out.String() != "{\"importedHeight\":6,\"checkedTransactions\":3}\n" {
+	if out.String() != fmt.Sprintf("{\"importedHeight\":%d,\"checkedTransactions\":%d}\n", height-1, checked) {
 		panic(out.String())
 	}
 	fmt.Print(out.String())

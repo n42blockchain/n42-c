@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <fstream>
+#include <filesystem>
 #include <string>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -244,7 +245,7 @@ int main(int argc, char** argv) {
     if (!emit && !dial(argv[2], path.c_str(), head)) return 1;
     Data status{0}, ahead{0}, behind{0}, answer;
     Hash chain;
-    size_t last{};
+    size_t last{}, sixth{};
     Data invalid, wrong_chain;
     auto encode = [&](const Header& h, const Header*, auto raw, auto paid) {
         if (h.number == 1) {
@@ -262,6 +263,7 @@ int main(int argc, char** argv) {
         }
         if (!h.number || paid.empty()) return false;
         last = answer.size();
+        if (h.number == 6) sixth = last;
         answer.push_back(0);
         append(answer, Bytes(chain).first(4));
         if (h.number == 7) chunk(invalid, body(h, raw, paid.first(1)));
@@ -270,7 +272,10 @@ int main(int argc, char** argv) {
     };
     if (!genesis || !verify_recording(*genesis, rows, unhex(head), encode)) return 1;
     if (emit) return std::fwrite(answer.data(), 1, answer.size(), stdout) != answer.size();
-    Bytes refresh;
+    Bytes refresh, stored_reply;
+    const char* store = nullptr;
+    const std::string_view full_report = "{\"importedHeight\":6,\"checkedTransactions\":3}\n";
+    auto success = full_report;
     auto run = [&](int expected, size_t split = 0, bool mux = false, bool noise = false, Bytes reverse = {}, bool duplicate_key = false) {
         int a[2], b[2], c[2], out[2];
         if (split && socketpair(AF_UNIX, SOCK_STREAM, 0, c)) return false;
@@ -283,7 +288,7 @@ int main(int argc, char** argv) {
             if (mux)
                 execl(argv[2], argv[2], "peer-sync", path.c_str(), noise ?
                       "noise:0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" :
-                      "yamux", head, nullptr);
+                      "yamux", head, store ? "--store" : nullptr, store, nullptr);
             else if (split)
                 execl(argv[2], argv[2], "peer-sync", path.c_str(), std::to_string(b[0]).c_str(),
                       std::to_string(c[0]).c_str(), head, nullptr);
@@ -293,7 +298,8 @@ int main(int argc, char** argv) {
         }
         close(a[0]); close(b[0]); close(out[1]);
         if (split) close(c[0]);
-        bool ok = mux ? multiplex(a[1], status, Bytes(answer).first(last), Bytes(answer).subspan(last),
+        bool ok = mux ? multiplex(a[1], status, store ? stored_reply : Bytes(answer).first(last),
+                                  store ? Bytes{} : Bytes(answer).subspan(last),
                                   expected, noise, reverse, duplicate_key, refresh) :
                   serve(a[1], "/rpc/status/1/ssz_snappy\n", status) &&
                   serve(b[1], "/rpc/bodies_by_range/1/ssz_snappy\n", Bytes(answer).first(split ? split : answer.size()));
@@ -308,7 +314,7 @@ int main(int argc, char** argv) {
         int result;
         return pid > 0 && waitpid(pid, &result, 0) == pid && WIFEXITED(result) &&
             WEXITSTATUS(result) == expected && ok && n >= 0 && std::string_view(output, n) ==
-            (expected ? "" : "{\"importedHeight\":6,\"checkedTransactions\":3}\n");
+            (expected ? "" : success);
     };
     if (!run(1, 0, true, false, wrong_chain) || !run(1, 0, true, true)) return 1;
     if (!run(1, 0, true, false, {}, true)) return 1;
@@ -335,6 +341,33 @@ int main(int argc, char** argv) {
     refresh = {};
     std::swap(status, behind);
     head = trusted;
+    // Restart from the confirmed state at 5. Re-fetch block 6 for execution.
+    auto restart = [&] {
+        stored_reply = Bytes(answer).first(last);
+        head = "6:0x1bc690862bb9e7ef6662157371ecb02e951ce443301f9835a6849795f8e3924b";
+        success = "{\"importedHeight\":5,\"checkedTransactions\":2}\n";
+        if (!run(0, 0, true)) return false;
+        stored_reply = Bytes(answer).subspan(sixth);
+        head = "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a97";
+        if (!run(1, 0, true)) return false;
+        head = trusted;
+        auto checkpoint = std::filesystem::path(store) / "peer-5.chk";
+        auto backup = checkpoint.string() + ".bak";
+        std::filesystem::rename(checkpoint, backup);
+        std::ofstream(checkpoint) << "damaged";
+        if (!run(1, 0, true)) return false;
+        std::filesystem::rename(backup, checkpoint);
+        success = "{\"importedHeight\":6,\"checkedTransactions\":1}\n";
+        return run(0, 0, true);
+    };
+    char directory[] = "/tmp/n42-peer-XXXXXX";
+    store = mkdtemp(directory);
+    if (!store) return 1;
+    auto ok = restart();
+    std::filesystem::remove_all(directory);
+    if (!ok) return 1;
+    store = nullptr;
+    success = full_report;
     auto full = answer;
     answer.resize(last);
     if (!run(1)) return 1;

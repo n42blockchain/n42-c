@@ -96,7 +96,8 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
                                                 std::istream* history, uint64_t* failed_row,
                                                 std::optional<uint64_t>* unexpected_height,
-                                                std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available) try {
+                                                std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
+                                                std::vector<Data>* headers = nullptr) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
@@ -162,6 +163,12 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         ++stats.transactions;
         return true;
     };
+    if (headers && !headers->empty()) {
+        if (headers->size() < 2 || headers->size() > count || headers->size() > available) return {};
+        headers_only = headers->size() - 1;
+        for (size_t i = 0; i < headers_only; ++i)
+            if (!accept_header(decode_header((*headers)[i]).value())) return {};
+    }
     // Status used stream 1. Check identify before opening any range stream.
     if (yamux && !PeerStream(*yamux, 3).identify()) return {};
     for (uint64_t id = 5; stats.blocks < count; id += 2) {
@@ -190,7 +197,13 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             auto txs = take(fields, true).value();
             auto verifiers = take(fields, true).value();
             auto rewards = take(fields, true).value();
-            if (!fields.empty() || !verifiers.empty() || !accept_header(decode_header(list(header)).value())) return {};
+            auto encoded_header = list(header);
+            if (!fields.empty() || !verifiers.empty() || !accept_header(decode_header(encoded_header).value())) return {};
+            if (headers) {
+                // Fetch the old tip again with its body. Its header confirmed the saved VM.
+                if (stats.blocks > headers->size()) headers->push_back(std::move(encoded_header));
+                else if (headers->back() != encoded_header) return {};
+            }
             while (!txs.empty()) {
                 auto tx = take(txs).value();
                 if (raw.size() >= chain.back().limit / 21000 || !accept_tx(Data(tx.begin(), tx.end()))) return {};
@@ -244,8 +257,9 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
 }
 
 std::optional<RecordingStats> verify_range(const boost::json::object& genesis, std::span<const int> ranges, uint64_t count,
-                                           Bytes expected_head, const BlockVisitor& visit, PeerSocket* yamux, uint64_t available) {
+                                           Bytes expected_head, const BlockVisitor& visit, PeerSocket* yamux, uint64_t available,
+                                           std::vector<Data>* headers) {
     if ((!yamux && ranges.empty()) || !visit) return {};
-    return verify_blocks(genesis, nullptr, expected_head, visit, 0, nullptr, nullptr, nullptr, ranges, count, yamux, available);
+    return verify_blocks(genesis, nullptr, expected_head, visit, 0, nullptr, nullptr, nullptr, ranges, count, yamux, available, headers);
 }
 }

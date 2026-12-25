@@ -4,7 +4,7 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges in memory. Continuous sync, general EVM execution, voting and an RPC server are pending. Keep real keys and funds out of tests.
+**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. Continuous sync, general EVM execution, voting and an RPC server are pending. Keep real keys and funds out of tests.
 
 ## Build
 
@@ -95,13 +95,37 @@ The CLI requests blocks through the smaller of the advertised height and the tar
 
 Each request asks for up to 1024 remaining blocks. After a clean EOF following one or more complete bodies, the CLI requests the next missing height on a fresh stream until it reaches N. Each body needs a success code, the first four genesis bytes and a checksummed Snappy chunk containing at most 64 MiB of decoded block RLP. An empty reply, a truncated body, extra data beyond the requested count, too few streams, a wrong hash or a validation failure discards the entire run.
 
-The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. State lasts only until the command exits. Without `follow:`, the command takes one status snapshot. The VM limitations below apply.
+The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. By default, state lasts only until the command exits. Without `follow:`, the command takes one status snapshot. The VM limitations below apply.
 
 For the seven-block `requests` fixture, stdout is
 
 ```json
 {"importedHeight":6,"checkedTransactions":3}
 ```
+
+### Resume peer sync after restart
+
+Append `--store DIRECTORY` to a single-connection Noise or yamux command. Use a dedicated, trusted directory with one writer. Start with an empty directory. For example, with the recorded chain available from a sibling peer, run these commands in sequence.
+
+```sh
+STORE=$(mktemp -d)
+GENESIS=../n42-ra/testdata/recorded/requests-genesis.json
+./build/vm/n42-c peer-sync "$GENESIS" tcp:PORT noise:PUBLIC_KEY 6:0x1bc690862bb9e7ef6662157371ecb02e951ce443301f9835a6849795f8e3924b --store "$STORE"
+./build/vm/n42-c peer-sync "$GENESIS" tcp:PORT noise:PUBLIC_KEY 7:0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 --store "$STORE"
+```
+
+```json
+{"importedHeight":5,"checkedTransactions":2}
+{"importedHeight":6,"checkedTransactions":1}
+```
+
+The first run saves the confirmed state through block 5 and the headers through block 6. Each restart checks peer identity and genesis as before, rechecks the saved ancestry and requests the previous tip again with its body. Its header must match the saved bytes. The CLI checks the saved journal and accounts against the state roots before executing new blocks. Here it requests only blocks 6–7. The height is cumulative and the transaction count covers execution in this run. Status still advertises zero.
+
+The peer and target must both reach the saved tip. After validating the entire range and trusted target, the CLI saves `peer-H.chk` for the new confirmed height H, then replaces `peer.headers` with one hex RLP header per line. Each file uses a separate synced rename. A failed write can leave an unused checkpoint. A directory sync failure after rename can leave the replacement visible with uncertain crash durability. Older checkpoints remain on disk. No bodies are stored. There is no fork switching or automatic repair. To rebuild, start in a new empty directory with a trusted target.
+
+### Peer sync tests
+
+The Unix restart test rejects a wrong target and a damaged checkpoint without success output. Restoring the original checkpoint lets the same suffix succeed.
 
 Run `ctest --test-dir build/vm -R '^peer_sync$' -V` for the Unix socket loopback. It checks the same output for a single reply and a split after block 6. Both separate sockets and yamux also stop at the pinned height 7 when status reports 8. The follow case advances from height 6 to 8 with a target of 7 and rejects a stalled height or a changed genesis on refresh. The Noise case checks protocol selection and rejection of an invalid responder key before yamux. The yamux case splits replies across frames, checks a ping response, interleaves fragmented identify and reverse status requests, checks the height-zero response and resets a third inbound stream. It reads a fragmented identify reply. It rejects a duplicate public key before requesting bodies, a reverse request with a different genesis but the same four-byte prefix and a reset after the last body. The separate-socket cases reject an incomplete range without another socket, a wrong trusted hash, a wrong chain prefix, trailing data, truncation and a missing reward.
 
@@ -120,7 +144,7 @@ cmake --build build/vm --target n42-c peer_sync_test
 go -C ../N42-gov5 run -mod=readonly "$PWD/tools/gov5_peer.go" "$PWD/build/vm"
 ```
 
-The test connects the CLI to a disposable Ed25519 responder over a Unix socket pair. Go libp2p offers yamux in Noise, then negotiates it over the encrypted connection. The harness loads six recorded `requests` blocks from `peer_sync_test --emit-range` into a temporary gov5 MDBX database. It reads the full block height from gov5 rawdb, checks the genesis and height-zero request with gov5's SSZ decoder and answers identify. It serves canonical blocks 1–6 from rawdb using gov5 RLP and Go Snappy, adds block 7, then answers the second status and serves block 7 alone. It checks both AM30 requests and the JSON above. The database test needs cgo and a writable temporary directory.
+The test connects the CLI to a disposable Ed25519 responder over a Unix socket pair. Go libp2p offers yamux in Noise, then negotiates it over the encrypted connection. The harness loads six recorded `requests` blocks from `peer_sync_test --emit-range` into a temporary gov5 MDBX database. It reads the full block height from gov5 rawdb, checks the genesis and height-zero request with gov5's SSZ decoder and answers identify. It serves canonical blocks 1–6 from rawdb using gov5 RLP and Go Snappy, adds block 7, then answers the second status and serves block 7 alone. It checks both AM30 requests and the JSON above. Two more runs use separate CLI processes and disposable Noise peers with a shared sync directory. The gov5 decoder checks (start 1, count 6) followed by (start 6, count 2), both with step 1. The test checks both restart reports above. The database test needs cgo and a writable temporary directory.
 
 A separate Unix socket test with n42-ra protocol modules and recorded bodies also advanced from 6 to 7. It checked reverse status, decoded requests (1, 6) and (7, 1), and produced the same six imports and three checked transactions. A wrong identity pin, missing reward or changed ciphertext failed without success output. Both tests use disposable responders. Full sibling nodes and live block production remain unverified.
 

@@ -24,7 +24,8 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
 
 class PeerSocket;
 // Stage visitor effects privately until the complete range matches a trusted head.
+// Optional RLP headers include the prior trusted tip. Discard changes on failure.
 std::optional<RecordingStats> verify_range(const boost::json::object& genesis, std::span<const int> ranges, uint64_t count,
                                            codec::Bytes expected_head, const BlockVisitor& visit, PeerSocket* yamux = nullptr,
-                                           uint64_t available = UINT64_MAX);
+                                           uint64_t available = UINT64_MAX, std::vector<codec::Data>* headers = nullptr);
 }

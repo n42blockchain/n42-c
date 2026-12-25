@@ -33,6 +33,12 @@ int main(int argc, char** argv) try {
     bool from_stdin = false;
 #ifdef N42_WITH_VM
     sync = argc >= 5 && command == "peer-sync";
+    std::filesystem::path store;
+    if (sync && argc >= 7 && std::string_view(argv[argc - 2]) == "--store") {
+        store = argv[argc - 1];
+        if (!std::filesystem::is_directory(store)) return 1;
+        argc -= 2;
+    }
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
     const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
     const bool extend = argc == 7 && command == "checkpoint-suffix";
@@ -46,7 +52,7 @@ int main(int argc, char** argv) try {
     if (!sync && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) [HEIGHT:]HEAD_HASH\n"
+        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) [follow:][HEIGHT:]HEAD_HASH [--store DIRECTORY]\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
@@ -351,12 +357,47 @@ int main(int argc, char** argv) try {
                 target_arg.remove_prefix(colon + 1);
             } else if (follow) return 1;
             auto target = n42::codec::unhex(target_arg);
-            n42::ReplayVM vm(*genesis);
+            std::vector<n42::codec::Data> headers;
+            std::vector<n42::codec::Hash> roots;
+            auto history = store / "peer.headers";
+            if (!store.empty()) {
+                if (!yamux) return 1;
+                if (std::filesystem::exists(history)) {
+                    std::ifstream input(history);
+                    for (std::string line; std::getline(input, line);) {
+                        if (input.eof()) return 1;
+                        headers.push_back(n42::codec::unhex(line));
+                    }
+                    if (!input.eof() || input.bad() || headers.empty()) return 1;
+                }
+            }
+            auto resumed = headers.empty() ? 0 : headers.size() - 1;
+            auto checkpoint = [&](size_t height) { return store / ("peer-" + std::to_string(height) + ".chk"); };
+            n42::ReplayVM vm(*genesis, !store.empty());
             auto apply = [&](const auto& h, const auto* child, auto raw, auto paid) {
+                if (vm.journal) {
+                    roots.push_back(h.state_root);
+                    if (h.number <= resumed) return child != nullptr;
+                    if (resumed && h.number == resumed + 1) {
+                        auto saved = n42::load_checkpoint(checkpoint(resumed), roots);
+                        if (!saved) return false;
+                        vm.accounts = std::move(saved->accounts);
+                        vm.state = std::move(saved->tree);
+                        vm.journal = std::move(saved->journal);
+                    }
+                }
                 return !child || vm.apply(h, child, raw, paid);
             };
-            if (!n42::verify_range(*genesis, ranges, count, target, apply, yamux ? &socket : nullptr, *head)) return 1;
-            std::cout << "{\"importedHeight\":" << vm.checked_blocks
+            if (!n42::verify_range(*genesis, ranges, count, target, apply, yamux ? &socket : nullptr, *head,
+                                   store.empty() ? nullptr : &headers)) return 1;
+            if (vm.journal && vm.checked_blocks) {
+                // Publish the history last so a failed update leaves the old checkpoint usable.
+                if (!n42::save_checkpoint(checkpoint(count - 1), *vm.journal, roots, vm.accounts)) return 1;
+                std::string rows;
+                for (const auto& h : headers) rows += hex(h) + '\n';
+                if (n42::save_headers(history, rows) != n42::PublishResult::synced) return 1;
+            }
+            std::cout << "{\"importedHeight\":" << resumed + vm.checked_blocks
                       << ",\"checkedTransactions\":" << vm.checked_txs << "}\n";
             return std::cout ? 0 : 1;
         }
