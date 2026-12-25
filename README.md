@@ -73,6 +73,22 @@ The state tree tracks live slot positions and hashes in memory. It cannot yet re
 
 The header cases exercise separate checks. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. The tests do not establish full block validity.
 
+## Optional Amsterdam VM tests
+
+Build [evmone v0.26.0](https://github.com/ipsilon/evmone/tree/ec946179872b3b9827b855e52b0840c4ea4cb165) separately with CMake 3.25+ and Ninja. Keeping the VM build separate avoids mixing its dependency versions with the node libraries.
+
+```sh
+D=$(mktemp -d)
+git clone --depth 1 --branch v0.26.0 https://github.com/ipsilon/evmone.git "$D/src"
+HUNTER_ROOT="$D/hunter" cmake -G Ninja -S "$D/src" -B "$D/build" -DEVMONE_TOOLS=OFF -DBUILD_SHARED_LIBS=OFF
+cmake --build "$D/build" --target evmone --parallel 4
+cmake -S . -B build/vm -DCMAKE_BUILD_TYPE=Release -DN42_EVMONE_SOURCE="$D/src" -DN42_EVMONE_BUILD="$D/build"
+cmake --build build/vm --parallel 4
+ctest --test-dir build/vm --output-on-failure
+```
+
+The VM test runs SLOTNUM and SSTORE with EVMC ABI 19. It checks the returned slot, storage write and separate regular and state gas charges.
+
 ## State root benchmark
 
 On Apple Silicon with Clang `-O3`, caching empty subtrees reduced median root computation time for 13 leaves from 178.2 to 2.4 µs. With 2,047 leaves it went from 183.9 to 178.8 µs. This measures QMDB root computation alone.

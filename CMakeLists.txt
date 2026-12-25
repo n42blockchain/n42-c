@@ -29,6 +29,7 @@ add_executable(n42-c main.cpp)
 target_link_libraries(n42-c PRIVATE profile1)
 
 include(CTest)
+include(cmake/evmone.cmake)
 if(NOT BUILD_TESTING)
   return()
 endif()
