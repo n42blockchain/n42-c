@@ -21,7 +21,7 @@ FetchContent_MakeAvailable(blake3 blst secp256k1)
 add_library(blst STATIC ${blst_SOURCE_DIR}/src/server.c ${blst_SOURCE_DIR}/build/assembly.S)
 target_include_directories(blst PUBLIC ${blst_SOURCE_DIR}/bindings)
 
-add_library(profile1 noise.cpp peer.cpp profile1.cpp beacon.cpp eth_header.cpp header.cpp codec.cpp genesis.cpp allocation.cpp accounts.cpp state.cpp journal.cpp checkpoint.cpp
+add_library(profile1 noise.cpp peer.cpp voting.cpp profile1.cpp beacon.cpp eth_header.cpp header.cpp codec.cpp genesis.cpp allocation.cpp accounts.cpp state.cpp journal.cpp checkpoint.cpp
                      block_zero.cpp json_input.cpp recording.cpp execution.cpp seal.cpp transaction.cpp trie.cpp gas.cpp inclusion.cpp transfer.cpp)
 target_compile_features(profile1 PUBLIC cxx_std_20)
 target_link_libraries(profile1 PUBLIC Boost::json PRIVATE OpenSSL::Crypto BLAKE3::blake3 blst secp256k1)
@@ -49,6 +49,10 @@ function(protocol_test name source)
 endfunction()
 
 protocol_test(rules profile)
+protocol_test(voting voting)
+target_link_libraries(voting_test PRIVATE blst)
+target_sources(voting_test PRIVATE checkpoint.cpp)
+target_compile_definitions(voting_test PRIVATE N42_TEST_FAIL_DIR_SYNC)
 protocol_test(codec codec)
 protocol_test(beacon beacon)
 protocol_test(journal journal)

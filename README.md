@@ -4,7 +4,7 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. Continuous sync, general EVM execution, voting and an RPC server are pending. Keep real keys and funds out of tests.
+**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. The library can reserve a durable Round-1 vote for an external signer. Continuous sync, general EVM execution, network voting and an RPC server are pending. Keep real keys and funds out of tests.
 
 ## Build
 
@@ -18,7 +18,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-A standalone checkout runs five local tests. For the full suite, add the sibling repositories below and rerun CMake.
+A standalone checkout runs six local tests. For the full suite, add the sibling repositories below and rerun CMake.
 
 ## Check a genesis file
 
@@ -150,6 +150,16 @@ A separate Unix socket test with n42-ra protocol modules and recorded bodies als
 
 This local experiment used a temporary rustc build of the n42-ra Rust dialect sources with proof annotations removed and adaptations for Rust and macOS. The standard Rattle build and a network with all four sibling clients remain unverified.
 
+## Reserve a HotStuff-2 Round-1 vote
+
+The C++ library exposes `RoundOne` in `voting.hpp`. For a new disposable validator, provision a dedicated, durable empty directory and call `initialize` once with the trusted vote watermarks. Use the same directory, chain ID, genesis hash and voter public key on every restart. Never initialize on recovery, restore an older copy or use a second directory for that signer. The checksum detects corruption but cannot detect rollback.
+
+Call `reserve` on a serialized consensus path after validating the block, execution prerequisites and justify certificate. Supply the trusted leader key, committee, current view, lock and verified ancestry. The gate checks proposal binding, lock safety, live time, seal and E10 proposal signature. Under an exclusive directory lock it reloads the record and applies `VoteWatermarks::may_vote`. It saves the advanced marks and block hash in `round1` with file sync, rename and directory sync before returning the 88-byte E10 vote message. Sign only those bytes. Missing or invalid state and storage errors yield no message. A crash before signing can consume a view. A failed directory sync can leave a visible replacement with uncertain crash durability.
+
+Run `ctest --test-dir build -R '^voting$' -V`. This local test signs two conflicting proposals over linked RLP headers with a disposable BLS key. It checks the vote bytes and signature, process restart, duplicate and conflicting votes, the restart floor, lock checks, short writes, directory sync failure and corruption. It does not simulate power loss or run a mixed network.
+
+The gate advances only the Round-1 watermark. It does not track subsequent timeouts, recover locks, store bodies, issue CommitVotes or finalize blocks. Do not use it as a live validator.
+
 ## Verify an offline recording
 
 Use a trusted genesis file and the expected final block hash. For the `requests` fixture below, run
@@ -179,7 +189,7 @@ cmake --build build --parallel 4
 ctest --test-dir build -V
 ```
 
-With both fixture sets, CTest runs 26 tests. The checks cover the following cases.
+With both fixture sets, CTest runs 29 tests. The checks cover the following cases.
 
 | Area | Evidence |
 | --- | --- |
@@ -452,7 +462,7 @@ A separate case restores the old headers through height 4, corrupts `4.chk` and 
 
 ### VM test coverage
 
-With both fixture repositories, the VM build runs 30 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
+With both fixture repositories, the VM build runs 33 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
 
@@ -497,7 +507,7 @@ Create `.git/n42-run/STOP` to stop after the current segment. Remove it before r
 ## Roadmap
 
 1. Read-only Profile 1 sync and restart demonstrated against local n42-ra members as described above.
-2. Add durable HotStuff-2 voting and crash recovery. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
+2. Complete HotStuff-2 voting and crash recovery. Round-1 reservation is local. Persist the PrepareQC lock and linked block data before CommitVote, then verify recovery and finalization on a throwaway chain. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
 3. Benchmark a journal against account snapshots. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
 4. Build Ethereum execution and consensus layers with separate fork rules, state commitments and interoperability tests.
 
