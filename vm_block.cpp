@@ -920,6 +920,11 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 if (cert->view <= tip->view) cert.reset();
             }
             if (cert) {
+                // A restarted voter may already hold the certified body even if the peer dropped it.
+                if (block.empty()) {
+                    fetched = local.locked_block(cert->view, false);
+                    block = fetched;
+                }
                 if (!load_block(cert->block)) return {};
                 bool parent = !use_attachment && requested != cert->block && cert->view < view;
                 auto next = adopt_high(current, *cert, proof, block, phase, view, parent && view == current);

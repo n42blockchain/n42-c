@@ -564,7 +564,7 @@ int main(int argc, char** argv) {
                         CHECK(!reopen().handle_consensus(child, conflict, current, h.time, {}));
                     }
                     CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(child)))));
-                    CHECK(reply(id, first_block));
+                    if (!early_prepare && !pending) CHECK(reply(id, first_block));
                     bool fresh = name.starts_with("fresh-timeout");
                     if (!fresh) {
                         auto learned = active.vote_peers(routes, id, current, h.time, {});
@@ -1634,9 +1634,12 @@ int main(int argc, char** argv) {
                         CHECK(reopen().recover().value().block == genesis);
                     }
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
-                    CHECK(other_script.send_all(frame(id, 2, hello)));
-                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
-                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    // The failed directory sync above left the new lock visible on retry.
+                    if (current != 3) {
+                        CHECK(other_script.send_all(frame(id, 2, hello)));
+                        CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                        CHECK(other_script.send_all(frame(id, 4, answer)));
+                    }
                     unsigned signatures = 0;
                     auto result = reopen().vote_peer(other_peer, id, current, h.time,
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
