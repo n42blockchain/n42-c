@@ -1247,6 +1247,34 @@ int main(int argc, char** argv) {
                 };
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
+                // Decide(3) can finish Timeout(2) without a single remote timeout share.
+                for (bool wrapped : {false, true}) {
+                    RoundOne early = late;
+                    early.directory = dir / (wrapped ? "future-e17" : "future-decide");
+                    CHECK(fs::create_directory(early.directory) && early.initialize({}));
+                    auto reopen = [&] { return ProfileVoter(early, g); };
+                    auto proof = packet(7, h.hash, final_qc);
+                    proof[5] = 3;
+                    auto payload = wrapped ? envelope : proof;
+                    if (wrapped) std::ranges::copy(proof, payload.end() - proof.size());
+                    unsigned char id = wrapped ? 73 : 71;
+                    CHECK(other_script.send_all(frame(2, 0, publication(wrapped ? decisions : topic,
+                        encode_consensus_gossip(payload)))));
+                    CHECK(other_script.send_all(frame(id, 2, hello)));
+                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    secret = secrets[3];
+                    unsigned signatures = 0;
+                    auto next = reopen().timeout_peers(partial, id, 2, [&](Bytes bytes) {
+                        ++signatures;
+                        return sign(bytes);
+                    });
+                    CHECK(next && next->view == 4 && next->tc.empty() && signatures == 1);
+                    CHECK(reopen().recover().value().block == h.hash);
+                    CHECK(!reopen().reserve_timeout(2));
+                    CHECK(!reopen().enter_commit(4, rival_qc, conflict));
+                    CHECK(reopen().reserve_timeout(4).value().high_qc == final_qc);
+                }
                 for (bool delayed_qc : {false, true}) for (bool commit : {false, true}) {
                     RoundOne early = late;
                     early.directory = dir / (std::string(delayed_qc ? "late-" : "") +
