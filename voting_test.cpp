@@ -1276,12 +1276,14 @@ int main(int argc, char** argv) {
                 };
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
-                // Prepared(3) or Decide(3) can finish Timeout(2) without a single remote timeout share.
-                struct Delivery { const char* name; unsigned char id; bool wrapped, prepare; };
-                for (auto [name, id, wrapped, prepare] : {
+                // Prepared(3), Decide(3) or Proposal(4) can finish Timeout(2) without a single remote timeout share.
+                struct Delivery { const char* name; unsigned char id; bool wrapped, prepare; Bytes justify = {}; };
+                for (auto [name, id, wrapped, prepare, justify] : {
                         Delivery{"future-decide", 71, false, false},
                         Delivery{"future-e17", 73, true, false},
-                        Delivery{"future-prepared", 75, false, true}}) {
+                        Delivery{"future-prepared", 75, false, true},
+                        Delivery{"future-attached-start", 77, false, true, start},
+                        Delivery{"future-attached-old", 79, false, true, qc}}) {
                     RoundOne early = late;
                     early.directory = dir / name;
                     CHECK(fs::create_directory(early.directory) && early.initialize({}));
@@ -1289,6 +1291,12 @@ int main(int argc, char** argv) {
                     auto high = prepare ? future(VotePhase::prepare, h.hash) : final_qc;
                     auto proof = packet(prepare ? 4 : 7, h.hash, high);
                     proof[5] = 3;
+                    if (!justify.empty()) {
+                        secret = secrets[proposer];
+                        proof = packet(1, other.hash, justify,
+                            sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, 4, other.hash)), high);
+                        proof[5] = 4;
+                    }
                     auto payload = wrapped ? envelope : proof;
                     if (wrapped) std::ranges::copy(proof, payload.end() - proof.size());
                     CHECK(other_script.send_all(frame(2, 0, publication(wrapped ? decisions : topic,

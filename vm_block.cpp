@@ -316,12 +316,16 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             Bytes bare = pub.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
             if (bare.size() < 13) return false;
             if (bare[0] == 1) {
-                // Route by justify view only. The consensus handler verifies both proofs and the leader.
+                // Route by either proof's view. The handler verifies both proofs and the leader.
+                if (pub.replay_after || load_little_u64(bare.data() + 5) <= current) return false;
                 auto input = bare.subspan(13);
-                Bytes proposed, justify;
-                return !pub.replay_after && load_little_u64(bare.data() + 5) > current &&
-                    read_field(input, proposed) && read_field(input, justify) && justify.size() >= 8 &&
-                    load_little_u64(justify.data()) >= current;
+                Bytes proposed, justify, signature, prepared;
+                if (!read_field(input, proposed) || !read_field(input, justify)) return false;
+                if (justify.size() >= 8 && load_little_u64(justify.data()) >= current) return true;
+                if (input.size() < 4) return false;
+                input = input.subspan(4); // Proposer index.
+                return read_field(input, signature) && read_field(input, prepared) &&
+                    prepared.size() >= 8 && load_little_u64(prepared.data()) >= current;
             }
             if (bare[0] == 4 || bare[0] == 6) return load_little_u64(bare.data() + 5) > current;
             if (bare[0] == 7) return load_little_u64(bare.data() + 5) >= current;
