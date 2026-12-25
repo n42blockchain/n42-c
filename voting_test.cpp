@@ -616,7 +616,7 @@ int main(int argc, char** argv) {
             }
             if (view == 14) CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
             // An early Timeout must survive the proposal, both vote batches and Decide.
-            Data left_timeout, right_timeout, own_timeout, notice, prepare_timeout;
+            Data left_timeout, right_timeout, initial_timeout, own_timeout, notice, prepare_timeout;
             if (view == 1 || view == 2 || view == 19) {
                 const auto stalled = static_cast<unsigned char>(view + 1);
                 auto message = vote_message(VotePhase::timeout, vm.chain_id, genesis, stalled, {});
@@ -634,7 +634,10 @@ int main(int argc, char** argv) {
                     return encode_consensus_gossip(bare);
                 };
                 left_timeout = timeout(0, start);
-                if (view == 1) prepare_timeout = timeout(1, qc);
+                if (view == 1) {
+                    initial_timeout = timeout(1, start);
+                    prepare_timeout = timeout(1, qc);
+                }
                 right_timeout = timeout(1, view == 2 ? qc : decision);
                 own_timeout = view == 19 ? timeout(3, decision) : timeout(2, qc);
                 secret = secrets[2];
@@ -1120,6 +1123,8 @@ int main(int argc, char** argv) {
                 RoundOne lagging = late;
                 lagging.directory = dir / "lagging";
                 CHECK(fs::create_directory(lagging.directory) && lagging.initialize({}));
+                // Sender 1 retries with a newer HighQC. Only sender 0 can complete the TC.
+                CHECK(script.send_all(frame(2, 0, publication(topic, initial_timeout))));
                 CHECK(script.send_all(frame(2, 0, publication(topic, right_timeout))));
                 Data answer{0};
                 append(answer, Bytes(genesis).first(4));
@@ -1139,6 +1144,7 @@ int main(int argc, char** argv) {
                     RoundOne interrupted = late;
                     interrupted.directory = dir / (commit ? "partial-commit" : "partial-prepare");
                     CHECK(fs::create_directory(interrupted.directory) && interrupted.initialize({}));
+                    if (commit) CHECK(other_script.send_all(frame(2, 0, publication(topic, initial_timeout))));
                     auto packet = commit ? right_timeout : prepare_timeout;
                     unsigned char id = commit ? 5 : 3;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, packet))));
@@ -1414,6 +1420,8 @@ int main(int argc, char** argv) {
                     std::ranges::copy(high, bare.begin() + 17);
                     unsigned char id = delayed_qc ? (commit ? 59 : 57) : (commit ? 9 : 7);
                     auto gossip = encode_consensus_gossip(bare);
+                    if (!delayed_qc && !commit)
+                        CHECK(other_script.send_all(frame(2, 0, publication(topic, initial_timeout))));
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, delayed_qc ? retime(gossip, 1, 1) : gossip))));
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));

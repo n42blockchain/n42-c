@@ -416,11 +416,15 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         if (view == current) {
             auto& bits = tc[114 + sender / 8];
             auto bit = 1u << (sender % 8);
-            if (bits & bit) continue;
-            if (!verify_bls_signature(keys[sender], reserved->message, sig) ||
-                blst_aggregate_in_g2(&aggregate, &aggregate, sig.data()) != BLST_SUCCESS) return {};
-            bits |= bit;
-            ++count;
+            // A retry can carry a newer HighQC without contributing another TC share.
+            const bool counted = bits & bit;
+            if (counted && (qc.size() < 8 || load_little_u64(qc.data()) <= highest)) continue;
+            if (!verify_bls_signature(keys[sender], reserved->message, sig)) return {};
+            if (!counted) {
+                if (blst_aggregate_in_g2(&aggregate, &aggregate, sig.data()) != BLST_SUCCESS) return {};
+                bits |= bit;
+                ++count;
+            }
         } else {
             // AM48 §1.2: an out-of-view Timeout carries an independent QC, never a current TC share.
             auto message = vote_message(VotePhase::timeout, local.chain_id, local.genesis, view, {});
