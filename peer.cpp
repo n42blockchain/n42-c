@@ -500,14 +500,16 @@ bool take_field(Bytes& input, unsigned char& tag, Bytes& value) {
     return true;
 }
 
-bool read_prune(Bytes input, Bytes& topic) {
+bool read_prune(Bytes input, Bytes& topic, uint64_t& seconds) {
     while (!input.empty()) {
-        if (input.front() == 24) { // uint64 backoff. No re-graft on this connection.
+        if (input.front() == 24) { // uint64 backoff in seconds.
             input = input.subspan(1);
+            seconds = 0;
             for (unsigned i = 0; ; ++i) {
                 if (input.empty() || (i == 9 && input.front() > 1)) return false;
                 auto byte = input.front();
                 input = input.subspan(1);
+                seconds |= uint64_t(byte & 127) << (7 * i);
                 if (!(byte & 128)) break;
             }
             continue;
@@ -548,9 +550,13 @@ bool PeerSocket::scan_controls() {
                 Bytes prune, topic;
                 if (!take_field(control, tag, prune)) return false;
                 if (tag != 34) continue;
-                if (!read_prune(prune, topic)) return false;
-                if (std::ranges::equal(topic, consensus_topic)) consensus_pruned = true;
-                if (std::ranges::equal(topic, decisions)) decisions_pruned = true;
+                uint64_t seconds = 0;
+                if (!read_prune(prune, topic, seconds)) return false;
+                bool decision = std::ranges::equal(topic, decisions);
+                if (!decision && !std::ranges::equal(topic, consensus_topic)) continue;
+                // Match n42-ra's default and one-hour cap. A second PRUNE can extend the wait.
+                auto wait = std::chrono::seconds(seconds ? std::min<uint64_t>(seconds, 3600) : 60);
+                retry[decision] = std::max(retry[decision], Clock::now() + wait);
             }
         }
         scanned = pos + n;
@@ -579,17 +585,29 @@ bool PeerSocket::subscribe(uint32_t stream) {
         !PeerStream(*this, stream).negotiate("/meshsub/1.2.0")) return false;
     gossip_out = stream;
     credit = (256 << 10) - 36; // Both multistream lines.
+    return graft(true, Clock::now());
+}
+
+bool PeerSocket::graft(bool subscribe, Clock::time_point now) {
     Data rpc, control;
-    for (auto& topic : {consensus_topic, Data(decisions.begin(), decisions.end())}) {
-        Data sub{8, 1};
-        put_field(sub, 18, topic);
-        put_field(rpc, 10, sub);
+    for (bool decision : {false, true}) {
+        if (!subscribe && can_publish(decision)) continue;
+        auto topic = decision ? Data(decisions.begin(), decisions.end()) : consensus_topic;
+        if (subscribe) {
+            Data sub{8, 1};
+            put_field(sub, 18, topic);
+            put_field(rpc, 10, sub);
+        }
+        if (retry[decision] > now) continue;
         Data graft;
         put_field(graft, 10, topic);
         put_field(control, 26, graft);
     }
-    put_field(rpc, 26, control);
-    return send_gossip(rpc);
+    if (!control.empty()) put_field(rpc, 26, control);
+    if (!send_gossip(rpc)) return false;
+    for (auto& due : retry)
+        if (due <= now) due = {};
+    return true;
 }
 
 bool PeerSocket::publish_vote(Bytes packet, bool decision) {
@@ -626,17 +644,31 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             timeout = std::min<int64_t>(timeout < 0 ? INT_MAX : timeout, ms);
         }
     }
-    for (PeerSocket& peer : peers) {
-        auto& queue = peer.deferred;
-        for (auto it = queue.begin(); it != queue.end(); ++it) {
-            if (accept && !accept(*it)) continue;
-            auto packet = std::move(*it);
-            queue.erase(it);
-            return packet;
-        }
-    }
+    bool check_queue = true;
     size_t start = 0;
+    auto idle = Clock::now();
     for (;;) {
+        auto now = Clock::now();
+        auto wake = Clock::time_point::max();
+        for (PeerSocket& peer : peers) {
+            for (auto due : peer.retry) {
+                if (due == Clock::time_point{}) continue;
+                if (due > now) wake = std::min(wake, due);
+                else if (!peer.graft(false, now)) return {};
+            }
+        }
+        if (check_queue) {
+            check_queue = false;
+            for (PeerSocket& peer : peers) {
+                auto& queue = peer.deferred;
+                for (auto it = queue.begin(); it != queue.end(); ++it) {
+                    if (accept && !accept(*it)) continue;
+                    auto packet = std::move(*it);
+                    queue.erase(it);
+                    return packet;
+                }
+            }
+        }
         bool buffered = false;
         for (PeerSocket& peer : peers) {
             while (peer.cursor < peer.incoming.size()) {
@@ -649,14 +681,24 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             }
             buffered |= peer.offset < peer.pending.size();
         }
-        int ready = poll(sockets.data(), sockets.size(), buffered ? 0 : timeout);
+        auto limit = timeout < 0 ? Clock::time_point::max() : idle + std::chrono::milliseconds(timeout);
+        wake = std::min(wake, limit);
+        int wait = -1;
+        if (wake != Clock::time_point::max())
+            wait = std::max<int64_t>(0, std::chrono::ceil<std::chrono::milliseconds>(wake - Clock::now()).count());
+        int ready = poll(sockets.data(), sockets.size(), buffered ? 0 : wait);
         if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0 || (!ready && !buffered)) return {};
+        if (ready < 0) return {};
+        if (!ready && !buffered) {
+            if (wake == limit) return {};
+            continue;
+        }
         for (size_t i = 0; i < peers.size(); ++i) {
             auto index = (start + i) % peers.size();
             PeerSocket& peer = peers[index];
             if (!sockets[index].revents && peer.offset == peer.pending.size()) continue;
             if (!PeerStream(peer).next_frame()) return {};
+            idle = Clock::now();
             start = (index + 1) % peers.size();
             break;
         }

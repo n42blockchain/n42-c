@@ -7,6 +7,7 @@
 #include "peer.hpp"
 #include "peer_test_chunk.hpp"
 #include <sys/socket.h>
+#include <chrono>
 #include "genesis.hpp"
 #include "block_zero.hpp"
 #include <boost/algorithm/hex.hpp>
@@ -492,11 +493,31 @@ int main(int argc, char** argv) {
                         if (!early || !send(topic, early->vote)) return Data{};
                     }
                     if (view == 2 && request.front() == 4 && !send(decisions, published)) return Data{};
-                    if (split) {
+                    pid_t responder = 0;
+                    if (view == 14 && request.front() == 1) {
+                        // Withhold the last vote until the collector repairs the idle route.
+                        auto prune = field(10, topic);
+                        append(prune, Data{24, 1});
+                        auto start = std::chrono::steady_clock::now();
+                        if (!other_script.send_all(frame(2, 0, field(0, field(26, field(34, prune))))) ||
+                            setsockopt(other_pair[1], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline)) return Data{};
+                        responder = fork();
+                        if (responder < 0) return Data{};
+                        if (!responder) {
+                            auto graft = frame(1, 0, field(0, field(26, field(26, field(10, topic)))));
+                            Data got(graft.size());
+                            _exit(other_script.receive(got) && got == graft &&
+                                std::chrono::steady_clock::now() - start >= std::chrono::seconds(1) &&
+                                other_script.send_all(frame(2, 0, publication(topic, right->vote))) ? 0 : 1);
+                        }
+                    } else if (split) {
                         Bytes prune = view == 10 && request.front() == 1 ? Bytes(topic) : Bytes{};
                         if (!other_script.send_all(frame(2, 0, publication(topic, right->vote, prune)))) return Data{};
                     } else if (!send(topic, right->vote)) return Data{};
                     auto result = split ? collector.collect_peers(peers, reply) : collector.collect_peer(client_peer, reply);
+                    int status;
+                    if (responder && (waitpid(responder, &status, 0) != responder ||
+                        !WIFEXITED(status) || WEXITSTATUS(status))) return Data{};
                     if (view == 14 && !script.send_all(frame(2, 0, Bytes(subscription_rpc).subspan(1)))) return Data{};
                     auto certificate = [&](int fd) {
                         if ((view != 10 || fd == pair[1]) &&

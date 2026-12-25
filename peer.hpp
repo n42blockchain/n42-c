@@ -1,5 +1,6 @@
 #pragma once
 #include "codec.hpp"
+#include <chrono>
 #include <functional>
 
 namespace n42 {
@@ -25,7 +26,9 @@ class PeerSocket {
     codec::Data consensus_topic, incoming, pushed;
     codec::Hash pushed_hash{};
     size_t cursor{}, rpc_end{}, scanned{};
-    bool consensus_pruned{}, decisions_pruned{};
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point retry[2]{}; // Consensus, decisions. Zero means active.
+    bool graft(bool subscribe, Clock::time_point now);
     bool scan_controls();
     unsigned controls{}, pushes{}, fields{};
     uint32_t gossip_in{}, gossip_out{}, credit{};
@@ -57,7 +60,7 @@ public:
         const codec::Hash& genesis, const std::function<bool(const Publication&)>& accept);
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash);
     bool can_publish(bool decision = false) const {
-        return gossip_out && !(decision ? decisions_pruned : consensus_pruned);
+        return gossip_out && retry[decision] == Clock::time_point{};
     }
     bool publish_vote(codec::Bytes packet, bool decision = false);
     PeerSocket(const PeerSocket&) = delete;
