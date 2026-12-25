@@ -40,6 +40,11 @@ struct Record {
     uint64_t height{};
     Hash tip{};
 
+    bool may_commit(uint64_t current, const Certificate& cert) const {
+        return marks.may_commit(current, cert.view) && marks.voted == current && voted_block == cert.block &&
+            (!lock || current > lock->view || (current == lock->view && cert.block == lock->block));
+    }
+
     void set_lock(Certificate cert, Bytes qc, Bytes raw, VotePhase domain = VotePhase::prepare) {
         phase = domain;
         lock = cert;
@@ -174,8 +179,8 @@ std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint
     if (!guard.acquire()) return {};
     auto record = load(voter);
     if (!record || !record->marks.may_vote(target, target)) return {};
-    // B+ ends on local timeout. Check the durable watermark under the entry lock.
-    if (current_qc && phase == VotePhase::prepare && record->marks.timed_out != current) return {};
+    // AM48 B+: serialized collectors queue proposals. Keep V while its CommitVote is still possible.
+    if (current_qc && phase == VotePhase::prepare && record->may_commit(current, *high)) return {};
     // Preserve a matching published lock or the PrepareQC for this round.
     if (phase == VotePhase::commit && high &&
         ((record->height && record->tip == high->block) ||
@@ -271,11 +276,7 @@ std::optional<Data> RoundOne::reserve_commit(uint64_t current, Bytes prepare_qc,
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};
     auto record = load(*this);
-    if (!record || !record->marks.may_commit(current, cert->view) ||
-        record->marks.voted != current || record->voted_block != cert->block ||
-        (record->lock && (current < record->lock->view ||
-            (current == record->lock->view && cert->block != record->lock->block))) ||
-        import_block(block) != cert->block) return {};
+    if (!record || !record->may_commit(current, *cert) || import_block(block) != cert->block) return {};
     record->marks.committed = current;
     record->set_lock(*cert, prepare_qc, block);
     if (!save(*this, *record)) return {};

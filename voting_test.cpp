@@ -1052,12 +1052,15 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(refused, g).recover().value().block == h.hash);
                 }
                 // A view 4 proposal can reveal a view 3 parent QC before or after its round.
-                struct Carrier { unsigned current; bool commit, locked; unsigned char id; };
-                for (auto [current, commit, locked, id] : {
+                enum LocalVote { no_vote, awaiting_commit, commit_signed, voted_other };
+                struct Carrier { unsigned current; bool commit, locked; unsigned char id; LocalVote vote = no_vote; };
+                for (auto [current, commit, locked, id, vote] : {
                     Carrier{5, false, false, 31}, Carrier{5, true, false, 33},
                     Carrier{2, false, false, 35}, Carrier{2, true, false, 37},
                     Carrier{3, true, true, 39}, Carrier{3, true, false, 41},
-                    Carrier{3, false, false, 43}, Carrier{3, false, true, 45}}) {
+                    Carrier{3, false, false, 43, awaiting_commit}, Carrier{3, false, true, 45, awaiting_commit},
+                    Carrier{3, false, false, 47}, Carrier{3, false, true, 49},
+                    Carrier{3, false, true, 51, commit_signed}, Carrier{3, false, false, 53, voted_other}}) {
                     RoundOne receiver = late;
                     receiver.directory = dir / ("parent-" + std::to_string(id));
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
@@ -1072,11 +1075,24 @@ int main(int argc, char** argv) {
                     CHECK(!reopen().handle_consensus(forged, block, current, h.time, {}));
                     CHECK(!reopen().handle_consensus(offer, conflict, current, h.time, {}));
                     if (current == 3) {
-                        if (locked) {
+                        if (vote != no_vote) {
+                            const auto& chosen = vote == voted_other ? other : h;
+                            auto sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, current, chosen.hash));
+                            CHECK(reopen().reserve(vote == voted_other ? conflict : block, current, current, {}, sig, chosen.time));
+                        }
+                        if (vote == commit_signed) {
+                            CHECK(!reopen().handle_consensus(offer, block, current, h.time, {}));
+                            auto proof = packet(4, h.hash, high);
+                            proof[5] = current;
+                            secret = secrets[3];
+                            auto reply = reopen().handle_consensus(proof, block, current, h.time, sign);
+                            CHECK(reply && !reply->vote.empty());
+                            CHECK(!reopen().reserve_commit(current, high, block));
+                        } else if (locked) {
                             high = future(VotePhase::prepare, h.hash);
                             CHECK(reopen().adopt_prepare(current, high, block));
                         }
-                        if (!commit) {
+                        if (vote == awaiting_commit) {
                             CHECK(!reopen().handle_consensus(offer, block, current, h.time, {}));
                             CHECK(reopen().reserve_timeout(current).value().high_qc == (locked ? high : Data{}));
                             CHECK(!reopen().enter_prepare(current, high, block));
@@ -1096,6 +1112,7 @@ int main(int argc, char** argv) {
                     unsigned target = current <= 3 ? 4 : 5;
                     CHECK(result && result->view == target && result->vote.empty() && !signatures);
                     CHECK(reopen().recover().value().block == genesis);
+                    if (current == 3) CHECK(!reopen().reserve_commit(current, high, block));
                     CHECK(!reopen().enter_commit(target, rival_qc, conflict));
                     CHECK(reopen().reserve_timeout(target).value().high_qc == high);
                     auto final = packet(7, h.hash, final_qc);
