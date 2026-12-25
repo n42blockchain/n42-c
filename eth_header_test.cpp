@@ -48,7 +48,8 @@ static bool payload(const std::filesystem::path& path, EthFork fork) {
     std::ifstream in(path);
     auto doc = boost::json::parse(in);
     const bool prague = fork == EthFork::Prague;
-    const auto& p = prague ? doc.at("newPayload").at("payload") : doc.at("execution_payload");
+    const auto& p = prague ? doc.at("newPayload").at("payload") :
+        (fork == EthFork::Cancun ? doc.at("message").at("body") : doc).at("execution_payload");
     auto bytes = [&](const char* snake, const char* camel) {
         return unhex(p.at(prague ? camel : snake).as_string());
     };
@@ -78,11 +79,13 @@ static bool payload(const std::filesystem::path& path, EthFork fork) {
     const auto nonce = fields.size() - 1;
     field(number(p.at(prague ? "baseFeePerGas" : "base_fee_per_gas")));
     field(transaction_root(withdrawals));
-    if (prague) {
+    if (fork == EthFork::Cancun) {
+        field(number(p.at("blob_gas_used"))); field(number(p.at("excess_blob_gas")));
+        field(unhex(doc.at("message").at("parent_root").as_string()));
+    } else if (prague) {
         const auto& sidecar = doc.at("newPayload").at("sidecar");
         field(number(p.at("blobGasUsed"))); field(number(p.at("excessBlobGas")));
         field(unhex(sidecar.at("cancun").at("fields").at("parent_beacon_block_root").as_string()));
-        if (!eth_header_hash(list(fields), EthFork::Cancun)) return false;
         if (!sidecar.at("prague").at("fields").at("requests").as_array().empty()) return false;
         field(unhex("0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
     }
@@ -97,6 +100,11 @@ static bool payload(const std::filesystem::path& path, EthFork fork) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--cancun") {
+        if (!payload(argv[2], EthFork::Cancun)) return 7;
+        std::cout << "Gnosis Deneb (Cancun) payload hash verified\n";
+        return 0;
+    }
     if (argc != 2) return 1;
     const std::filesystem::path dir(argv[1]);
     // Mainnet and Sepolia match N42-gov5/params/eth_chain_config.go.
