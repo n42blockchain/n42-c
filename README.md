@@ -146,7 +146,9 @@ go -C ../N42-gov5 run -mod=readonly "$PWD/tools/gov5_peer.go" "$PWD/build/vm"
 
 The test connects the CLI to a disposable Ed25519 responder over a Unix socket pair. Go libp2p offers yamux in Noise, then negotiates it over the encrypted connection. The harness loads six recorded `requests` blocks from `peer_sync_test --emit-range` into a temporary gov5 MDBX database. It reads the full block height from gov5 rawdb, checks the genesis and height-zero request with gov5's SSZ decoder and answers identify. It serves canonical blocks 1–6 from rawdb using gov5 RLP and Go Snappy, adds block 7, then answers the second status and serves block 7 alone. It checks both AM30 requests and the JSON above. Two more runs use separate CLI processes and disposable Noise peers with a shared sync directory. The gov5 decoder checks (start 1, count 6) followed by (start 6, count 2), both with step 1. The test checks both restart reports above. The database test needs cgo and a writable temporary directory.
 
-A separate Unix socket test with n42-ra protocol modules and recorded bodies also advanced from 6 to 7. It checked reverse status, decoded requests (1, 6) and (7, 1), and produced the same six imports and three checked transactions. A wrong identity pin, missing reward or changed ciphertext failed without success output. Both tests use disposable responders. Full sibling nodes and live block production remain unverified.
+A separate Unix socket test with n42-ra protocol modules and recorded bodies also advanced from 6 to 7. It checked reverse status, decoded requests (1, 6) and (7, 1), and produced the same six imports and three checked transactions. A wrong identity pin, missing reward or changed ciphertext failed without success output. Both tests use disposable responders. A separate live TCP run used four local n42-ra members at revision 7df2b7d with disposable keys and transfers on chain 7742. All four finalized the same block at height 9. With the final hash pinned at height 5, n42-c imported through 4 and checked 20 transactions. A fresh process using the same store and a pin at 9 imported through 8 and checked another 21. The last header confirms its parent.
+
+This local experiment used a temporary rustc build of the n42-ra Rust dialect sources with proof annotations removed and adaptations for Rust and macOS. The standard Rattle build and a network with all four sibling clients remain unverified.
 
 ## Verify an offline recording
 
@@ -494,7 +496,7 @@ Create `.git/n42-run/STOP` to stop after the current segment. Remove it before r
 
 ## Roadmap
 
-1. Sync read-only from a Profile 1 peer. Check chain identity, fetch block bodies by range and verify execution before import. Demonstrate sync against a local sibling client.
+1. Read-only Profile 1 sync and restart demonstrated against local n42-ra members as described above.
 2. Add durable HotStuff-2 voting and crash recovery. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
 3. Benchmark a journal against account snapshots. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
 4. Build Ethereum execution and consensus layers with separate fork rules, state commitments and interoperability tests.

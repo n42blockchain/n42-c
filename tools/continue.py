@@ -13,10 +13,10 @@ RUN = Path(".git/n42-run")
 BUILDS = ("build", "build/vm", "build/san")
 PROMPT = """Work only on n42-c. Read AGENTS.md, README.md, the latest commits and the previous
 handoff. Implement ONE tested production step on the first unmet milestone in README.
-Start with Profile 1 read-only peer sync. Implement /rpc/status/1/ssz_snappy against
-../n42-ra/testdata/status.txt, check chain identity, then request bodies_by_range per AM30,
-verify and import blocks through the existing execution path. Connect to a local sibling
-client over the real protocol. Report fixture, loopback and mixed-client results separately.
+Read-only sync and restart passed a local live n42-ra run. Start with durable HotStuff-2
+voting. Reuse existing vote rules. Persist safety state before releasing a vote, test restart
+and conflicting proposals, then integrate proposal validation, votes and finalization on a
+local throwaway chain. Distinguish local tests from mixed-client runs.
 Advance to the next missing integration as soon as each works. Skip checkpoint variants,
 diagnostic polish and isolated tests unless required by a reproduced integration failure.
 Use independent parallel agents for disjoint work when useful. Follow
