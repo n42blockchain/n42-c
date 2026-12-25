@@ -1,5 +1,7 @@
 #include "header.hpp"
 #include <algorithm>
+#include <bit>
+#include <boost/endian/conversion.hpp>
 #include <openssl/evp.h>
 
 namespace n42 {
@@ -35,6 +37,33 @@ static uint64_t number(Bytes value) {
     return n;
 }
 
+static bool parse_extra(Header& h) {
+    using namespace boost::endian;
+    // N42H | view | optional commit QC | 96-byte seal
+    Bytes extra = h.extra;
+    if (extra.size() < 108 || !std::equal(extra.begin(), extra.begin() + 4, "N42H")) return false;
+    h.view = load_little_u64(extra.data() + 4);
+    if (!h.view || h.view == UINT64_MAX) return false;
+    const auto qc = extra.subspan(12, extra.size() - 108);
+    if (qc.empty()) return true;
+
+    // QC fields after the view are length-prefixed: block, signature, signer bitmap.
+    if (qc.size() < 151 || load_little_u32(qc.data() + 8) != 32 ||
+        load_little_u32(qc.data() + 44) != 96 || load_little_u32(qc.data() + 144) != qc.size() - 148)
+        return false;
+    auto& cert = h.qc.emplace();
+    cert.view = load_little_u64(qc.data());
+    if (!cert.view || cert.view >= h.view) return false;
+    std::copy_n(qc.begin() + 12, 32, cert.block.begin());
+    const unsigned n = cert.members = load_little_u16(qc.data() + 148);
+    auto bits = qc.subspan(150);
+    if (!n || n > 4096 || bits.size() != (n + 7) / 8 || (n % 8 && bits.back() >> (n % 8)))
+        return false;
+    unsigned votes = 0;
+    for (auto b : bits) votes += std::popcount(b);
+    return votes >= n - (n - 1) / 3;
+}
+
 std::optional<Header> decode_header(Bytes encoded) {
     auto input = encoded;
     auto payload = take(input, true);
@@ -57,7 +86,11 @@ std::optional<Header> decode_header(Bytes encoded) {
     if (!payload->empty() || number(fields[8]) != number(fields[22])) return {};
     Header h{};
     std::ranges::copy(fields[0], h.parent.begin());
+    std::ranges::copy(fields[2], h.maker.begin());
+    std::ranges::copy(fields[3], h.state_root.begin());
     h.number = number(fields[8]);
+    h.extra.assign(fields[12].begin(), fields[12].end());
+    if (h.number && !parse_extra(h)) return {};
     h.limit = number(fields[9]);
     h.used = number(fields[10]);
     h.time = number(fields[11]);
@@ -67,9 +100,20 @@ std::optional<Header> decode_header(Bytes encoded) {
     return h;
 }
 
+bool check_committee(const Header& h, std::span<const Address> validators, uint64_t tenure,
+                     std::span<const Header> ancestors) {
+    const auto proposer = leader(validators.size(), tenure, h.view);
+    if (!tenure || !proposer || h.maker != validators[*proposer]) return false;
+    if (!h.qc) return true;
+    if (h.qc->members != validators.size() || ancestors.empty() || ancestors.back().hash != h.parent)
+        return false;
+    return std::ranges::any_of(ancestors.rbegin(), ancestors.rend(),
+                               [&](const Header& a) { return a.hash == h.qc->block; });
+}
+
 bool links(const Header& child, const Header& parent, uint64_t genesis_time, uint64_t interval_ms) {
     if (!interval_ms || child.parent != parent.hash || parent.number == UINT64_MAX ||
-        child.number != parent.number + 1 || child.limit != parent.limit ||
+        child.view <= parent.view || child.number != parent.number + 1 || child.limit != parent.limit ||
         child.used > parent.limit || child.time < parent.time || child.time < genesis_time)
         return false;
     if (interval_ms % 1000 == 0) {
