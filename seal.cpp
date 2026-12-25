@@ -57,18 +57,19 @@ bool verify_commit_qc(const Header& h, std::span<const codec::Data> keys, uint64
 codec::Data vote_message(VotePhase phase, uint64_t chain_id, const codec::Hash& genesis_hash,
                          uint64_t view, const codec::Hash& block) {
     codec::Data message{'N','4','2','H','2','V','4',static_cast<unsigned char>(phase)};
-    message.resize(phase == VotePhase::prepare ? 88 : 120);
+    message.resize(phase == VotePhase::timeout ? 56 : phase == VotePhase::prepare ? 88 : 120);
     boost::endian::store_little_u64(message.data() + 8, chain_id);
     std::ranges::copy(genesis_hash, message.begin() + 16);
     boost::endian::store_little_u64(message.data() + 48, view);
-    std::ranges::copy(block, message.begin() + 56);
+    if (phase != VotePhase::timeout) std::ranges::copy(block, message.begin() + 56);
     return message;
 }
 
 std::optional<Certificate> verify_qc(Bytes qc, std::span<const codec::Data> keys,
     uint64_t chain_id, const codec::Hash& genesis_hash, VotePhase phase) {
     auto cert = decode_qc(qc);
-    if (!cert || cert->members != keys.size() || phase == VotePhase::proposal) return {};
+    if (!cert || cert->members != keys.size() ||
+        (phase != VotePhase::prepare && phase != VotePhase::commit)) return {};
     blst_p1 aggregate{};
     for (size_t i = 0; i < keys.size(); ++i) {
         if (!(qc[150 + i / 8] & (1u << (i % 8)))) continue;

@@ -38,6 +38,12 @@ struct Record {
     std::optional<Certificate> lock{};
     uint64_t height{};
     Hash tip{};
+
+    void set_lock(Certificate cert, Bytes qc, Bytes raw) {
+        lock = cert;
+        prepare.assign(qc.begin(), qc.end());
+        block.assign(raw.begin(), raw.end());
+    }
 };
 
 constexpr size_t max_block = 64 << 20; // Same bound as the Profile 1 range reader.
@@ -90,7 +96,8 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false) {
                    load_little_u64(p + 16), load_little_u64(p + 24)}};
     std::copy_n(p + 32, 32, record.voted_block.begin());
     Bytes tail = bytes.subspan(base);
-    if (record.marks.committed) {
+    // A learned PrepareQC can be newer than our last CommitVote.
+    if (!tail.empty()) {
         auto qc = take(tail);
         if (!qc || tail.empty()) return {};
         // Legacy entries start directly with the block RLP list.
@@ -98,16 +105,17 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false) {
             auto head = take(tail);
             if (!head || head->size() != 40) return {};
             record.height = load_little_u64(head->data());
-            if (!record.height || record.height > record.marks.committed) return {};
+            if (!record.height) return {};
             std::copy_n(head->begin() + 8, 32, record.tip.begin());
         }
         if (tail.empty() || tail.size() > max_block) return {};
         record.lock = decode_qc(*qc);
-        if (!record.lock || record.lock->view != record.marks.committed ||
+        if (!record.lock || record.lock->view < record.marks.committed ||
+            record.height > record.lock->view ||
             !voter.import_block || (!replay && voter.import_block(tail) != record.lock->block)) return {};
         append(record.prepare, *qc);
         append(record.block, tail);
-    } else if (!tail.empty()) return {};
+    } else if (record.marks.committed) return {};
     return record;
 }
 
@@ -155,7 +163,8 @@ std::optional<Data> RoundOne::reserve(const Header& h, uint64_t current, uint64_
     auto record = load(*this);
     if (!record || !record->marks.may_vote(current, view) ||
         (record->height && (h.number != record->height + 1 || h.parent != record->tip)) ||
-        (record->lock && !deferred_lock_ok(h, justify, *record->lock, ancestors))) return {};
+        (record->lock && (view <= record->lock->view ||
+            !deferred_lock_ok(h, justify, *record->lock, ancestors)))) return {};
     record->marks.voted = view;
     record->voted_block = h.hash;
     if (!save(*this, *record)) return {};
@@ -174,14 +183,49 @@ std::optional<Data> RoundOne::reserve_commit(uint64_t current, Bytes prepare_qc,
     auto record = load(*this);
     if (!record || !record->marks.may_commit(current, cert->view) ||
         record->marks.voted != current || record->voted_block != cert->block ||
+        (record->lock && (current < record->lock->view ||
+            (current == record->lock->view && cert->block != record->lock->block))) ||
         import_block(block) != cert->block) return {};
     record->marks.committed = current;
-    record->lock = cert;
-    record->prepare.assign(prepare_qc.begin(), prepare_qc.end());
-    record->block.assign(block.begin(), block.end());
+    record->set_lock(*cert, prepare_qc, block);
     if (!save(*this, *record)) return {};
 
     return vote_message(VotePhase::commit, chain_id, genesis, current, cert->block);
+}
+
+bool RoundOne::adopt_prepare(uint64_t current, Bytes prepare_qc, Bytes block,
+                             std::span<const Data> keys) const {
+    if (!import_block || block.empty() || block.size() > max_block ||
+        std::ranges::find(keys, voter_key) == keys.end()) return false;
+    auto cert = verify_qc(prepare_qc, keys, chain_id, genesis, VotePhase::prepare);
+    if (!cert || cert->view > current) return false;
+
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return false;
+    auto record = load(*this);
+    auto h = block_header(block);
+    if (!record || !h || h->hash != cert->block || h->view > cert->view ||
+        h->number != record->height + 1 || h->parent != (record->height ? record->tip : genesis) ||
+        (record->lock && (cert->view <= record->lock->view ||
+            (record->lock->block == record->tip ? h->view <= record->lock->view
+                                                 : record->lock->block != cert->block))) ||
+        import_block(block) != cert->block) return false;
+    record->set_lock(*cert, prepare_qc, block);
+    return save(*this, *record);
+}
+
+std::optional<TimeoutVote> RoundOne::reserve_timeout(uint64_t current, std::span<const Data> keys) const {
+    DirectoryLock guard(directory);
+    if (!current || current == UINT64_MAX || std::ranges::find(keys, voter_key) == keys.end() ||
+        !guard.acquire()) return {};
+    auto record = load(*this);
+    if (!record || current < record->marks.voted || current < record->marks.timed_out ||
+        (record->lock && (current < record->lock->view ||
+            !verify_qc(record->prepare, keys, chain_id, genesis, VotePhase::prepare)))) return {};
+    record->marks.timed_out = current;
+    if (!save(*this, *record)) return {};
+    return TimeoutVote{vote_message(VotePhase::timeout, chain_id, genesis, current, {}),
+                       std::move(record->prepare)};
 }
 
 bool RoundOne::verify_decide(Bytes commit_qc, std::span<const Data> keys) const {
@@ -229,7 +273,7 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {
         auto cert = paired(*this, *prepare, *commit, keys);
         auto h = block_header(raw);
         if (!cert || !h || h->number != n || h->hash != cert->block || h->parent != tip.block ||
-            cert->view <= tip.view || cert->view > record->marks.committed ||
+            cert->view <= tip.view || cert->view > record->lock->view ||
             import_block(raw) != cert->block) return {};
         tip = *cert;
     }

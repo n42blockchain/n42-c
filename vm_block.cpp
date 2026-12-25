@@ -151,6 +151,17 @@ std::optional<Data> ProfileVoter::reserve_commit(uint64_t current, Bytes prepare
     return voter.reserve_commit(current, prepare, block, keys);
 }
 
+bool ProfileVoter::adopt_prepare(uint64_t current, Bytes prepare, Bytes block) const {
+    auto voter = local;
+    return !block.empty() && replay(voter, block) && voter.adopt_prepare(current, prepare, block, keys);
+}
+
+std::optional<TimeoutVote> ProfileVoter::reserve_timeout(uint64_t current) const {
+    auto voter = local;
+    if (!replay(voter)) return {};
+    return voter.reserve_timeout(current, keys);
+}
+
 bool ProfileVoter::decide(Bytes commit) const {
     auto voter = local;
     return replay(voter) && voter.decide(commit, keys);

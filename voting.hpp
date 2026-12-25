@@ -7,6 +7,10 @@
 namespace n42 {
 std::optional<Header> block_header(codec::Bytes raw);
 
+struct TimeoutVote {
+    codec::Data message, high_qc;
+};
+
 struct RoundOne {
     std::filesystem::path directory;
     uint64_t chain_id;
@@ -19,6 +23,9 @@ struct RoundOne {
 
     std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare_qc,
         codec::Bytes block, std::span<const codec::Data> keys) const;
+    bool adopt_prepare(uint64_t current, codec::Bytes prepare_qc, codec::Bytes block,
+        std::span<const codec::Data> keys) const;
+    std::optional<TimeoutVote> reserve_timeout(uint64_t current, std::span<const codec::Data> keys) const;
     bool verify_decide(codec::Bytes commit_qc, std::span<const codec::Data> keys) const;
 
     // Publish a direct successor of the committed tip. Replay before voting on restart.

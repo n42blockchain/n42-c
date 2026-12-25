@@ -74,10 +74,13 @@ int main(int argc, char** argv) {
         RoundOne local{dir, vm.chain_id, genesis, key};
         CHECK(local.initialize({}));
         auto voter = [&] { return ProfileVoter(local, g); };
+        RoundOne late{dir / "late", vm.chain_id, genesis, unhex(members[3].at("blsKey").as_string())};
+        CHECK(fs::create_directory(late.directory) && late.initialize({}));
+        auto follower = [&] { return ProfileVoter(late, g); };
         auto maker = unhex(members[0].at("address").as_string());
         Hash requests = parent.requests_hash;
         Hash evidence{};
-        Data justify;
+        Data justify, prior_qc;
         for (unsigned char view : {1, 2}) {
             auto build = [&](unsigned delay, bool wrong_root) {
                 std::array<Data, 24> fields;
@@ -151,9 +154,36 @@ int main(int argc, char** argv) {
                 qc[150] = 7;
                 return qc;
             };
-            auto commit = voter().reserve_commit(view, quorum(*prepare), block);
+            auto qc = quorum(*prepare);
+            auto commit = voter().reserve_commit(view, qc, block);
             CHECK(commit && voter().recover().value().block == parent.hash);
-            justify = quorum(*commit);
+            auto decision = quorum(*commit);
+            // The fourth validator misses the quorum, times out, then learns the lock.
+            auto proposal = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, h.hash));
+            if (view == 2) CHECK(follower().reserve(block, view, view, justify, proposal, h.time));
+            CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
+            CHECK(!follower().reserve_timeout(view));
+            CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+            CHECK(!follower().reserve(block, view, view, justify, proposal, h.time));
+            CHECK(!follower().reserve_commit(view, qc, block));
+            auto timeout = follower().reserve_timeout(view);
+            auto expected = *prepare;
+            expected.resize(56);
+            expected[7] = 4;
+            CHECK(timeout && timeout->message == expected && timeout->high_qc == prior_qc);
+            CHECK(!follower().adopt_prepare(view - 1, qc, block));
+            CHECK(!follower().adopt_prepare(view, decision, block));
+            CHECK(!follower().adopt_prepare(view, qc, conflict));
+            CHECK(follower().adopt_prepare(view, qc, block));
+            prior_qc = qc;
+            CHECK(follower().recover().value().block == parent.hash);
+            auto retry = follower().reserve_timeout(view);
+            CHECK(retry && retry->message == expected && retry->high_qc == qc);
+            auto competing = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view + 1, other.hash));
+            CHECK(!follower().reserve(conflict, view + 1, view + 1, justify, competing, other.time));
+            CHECK(follower().decide(decision));
+            CHECK(follower().recover().value().block == h.hash);
+            justify = decision;
             CHECK(voter().decide(justify));
             CHECK(voter().recover().value().block == h.hash);
             auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, {}, {});
