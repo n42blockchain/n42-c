@@ -340,7 +340,13 @@ std::optional<uint64_t> RoundOne::enter_prepare(uint64_t current, Bytes prepare_
     std::span<const Data> keys) const {
     if (block.empty()) return {};
     auto high = verify_qc(prepare_qc, keys, chain_id, genesis, VotePhase::prepare);
-    return enter_view(*this, current, 0, high, prepare_qc, block, keys);
+    if (!high) return {};
+    return enter_verified(current, *high, prepare_qc, block, VotePhase::prepare, keys);
+}
+
+std::optional<uint64_t> RoundOne::enter_verified(uint64_t current, const Certificate& cert, Bytes qc,
+    Bytes block, VotePhase phase, std::span<const Data> keys) const {
+    return enter_view(*this, current, 0, cert, qc, block, keys, phase);
 }
 
 std::optional<uint64_t> RoundOne::enter_timeout(uint64_t current, Bytes tc,

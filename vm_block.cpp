@@ -320,13 +320,18 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             high.assign(qc.begin(), qc.end());
             source = &item->source.get();
             hash = cert->block;
-            // AM48 1.2: persist an in-place raise before waiting for another sender.
-            if (count < quorum_size(keys.size()) && highest <= current) {
+            // AM48 1.2: adopt a higher QC before waiting for another sender.
+            if (count < quorum_size(keys.size())) {
                 // An outstanding lock allows only the same body for a later QC.
                 if (block.empty()) block = source->proposal_block(lookup_stream, hash);
                 auto voter = local;
-                if (block.empty() || !replay(voter, block) ||
-                    !voter.adopt_verified(*cert, qc, block, phase)) return {};
+                if (block.empty() || !replay(voter, block)) return {};
+                if (highest > current) {
+                    auto next = voter.enter_verified(current, *cert, qc, block, phase, keys);
+                    if (!next) return {};
+                    return TimeoutResult{*next, {}};
+                }
+                if (!voter.adopt_verified(*cert, qc, block, phase)) return {};
             }
         }
     }

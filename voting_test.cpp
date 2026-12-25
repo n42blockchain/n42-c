@@ -984,6 +984,39 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(interrupted, g).enter_commit(2, decision, block) == 2);
                     CHECK(ProfileVoter(interrupted, g).recover().value().block == h.hash);
                 }
+                // A future QC alone advances the view, without a TC or a decision.
+                auto future = [&](VotePhase phase, const Hash& hash) {
+                    auto proof = quorum(vote_message(phase, vm.chain_id, genesis, 3, hash), hash);
+                    proof[0] = 3;
+                    return proof;
+                };
+                auto final_qc = future(VotePhase::commit, h.hash);
+                auto rival_qc = future(VotePhase::commit, other.hash);
+                for (bool commit : {false, true}) {
+                    RoundOne early = late;
+                    early.directory = dir / (commit ? "future-commit" : "future-prepare");
+                    CHECK(fs::create_directory(early.directory) && early.initialize({}));
+                    auto high = commit ? final_qc : future(VotePhase::prepare, h.hash);
+                    auto bare = decode_consensus_gossip(right_timeout);
+                    std::ranges::copy(high, bare.begin() + 17);
+                    unsigned char id = commit ? 9 : 7;
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bare)))));
+                    CHECK(other_script.send_all(frame(id, 2, hello)));
+                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    secret = secrets[3];
+                    unsigned signatures = 0;
+                    auto next = ProfileVoter(early, g).timeout_peers(partial, id, 2, [&](Bytes bytes) {
+                        ++signatures;
+                        return sign(bytes);
+                    });
+                    CHECK(next && next->view == 4 && next->tc.empty() && signatures == 1);
+                    CHECK(ProfileVoter(early, g).recover().value().block == genesis);
+                    CHECK(!ProfileVoter(early, g).enter_commit(4, rival_qc, conflict));
+                    CHECK(ProfileVoter(early, g).reserve_timeout(4).value().high_qc == high);
+                    CHECK(ProfileVoter(early, g).enter_commit(4, final_qc, block) == 4);
+                    CHECK(ProfileVoter(early, g).recover().value().block == h.hash);
+                }
                 CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
                 auto next = ProfileVoter(lagging, g).timeout_peers(routes, stream, 2, sign);
                 CHECK(next && next->view == 10);

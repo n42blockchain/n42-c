@@ -53,6 +53,8 @@ struct RoundOne {
 private:
     friend class ProfileVoter;
     bool adopt_verified(const Certificate& cert, codec::Bytes qc, codec::Bytes block, VotePhase phase) const;
+    std::optional<uint64_t> enter_verified(uint64_t current, const Certificate& cert, codec::Bytes qc,
+        codec::Bytes block, VotePhase phase, std::span<const codec::Data> keys) const;
     std::optional<codec::Data> reserve_round(const Header& h, uint64_t current, uint64_t view,
         const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
         std::span<const Address> validators, uint64_t tenure, codec::Bytes leader_key,
