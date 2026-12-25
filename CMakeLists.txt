@@ -22,7 +22,7 @@ add_library(blst STATIC ${blst_SOURCE_DIR}/src/server.c ${blst_SOURCE_DIR}/build
 target_include_directories(blst PUBLIC ${blst_SOURCE_DIR}/bindings)
 
 add_library(profile1 profile1.cpp header.cpp codec.cpp genesis.cpp allocation.cpp state.cpp
-                     block_zero.cpp json_input.cpp execution.cpp seal.cpp transaction.cpp trie.cpp gas.cpp)
+                     block_zero.cpp json_input.cpp execution.cpp seal.cpp transaction.cpp trie.cpp gas.cpp inclusion.cpp)
 target_compile_features(profile1 PUBLIC cxx_std_20)
 target_link_libraries(profile1 PUBLIC Boost::json PRIVATE OpenSSL::Crypto BLAKE3::blake3 blst secp256k1)
 add_executable(n42-c main.cpp)
@@ -54,6 +54,7 @@ if(EXISTS "${vectors}/profile-headers.txt")
   protocol_test(transaction transaction "${vectors}/profile-transactions.txt" "${vectors}/execute-validity.txt")
   protocol_test(trie trie "${vectors}/profile-transactions.txt")
   protocol_test(gas gas "${vectors}/includability.json")
+  protocol_test(inclusion inclusion "${vectors}/includability.json")
   protocol_test(replay replay "${vectors}/recorded")
   protocol_test(block_zero block_zero "${vectors}")
   protocol_test(json_input json_input "${vectors}/genesis")

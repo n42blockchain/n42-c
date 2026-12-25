@@ -2,13 +2,13 @@
 
 A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-rs/blob/b94ac8de89053a770f710f728dd00b3ca14a4467/docs/MIXED_PRODUCTION_STANDARD.md).
 
-The first command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
+The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
 **Development status** — The CLI runs offline. The library checks individual protocol rules. It cannot yet sync a chain, execute EVM transactions, vote or serve RPC requests. Keep real keys and funds out of tests.
 
 ## Build
 
-Use CMake 3.24 or later, a C++20 compiler, a C compiler with assembly support, Boost.JSON and OpenSSL with `KECCAK-256`. The build downloads [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2) and [blst 0.3.16](https://github.com/supranational/blst/tree/v0.3.16) and checks both archives against pinned SHA-256 digests.
+Use CMake 3.24 or later, a C++20 compiler, a C compiler with assembly support, Boost.JSON and OpenSSL with `KECCAK-256`. The build downloads [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2), [blst 0.3.16](https://github.com/supranational/blst/tree/v0.3.16) and [libsecp256k1 0.8.0](https://github.com/bitcoin-core/secp256k1/tree/v0.8.0) for state hashing, certificate verification and sender recovery. CMake checks the archives against pinned SHA-256 digests.
 
 Tested on Apple Silicon with Apple Clang. Run these commands from the repository root.
 
@@ -54,7 +54,7 @@ cmake --build build --parallel 4
 ctest --test-dir build -V
 ```
 
-With both fixture sets, CTest runs 11 tests. The checks cover the following cases.
+With both fixture sets, CTest runs 17 tests. The checks cover the following cases.
 
 | Area | Evidence |
 | --- | --- |
@@ -62,6 +62,14 @@ With both fixture sets, CTest runs 11 tests. The checks cover the following case
 | Scheduling | 264 cases for leader selection, epoch boundaries and timeout rotation |
 | Headers | 29 cases across decoding, parent links, gas and time checks, BLS seals, commit certificates and body rewards |
 | Execution results | 10 reference roots for rewards and receipts |
+| State updates | Eight state roots and three roots across a 2,048-slot boundary, including replacements and deletions |
+| Transactions | Envelope types 0, 1, 2 and 4, sender recovery, eight transaction roots and a 1,000-item trie |
+| Pre-vote checks | 16 gas and fee cases plus 126 batch verdicts covering balances, nonces and authorization conflicts |
+| Recorded chains | 47 blocks, 45 commit certificates, 94 rewards and 174 transactions across two chains |
+
+Run `ctest --test-dir build -R replay -V` to check the recorded chains. This test reconstructs headers and signed transactions from RPC rows. It checks links, signatures, fee rules and transaction roots. It uses the recorded post-genesis state roots. Recomputing those roots and nonempty receipts requires EVM execution.
+
+The state tree tracks live slot positions and hashes in memory. It cannot yet retrieve historical account values or roll back a block. Pre-vote checks apply before a validator signs a proposal. Importing a certified block requires separate execution checks.
 
 The header cases exercise separate checks. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. The tests do not establish full block validity.
 
