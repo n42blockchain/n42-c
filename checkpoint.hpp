@@ -1,0 +1,17 @@
+#pragma once
+#include "journal.hpp"
+#include <filesystem>
+
+namespace n42 {
+struct Checkpoint {
+    Accounts accounts;
+    StateTree tree;
+    codec::Data journal;
+};
+
+// Supply roots from trusted headers, starting with genesis. Use one writer per path.
+bool save_checkpoint(const std::filesystem::path& path, codec::Bytes journal,
+                     std::span<const codec::Hash> roots, const Accounts& accounts);
+std::optional<Checkpoint> load_checkpoint(const std::filesystem::path& path,
+                                          std::span<const codec::Hash> roots);
+}

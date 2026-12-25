@@ -8,7 +8,7 @@ The `genesis` command rebuilds block zero from a genesis file. Use it offline to
 
 ## Build
 
-Use CMake 3.24 or later, a C++20 compiler, a C compiler with assembly support, Boost.JSON and OpenSSL with `KECCAK-256`. The build downloads [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2), [blst 0.3.16](https://github.com/supranational/blst/tree/v0.3.16) and [libsecp256k1 0.8.0](https://github.com/bitcoin-core/secp256k1/tree/v0.8.0) for state hashing, certificate verification and sender recovery. CMake checks the archives against pinned SHA-256 digests.
+Use a POSIX system, CMake 3.24 or later, a C++20 compiler, a C compiler with assembly support, Boost.JSON and OpenSSL with `KECCAK-256`. The build downloads [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2), [blst 0.3.16](https://github.com/supranational/blst/tree/v0.3.16) and [libsecp256k1 0.8.0](https://github.com/bitcoin-core/secp256k1/tree/v0.8.0) for state hashing, certificate verification and sender recovery. CMake checks the archives against pinned SHA-256 digests.
 
 Tested on Apple Silicon with Apple Clang. Run these commands from the repository root.
 
@@ -18,7 +18,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-A standalone checkout runs four local tests. For the full suite, add the sibling repositories below and rerun CMake.
+A standalone checkout runs five local tests. For the full suite, add the sibling repositories below and rerun CMake.
 
 ## Check a genesis file
 
@@ -54,7 +54,7 @@ cmake --build build --parallel 4
 ctest --test-dir build -V
 ```
 
-With both fixture sets, CTest runs 22 tests. The checks cover the following cases.
+With both fixture sets, CTest runs 23 tests. The checks cover the following cases.
 
 | Area | Evidence |
 | --- | --- |
@@ -77,7 +77,11 @@ The first linked block must carry the genesis state root, gas used, receipt root
 
 Append the bytes from `encode_batch` for each final write set, starting with genesis. Each RLP batch holds sorted entries of the form `[key, value]` for a write or `[key]` for a deletion. Keep an empty batch for a block with no writes.
 
-Pass the concatenated bytes and one trusted root per batch to `restore_tree`. It verifies every intermediate root and rejects incomplete batches, duplicate or unordered keys, and trailing data. The account test restores after four batches and continues through all eight reference roots. For an execution checkpoint, save the JSON object returned by `write_accounts` alongside the journal. Use `read_accounts` to decode it and pass the account map to `restore_tree`. The restore checks every live account and storage value, including each contract code hash. The VM tests reload snapshots in all six suites and continue execution where blocks remain. The caller handles file writes, durability and trusted roots. A journal alone cannot restore contract code.
+Pass the concatenated bytes and one trusted root per batch to `restore_tree`. It verifies every intermediate root and rejects incomplete batches, duplicate or unordered keys, and trailing data. The account test restores after four batches and continues through all eight reference roots.
+
+For an execution checkpoint, use `save_checkpoint(path, journal, roots, accounts)` with one writer per path. It validates the snapshot, writes the account JSON and binary journal to one temporary file in the destination directory, syncs it, renames it and syncs the directory. If the directory sync fails, the new file may already be visible. Use `load_checkpoint(path, roots)` with independently trusted roots to recover the tree, accounts and journal.
+
+The six VM suites reload from disk and continue where blocks remain. A separate test forces a short write in a child process and verifies that the previous checkpoint survives. These are whole-file checkpoints. They do not persist consensus votes or test power loss.
 
 ## Ethereum header checks
 
@@ -99,7 +103,7 @@ cmake --build build/vm --parallel 4
 ctest --test-dir build/vm --output-on-failure
 ```
 
-With both fixture repositories, the VM build runs 24 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
+With both fixture repositories, the VM build runs 25 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
 

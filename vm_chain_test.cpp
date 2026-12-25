@@ -1,7 +1,7 @@
 #include "allocation.hpp"
 #include "vm_block.hpp"
-#include "journal.hpp"
-#include "json_input.hpp"
+#include "checkpoint.hpp"
+#include <unistd.h>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -93,16 +93,20 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
         append(journal, encode_batch(changes(previous, accounts)));
         roots.push_back(fixed<32>(root));
         if (i == (count + 1) / 2) {
-            auto snapshot = parse_genesis_json(boost::json::serialize(write_accounts(accounts)));
-            if (!snapshot) return false;
-            auto loaded = read_accounts(*snapshot);
-            if (!loaded || loaded->empty()) return false;
-            auto restored = restore_tree(journal, roots, &*loaded);
+            namespace fs = std::filesystem;
+            auto dir = fs::temp_directory_path() / ("n42-" + network + "-" + std::to_string(getpid()));
+            if (!fs::create_directory(dir)) return false;
+            auto path = dir / "state";
+            if (!save_checkpoint(path, journal, roots, accounts)) return false;
+            auto restored = load_checkpoint(path, roots);
+            fs::remove(path);
+            fs::remove(dir);
             if (!restored) return false;
             ++accounts.begin()->second.nonce;
             if (restore_tree(journal, roots, &accounts)) return false;
-            accounts = std::move(*loaded);
-            state = std::move(*restored);
+            accounts = std::move(restored->accounts);
+            state = std::move(restored->tree);
+            journal = std::move(restored->journal);
         }
     }
     std::cout << network << ": " << count << " blocks, " << executed << " transactions\n";
