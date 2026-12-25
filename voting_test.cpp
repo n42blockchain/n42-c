@@ -1291,7 +1291,7 @@ int main(int argc, char** argv) {
                         LockDelivery{12, 105, false, 12}, LockDelivery{13, 107, false, 12},
                         LockDelivery{14, 111, false, 14}, LockDelivery{15, 113, false, 16},
                         LockDelivery{16, 117, false, 17}, LockDelivery{17, 119, false},
-                        LockDelivery{18, 123, false}}) {
+                        LockDelivery{18, 123, false}, LockDelivery{19, 125, false}}) {
                     // Drain outgoing requests and timeouts from the preceding case.
                     unsigned char sent[4096];
                     while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
@@ -1326,6 +1326,19 @@ int main(int argc, char** argv) {
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));
                     CHECK(other_script.send_all(frame(id, 4, answer)));
+                    if (current == 19) {
+                        // Learn the QC on the voting path, before reserving a local Timeout.
+                        unsigned calls = 0;
+                        auto learned = reopen().vote_peers(partial, id, current, h.time, [&](Bytes bytes) {
+                            ++calls;
+                            return sign(bytes);
+                        });
+                        CHECK(learned && learned->view == current && learned->vote.empty() && !calls);
+                        CHECK(reopen().recover().value().block == genesis);
+                        CHECK(!reopen().enter_commit(current, rival12, conflict));
+                        CHECK(reopen().reserve_timeout(current).value().high_qc == high);
+                        id += 2;
+                    }
                     if (current == 13 || current == 15 || current == 17) {
                         // The QC and one remote share cannot complete the TC.
                         auto valid = retime(right_timeout, current, 1);
