@@ -209,7 +209,9 @@ To continue writing checkpoints in the same directory after an interruption, app
 ./build/vm/n42-c checkpoint-recording "$D/requests-genesis.json" "$D/requests.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" auto
 ```
 
-This prints the same JSON as the height 5 resume example and writes `6.chk`. The command uses the same automatic selection rules and replaces missing or damaged checkpoints only above the selected height, through the last confirmed block. It leaves earlier gaps untouched. If no checkpoint passes, it writes nothing and exits with an error. Omit `auto` to rebuild from genesis. The replay test forces a write failure at height 6 after rebuilding height 5, then retries from height 5 and compares both files with full replay.
+This prints the same JSON as the height 5 resume example and writes `6.chk`. The command uses the same automatic selection rules and replaces missing or damaged checkpoints only above the selected height, through the last confirmed block. It leaves earlier gaps untouched. The replay test forces a write failure at height 6 after rebuilding height 5, then retries from height 5 and compares both files with full replay.
+
+If no confirmed checkpoint passes, `checkpoint-recording` with `auto` exits without writing files or printing JSON. It reports `Retry checkpoint-recording from block 1 without auto to rebuild from genesis`. Resend the full recording with the same trusted head. The VM test damages all six `requests` checkpoints and `headers.txt`, checks that the failed attempt leaves them unchanged, then rebuilds all seven files byte for byte against a clean replay.
 
 Both forms of `checkpoint-recording` accept `-` for the full recording on standard input. To recover after a failed suffix replay, send all blocks starting at 1 and close the pipe.
 

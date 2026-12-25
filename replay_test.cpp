@@ -584,6 +584,17 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     fs::remove_all(checkpoints);
     fs::create_directory(checkpoints);
     ok = ok && run(0, nullptr, true) && bytes(history) == verified && bytes(last) == bytes(path);
+    const auto clean = cache();
+    for (const auto& entry : clean) std::ofstream(entry.first) << "bad";
+    const auto unusable = cache();
+    feed_pipe(full, true);
+    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() && cache() == unusable &&
+         bytes(temp / "error") == "No valid confirmed execution checkpoint\n"
+                                  "Retry checkpoint-recording from block 1 without auto to rebuild from genesis\n";
+    close_batch();
+    feed_pipe(full, true);
+    ok = ok && run(0, nullptr, true) && bytes(temp / "error").empty() && cache() == clean;
+    close_batch();
     from_stdin = false;
     fs::remove_all(checkpoints);
     fs::create_directory(checkpoints);
