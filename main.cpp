@@ -32,7 +32,7 @@ int main(int argc, char** argv) try {
     const bool resume = suffix || repair || (argc == 8 && command == "resume-recording");
     const bool incremental = extend || repair || (argc == 6 && command == "checkpoint-recording");
     const bool export_checkpoint = (execute && argc == 6) || (resume && argc == 8);
-    from_stdin = suffix && !extend && std::string_view(argv[3]) == "-";
+    from_stdin = suffix && std::string_view(argv[3]) == "-";
     recording |= execute || resume || incremental;
 #endif
     if (!recording && (argc != 3 || command != "genesis")) {
@@ -44,7 +44,7 @@ int main(int argc, char** argv) try {
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT [OUTPUT]\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH DIRECTORY auto [OUTPUT]\n"
-                     "       Use - for RECORDING in resume-suffix with or without OUTPUT.\n"
+                     "       Use - for RECORDING in resume-suffix or checkpoint-suffix.\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
 #endif
         return 2;
@@ -103,6 +103,10 @@ int main(int argc, char** argv) try {
             }
             if (extend) {
                 combined.append(std::istreambuf_iterator<char>{*blocks}, {});
+                if (from_stdin && std::ferror(stdin)) {
+                    std::cerr << "Cannot read recording from standard input\n";
+                    return 1;
+                }
                 blocks = &snapshot;
             } else {
                 cached_headers = &snapshot;

@@ -249,6 +249,15 @@ Use `checkpoint-suffix` with a single writer when `headers.txt` ends exactly at 
 ./build/vm/n42-c checkpoint-suffix "$D/requests-genesis.json" "$D_OUT/tail.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" 5
 ```
 
+To read from standard input, replace the tail path with `-`. For example, starting from the same height 5 directory, run
+
+```sh
+awk '$1 == "block" { ++n } n > 5' "$D/requests.txt" |
+  ./build/vm/n42-c checkpoint-suffix "$D/requests-genesis.json" - 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" auto
+```
+
+The command buffers the entire suffix in memory. Close the pipe to finish input. A read error leaves checkpoints and headers untouched even if all blocks arrived. Resend the entire suffix to retry.
+
 The command prints the same JSON as `resume-suffix`. It rejects a longer history to prevent truncation. It verifies the buffered chain and trusted head before writing, saves each newly confirmed execution checkpoint and replaces `headers.txt` only after successful replay. Here it adds `6.chk` and header 6. A directory already confirmed through 6 will reject this example. If a write fails, check the last height in `headers.txt`. If it still ends at H, retry the same suffix. The retry replaces any newer checkpoints in the replayed range.
 
 You can replace the final `5` with `auto` to infer H from the number of rows in a nonempty `headers.txt`. The command rechecks the combined chain against the trusted head and requires a valid checkpoint at exactly H. It ignores newer checkpoint files when choosing H. It cannot fall back to an earlier checkpoint because the suffix lacks the intervening bodies. If the checkpoint is missing or invalid, use `checkpoint-recording` with the full recording to recover.

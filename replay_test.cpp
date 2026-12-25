@@ -36,18 +36,20 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         auto pid = fork();
         if (pid == 0) {
             if (height && !std::freopen((temp / "result").c_str(), "w", stdout)) _exit(127);
-            if (incremental) {
-                execl(cli, cli, suffix ? "checkpoint-suffix" : "checkpoint-recording", (dir / "requests-genesis.json").c_str(),
-                      recording.c_str(), head.c_str(), checkpoints.c_str(), height, nullptr);
-                _exit(127);
-            }
-            if (height) {
+            if (from_stdin) {
                 if (batch[0] >= 0) {
                     close(batch[1]);
                     if (dup2(batch[0], STDIN_FILENO) < 0) _exit(127);
                     close(batch[0]);
                     alarm(5); // Bound tests that keep the producer open.
-                } else if (from_stdin && !std::freopen(recording.c_str(), "r", stdin)) _exit(127);
+                } else if (!std::freopen(recording.c_str(), "r", stdin)) _exit(127);
+            }
+            if (incremental) {
+                execl(cli, cli, suffix ? "checkpoint-suffix" : "checkpoint-recording", (dir / "requests-genesis.json").c_str(),
+                      from_stdin ? "-" : recording.c_str(), head.c_str(), checkpoints.c_str(), height, nullptr);
+                _exit(127);
+            }
+            if (height) {
                 execl(cli, cli, suffix ? "resume-suffix" : "resume-recording", (dir / "requests-genesis.json").c_str(),
                       from_stdin ? "-" : recording.c_str(), head.c_str(), prefix.c_str(), height,
                       read_only ? nullptr : resumed.c_str(), nullptr);
@@ -183,7 +185,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         }
     };
     // A nonblocking read after the last batch returns EAGAIN until the writer closes.
-    auto replay_pipe = [&](std::string_view data, const char* height, bool retry) {
+    auto replay_pipe = [&](std::string_view data, const char* height, bool retry, bool extend = false) {
         ok = ok && pipe(batch) == 0 && fcntl(batch[0], F_SETFL, O_NONBLOCK) == 0 &&
              fcntl(batch[1], F_SETFL, O_NONBLOCK) == 0;
         while (ok && !data.empty()) {
@@ -195,8 +197,9 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
             close(batch[1]);
             batch[1] = -1;
         }
-        ok = ok && run(retry ? 0 : 1, height) && (retry || bytes(temp / "result").empty()) &&
-             bytes(checkpoints / "5.chk") == before && !fs::exists(last) && bytes(history) == headers;
+        ok = ok && run(retry ? 0 : 1, height, extend) && (retry || bytes(temp / "result").empty()) &&
+             bytes(checkpoints / "5.chk") == before;
+        if (!extend || !retry) ok = ok && !fs::exists(last) && bytes(history) == headers;
         close_batch();
     };
     replay_pipe(tail, "auto", false);
@@ -227,6 +230,13 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
          boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 5;
     ok = ok && run(0, "auto", true) && bytes(last) == bytes(path) && bytes(history) == verified &&
          boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 5;
+    fs::remove(last);
+    std::ofstream(history) << headers;
+    from_stdin = true;
+    replay_pipe(tail, "5", false, true);
+    replay_pipe(tail, "auto", true, true);
+    from_stdin = false;
+    ok = ok && bytes(temp / "result") == report && bytes(last) == bytes(path) && bytes(history) == verified;
     std::ofstream(resumed) << "keep";
     ok = ok && run(1, "auto") && bytes(resumed) == "keep" && bytes(history) == verified;
     std::ofstream(history) << headers.substr(headers.find('\n') + 1);
