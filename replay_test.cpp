@@ -18,37 +18,27 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
     if (!genesis) return false;
     BlockVisitor visit;
 #ifdef N42_WITH_VM
-    auto chain_id = genesis->at("config").at("chainId").to_number<uint64_t>();
-    auto accounts = read_accounts(genesis->at("alloc").as_object()).value();
-    StateTree state;
-    state.apply(changes({}, accounts));
-    size_t executed = 0, executed_txs = 0, tip_txs = 0;
+    ReplayVM vm(*genesis);
     visit = [&](const Header& h, const Header* child, std::span<const Data> raw, std::span<const Reward> paid) {
         if (h.number == 5 && child) {
             // A rejected deferred root must leave a valid retry possible.
             auto wrong = *child;
             wrong.state_root[0] ^= 1;
-            auto original = accounts;
-            auto root = state.root();
-            if (execute_block(accounts, state, h, chain_id, raw, paid, &wrong) ||
-                state.root() != root || !changes(original, accounts).empty()) return false;
+            auto original = vm.accounts;
+            auto root = vm.state.root();
+            if (vm.apply(h, &wrong, raw, paid) || vm.state.root() != root ||
+                !changes(original, vm.accounts).empty()) return false;
         }
-        auto result = execute_block(accounts, state, h, chain_id, raw, paid, child);
-        if (!result || result->receipts.size() != raw.size()) return false;
-        if (child) {
-            ++executed;
-            executed_txs += raw.size();
-        } else tip_txs = raw.size();
-        return true;
+        return vm.apply(h, child, raw, paid);
     };
 #endif
     auto stats = verify_recording(*genesis, blocks, unhex(head), visit);
     if (!stats || stats->blocks != count || stats->transactions != txs || stats->certificates != count - 1)
         return false;
 #ifdef N42_WITH_VM
-    if (executed != count - 1 || executed_txs + tip_txs != txs) return false;
-    std::cout << name << ": " << executed << " parent blocks executed, " << executed_txs
-              << " transactions, " << tip_txs << " tip transactions without child commitments\n";
+    if (vm.checked_blocks != count - 1 || vm.checked_txs + vm.tip_txs != txs) return false;
+    std::cout << name << ": " << vm.checked_blocks << " parent blocks executed, " << vm.checked_txs
+              << " transactions, " << vm.tip_txs << " tip transactions without child commitments\n";
 #endif
     std::cout << name << ": " << stats->blocks << " headers, " << stats->certificates << " QCs, "
               << stats->transactions << " transaction hashes\n";

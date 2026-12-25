@@ -2,8 +2,26 @@
 #include "contract.hpp"
 #include "system_calls.hpp"
 #include <algorithm>
+#include <boost/json.hpp>
 
 namespace n42 {
+ReplayVM::ReplayVM(const boost::json::object& genesis)
+  : chain_id(genesis.at("config").at("chainId").to_number<uint64_t>()),
+    accounts(read_accounts(genesis.at("alloc").as_object()).value()) {
+    state.apply(changes({}, accounts));
+}
+
+bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec::Data> raw,
+                     std::span<const Reward> paid) {
+    auto result = execute_block(accounts, state, h, chain_id, raw, paid, child);
+    if (!result || result->receipts.size() != raw.size()) return false;
+    if (child) {
+        ++checked_blocks;
+        checked_txs += raw.size();
+    } else tip_txs = raw.size();
+    return true;
+}
+
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child) {
