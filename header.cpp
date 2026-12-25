@@ -100,6 +100,10 @@ bool links(const Header& child, const Header& parent, uint64_t genesis_time, uin
         child.view <= parent.view || child.number != parent.number + 1 || child.limit != parent.limit ||
         child.used > parent.limit || child.time < parent.time || child.time < genesis_time)
         return false;
+    // A10/AM25: block 1 carries genesis results. B5 has no parent committee evidence yet.
+    if (!parent.number && (child.state_root != parent.state_root || child.used != parent.used ||
+        child.receipts_root != parent.receipts_root || child.bloom != parent.bloom ||
+        child.requests_hash != parent.requests_hash || child.evidence_root != codec::Hash{})) return false;
     if (interval_ms % 1000 == 0) {
         const auto step = interval_ms / 1000;
         if (child.time - parent.time < step || (child.time - genesis_time) % step) return false;

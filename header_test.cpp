@@ -33,7 +33,16 @@ int main(int argc, char** argv) {
                 wrong.parent[0] ^= 1;
                 if (links(wrong, chain.front(), chain.front().time, 8000)) return 1;
                 wrong = *h;
-                wrong.used = wrong.limit + 1;
+                wrong.used = 1;
+                if (links(wrong, chain.front(), chain.front().time, 8000)) return 1;
+                for (auto field : {&Header::state_root, &Header::receipts_root, &Header::requests_hash,
+                                   &Header::evidence_root}) {
+                    wrong = *h;
+                    (wrong.*field)[0] ^= 1;
+                    if (links(wrong, chain.front(), chain.front().time, 8000)) return 1;
+                }
+                wrong = *h;
+                wrong.bloom[0] ^= 1;
                 if (links(wrong, chain.front(), chain.front().time, 8000)) return 1;
             }
             if (!chain.empty() && !links(*h, chain.back(), chain.front().time, 8000)) return 1;
@@ -49,6 +58,9 @@ int main(int argc, char** argv) {
                 extra[162] &= 0x7f;
                 extra[160] = 9;
                 if (decode_header(malformed)) return 1;
+                auto over = *h;
+                over.used = over.limit + 1;
+                if (links(over, chain.back(), chain.front().time, 8000)) return 1;
                 auto stale = *h;
                 stale.view = chain.back().view;
                 if (links(stale, chain.back(), chain.front().time, 8000)) return 1;
