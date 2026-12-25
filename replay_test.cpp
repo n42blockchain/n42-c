@@ -393,6 +393,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     ok = ok && recover(6, true) && bytes(history) == verified && recover(6);
     if (ok) fs::resize_file(last, 1);
     ok = ok && recover(5);
+    const auto height_five_report = bytes(temp / "result");
     prefix = checkpoints / "5.chk";
     fs::remove(resumed);
     std::ofstream(prefix, std::ios::app) << "bad";
@@ -649,9 +650,10 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 for (const auto& entry : original) std::ofstream(entry.first) << entry.second;
             }
         };
-        auto retry_headers = [&] {
+        auto retry_headers = [&](int height) {
             feed_pipe(full, true);
-            ok = ok && recover(6, true) && bytes(temp / "result") == height_six_report &&
+            ok = ok && recover(height, true) &&
+                 bytes(temp / "result") == (height == 5 ? height_five_report : height_six_report) &&
                  bytes(temp / "error").empty() && cache() == clean;
             close_batch();
         };
@@ -665,7 +667,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
              bytes(temp / "result").empty() && cache() == expected &&
              bytes(temp / "error") == "Cannot save checkpoint headers\n" + retry_repair;
         close_batch();
-        retry_headers();
+        retry_headers(6);
 
         // After rename, model both outcomes of a failed directory sync.
         reset_cache();
@@ -675,11 +677,18 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
              bytes(temp / "error") == "Replaced headers.txt but directory sync failed\n" + retry_repair;
         close_batch();
         fail_sync = nullptr;
-        retry_headers();
+        if (fresh) {
+            for (bool lost : {false, true}) {
+                if (lost) ok = ok && fs::remove(history);
+                if (ok) fs::resize_file(last, 1);
+                retry_headers(5);
+            }
+        }
+        retry_headers(6);
         if (fresh) ok = ok && fs::remove(history);
         else std::ofstream(history) << four_headers;
         ok = ok && cache() == expected;
-        retry_headers();
+        retry_headers(6);
     }
     from_stdin = false;
     fs::remove_all(checkpoints);
