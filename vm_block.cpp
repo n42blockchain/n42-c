@@ -395,7 +395,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
 static std::optional<PeerSocket::Publication> next_consensus(
     std::span<const std::reference_wrapper<PeerSocket>> peers, const RoundOne& local,
     uint64_t current, uint64_t finalized, auto accept,
-    const std::function<bool()>& retry_held = {}) {
+    const std::function<bool(const PeerSocket::Publication&)>& retry_held = {}) {
     if (finalized && finalized >= current) return {};
     for (;;) {
         bool stale = false;
@@ -405,7 +405,7 @@ static std::optional<PeerSocket::Publication> next_consensus(
             Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
             if (bare.size() >= 13) {
                 auto view = boost::endian::load_little_u64(bare.data() + 5);
-                if (item.held_for_commit && item.replay_after == current && retry_held && retry_held())
+                if (item.held_for_commit && item.replay_after == current && retry_held && retry_held(item))
                     return true;
                 if (item.replay_after && view >= current &&
                     (view != current || finalized < item.replay_after)) return false;
@@ -444,17 +444,20 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if (is_vote(bare)) return false;
         needs_vote = !bare.empty() && (bare.front() == 1 || bare.front() == 4);
         return true;
-    }, [&] {
+    }, [&](const PeerSocket::Publication& item) {
         if (!current || pending_commit_view == current || collecting_commit_view == current) return false;
         parent = local.commit_candidate(current);
-        return !parent.empty();
+        return !parent.empty() || item.held_for_collection;
     });
     if (!message || (needs_vote && !routed())) return {};
-    if (!parent.empty()) {
-        // AM48 B+: delivery finished. Recheck the proof without waiting for another peer packet.
-        message->held_for_commit = false;
+    if (message->held_for_commit && message->replay_after == current) {
+        // An external collector can close without a local CommitVote or saved body.
+        auto result = handle_consensus(decode_consensus_gossip(message->packet), parent, current, now, {},
+            [&](const Hash& hash) { return message->source.get().proposal_block(lookup_stream, hash); });
+        message->held_for_collection = false;
+        message->held_for_commit = result && result->view == current;
         if (!message->retain()) return {};
-        return handle_consensus(decode_consensus_gossip(message->packet), parent, current, now, {});
+        return result;
     }
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         // Only verified Timeout shares may stay queued for their own view.
@@ -467,6 +470,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     if (result && result->replay_after) {
         message->replay_after = result->replay_after;
         message->held_for_commit = result->view == result->replay_after;
+        message->held_for_collection = message->held_for_commit && collecting_commit_view == current;
         if (!message->retain()) return {};
     }
     if (result && !result->vote.empty()) {
