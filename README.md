@@ -87,11 +87,11 @@ cmake --build build/vm --parallel 4
 ctest --test-dir build/vm --output-on-failure
 ```
 
-With both fixture repositories, the VM build runs 21 tests. The five execution suites (`state`, `logs`, `edges`, `requests`, `plain`) cover 29 blocks and 59 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
+With both fixture repositories, the VM build runs 21 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
 
-The isolated EVMC test host supports selected nested calls, creation, rollback, transfer logs and nonempty withdrawal and consolidation queues. It copies account maps, limits nesting to eight levels and rejects child storage access. Precompile support covers only empty inputs to ECRECOVER and MODEXP. This host is for offline verification.
+The isolated EVMC test host supports selected nested calls, creation, rollback, transfer logs and nonempty withdrawal and consolidation queues. It supports child storage and failed creation, copies account maps and limits nesting to eight levels. Precompile support covers only empty inputs to ECRECOVER and MODEXP. This host is for offline verification.
 
 The VM test runs SLOTNUM and SSTORE with EVMC ABI 19. It checks the returned slot, storage write and separate regular and state gas charges.
 

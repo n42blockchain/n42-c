@@ -93,5 +93,6 @@ int main(int argc, char** argv) {
     if (argc != 2) return 1;
     return !replay(argv[1], "state", 7, 10) ||
            !replay(argv[1], "logs", 8, 16) || !replay(argv[1], "edges", 5, 13) ||
-           !replay(argv[1], "requests", 8, 6) || !replay(argv[1], "plain", 1, 14);
+           !replay(argv[1], "requests", 8, 6) || !replay(argv[1], "plain", 1, 14) ||
+           !replay(argv[1], "jumps", 1, 152);
 }

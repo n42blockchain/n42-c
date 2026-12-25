@@ -71,7 +71,8 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
     auto result = host.run(msg, code);
     if (host.unsupported) return {};
     const bool success = result.status_code == EVMC_SUCCESS;
-    if (!success && (create || !tx->authorizations.empty())) return {};
+    if (!success && !tx->authorizations.empty()) return {};
+    if (!success && create) state = 0;
     state += result.state_gas.spilled;
     uint64_t used = tx->gas - result.gas_left;
     auto refund = std::min<uint64_t>(used / 5, std::max<int64_t>(result.gas_refund, 0));

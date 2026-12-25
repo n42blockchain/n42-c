@@ -24,6 +24,14 @@ struct NestedHost : StorageHost {
         return std::bit_cast<evmc::bytes32>(codec::keccak(world.at(std::bit_cast<Address>(a)).code));
     }
 
+    size_t copy_code(const evmc::address& a, size_t offset, uint8_t* dst, size_t len) const noexcept override {
+        auto it = world.find(std::bit_cast<Address>(a));
+        if (it == world.end() || offset >= it->second.code.size()) return 0;
+        auto count = std::min(len, it->second.code.size() - offset);
+        std::copy_n(it->second.code.data() + offset, count, dst);
+        return count;
+    }
+
     uint64_t get_nonce(const evmc::address& a) const noexcept override {
         auto it = world.find(std::bit_cast<Address>(a));
         return it == world.end() ? 0 : it->second.nonce;
@@ -66,15 +74,15 @@ struct NestedHost : StorageHost {
     }
 
     // Scan the entire program, including instructions reachable only by a jump.
-    static bool supported(codec::Bytes code, bool child) {
+    static bool supported(codec::Bytes code) {
         for (size_t pc = 0; pc < code.size(); ++pc) {
             auto op = code[pc];
             if (op >= 0x60 && op <= 0x7f) pc += op - 0x5f;
-            else if (op <= 0x20 || op == 0x30 || op == 0x31 || (op >= 0x33 && op <= 0x39) ||
+            else if (op <= 0x21 || op == 0xe6 || op == 0xe7 || op == 0xfe || op == 0x30 || op == 0x31 || (op >= 0x33 && op <= 0x39) ||
                      (op >= 0x3d && op <= 0x3f) || op == 0xf4 || op == 0xfa ||
                      (op >= 0x50 && op <= 0x5b) || (op >= 0x5f && op <= 0xa4) ||
                      op == 0xf0 || op == 0xf1 || op == 0xf3 || op == 0xf5 || op == 0xfd || op == 0xff) {
-                if (child && (op == 0x54 || op == 0x55)) return false;
+                continue;
             } else return false;
         }
         return true;
@@ -93,7 +101,7 @@ struct NestedHost : StorageHost {
             if (precompile(addr) || (world.contains(addr) && !world.at(addr).code.empty())) return fail();
             return evmc::Result{EVMC_SUCCESS, msg.gas};
         }
-        if (msg.flags) return fail();
+        if (msg.flags & ~EVMC_DELEGATED) return fail();
         const auto from = std::bit_cast<Address>(msg.sender);
         const auto to = std::bit_cast<Address>(msg.recipient);
         const bool create = msg.kind == EVMC_CREATE || msg.kind == EVMC_CREATE2;
@@ -103,6 +111,7 @@ struct NestedHost : StorageHost {
         } else if (msg.kind != EVMC_CALL) return fail();
         // A reverted child keeps its caller's nonce increment and destination warmth.
         auto previous = world;
+        auto saved_storage = accounts;
         auto accessed = warm, fresh = created, dead = destroyed;
         const auto log_count = logs.size();
         if (create) {
@@ -118,16 +127,18 @@ struct NestedHost : StorageHost {
             frame.input_size = 0;
         }
         codec::Data code;
-        if (!create) code = world[to].code;
+        if (!create) code = world[std::bit_cast<Address>(msg.code_address)].code;
         else if (msg.input_size) code.assign(msg.input_data, msg.input_data + msg.input_size);
+        if (!accounts.contains(msg.recipient)) load(msg.recipient, world[to]);
         auto result = run(frame, code);
         if (result.status_code != EVMC_SUCCESS) {
+            accounts = std::move(saved_storage);
             world = std::move(previous);
             warm = std::move(accessed);
             created = std::move(fresh);
             destroyed = std::move(dead);
             logs.resize(log_count);
-        }
+        } else save(world[to], msg.recipient);
         return result;
     } catch (const std::exception&) {
         return fail();
@@ -142,15 +153,15 @@ struct NestedHost : StorageHost {
             if (msg.gas < cost) return fail();
             return evmc::Result{EVMC_SUCCESS, msg.gas - cost};
         }
-        if (!supported(code, msg.depth > 0)) return fail();
+        if (!supported(code)) return fail();
         auto result = vm.execute(*this, EVMC_AMSTERDAM, msg, code.data(), code.size());
-        if (result.status_code == EVMC_REVERT) return result;
+        if (result.status_code >= EVMC_REVERT && result.status_code <= EVMC_INVALID_MEMORY_ACCESS) return result;
         if (result.status_code != EVMC_SUCCESS) return fail();
         if (msg.kind == EVMC_CALL) return result;
         if (result.output_size > 65536 || (result.output_size && result.output_data[0] == 0xef)) return fail();
         const int64_t deposit = result.output_size * 1530;
         const int64_t cost = deposit + 6 * ((result.output_size + 31) / 32);
-        if (result.gas_left < cost) return fail();
+        if (result.gas_left < cost) return evmc::Result{EVMC_OUT_OF_GAS};
         result.gas_left -= cost;
         result.state_gas.spilled += deposit;
         if (result.output_size) world[to].code.assign(result.output_data, result.output_data + result.output_size);
