@@ -110,6 +110,7 @@ int main(int argc, char** argv) try {
                 blocks = &snapshot;
             } else {
                 cached_headers = &snapshot;
+                if (infer_height) failure += "Suffix must start at block " + std::to_string(height + 1) + "\n";
             }
             snapshot.str(std::move(combined));
             checkpoint /= std::to_string(height) + ".chk";

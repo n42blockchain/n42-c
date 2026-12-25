@@ -45,7 +45,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 if (setrlimit(RLIMIT_FSIZE, &limit)) _exit(127);
             }
             if (height && !std::freopen((temp / "result").c_str(), "w", stdout)) _exit(127);
-            if (incremental && from_stdin && !std::freopen((temp / "error").c_str(), "w", stderr)) _exit(127);
+            if (from_stdin && !std::freopen((temp / "error").c_str(), "w", stderr)) _exit(127);
             if (from_stdin) {
                 if (batch[0] >= 0) {
                     close(batch[1]);
@@ -322,6 +322,17 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     fail_sync = nullptr;
     close_batch();
     error = bytes(temp / "error");
+    // The visible history now confirms block 6, even for a read-only retry.
+    read_only = true;
+    for (bool extend : {true, false}) {
+        feed_pipe(tail, true);
+        ok = ok && run(1, "auto", extend) && bytes(temp / "result").empty() &&
+             bytes(temp / "error").find("Suffix must start at block 7") != std::string::npos &&
+             bytes(history) == verified && bytes(checkpoints / "4.chk") == source &&
+             bytes(fifth) == before && bytes(last) == bytes(path) && !fs::exists(checkpoints / "7.chk");
+        close_batch();
+    }
+    read_only = false;
     feed_pipe(tail.substr(tail.find("block ", 1)), true);
     ok = ok && run(0, "auto", true) && bytes(history) == verified && bytes(last) == bytes(path) &&
          !fs::exists(checkpoints / "7.chk") &&
