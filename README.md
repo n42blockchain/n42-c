@@ -177,7 +177,13 @@ To select the highest valid checkpoint from the directory created by `checkpoint
 
 Automatic recovery buffers the full recording in memory and verifies the trusted head before checking files. It tries regular files named `HEIGHT.chk` from the last confirmed height down to 1, skipping missing files, symlinks and invalid snapshots. If none pass, it exits with an error and leaves the output untouched. It replays the buffered recording from the selected state and does not repair skipped files. The test truncates `6.chk`, then corrupts `5.chk`. Recovery from heights 5 and 4 produces the same checkpoint bytes as full execution.
 
-Both forms of `resume-recording` accept `-` for standard input. To export the last confirmed checkpoint without updating the source directory, use a separate output path.
+For read-only replay, omit the output path after the height or `auto`. With the directory above, this prints the same height 6 report without writing checkpoints or headers.
+
+```sh
+./build/vm/n42-c resume-recording "$D/requests-genesis.json" "$D/requests.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" auto
+```
+
+Read-only replay still requires the full recording and trusted head. It leaves damaged checkpoints untouched. Both forms of `resume-recording` accept `-` for standard input. To export the last confirmed checkpoint without updating the source directory, use a separate output path.
 
 ```sh
 EXPORT_DIR=$(mktemp -d)

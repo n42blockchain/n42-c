@@ -444,7 +444,19 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     feed_pipe(full, true);
     ok = ok && run(0, "3") && bytes(resumed) == bytes(path) && cache() == original;
     close_batch();
+    const auto full_report = bytes(temp / "result");
+    read_only = true;
+    from_stdin = false;
+    ok = ok && run(0, "3") && bytes(temp / "result") == full_report && cache() == original;
     prefix = checkpoints;
+    from_stdin = true;
+    feed_pipe(full, true);
+    ok = ok && run(0, "auto") && bytes(temp / "result") == full_report && cache() == original;
+    close_batch();
+    head.back() = '7';
+    ok = ok && run(1, "auto") && bytes(temp / "result").empty() && cache() == original;
+    head = full_head;
+    read_only = false;
     ok = ok && recover(3, true) && bytes(history) == verified && bytes(fourth) == source &&
          bytes(fifth) == before && !fs::exists(checkpoints / "7.chk");
     fs::remove_all(checkpoints);

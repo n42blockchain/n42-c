@@ -29,7 +29,7 @@ int main(int argc, char** argv) try {
     const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
     const bool extend = argc == 7 && command == "checkpoint-suffix";
     const bool suffix = extend || ((argc == 7 || argc == 8) && command == "resume-suffix");
-    const bool resume = suffix || repair || (argc == 8 && command == "resume-recording");
+    const bool resume = suffix || repair || ((argc == 7 || argc == 8) && command == "resume-recording");
     const bool incremental = extend || repair || (argc == 6 && command == "checkpoint-recording");
     const bool export_checkpoint = (execute && argc == 6) || (resume && argc == 8);
     from_stdin = (resume || incremental) && std::string_view(argv[3]) == "-";
@@ -41,11 +41,11 @@ int main(int argc, char** argv) try {
         std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
-                     "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
+                     "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT [OUTPUT]\n"
+                     "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto [OUTPUT]\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT [OUTPUT]\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH DIRECTORY auto [OUTPUT]\n"
-                     "       Use - for RECORDING in checkpoint-recording, resume-recording, resume-suffix or checkpoint-suffix.\n"
-                     "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
+                     "       Use - for RECORDING in checkpoint-recording, resume-recording, resume-suffix or checkpoint-suffix.\n";
 #endif
         return 2;
     }
