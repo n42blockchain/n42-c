@@ -808,6 +808,25 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash) {
     return PeerStream(*this, stream).block_by_hash(*gossip_genesis, hash);
 }
 
+bool PeerStream::push_block(const Hash& genesis, Bytes block) {
+    // One raw Snappy chunk fits the initial yamux send window.
+    if (!(id & 1) || id <= socket.gossip_out || block.empty() || block.size() > 65536 ||
+        !negotiate("/rpc/block_push/1/ssz_snappy") || ended || remaining) return false;
+    Data request{0}; // n42-ra expects a successful block response.
+    append(request, Bytes(genesis).first(4));
+    put_length(request, block.size());
+    append(request, magic);
+    request.push_back(1);
+    for (int i = 0; i < 3; ++i) request.push_back((block.size() + 4) >> (8 * i));
+    auto sum = checksum(block);
+    for (int i = 0; i < 4; ++i) request.push_back(sum >> (8 * i));
+    append(request, block);
+    if (!write(request, true) || !next_frame()) return false;
+    // n42-ra closes without data. A C++ receiver sends one zero byte.
+    unsigned char code;
+    return !remaining || (read({&code, 1}) && !code && finished());
+}
+
 Data PeerStream::block_by_hash(const Hash& genesis, const Hash& hash) {
     if (!negotiate("/rpc/block_by_hash/1/ssz_snappy") || !write(hash, true)) return {};
     auto block = read_body(genesis);

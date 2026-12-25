@@ -658,10 +658,11 @@ std::optional<Data> ProfileVoter::build_empty_block(uint64_t current, Bytes comm
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, Bytes block, uint64_t current,
-    Bytes justify, uint64_t now, const std::function<Data(Bytes)>& sign) const {
+    Bytes justify, uint64_t now, const std::function<Data(Bytes)>& sign, uint32_t push_stream) const {
     using namespace boost::endian;
     auto index = leader(keys.size(), tenure, current);
     // Hash, justify, signer, signature, empty PrepareQC and zero transaction hint.
+    if (push_stream && (!(push_stream & 1) || block.size() > 65536)) return {};
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key ||
         block.empty() || block.size() > 64 << 20 || justify.size() > 8192 - (8 + 36 + 4 + 4 + 100 + 4 + 36) ||
         !std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
@@ -694,6 +695,12 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
     auto packet = encode_consensus_gossip(proposal);
     auto reply = encode_consensus_gossip(vote);
     if (packet.empty() || reply.empty()) return {};
+    if (push_stream) {
+        for (PeerSocket& peer : peers)
+            if (peer.can_publish() && !PeerStream(peer, push_stream).push_block(local.genesis, block)) return {};
+        // Reading the push replies can also process a PRUNE.
+        if (!std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return {};
+    }
     for (PeerSocket& peer : peers)
         if (peer.can_publish() && (!peer.publish_vote(packet) || !peer.publish_vote(reply))) return {};
     return ConsensusResult{current, std::move(reply)};

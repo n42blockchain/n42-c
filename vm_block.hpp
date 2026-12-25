@@ -44,7 +44,7 @@ public:
     };
     std::optional<ConsensusResult> propose_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         codec::Bytes block, uint64_t current, codec::Bytes justify, uint64_t now,
-        const std::function<codec::Data(codec::Bytes)>& sign) const;
+        const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream = 0) const;
     std::optional<ConsensusResult> vote_peer(PeerSocket& socket, uint32_t lookup_stream,
         uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;
     // Use a lookup stream ID fresh on every selected connection.

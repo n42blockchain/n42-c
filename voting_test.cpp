@@ -375,7 +375,9 @@ int main(int argc, char** argv) {
                 own_timeout = timeout(2, qc);
                 CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
             }
-            unsigned char stream = 3;
+            const bool pushing = view == 1 || view == 10 || view == 17;
+            unsigned char first_stream = pushing ? 5 : 3, stream = first_stream;
+            Data leader_body;
             Data leader_rpc;
             auto exchange = [&](Bytes t, Bytes payload, bool rival = false) {
                 auto rpc = leader_rpc.empty() ? publication(t, payload) : std::move(leader_rpc);
@@ -387,7 +389,7 @@ int main(int argc, char** argv) {
                 auto id = stream;
                 stream += 2;
                 auto push = line("/rpc/block_push/1/ssz_snappy");
-                bool pushed = id == 3 && view != 18;
+                bool pushed = id == first_stream && view != 18;
                 bool rejected = view == 10 || view == 11 || view == 13;
                 bool hit = view == 14 ? rival : pushed && !rejected;
                 if (pushed) {
@@ -395,7 +397,8 @@ int main(int argc, char** argv) {
                     if (view == 2) request.push_back(0); // n42-ra block response prefix
                     append(request, Bytes(genesis).first(4));
                     chunk(request, view == 14 ? conflict : block);
-                    if (view == 10) request[0] ^= 1;
+                    if (!leader_body.empty()) request = std::move(leader_body);
+                    if (view == 10) request[1] ^= 1; // Corrupt the digest after the response code.
                     if (view == 11) request.back() ^= 1;
                     if (view == 13) request.push_back(0);
                     Data frames = frame(4, 1, hello);
@@ -407,13 +410,13 @@ int main(int argc, char** argv) {
                     if (!script.send_all(frames)) std::abort();
                 }
                 // Receive Prepared and fetch its block on the pruned connection.
-                bool pruned_source = view == 10 && !rival && id != 3 && std::ranges::equal(t, topic);
+                bool pruned_source = view == 10 && !rival && id != first_stream && std::ranges::equal(t, topic);
                 auto& source = pruned_source ? other_script : script;
                 if (!payload.empty() && (!source.send_all(frame(2, 0, Bytes(rpc).first(1))) ||
                     !source.send_all(frame(2, 0, Bytes(rpc).subspan(1))))) std::abort();
                 if (!hit && (!source.send_all(frame(id, 2, hello)) || !source.send_all(frame(id, 0, by_hash)))) std::abort();
                 // Queue a conflicting proposal, interleaved with the lookup on a miss.
-                if (id == 3 && view != 15 && view != 17 &&
+                if (id == first_stream && view != 15 && view != 17 &&
                     !source.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(rival_offer)))))
                     std::abort();
                 if (!hit && !source.send_all(frame(id, 4, answer))) std::abort();
@@ -434,7 +437,7 @@ int main(int argc, char** argv) {
                     std::abort();
                 if (result && !result->vote.empty() && !expect(frame(1, 0, publication(topic, result->vote))))
                     std::abort();
-                if (split && result && !result->vote.empty() && (view != 10 || id == 3) &&
+                if (split && result && !result->vote.empty() && (view != 10 || id == first_stream) &&
                     !received(other_pair[1], frame(1, 0, publication(topic, result->vote)))) {
                     std::cerr << "Missing vote on the second route in view " << unsigned(view) << '\n';
                     std::abort();
@@ -445,7 +448,7 @@ int main(int argc, char** argv) {
                 return result;
             };
             std::optional<ProfileVoter::ConsensusResult> own;
-            if (view == 1 || view == 10 || view == 15) {
+            if (pushing || view == 15) {
                 secret = secrets[proposer];
                 auto& scheduled = proposer ? b : a;
                 std::array routes{std::ref(client_peer), std::ref(other_peer)};
@@ -453,14 +456,45 @@ int main(int argc, char** argv) {
                 unsigned signed_count = 0;
                 auto propose = [&](RoundOne& member, Bytes body) {
                     return ProfileVoter(member, g).propose_peers(selected, body, view, justify, other.time,
-                        [&](Bytes bytes) { ++signed_count; return sign(bytes); });
+                        [&](Bytes bytes) { ++signed_count; return sign(bytes); }, 3);
                 };
                 CHECK(!propose(wire, block) && !propose(scheduled, invalid) && !signed_count);
                 if (view == 15) CHECK(!setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1));
+                auto push = line("/rpc/block_push/1/ssz_snappy");
+                auto accept = [&](PeerSocket& remote, Data ack) {
+                    return remote.send_all(frame(3, 2, hello)) && remote.send_all(frame(3, 0, push)) &&
+                           remote.send_all(frame(3, 4, ack));
+                };
+                if (pushing) {
+                    CHECK(accept(script, view == 17 ? Data{1} : Data{}));
+                    if (split) CHECK(accept(other_script, Data{0}));
+                }
                 own = propose(scheduled, block);
+                if (pushing) {
+                    Data request{0};
+                    append(request, Bytes(genesis).first(4));
+                    chunk(request, block);
+                    auto check_push = [&](int fd) {
+                        if (!received(fd, frame(3, 1, {}, 1)) || !received(fd, frame(3, 0, hello)) ||
+                            !received(fd, frame(3, 0, push))) return false;
+                        auto expected = frame(3, 4, request);
+                        Data sent(expected.size());
+                        if (recv(fd, sent.data(), sent.size(), MSG_DONTWAIT) != ssize_t(sent.size()) ||
+                            sent != expected) return false;
+                        if (view != 17) leader_body.assign(sent.begin() + 12, sent.end());
+                        return true;
+                    };
+                    CHECK(check_push(pair[1]));
+                    if (split) CHECK(check_push(other_pair[1]));
+                }
                 if (view == 15) {
                     CHECK(!unsetenv("N42_TEST_FAIL_DIR_SYNC"));
                     CHECK(!own && !signed_count);
+                } else if (view == 17) {
+                    unsigned char extra;
+                    CHECK(!own && signed_count == 2 && recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0);
+                    CHECK(ProfileVoter(scheduled, g).recover().value().block == parent.hash);
+                    CHECK(!propose(scheduled, conflict) && signed_count == 2);
                 } else {
                     CHECK(own && own->view == view && signed_count == 2);
                     auto expected = frame(1, 0, publication(topic, encode_consensus_gossip(offer)));
@@ -663,7 +697,7 @@ int main(int argc, char** argv) {
                 } else {
                     if (view == 10) {
                         CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(prepared)))));
-                        CHECK(!ProfileVoter(wire, g).vote_peer(other_peer, 3, view, h.time,
+                        CHECK(!ProfileVoter(wire, g).vote_peer(other_peer, first_stream, view, h.time,
                             [&](Bytes bytes) { ++calls; return sign(bytes); }));
                         unsigned char extra;
                         CHECK(calls == 1 && recv(other_pair[1], &extra, 1, MSG_DONTWAIT) < 0);
