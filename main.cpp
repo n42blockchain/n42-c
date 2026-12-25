@@ -36,7 +36,7 @@ int main(int argc, char** argv) try {
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
-                     "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT\n"
+                     "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT OUTPUT\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
@@ -64,12 +64,12 @@ int main(int argc, char** argv) try {
         n42::Accounts confirmed;
         uint64_t height{};
         const bool automatic = resume && !suffix && std::string_view(argv[6]) == "auto";
+        const bool infer_height = extend && std::string_view(argv[6]) == "auto";
         std::optional<n42::Checkpoint> saved;
-        if (resume && !automatic) {
+        if (resume && !automatic && !infer_height) {
             std::string_view arg(argv[6]);
             auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), height);
             if (ec != std::errc{} || end != arg.data() + arg.size()) return 2;
-            if (suffix) headers_only = height;
         }
         std::istringstream snapshot;
         const std::filesystem::path directory(argc > 5 ? argv[5] : "");
@@ -78,12 +78,15 @@ int main(int argc, char** argv) try {
             std::ifstream history(checkpoint / "headers.txt");
             if (extend && !history) return 1;
             std::string combined, line;
-            for (uint64_t i = 0; i < height; ++i) {
-                if (!std::getline(history, line)) {
-                    std::cerr << "Missing checkpoint headers\n";
-                    return 1;
-                }
+            uint64_t count{};
+            while ((infer_height || count < height) && std::getline(history, line)) {
                 combined += line + '\n';
+                ++count;
+            }
+            if (infer_height) height = count;
+            if (count != height || (infer_height && !height)) {
+                std::cerr << "Missing checkpoint headers\n";
+                return 1;
             }
             if (extend && (history.peek() != std::char_traits<char>::eof() || history.bad())) {
                 std::cerr << "Checkpoint history must end at the supplied height\n";
@@ -94,6 +97,7 @@ int main(int argc, char** argv) try {
             blocks = &snapshot;
             checkpoint /= std::to_string(height) + ".chk";
         }
+        if (suffix) headers_only = height;
         if (incremental || automatic) {
             // Authenticate the exact input before selecting or publishing checkpoints.
             if (automatic) {

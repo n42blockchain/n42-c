@@ -219,6 +219,8 @@ Use `checkpoint-suffix` with a single writer when `headers.txt` ends exactly at 
 
 The command prints the same JSON as `resume-suffix`. It rejects a longer history to prevent truncation. It verifies the buffered chain and trusted head before writing, saves each newly confirmed execution checkpoint and replaces `headers.txt` only after successful replay. Here it adds `6.chk` and header 6. A directory already confirmed through 6 will reject this example. If a write fails, check the last height in `headers.txt`. If it still ends at H, retry the same suffix. The retry replaces any newer checkpoints in the replayed range.
 
+You can replace the final `5` with `auto` to infer H from the number of rows in a nonempty `headers.txt`. The command rechecks the combined chain against the trusted head and requires a valid checkpoint at exactly H. It ignores newer checkpoint files when choosing H. It cannot fall back to an earlier checkpoint because the suffix lacks the intervening bodies. If the checkpoint is missing or invalid, use `checkpoint-recording` with the full recording to recover.
+
 ### VM test coverage
 
 With both fixture repositories, the VM build runs 28 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.

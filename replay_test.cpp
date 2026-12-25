@@ -135,6 +135,18 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     ok = ok && run(0, "5", true) && bytes(last) == bytes(path) && bytes(history) == verified &&
          !fs::exists(checkpoints / "7.chk") &&
          boost::json::parse(bytes(temp / "result")).as_object().at("checkedBlocks").as_int64() == 1;
+    ok = ok && run(1, "auto", true) && bytes(history) == verified;
+    fs::remove(last);
+    auto damaged_headers = headers;
+    damaged_headers[6] = headers[6] == '0' ? '1' : '0';
+    std::ofstream(history) << damaged_headers;
+    ok = ok && run(1, "auto", true) && !fs::exists(last) && bytes(history) == damaged_headers;
+    std::ofstream(history) << headers;
+    fs::rename(checkpoints / "5.chk", temp / "saved");
+    ok = ok && run(1, "auto", true) && !fs::exists(last) && bytes(history) == headers;
+    fs::rename(temp / "saved", checkpoints / "5.chk");
+    ok = ok && run(0, "auto", true) && bytes(last) == bytes(path) && bytes(history) == verified &&
+         boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 5;
     std::ofstream(resumed) << "keep";
     std::ofstream(history) << headers.substr(headers.find('\n') + 1);
     ok = ok && run(1, "5") && bytes(resumed) == "keep";
