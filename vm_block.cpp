@@ -315,7 +315,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             auto decoded = decode_consensus_gossip(pub.packet);
             Bytes bare = pub.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
             if (bare.size() < 13) return false;
-            if (bare[0] == 4) return load_little_u64(bare.data() + 5) > current;
+            if (bare[0] == 4 || bare[0] == 6) return load_little_u64(bare.data() + 5) > current;
             if (bare[0] == 7) return load_little_u64(bare.data() + 5) >= current;
             return bare[0] == 5 &&
                 (load_little_u64(bare.data() + 5) <= current || higher_timeout(bare, current));
@@ -324,6 +324,18 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         auto decoded = decode_consensus_gossip(item->packet);
         Bytes bare = item->decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
         auto view = load_little_u64(bare.data() + 5);
+        if (bare[0] == 6) {
+            // The leader already has a quorum. Return its TC after durable NewView entry.
+            auto input = bare.subspan(13);
+            Bytes proof;
+            if (!read_field(input, proof)) return {};
+            auto next = handle_gossip(item->packet, [&](const Hash& parent) {
+                if (!block.empty()) return block;
+                return item->source.get().proposal_block(lookup_stream, parent);
+            }, current, 0, {});
+            if (!next) return {};
+            return TimeoutResult{next->view, Data(proof.begin(), proof.end())};
+        }
         if (item->replay_after || bare[0] == 4 || bare[0] == 7) {
             // Keep a held child for replay. Prepared and Decide can advance without a TC.
             if (item->replay_after && !item->retain()) return {};

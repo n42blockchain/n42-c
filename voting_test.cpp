@@ -1239,6 +1239,29 @@ int main(int argc, char** argv) {
                 secret = secrets[3];
                 CHECK(reopen_stale().enter_commit(11, decision, block) == 11);
                 CHECK(reopen_stale().recover().value().block == h.hash);
+                // A peer already formed TC(2). No individual Timeout shares follow.
+                RoundOne joining = late;
+                joining.directory = dir / "new-view-during-timeout";
+                CHECK(fs::create_directory(joining.directory) && joining.initialize({}));
+                auto restart = [&] { return ProfileVoter(joining, g); };
+                auto peer_notice = encode_consensus_gossip(announce(1, 10, rotation->tc));
+                CHECK(other_script.send_all(frame(2, 0, publication(topic, peer_notice))));
+                CHECK(other_script.send_all(frame(69, 2, hello)));
+                CHECK(other_script.send_all(frame(69, 0, by_hash)));
+                CHECK(other_script.send_all(frame(69, 4, answer)));
+                secret = secrets[3];
+                unsigned signed_count = 0;
+                auto joined = restart().timeout_peers(partial, 69, 2, [&](Bytes bytes) {
+                    ++signed_count;
+                    return sign(bytes);
+                });
+                CHECK(joined && joined->view == 10 && joined->tc == rotation->tc && signed_count == 1);
+                CHECK(restart().recover().value().block == genesis);
+                CHECK(!restart().enter_commit(9, decision, block));
+                CHECK(!restart().enter_commit(10, rival, conflict));
+                CHECK(restart().reserve_timeout(10).value().high_qc == qc);
+                CHECK(restart().handle_consensus(decide, block, 10, h.time, {}));
+                CHECK(restart().recover().value().block == h.hash);
                 // A future QC alone advances the view, without a TC or a decision.
                 auto future = [&](VotePhase phase, const Hash& hash) {
                     auto proof = quorum(vote_message(phase, vm.chain_id, genesis, 3, hash), hash);
