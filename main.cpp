@@ -24,15 +24,16 @@ int main(int argc, char** argv) try {
     bool recording = argc == 5 && command == "verify-recording";
 #ifdef N42_WITH_VM
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
-    const bool resume = argc == 8 && command == "resume-recording";
-    const bool incremental = argc == 6 && command == "checkpoint-recording";
+    const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
+    const bool resume = repair || (argc == 8 && command == "resume-recording");
+    const bool incremental = repair || (argc == 6 && command == "checkpoint-recording");
     recording |= execute || resume || incremental;
 #endif
     if (!recording && (argc != 3 || command != "genesis")) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
-                     "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY\n"
+                     "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
 #endif
@@ -101,19 +102,10 @@ int main(int argc, char** argv) try {
         if (execute || resume || incremental) {
             vm.emplace(*genesis, argc == 6 || resume);
             visit = [&](const auto& h, const auto* child, auto raw, auto paid) {
-                if (incremental) {
-                    if (!vm->apply(h, child, raw, paid)) return false;
-                    if (!child) return true;
-                    if (roots.empty()) roots.push_back(h.state_root);
-                    roots.push_back(child->state_root);
-                    auto path = std::filesystem::path(argv[5]) / (std::to_string(h.number) + ".chk");
-                    if (n42::save_checkpoint(path, *vm->journal, roots, vm->accounts)) return true;
-                    failure = "Cannot save execution checkpoint\n";
-                    return false;
-                }
                 if (vm->journal) {
                     // Each header commits its parent, including genesis. Keep the tip speculative.
-                    roots.push_back(h.state_root);
+                    // Incremental saves already included the next header's root.
+                    if (roots.size() < h.number) roots.push_back(h.state_root);
                     if (resume && h.number <= height) return child != nullptr;
                     if (resume && h.number - 1 == height) {
                         if (!automatic) saved = n42::load_checkpoint(argv[5], roots);
@@ -122,9 +114,15 @@ int main(int argc, char** argv) try {
                         vm->state = std::move(saved->tree);
                         vm->journal = std::move(saved->journal);
                     }
-                    if (!child) confirmed = vm->accounts;
+                    if (!child && !incremental) confirmed = vm->accounts;
                 }
-                return vm->apply(h, child, raw, paid);
+                if (!vm->apply(h, child, raw, paid)) return false;
+                if (!incremental || !child) return true;
+                roots.push_back(child->state_root);
+                auto path = std::filesystem::path(argv[5]) / (std::to_string(h.number) + ".chk");
+                if (n42::save_checkpoint(path, *vm->journal, roots, vm->accounts)) return true;
+                failure = "Cannot save execution checkpoint\n";
+                return false;
             };
         }
 #endif

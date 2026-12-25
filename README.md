@@ -175,6 +175,14 @@ To select the highest valid checkpoint from the directory created by `checkpoint
 
 Automatic recovery buffers the full recording in memory and verifies the trusted head before checking files. It tries regular files named `HEIGHT.chk` from the last confirmed height down to 1, skipping missing files, symlinks and invalid snapshots. If none pass, it exits with an error and leaves the output untouched. It replays the buffered recording from the selected state and does not repair skipped files. The test truncates `6.chk`, then corrupts `5.chk`. Recovery from heights 5 and 4 produces the same checkpoint bytes as full execution.
 
+To continue writing checkpoints in the same directory after an interruption, append `auto` to `checkpoint-recording`. For example, if `5.chk` is valid and `6.chk` is missing, run
+
+```sh
+./build/vm/n42-c checkpoint-recording "$D/requests-genesis.json" "$D/requests.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" auto
+```
+
+This prints the same JSON as the height 5 resume example and writes `6.chk`. The command uses the same automatic selection rules and replaces missing or damaged checkpoints only above the selected height, through the last confirmed block. It leaves earlier gaps untouched. If no checkpoint passes, it writes nothing and exits with an error. Omit `auto` to rebuild from genesis. The replay test forces a write failure at height 6 after rebuilding height 5, then retries from height 5 and compares both files with full replay.
+
 With both fixture repositories, the VM build runs 28 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.

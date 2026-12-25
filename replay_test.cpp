@@ -30,13 +30,13 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     auto run = [&](int expected, const char* height = nullptr, bool incremental = false) {
         auto pid = fork();
         if (pid == 0) {
+            if (height && !std::freopen((temp / "result").c_str(), "w", stdout)) _exit(127);
             if (incremental) {
                 execl(cli, cli, "checkpoint-recording", (dir / "requests-genesis.json").c_str(),
-                      recording.c_str(), head.c_str(), checkpoints.c_str(), nullptr);
+                      recording.c_str(), head.c_str(), checkpoints.c_str(), height, nullptr);
                 _exit(127);
             }
             if (height) {
-                if (!std::freopen((temp / "result").c_str(), "w", stdout)) _exit(127);
                 execl(cli, cli, "resume-recording", (dir / "requests-genesis.json").c_str(),
                       recording.c_str(), head.c_str(), prefix.c_str(), height, resumed.c_str(), nullptr);
                 _exit(127);
@@ -92,9 +92,9 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                                    std::span(roots).first(i + 1)).has_value();
     fs::remove(resumed);
     prefix = checkpoints;
-    auto recover = [&](int height) {
+    auto recover = [&](int height, bool incremental = false) {
         fs::remove(resumed);
-        if (!run(0, "auto") || bytes(resumed) != bytes(path)) return false;
+        if (!run(0, "auto", incremental) || bytes(incremental ? last : resumed) != bytes(path)) return false;
         auto result = boost::json::parse(bytes(temp / "result")).as_object();
         return result.at("resumedHeight").as_int64() == height &&
                result.at("checkedBlocks").as_int64() == 6 - height;
@@ -110,13 +110,25 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     ok = ok && recover(4);
     fs::remove(resumed);
     head.back() = '7';
-    ok = ok && run(1, "auto") && !fs::exists(resumed);
+    auto fifth = checkpoints / "5.chk";
+    auto damaged = bytes(fifth);
+    ok = ok && run(1, "auto") && !fs::exists(resumed) &&
+         run(1, "auto", true) && bytes(fifth) == damaged && fs::file_size(last) == 1;
     head = full_head;
+    fs::remove(last);
+    fs::create_directory(last);
+    ok = ok && run(1, "auto", true) && bytes(fifth) == bytes(temp / "prefix");
+    fs::remove(last);
+    ok = ok && recover(5, true) && recover(6, true) && !fs::exists(checkpoints / "7.chk");
+    if (ok) fs::resize_file(last, 1);
+    fs::remove(fifth);
+    ok = ok && recover(4, true) && bytes(fifth) == bytes(temp / "prefix");
     fs::remove_all(checkpoints);
     fs::create_directory(checkpoints);
     fs::copy_file(path, checkpoints / "5.chk");
     std::ofstream(resumed) << "keep";
-    ok = ok && run(1, "auto") && bytes(resumed) == "keep";
+    ok = ok && run(1, "auto") && bytes(resumed) == "keep" &&
+         run(1, "auto", true) && bytes(fifth) == bytes(path) && !fs::exists(last);
     fs::remove(path);
     fs::create_directory(path);
     ok = ok && run(1);
