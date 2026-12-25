@@ -68,7 +68,14 @@ static bool serve(int fd, std::string_view protocol, Bytes reply, bool resumed =
             send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) != ssize_t(msg.size())) return false;
     }
     Data request(512);
-    auto n = recv(fd, request.data(), request.size(), MSG_WAITALL);
+    // The request ends at the peer's write shutdown, not at the buffer capacity.
+    size_t n = 0;
+    while (n < request.size()) {
+        auto received = recv(fd, request.data() + n, request.size() - n, 0);
+        if (received < 0) return false;
+        if (!received) break;
+        n += received;
+    }
     // n42-ra's masked CRC for (start, count) = (1, 7) or (7, 1), step 1.
     if (n < 19 || (protocol.starts_with("/rpc/bodies") && (request[0] != 52 ||
         Data(request.begin() + 15, request.begin() + 19) != unhex(resumed ? "0x9b3c46f3" : "0xbd9137df")))) return false;
