@@ -30,6 +30,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     bool suffix = false;
     bool read_only = false;
     bool from_stdin = false;
+    int batch[2] = {-1, -1};
     auto run = [&](int expected, const char* height = nullptr, bool incremental = false) {
         auto pid = fork();
         if (pid == 0) {
@@ -40,7 +41,12 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 _exit(127);
             }
             if (height) {
-                if (from_stdin && !std::freopen(recording.c_str(), "r", stdin)) _exit(127);
+                if (batch[0] >= 0) {
+                    close(batch[1]);
+                    if (dup2(batch[0], STDIN_FILENO) < 0) _exit(127);
+                    close(batch[0]);
+                    alarm(5); // Reject the bad header before the producer closes the pipe.
+                } else if (from_stdin && !std::freopen(recording.c_str(), "r", stdin)) _exit(127);
                 execl(cli, cli, suffix ? "resume-suffix" : "resume-recording", (dir / "requests-genesis.json").c_str(),
                       from_stdin ? "-" : recording.c_str(), head.c_str(), prefix.c_str(), height,
                       read_only ? nullptr : resumed.c_str(), nullptr);
@@ -165,6 +171,17 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
          bytes(checkpoints / "5.chk") == before && !fs::exists(last) && bytes(history) == headers;
     from_stdin = true;
     ok = ok && run(0, "auto") && bytes(temp / "result") == report;
+    std::ofstream(recording) << tail.substr(0, tail.find("block ", 1));
+    ok = ok && run(1, "auto") && bytes(temp / "result").empty();
+    std::ofstream(recording) << tail;
+    auto bad = tail.substr(0, tail.find('\n') + 1);
+    bad[6] = bad[6] == '0' ? '1' : '0';
+    ok = ok && pipe(batch) == 0 && write(batch[1], bad.data(), bad.size()) == ssize_t(bad.size()) &&
+         run(1, "auto") && bytes(temp / "result").empty();
+    for (auto& fd : batch) {
+        if (fd >= 0) close(fd);
+        fd = -1;
+    }
     head.back() = '7';
     ok = ok && run(1, "auto") && bytes(temp / "result").empty() &&
          bytes(checkpoints / "5.chk") == before && !fs::exists(last) && bytes(history) == headers;

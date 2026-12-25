@@ -64,6 +64,7 @@ int main(int argc, char** argv) try {
         const char* failure = "Invalid recording, genesis or expected head\n";
         n42::BlockVisitor visit;
         uint64_t headers_only{};
+        std::istream* cached_headers = nullptr;
 #ifdef N42_WITH_VM
         std::optional<n42::ReplayVM> vm;
         std::vector<n42::codec::Hash> roots;
@@ -99,9 +100,13 @@ int main(int argc, char** argv) try {
                 std::cerr << "Checkpoint history must end at the supplied height\n";
                 return 1;
             }
-            combined.append(std::istreambuf_iterator<char>{*blocks}, {});
+            if (extend) {
+                combined.append(std::istreambuf_iterator<char>{*blocks}, {});
+                blocks = &snapshot;
+            } else {
+                cached_headers = &snapshot;
+            }
             snapshot.str(std::move(combined));
-            blocks = &snapshot;
             checkpoint /= std::to_string(height) + ".chk";
         }
         if (suffix) headers_only = height;
@@ -165,7 +170,7 @@ int main(int argc, char** argv) try {
             };
         }
 #endif
-        auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only);
+        auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only, cached_headers);
         if (!result) {
             std::cerr << failure;
             return 1;

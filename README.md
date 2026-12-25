@@ -207,7 +207,7 @@ awk '$1 == "block" { ++n } n > 5' "$D/requests.txt" > "$D_OUT/tail.txt"
 ./build/vm/n42-c resume-suffix "$D/requests-genesis.json" "$D_OUT/tail.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" 5 "$D_OUT/height6.chk"
 ```
 
-Directory mode buffers the first H lines of `headers.txt` and the supplied recording together in memory. It rechecks the combined chain against the trusted head and loads `H.chk` against the parent state roots. It ignores later cached headers. To export a single checkpoint, use a separate output path.
+In directory mode, `resume-suffix` buffers the first H lines of `headers.txt`, then reads the suffix line by line from the file or pipe. It rechecks the combined chain against the trusted head and loads `H.chk` against the parent state roots. It ignores later cached headers. To export a single checkpoint, use a separate output path.
 
 For read-only replay, omit the output path from any `resume-suffix` command. With the directory above, run
 
@@ -224,7 +224,7 @@ awk '$1 == "block" { ++n } n > 5' "$D/requests.txt" |
   ./build/vm/n42-c resume-suffix "$D/requests-genesis.json" - 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" 5
 ```
 
-The input format still depends on the checkpoint argument. With a checkpoint file, include the first H header rows. With a directory, send only the tail and use an explicit height or `auto`. Directory mode still buffers the combined recording. Close the pipe to finish verification. This is offline replay of one trusted recording, without network sync.
+The input format still depends on the checkpoint argument. With a checkpoint file, include the first H header rows. With a directory, send only the tail and use an explicit height or `auto`. A malformed block header can fail as soon as its row arrives, even while the pipe is open. Close the pipe to finish verification. A truncated chain fails the expected head or body checks. The verifier still retains decoded headers and VM state. This is offline replay of one trusted recording, without network sync.
 
 If the cache ends at height 5, the following command produces the same JSON and checkpoint as the explicit height example. It reads the cache without updating it.
 
