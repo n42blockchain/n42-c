@@ -23,6 +23,8 @@ struct Transaction {
     std::vector<Authorization> authorizations;
 };
 
+std::optional<Address> recover_sender(const Transaction& tx);
+
 // Decode the signed envelope and check C1-C6 shape and limits. Signatures are not verified.
 std::optional<Transaction> decode_transaction(codec::Bytes raw, uint64_t chain, uint64_t block_limit);
 }

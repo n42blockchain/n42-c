@@ -1,8 +1,31 @@
 #include "transaction.hpp"
 #include <algorithm>
+#include <secp256k1_recovery.h>
 
 namespace n42 {
 using namespace codec;
+
+std::optional<Address> recover_sender(const Transaction& tx) {
+    if (tx.parity > 1 || !tx.r || !tx.s) return {};
+    std::array<unsigned char, 64> compact{};
+    export_bits(tx.r, compact.begin() + 31 - boost::multiprecision::msb(tx.r) / 8, 8);
+    export_bits(tx.s, compact.begin() + 63 - boost::multiprecision::msb(tx.s) / 8, 8);
+    const auto* ctx = secp256k1_context_static;
+    secp256k1_ecdsa_recoverable_signature sig;
+    secp256k1_ecdsa_signature standard;
+    secp256k1_pubkey key;
+    if (!secp256k1_ecdsa_recoverable_signature_parse_compact(ctx, &sig, compact.data(), tx.parity) ||
+        !secp256k1_ecdsa_recoverable_signature_convert(ctx, &standard, &sig) ||
+        secp256k1_ecdsa_signature_normalize(ctx, nullptr, &standard) ||
+        !secp256k1_ecdsa_recover(ctx, &key, &sig, tx.signing_hash.data())) return {};
+    std::array<unsigned char, 65> bytes;
+    size_t size = bytes.size();
+    if (!secp256k1_ec_pubkey_serialize(ctx, bytes.data(), &size, &key, SECP256K1_EC_UNCOMPRESSED)) return {};
+    auto hash = keccak(Bytes(bytes).subspan(1));
+    Address sender;
+    std::copy_n(hash.end() - sender.size(), sender.size(), sender.begin());
+    return sender;
+}
 
 template<class T>
 static bool integer(Bytes& input, T& value, size_t width = std::numeric_limits<T>::digits / 8) {

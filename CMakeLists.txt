@@ -10,14 +10,21 @@ FetchContent_Declare(blake3
 FetchContent_Declare(blst
   URL https://codeload.github.com/supranational/blst/tar.gz/refs/tags/v0.3.16
   URL_HASH SHA256=e04805b7d6ef9e1d89b7f511a5b86136c57b455d97924d7324da2305a864673f)
-FetchContent_MakeAvailable(blake3 blst)
+FetchContent_Declare(secp256k1
+  URL https://codeload.github.com/bitcoin-core/secp256k1/tar.gz/refs/tags/v0.8.0
+  URL_HASH SHA256=eb52b0e9239dff7dc26be5f9623567141b8720ec47da29eb3c1e0a660d17c8bb)
+set(SECP256K1_ENABLE_MODULE_RECOVERY ON)
+set(SECP256K1_BUILD_BENCHMARK OFF)
+set(SECP256K1_BUILD_TESTS OFF)
+set(SECP256K1_BUILD_EXHAUSTIVE_TESTS OFF)
+FetchContent_MakeAvailable(blake3 blst secp256k1)
 add_library(blst STATIC ${blst_SOURCE_DIR}/src/server.c ${blst_SOURCE_DIR}/build/assembly.S)
 target_include_directories(blst PUBLIC ${blst_SOURCE_DIR}/bindings)
 
 add_library(profile1 profile1.cpp header.cpp codec.cpp genesis.cpp allocation.cpp state.cpp
-                     block_zero.cpp json_input.cpp execution.cpp seal.cpp transaction.cpp trie.cpp)
+                     block_zero.cpp json_input.cpp execution.cpp seal.cpp transaction.cpp trie.cpp gas.cpp)
 target_compile_features(profile1 PUBLIC cxx_std_20)
-target_link_libraries(profile1 PUBLIC Boost::json PRIVATE OpenSSL::Crypto BLAKE3::blake3 blst)
+target_link_libraries(profile1 PUBLIC Boost::json PRIVATE OpenSSL::Crypto BLAKE3::blake3 blst secp256k1)
 add_executable(n42-c main.cpp)
 target_link_libraries(n42-c PRIVATE profile1)
 
@@ -46,6 +53,7 @@ if(EXISTS "${vectors}/profile-headers.txt")
   protocol_test(state state "${vectors}")
   protocol_test(transaction transaction "${vectors}/profile-transactions.txt" "${vectors}/execute-validity.txt")
   protocol_test(trie trie "${vectors}/profile-transactions.txt")
+  protocol_test(gas gas "${vectors}/includability.json")
   protocol_test(replay replay "${vectors}/recorded")
   protocol_test(block_zero block_zero "${vectors}")
   protocol_test(json_input json_input "${vectors}/genesis")

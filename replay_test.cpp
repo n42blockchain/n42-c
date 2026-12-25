@@ -1,3 +1,4 @@
+#include "gas.hpp"
 #include "allocation.hpp"
 #include "block_zero.hpp"
 #include "execution.hpp"
@@ -134,7 +135,9 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
             paid.push_back({address("0x" + recipient), Fee("0x" + amount) * 1'000'000'000});
         } else if (tag == "tx") {
             raw.push_back(recorded_tx(row));
-            if (!decode_transaction(raw.back(), config.at("chainId").to_number<uint64_t>(), chain.back().limit))
+            auto tx = decode_transaction(raw.back(), config.at("chainId").to_number<uint64_t>(), chain.back().limit);
+            auto sender = tx ? recover_sender(*tx) : std::nullopt;
+            if (!sender || !check_gas(*tx, *sender, chain.back().fee))
                 return false;
             ++transactions;
         } else return false;

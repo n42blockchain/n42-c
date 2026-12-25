@@ -41,6 +41,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (tx) {
+            auto sender = recover_sender(*tx);
+            if (!sender || !std::ranges::equal(*sender, unhex("0xbbe8de86315808f7d16c5ae2650a17bbb22355f7"))) return 1;
+            auto bad = *tx;
+            bad.s = std::numeric_limits<Fee>::max();
+            if (recover_sender(bad)) return 1;
+            bad.s = 0;
+            if (recover_sender(bad)) return 1;
             ++valid;
             if (tx->type == 4 && tx->authorizations.size() != 1) return 1;
             if (decode_transaction(bytes, chain + 1, limit)) return 1;
