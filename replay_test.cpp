@@ -505,7 +505,18 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     check_read_only("auto", damaged_cache, "");
     // Skip a valid contracts snapshot above the last usable requests checkpoint.
     if (ok) fs::copy_file(temp / "contracts" / "6.chk", last, fs::copy_options::overwrite_existing);
+    std::ofstream(history) << verified;
     const auto mixed = cache();
+    // Block 7 alone cannot bridge the gap back to the usable checkpoint at 3.
+    suffix = true;
+    for (const char* height : {"auto", "6"}) {
+        feed_pipe(tail.substr(tail.find("block ", 1)), true);
+        ok = ok && run(1, height) && bytes(temp / "result").empty() &&
+             bytes(temp / "error") == "Cannot verify execution checkpoint at height 6\n" &&
+             cache() == mixed && bytes(resumed) == "keep";
+        close_batch();
+    }
+    suffix = false;
     check_read_only("auto", mixed, "");
     read_only = false;
     feed_pipe(full, true);
