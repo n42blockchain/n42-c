@@ -9,7 +9,7 @@ static bool delegated(const codec::Data& code) {
 }
 
 std::optional<Delegation> prepare_delegation(const Accounts& accounts, const Transaction& tx,
-                                              uint64_t chain) {
+                                              uint64_t chain, const Address& sender) {
     if (!tx.to) return {};
     const auto& to = *tx.to;
     Delegation result{};
@@ -18,15 +18,14 @@ std::optional<Delegation> prepare_delegation(const Accounts& accounts, const Tra
     if (auto it = accounts.find(to); it != accounts.end()) target = it->second;
     if (tx.authorizations.empty() && !delegated(target.code)) return result;
 
-    auto sender = recover_sender(tx);
-    if (!sender || *sender == to) return {};
+    if (sender == to) return {};
     std::set<Address> written, paid;
     if (tx.value) written.insert(to);
     for (const auto& auth : tx.authorizations) {
         if ((auth.chain && auth.chain != chain) || auth.nonce == UINT64_MAX) continue;
         auto signer = recover_authority(auth);
         if (!signer) continue;
-        if (*signer == *sender) return {};
+        if (*signer == sender) return {};
         // A later authorization sees the nonce and code from earlier entries.
         const auto original = accounts.find(*signer);
         if (*signer != to && !result.others.contains(*signer)) {
@@ -50,7 +49,7 @@ std::optional<Delegation> prepare_delegation(const Accounts& accounts, const Tra
         auto& delegate = result.code_address;
         std::copy_n(target.code.begin() + 3, delegate.size(), delegate.begin());
         if (delegate == to || result.others.contains(delegate)) return {};
-        bool warm = delegate == *sender || precompile(delegate) ||
+        bool warm = delegate == sender || precompile(delegate) ||
             std::ranges::any_of(tx.access, [&](const auto& entry) { return entry.first == delegate; });
         result.regular += warm ? 100 : 3'000;
     }

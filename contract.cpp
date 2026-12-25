@@ -32,7 +32,7 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
         call.state = 120 * 1530;
     } else {
         addr = *tx->to;
-        auto prepared = prepare_delegation(accounts, *tx, chain);
+        auto prepared = prepare_delegation(accounts, *tx, chain, *sender);
         if (!prepared || addr == *sender) return {};
         if (precompile(addr)) {
             if (!tx->authorizations.empty()) return {};

@@ -12,5 +12,5 @@ struct Delegation {
 
 // Recorded calls only: delegate must differ from the block maker.
 std::optional<Delegation> prepare_delegation(const Accounts& accounts, const Transaction& tx,
-                                              uint64_t chain);
+                                              uint64_t chain, const Address& sender);
 }
