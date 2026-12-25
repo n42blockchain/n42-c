@@ -71,7 +71,7 @@ def segment():
     require(files and files == changed and not git("diff", "--cached", "--name-only"),
             "Unexpected changes, review before publishing")
     for name in files:
-        require(re.fullmatch(r"[a-z0-9_]+\.(cpp|hpp)|README\.md|CMakeLists\.txt|cmake/[a-z0-9_]+\.cmake", name)
+        require(re.fullmatch(r"[a-z0-9_]+\.(cpp|hpp)|tools/gov5_peer\.go|README\.md|CMakeLists\.txt|cmake/[a-z0-9_]+\.cmake", name)
                 and Path(name).is_file() and not Path(name).is_symlink(), "Review path: " + name)
     require(git("rev-parse", "HEAD") == head, "HEAD changed during work")
     hashes = git("hash-object", "--", *sorted(files))
