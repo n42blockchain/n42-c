@@ -1498,15 +1498,16 @@ int main(int argc, char** argv) {
                 // A future QC alone advances the view, without a TC or a decision.
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
-                // NewView and individual Timeouts can carry a future HighQC in either round.
-                struct CollectionCarrier { bool committing, fail_sync, timeout; };
-                for (auto [committing, fail_sync, timeout] : {
-                        CollectionCarrier{false, false, false}, {true, false, false}, {true, true, false},
-                        {false, false, true}, {true, false, true}, {true, true, true}}) {
+                // A future QC can interrupt either round through any of these carriers.
+                enum class CollectionCarrier { NewView, Timeout, Proposal };
+                for (auto carrier : {CollectionCarrier::NewView, CollectionCarrier::Timeout, CollectionCarrier::Proposal})
+                for (auto [committing, fail_sync] : {std::pair{false, false}, {true, false}, {true, true}}) {
+                    bool timeout = carrier == CollectionCarrier::Timeout;
+                    bool proposing = carrier == CollectionCarrier::Proposal;
                     unsigned char sent[4096];
                     while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
                     auto receiver = late;
-                    receiver.directory = dir / (std::string(timeout ? "timeout-" : "new-view-") +
+                    receiver.directory = dir / (std::string(proposing ? "proposal-" : timeout ? "timeout-" : "new-view-") +
                         (fail_sync ? "sync-failure" : committing ? "during-commit" : "during-vote"));
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
@@ -1520,7 +1521,14 @@ int main(int argc, char** argv) {
                     }
                     auto high = committing ? final12 : future(VotePhase::prepare, h.hash, 12);
                     Data notice;
-                    if (timeout) {
+                    if (proposing) {
+                        secret = secrets[1];
+                        unsigned at = committing ? 13 : 12;
+                        auto sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, at, other.hash));
+                        notice = encode_consensus_gossip(packet(1, other.hash, committing ? high : start,
+                                                                sig, committing ? Data{} : high, at));
+                        secret = secrets[3];
+                    } else if (timeout) {
                         auto share = decode_consensus_gossip(committing ? right_timeout : retime(right_timeout, 13, 1));
                         std::ranges::copy(high, share.begin() + 17);
                         notice = encode_consensus_gossip(share);
@@ -1534,7 +1542,8 @@ int main(int argc, char** argv) {
                                                      committing ? Bytes{} : Bytes(block));
                     };
                     auto forged = decode_consensus_gossip(notice);
-                    forged[forged.size() - (timeout ? 5 : 1)] ^= 1;
+                    if (proposing) forged[61 + (committing ? high.size() : start.size())] ^= 1;
+                    else forged[forged.size() - (timeout ? 5 : 1)] ^= 1;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(forged)))));
                     CHECK(!collect());
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
@@ -1560,6 +1569,10 @@ int main(int argc, char** argv) {
                     }
                     CHECK(reopen().enter_commit(target, final12, block) == target);
                     CHECK(reopen().recover().value().block == h.hash);
+                    if (proposing && committing && !fail_sync) {
+                        auto child = other_peer.next_publication(genesis);
+                        CHECK(child && child->packet == notice && child->replay_after == 12);
+                    }
                 }
                 // A future Prepared advances either collector without deciding the block.
                 for (auto [committing, fail_sync] : {std::pair{false, false}, {true, false}, {true, true}}) {

@@ -238,6 +238,21 @@ std::optional<Certificate> ProfileVoter::verify_high(Bytes qc, VotePhase& phase)
     return verify_qc(qc, keys, local.chain_id, local.genesis, phase);
 }
 
+// Route by view only. handle_consensus verifies the leader and both proofs.
+static uint64_t proof_view(Bytes proof) {
+    return proof.size() < 8 ? 0 : boost::endian::load_little_u64(proof.data());
+}
+
+static Bytes proposal_proof(Bytes bare) {
+    auto input = bare.subspan(13);
+    Bytes proposed, justify, signature, prepared;
+    if (!read_field(input, proposed) || !read_field(input, justify)) return {};
+    if (input.size() < 4) return {};
+    input = input.subspan(4); // Proposer index.
+    if (!read_field(input, signature) || !read_field(input, prepared)) return {};
+    return proof_view(prepared) > proof_view(justify) ? prepared : justify;
+}
+
 // Route by HighQC view only. Verify both signatures before lookup.
 static bool timeout_with_qc(Bytes bare, uint64_t min_qc) {
     using namespace boost::endian;
@@ -333,16 +348,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 // Route by either proof's view. The handler verifies both proofs and the leader.
                 if (pub.replay_after) return false;
                 const bool higher = load_little_u64(bare.data() + 5) > current;
-                auto proof_view = [](Bytes proof) -> uint64_t {
-                    return proof.size() < 8 ? 0 : load_little_u64(proof.data());
-                };
-                auto input = bare.subspan(13);
-                Bytes proposed, justify, signature, prepared;
-                if (!read_field(input, proposed) || !read_field(input, justify)) return false;
-                if (input.size() < 4) return false;
-                input = input.subspan(4); // Proposer index.
-                if (!read_field(input, signature) || !read_field(input, prepared)) return false;
-                auto proof = proof_view(prepared) > proof_view(justify) ? prepared : justify;
+                auto proof = proposal_proof(bare);
                 if (higher && proof_view(proof) >= current) return true;
                 if (proof_view(proof) <= highest) return false;
                 proposal_qc.assign(proof.begin(), proof.end());
@@ -724,7 +730,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     const auto view = boost::endian::load_little_u64(votes.front().data() + 5);
     Data locked;
     while (votes.size() < quorum) {
-        bool new_view = false;
+        bool view_change = false;
         uint64_t timeout_view = 0;
         auto packet = next_consensus(peers, local, view, finalized, [&](Bytes bare, bool) {
             if (view != UINT64_MAX && timeout_with_qc(bare, view + 1)) {
@@ -732,8 +738,12 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 return true;
             }
             if (bare.size() >= 13 && bare[0] == 6) {
-                new_view = relevant_new_view(bare, view, view, keys.size());
-                return new_view;
+                view_change = relevant_new_view(bare, view, view, keys.size());
+                return view_change;
+            }
+            if (bare.size() >= 13 && bare[0] == 1) {
+                view_change = proof_view(proposal_proof(bare)) > view;
+                return view_change;
             }
             if (bare.size() >= 49 && (bare[0] == 4 || bare[0] == 7) &&
                 std::ranges::equal(bare.subspan(13, 36), Bytes(votes.front()).subspan(13, 36))) {
@@ -758,7 +768,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         if (!packet) return {};
         if (certificate) break;
         if (packet->decisions) return {};
-        if (new_view || timeout_view) {
+        if (view_change || timeout_view) {
             auto next = handle_gossip(packet->packet, [&](const Hash& hash) {
                 if (timeout_view) {
                     auto body = local.locked_block(hash);
@@ -767,6 +777,10 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 return Data(block.begin(), block.end());
             }, view, 0, {});
             if (!next || next->view <= view) return {};
+            if (next->replay_after) {
+                packet->replay_after = next->replay_after;
+                if (!packet->retain()) return {};
+            }
             if (timeout_view >= next->view && !packet->retain_timeout()) return {};
             return std::move(packet->packet);
         }
