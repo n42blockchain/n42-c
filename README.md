@@ -101,7 +101,11 @@ The isolated EVMC test host supports selected nested calls, creation, rollback, 
 
 The VM test runs SLOTNUM and SSTORE with EVMC ABI 19. It checks the returned slot, storage write and separate regular and state gas charges.
 
-## State root benchmark
+## State benchmarks
+
+With one account and 16,384 storage slots, a single ordered scan reduced median change detection time from 2,400 to 213 µs when one slot changed and from 2,393 to 211 µs when none changed. This measures `changes()` alone on Apple Silicon with Clang `-O3`. The result matched [the prior implementation](https://github.com/n42blockchain/n42-c/blob/34318b1/accounts.cpp) on 1,000 randomized comparisons.
+
+To reproduce, use nonce 1, keys starting with the big-endian two-byte slot index (0 through 16,383) and values starting with byte 1. Zero-fill the remaining bytes. Compare with a copy, then change the first value’s leading byte to 2. Take the median of five alternating runs of 50 calls per case.
 
 On Apple Silicon with Clang `-O3`, caching empty subtrees reduced median root computation time for 13 leaves from 178.2 to 2.4 µs. With 2,047 leaves it went from 183.9 to 178.8 µs. This measures QMDB root computation alone.
 
