@@ -25,9 +25,15 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     auto recording = dir / "requests.txt";
     auto prefix = temp / "prefix";
     auto resumed = temp / "resumed";
-    auto run = [&](int expected, const char* height = nullptr) {
+    auto checkpoints = temp / "checkpoints";
+    auto run = [&](int expected, const char* height = nullptr, bool incremental = false) {
         auto pid = fork();
         if (pid == 0) {
+            if (incremental) {
+                execl(cli, cli, "checkpoint-recording", (dir / "requests-genesis.json").c_str(),
+                      recording.c_str(), head.c_str(), checkpoints.c_str(), nullptr);
+                _exit(127);
+            }
             if (height) {
                 execl(cli, cli, "resume-recording", (dir / "requests-genesis.json").c_str(),
                       recording.c_str(), head.c_str(), prefix.c_str(), height, resumed.c_str(), nullptr);
@@ -68,7 +74,20 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
          run(0, "5") && bytes(resumed) == bytes(path);
     head.back() = '7';
     ok = ok && run(1, "5") && bytes(resumed) == bytes(path);
+    fs::create_directory(checkpoints);
+    ok = ok && run(1, nullptr, true) && fs::is_empty(checkpoints);
     head = full_head;
+    auto last = checkpoints / "6.chk";
+    fs::create_directory(last);
+    ok = ok && run(1, nullptr, true) && bytes(checkpoints / "5.chk") == bytes(prefix);
+    fs::remove(last);
+    prefix = checkpoints / "5.chk";
+    fs::remove(resumed);
+    ok = ok && run(0, "5") && bytes(resumed) == bytes(path) &&
+         run(0, nullptr, true) && bytes(last) == bytes(path) && !fs::exists(checkpoints / "7.chk");
+    for (size_t i = 1; i < roots.size(); ++i)
+        ok = ok && load_checkpoint(checkpoints / (std::to_string(i) + ".chk"),
+                                   std::span(roots).first(i + 1)).has_value();
     fs::remove(resumed);
     std::ofstream(prefix, std::ios::app) << "bad";
     ok = ok && run(1, "5") && !fs::exists(resumed);

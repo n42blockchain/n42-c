@@ -121,7 +121,7 @@ cmake --build build/vm --parallel 4
 ctest --test-dir build/vm --output-on-failure
 ```
 
-Run the VM only on trusted local fixtures. It processes blocks as they arrive, before the final head check.
+Run the VM only on trusted local fixtures. By default it processes blocks as they arrive, before the final head check.
 
 ```sh
 D=../n42-ra/testdata/recorded
@@ -136,12 +136,25 @@ To export a checkpoint, append a destination path after the trusted head hash, f
 
 For `requests`, the checkpoint contains genesis and blocks 1–6. The replay test reloads it with the seven state roots from headers 1–7 in order. Block 7 has no child to confirm its results. The file does not store the trusted head hash. Keep the verified headers for recovery.
 
-### Resume an offline recording
+### Save each confirmed height
 
-Use a checkpoint from a previously verified execution of the same chain. Supply its last confirmed block height in decimal (0 for genesis), the full recording from block 1 and the trusted hash of the new tip. For example, given a checkpoint exported from the first six blocks of `requests`, run
+Use an empty directory dedicated to one recording and one writer.
 
 ```sh
-./build/vm/n42-c resume-recording "$D/requests-genesis.json" "$D/requests.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT/height5.chk" 5 "$D_OUT/height6.chk"
+D_OUT=$(mktemp -d)
+./build/vm/n42-c checkpoint-recording "$D/requests-genesis.json" "$D/requests.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT"
+```
+
+This command buffers the full recording in memory and verifies it against the trusted head before writing anything. It replays the same bytes and saves each block after checking its execution against the child header. For `requests`, it writes `1.chk` through `6.chk` and prints the same JSON as `execute-recording`. The unconfirmed tip is never saved.
+
+Each file contains a full account snapshot and the journal from genesis. Disk usage can grow quadratically. Existing files with matching names are replaced individually. A later execution or write failure stops replay and leaves earlier checkpoints available for `resume-recording`. The replay test forces a write failure at height 6 and resumes from `5.chk`.
+
+### Resume an offline recording
+
+Use a checkpoint from a previously verified execution of the same chain. Supply its last confirmed block height in decimal (0 for genesis), the full recording from block 1 and the trusted hash of the new tip. For example, using the height 5 checkpoint above, run
+
+```sh
+./build/vm/n42-c resume-recording "$D/requests-genesis.json" "$D/requests.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT/5.chk" 5 "$D_OUT/height6.chk"
 ```
 
 ```json

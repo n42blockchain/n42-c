@@ -6,6 +6,7 @@
 #include "vm_block.hpp"
 #include "checkpoint.hpp"
 #include <charconv>
+#include <sstream>
 #endif
 #include <boost/algorithm/hex.hpp>
 #include <fstream>
@@ -24,12 +25,14 @@ int main(int argc, char** argv) try {
 #ifdef N42_WITH_VM
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
     const bool resume = argc == 8 && command == "resume-recording";
-    recording |= execute || resume;
+    const bool incremental = argc == 6 && command == "checkpoint-recording";
+    recording |= execute || resume || incremental;
 #endif
     if (!recording && (argc != 3 || command != "genesis")) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
+                     "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n";
 #endif
         return 2;
@@ -42,8 +45,11 @@ int main(int argc, char** argv) try {
     const std::string text(std::istreambuf_iterator<char>{file}, {});
     auto genesis = n42::parse_genesis_json(text);
     if (recording) {
-        std::ifstream blocks(argv[3]);
-        if (!genesis || !blocks) return 1;
+        std::ifstream recording_file(argv[3]);
+        if (!genesis || !recording_file) return 1;
+        auto head = n42::codec::unhex(argv[4]);
+        std::istream* blocks = &recording_file;
+        const char* failure = "Invalid recording, genesis or expected head\n";
         n42::BlockVisitor visit;
 #ifdef N42_WITH_VM
         std::optional<n42::ReplayVM> vm;
@@ -55,9 +61,31 @@ int main(int argc, char** argv) try {
             auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), height);
             if (ec != std::errc{} || end != arg.data() + arg.size()) return 2;
         }
-        if (execute || resume) {
+        std::istringstream snapshot;
+        if (incremental) {
+            // Authenticate the exact input before publishing any intermediate state.
+            snapshot.str(std::string(std::istreambuf_iterator<char>{recording_file}, {}));
+            if (!n42::verify_recording(*genesis, snapshot, head)) {
+                std::cerr << failure;
+                return 1;
+            }
+            snapshot.clear();
+            snapshot.seekg(0);
+            blocks = &snapshot;
+        }
+        if (execute || resume || incremental) {
             vm.emplace(*genesis, argc == 6 || resume);
             visit = [&](const auto& h, const auto* child, auto raw, auto paid) {
+                if (incremental) {
+                    if (!vm->apply(h, child, raw, paid)) return false;
+                    if (!child) return true;
+                    if (roots.empty()) roots.push_back(h.state_root);
+                    roots.push_back(child->state_root);
+                    auto path = std::filesystem::path(argv[5]) / (std::to_string(h.number) + ".chk");
+                    if (n42::save_checkpoint(path, *vm->journal, roots, vm->accounts)) return true;
+                    failure = "Cannot save execution checkpoint\n";
+                    return false;
+                }
                 if (vm->journal) {
                     // Each header commits its parent, including genesis. Keep the tip speculative.
                     roots.push_back(h.state_root);
@@ -75,13 +103,14 @@ int main(int argc, char** argv) try {
             };
         }
 #endif
-        auto result = n42::verify_recording(*genesis, blocks, n42::codec::unhex(argv[4]), visit);
+        auto result = n42::verify_recording(*genesis, *blocks, head, visit);
         if (!result) {
-            std::cerr << "Invalid recording, genesis or expected head\n";
+            std::cerr << failure;
             return 1;
         }
 #ifdef N42_WITH_VM
-        if (vm && vm->journal && !n42::save_checkpoint(argv[argc - 1], *vm->journal, roots, confirmed)) {
+        if (!incremental && vm && vm->journal &&
+            !n42::save_checkpoint(argv[argc - 1], *vm->journal, roots, confirmed)) {
             std::cerr << "Cannot save execution checkpoint\n";
             return 1;
         }
