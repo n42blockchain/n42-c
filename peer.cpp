@@ -521,12 +521,16 @@ bool PeerSocket::subscribe(uint32_t stream) {
         !PeerStream(*this, stream).negotiate("/meshsub/1.2.0")) return false;
     gossip_out = stream;
     credit = (256 << 10) - 36; // Both multistream lines.
-    Data rpc;
+    Data rpc, control;
     for (auto& topic : {consensus_topic, Data(decisions.begin(), decisions.end())}) {
         Data sub{8, 1};
         put_field(sub, 18, topic);
         put_field(rpc, 10, sub);
+        Data graft;
+        put_field(graft, 10, topic);
+        put_field(control, 26, graft);
     }
+    put_field(rpc, 26, control);
     return send_gossip(rpc);
 }
 

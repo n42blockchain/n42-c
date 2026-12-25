@@ -273,13 +273,16 @@ int main(int argc, char** argv) {
             auto name = "/n42/" + hex(Bytes(genesis).first(4)).substr(2) + "/hotstuff_consensus/ssz_snappy";
             Data topic(name.begin(), name.end());
             std::string e17 = "/n42/h2/4/ssz_snappy";
-            Data decisions(e17.begin(), e17.end()), subscriptions;
+            Data decisions(e17.begin(), e17.end()), subscriptions, grafts;
             for (auto& t : {topic, decisions}) {
                 Data sub{8, 1};
                 append(sub, field(18, t));
                 append(subscriptions, field(10, sub));
+                append(grafts, field(26, field(10, t)));
             }
             auto subscription_rpc = field(0, subscriptions);
+            append(subscriptions, field(26, grafts));
+            auto join_rpc = field(0, subscriptions);
             auto publication = [&](Bytes t, Bytes payload) {
                 auto msg = field(18, payload);
                 append(msg, field(34, t));
@@ -298,7 +301,8 @@ int main(int argc, char** argv) {
                 CHECK(client.subscribe(1));
                 CHECK(received(fd, frame(1, 1, {}, 1)) && received(fd, frame(1, 0, hello)) && received(fd, frame(2, 2, {}, 1)));
                 CHECK(received(fd, frame(2, 0, hello)) && received(fd, frame(2, 0, mesh)) && received(fd, frame(1, 0, mesh)));
-                CHECK(received(fd, frame(1, 0, subscription_rpc)));
+                // Only forward mesh traffic after both topic grafts.
+                CHECK(received(fd, frame(1, 0, join_rpc)));
                 return 0;
             };
             CHECK(!connect_peer(client_peer, script, pair[1]));
