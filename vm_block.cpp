@@ -452,6 +452,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         // Keep the verified share for its own TC even when we only adopt its QC in place.
         if (view > current && !item->retain_timeout()) return {};
         if (view > current && cert->view >= current) {
+            if (block.empty() && cert->view == highest) block = local.locked_block(highest, false);
             if (block.empty()) block = item->source.get().proposal_block(lookup_stream, cert->block);
             auto next = adopt_high(current, *cert, qc, block, phase, view);
             if (!next) return {};

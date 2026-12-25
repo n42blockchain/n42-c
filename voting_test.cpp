@@ -1183,7 +1183,7 @@ int main(int argc, char** argv) {
                 // A higher Timeout carries QC(1), but its signature belongs to TC(2).
                 for (std::string_view mode : {"higher-prepare", "higher-commit", "higher-delivered",
                                               "higher-closed", "higher-closed-voted", "higher-pending",
-                                              "higher-restarted"}) {
+                                              "higher-restarted", "higher-restarted-timeout"}) {
                     bool commit = mode == "higher-commit";
                     bool collecting = mode.starts_with("higher-closed");
                     bool voted = mode != "higher-closed";
@@ -1198,9 +1198,10 @@ int main(int argc, char** argv) {
                     unsigned char id = commit ? 65 : 61;
                     if (mode == "higher-delivered") id = 111;
                     if (mode == "higher-pending") id = 131;
-                    bool restarted = mode == "higher-restarted";
+                    bool restarted = mode.starts_with("higher-restarted");
+                    bool during_timeout = mode == "higher-restarted-timeout";
                     if (restarted) {
-                        id = 137;
+                        id = during_timeout ? 143 : 137;
                         CHECK(!reopen().handle_consensus(rival_offer, conflict, 1, other.time, sign));
                         auto vote = reopen().handle_consensus(prepared, block, 1, h.time, sign);
                         CHECK(vote && !vote->vote.empty());
@@ -1223,7 +1224,8 @@ int main(int argc, char** argv) {
                     auto count_sign = [&](Bytes bytes) { ++signatures; return sign(bytes); };
                     auto active = reopen();
                     if (collecting) active.collecting_commit_view = 1;
-                    auto result = active.vote_peer(other_peer, id, 1, h.time, count_sign);
+                    std::optional<ProfileVoter::ConsensusResult> result;
+                    if (!during_timeout) result = active.vote_peer(other_peer, id, 1, h.time, count_sign);
                     CHECK(!signatures);
                     if (collecting) {
                         CHECK(!result && reopen().recover().value().block == genesis);
@@ -1251,6 +1253,9 @@ int main(int argc, char** argv) {
                             auto jump = reopen().vote_peer(other_peer, id + 4, 1, h.time, count_sign);
                             CHECK(jump && jump->view == 2 && jump->vote.empty() && signatures == 1);
                         }
+                    } else if (during_timeout) {
+                        auto jump = active.timeout_peers(partial, id, 1, count_sign);
+                        CHECK(jump && jump->view == 2 && jump->tc.empty() && signatures == 1);
                     } else if (commit || restarted) {
                         CHECK(result && result->view == 2 && result->vote.empty());
                     } else if (!collecting) {
