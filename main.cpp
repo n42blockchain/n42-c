@@ -126,6 +126,7 @@ int main(int argc, char** argv) try {
             if (!extend) snapshot.str(std::string(std::istreambuf_iterator<char>{recording_file}, {}));
             if (!n42::verify_recording(*genesis, snapshot, head, visit, headers_only)) {
                 std::cerr << failure;
+                if (extend) std::cerr << "Suffix must start at block " << height + 1 << "\n";
                 return 1;
             }
             if (automatic) {

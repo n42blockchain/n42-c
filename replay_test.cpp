@@ -285,8 +285,16 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     fail_sync = nullptr;
     close_batch();
     error = bytes(temp / "error");
+    // A visible 5.chk does not permit skipping block 5 on retry.
+    feed_pipe(tail, true);
+    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() &&
+         bytes(history) == four_headers && bytes(checkpoints / "4.chk") == source &&
+         bytes(fifth) == before && bytes(last) == bytes(path) && !fs::exists(checkpoints / "7.chk");
+    close_batch();
+    auto skipped = bytes(temp / "error");
     std::ofstream(last) << "damaged";
     retry_from_four();
+    ok = ok && skipped.find("Suffix must start at block 5") != std::string::npos;
     ok = ok && error.find("Replaced execution checkpoint at height 6 but directory sync failed") != std::string::npos &&
          error.find("block 5") != std::string::npos;
 
