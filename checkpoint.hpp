@@ -1,6 +1,7 @@
 #pragma once
 #include "journal.hpp"
 #include <filesystem>
+#include <string_view>
 
 namespace n42 {
 struct Checkpoint {
@@ -8,6 +9,8 @@ struct Checkpoint {
     StateTree tree;
     codec::Data journal;
 };
+
+bool save_headers(const std::filesystem::path& path, std::string_view headers);
 
 // Supply roots from trusted headers, starting with genesis. Use one writer per path.
 bool save_checkpoint(const std::filesystem::path& path, codec::Bytes journal,

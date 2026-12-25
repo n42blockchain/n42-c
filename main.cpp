@@ -36,7 +36,7 @@ int main(int argc, char** argv) try {
         std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
-                     "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
+                     "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT OUTPUT\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
 #endif
         return 2;
@@ -70,6 +70,22 @@ int main(int argc, char** argv) try {
             if (suffix) headers_only = height;
         }
         std::istringstream snapshot;
+        std::filesystem::path checkpoint(argc > 5 ? argv[5] : "");
+        if (suffix && std::filesystem::is_directory(checkpoint)) {
+            std::ifstream history(checkpoint / "headers.txt");
+            std::string combined, line;
+            for (uint64_t i = 0; i < height; ++i) {
+                if (!std::getline(history, line)) {
+                    std::cerr << "Missing checkpoint headers\n";
+                    return 1;
+                }
+                combined += line + '\n';
+            }
+            combined.append(std::istreambuf_iterator<char>{recording_file}, {});
+            snapshot.str(std::move(combined));
+            blocks = &snapshot;
+            checkpoint /= std::to_string(height) + ".chk";
+        }
         if (incremental || automatic) {
             // Authenticate the exact input before selecting or publishing checkpoints.
             if (automatic) {
@@ -87,7 +103,7 @@ int main(int argc, char** argv) try {
                 // Header H + 1 confirms height H. Never load the speculative tip.
                 while (roots.size() > 1) {
                     height = roots.size() - 1;
-                    auto path = std::filesystem::path(argv[5]) / (std::to_string(height) + ".chk");
+                    auto path = checkpoint / (std::to_string(height) + ".chk");
                     if (std::filesystem::is_regular_file(std::filesystem::symlink_status(path)))
                         saved = n42::load_checkpoint(path, roots);
                     if (saved) break;
@@ -112,7 +128,7 @@ int main(int argc, char** argv) try {
                     if (roots.size() < h.number) roots.push_back(h.state_root);
                     if (resume && h.number <= height) return child != nullptr;
                     if (resume && h.number - 1 == height) {
-                        if (!automatic) saved = n42::load_checkpoint(argv[5], roots);
+                        if (!automatic) saved = n42::load_checkpoint(checkpoint, roots);
                         if (!saved) return false;
                         vm->accounts = std::move(saved->accounts);
                         vm->state = std::move(saved->tree);
@@ -123,7 +139,7 @@ int main(int argc, char** argv) try {
                 if (!vm->apply(h, child, raw, paid)) return false;
                 if (!incremental || !child) return true;
                 roots.push_back(child->state_root);
-                auto path = std::filesystem::path(argv[5]) / (std::to_string(h.number) + ".chk");
+                auto path = checkpoint / (std::to_string(h.number) + ".chk");
                 if (n42::save_checkpoint(path, *vm->journal, roots, vm->accounts)) return true;
                 failure = "Cannot save execution checkpoint\n";
                 return false;
@@ -136,6 +152,24 @@ int main(int argc, char** argv) try {
             return 1;
         }
 #ifdef N42_WITH_VM
+        if (incremental) {
+            // Keep only confirmed headers from the same authenticated input.
+            snapshot.clear();
+            snapshot.seekg(0);
+            std::string headers, line, tag;
+            for (size_t i = 1; i < result->blocks;) {
+                if (!std::getline(snapshot, line)) return 1;
+                std::istringstream(line) >> tag;
+                if (tag == "block") {
+                    headers += line + '\n';
+                    ++i;
+                }
+            }
+            if (!n42::save_headers(checkpoint / "headers.txt", headers)) {
+                std::cerr << "Cannot save checkpoint headers\n";
+                return 1;
+            }
+        }
         if (!incremental && vm && vm->journal &&
             !n42::save_checkpoint(argv[argc - 1], *vm->journal, roots, confirmed)) {
             std::cerr << "Cannot save execution checkpoint\n";

@@ -19,18 +19,14 @@ static bool write_all(int fd, Bytes bytes) {
     return true;
 }
 
-bool save_checkpoint(const fs::path& path, Bytes journal, std::span<const Hash> roots,
-                     const Accounts& accounts) {
-    if (roots.empty() || !restore_tree(journal, roots, &accounts)) return false;
-    // One compact JSON line, then the binary journal. Publish both with a single rename.
-    auto json = boost::json::serialize(write_accounts(accounts)) + '\n';
+static bool publish(const fs::path& path, std::string_view text, Bytes journal) {
     auto temp = path.string() + ".XXXXXX";
     int dir = open(path.has_parent_path() ? path.parent_path().c_str() : ".", O_RDONLY | O_DIRECTORY);
     if (dir < 0) return false;
     int fd = mkstemp(temp.data());
     bool ok = false;
     if (fd >= 0) {
-        ok = write_all(fd, {reinterpret_cast<const unsigned char*>(json.data()), json.size()}) &&
+        ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()}) &&
              write_all(fd, journal) && fsync(fd) == 0;
         if (close(fd) != 0) ok = false;
         if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
@@ -39,6 +35,18 @@ bool save_checkpoint(const fs::path& path, Bytes journal, std::span<const Hash> 
     }
     close(dir);
     return ok;
+}
+
+bool save_headers(const fs::path& path, std::string_view headers) {
+    return publish(path, headers, {});
+}
+
+bool save_checkpoint(const fs::path& path, Bytes journal, std::span<const Hash> roots,
+                     const Accounts& accounts) {
+    if (roots.empty() || !restore_tree(journal, roots, &accounts)) return false;
+    // One compact JSON line, then the binary journal. Publish both with a single rename.
+    auto json = boost::json::serialize(write_accounts(accounts)) + '\n';
+    return publish(path, json, journal);
 }
 
 std::optional<Checkpoint> load_checkpoint(const fs::path& path, std::span<const Hash> roots) {

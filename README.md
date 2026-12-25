@@ -147,7 +147,9 @@ D_OUT=$(mktemp -d)
 
 This command buffers the full recording in memory and verifies it against the trusted head before writing anything. It replays the same bytes and saves each block after checking its execution against the child header. For `requests`, it writes `1.chk` through `6.chk` and prints the same JSON as `execute-recording`. The unconfirmed tip is never saved.
 
-Each file contains a full account snapshot and the journal from genesis. Disk usage can grow quadratically. Existing files with matching names are replaced individually. A later execution or write failure stops replay and leaves earlier checkpoints available for `resume-recording`. The replay test forces a write failure at height 6 and resumes from `5.chk`.
+After successful replay, both forms of `checkpoint-recording` atomically replace `headers.txt` with the verified `block` rows through the last confirmed height. This file and the checkpoints are published separately. A failure may leave newer checkpoints than the header file. Run again with the full recording and `auto` to rebuild the file from a valid checkpoint.
+
+Each `.chk` file contains a full account snapshot and the journal from genesis. Disk usage can grow quadratically. Existing files with matching names are replaced individually. A later execution or write failure stops replay and leaves earlier checkpoints available for `resume-recording`. The replay test forces a write failure at height 6 and resumes from `5.chk`.
 
 ### Resume an offline recording
 
@@ -197,6 +199,15 @@ awk '$1 == "block" { ++n } n > 5 || $1 == "block"' "$D/requests.txt" > "$D_OUT/s
 ```
 
 All headers are still required for ancestry and checkpoint root checks. The command verifies the header chain, certificates and expected head. It rejects transaction and reward rows through H and relies on prior verification of those bodies and their execution. Only transactions after H count toward `transactions`. The replay test compares the exported checkpoint byte for byte with full execution.
+
+To supply only complete blocks from H + 1 onward, pass the checkpoint directory in place of the checkpoint file. This example produces the same JSON as above.
+
+```sh
+awk '$1 == "block" { ++n } n > 5' "$D/requests.txt" > "$D_OUT/tail.txt"
+./build/vm/n42-c resume-suffix "$D/requests-genesis.json" "$D_OUT/tail.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" 5 "$D_OUT/height6.chk"
+```
+
+Directory mode buffers the first H lines of `headers.txt` and the supplied recording together in memory. It rechecks the combined chain against the trusted head and loads `H.chk` against the parent state roots. It ignores later cached headers and exports a single checkpoint without extending the cache. Use a separate output path.
 
 ### VM test coverage
 

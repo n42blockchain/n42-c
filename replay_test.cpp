@@ -117,6 +117,21 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                                    std::span(roots).first(i + 1)).has_value();
     fs::remove(resumed);
     prefix = checkpoints;
+    auto history = checkpoints / "headers.txt";
+    auto verified = headers + tail.substr(0, tail.find('\n') + 1);
+    recording = temp / "suffix";
+    std::ofstream(recording) << tail;
+    suffix = true;
+    ok = ok && bytes(history) == verified && run(0, "5") && bytes(resumed) == bytes(path);
+    std::ofstream(resumed) << "keep";
+    std::ofstream(history) << headers.substr(headers.find('\n') + 1);
+    ok = ok && run(1, "5") && bytes(resumed) == "keep";
+    auto altered = verified;
+    altered[6] = verified[6] == '0' ? '1' : '0';
+    std::ofstream(history) << altered;
+    ok = ok && run(1, "5") && bytes(resumed) == "keep";
+    suffix = false;
+    recording = dir / "requests.txt";
     auto recover = [&](int height, bool incremental = false) {
         fs::remove(resumed);
         if (!run(0, "auto", incremental) || bytes(incremental ? last : resumed) != bytes(path)) return false;
@@ -124,7 +139,11 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         return result.at("resumedHeight").as_int64() == height &&
                result.at("checkedBlocks").as_int64() == 6 - height;
     };
-    ok = ok && recover(6);
+    fs::remove(history);
+    fs::create_directory(history);
+    ok = ok && run(1, "auto", true) && bytes(last) == bytes(path);
+    fs::remove(history);
+    ok = ok && recover(6, true) && bytes(history) == verified && recover(6);
     if (ok) fs::resize_file(last, 1);
     ok = ok && recover(5);
     prefix = checkpoints / "5.chk";
