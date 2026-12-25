@@ -310,6 +310,13 @@ int main(int argc, char** argv) {
                 return qc;
             };
             auto qc = quorum(*prepare, h.hash);
+            if (view == 10) {
+                // A stale TC must leave the matching CommitVote available after restart.
+                auto stale_tc = tc;
+                std::ranges::copy(qc, stale_tc.end() - qc.size());
+                CHECK(voter().enter_timeout(view, stale_tc, block) == view);
+                CHECK(voter().recover().value().block == parent.hash);
+            }
             auto commit = voter().reserve_commit(view, qc, block);
             CHECK(commit && voter().recover().value().block == parent.hash);
             if (view == 1) CHECK(!voter().build_empty_block(2, {}, other.time, sign));
@@ -1053,6 +1060,29 @@ int main(int argc, char** argv) {
                 auto rotation = ProfileVoter(behind, g).timeout_peers(partial, 55, 2, sign);
                 CHECK(rotation && rotation->view == 10 && !rotation->tc.empty());
                 CHECK(ProfileVoter(behind, g).reserve_timeout(10).value().high_qc == qc);
+                // AM48 §1.3: a stale NewView can raise the lock without entering a view.
+                RoundOne stale = late;
+                stale.directory = dir / "stale-new-view";
+                CHECK(fs::create_directory(stale.directory) && stale.initialize({}));
+                auto reopen_stale = [&] { return ProfileVoter(stale, g); };
+                auto proof = rotation->tc;
+                std::ranges::copy(decision, proof.end() - decision.size());
+                auto old_notice = encode_consensus_gossip(announce(1, 10, proof));
+                secret = secrets[3];
+                CHECK(other_script.send_all(frame(2, 0, publication(topic, old_notice))));
+                CHECK(other_script.send_all(frame(61, 2, hello)));
+                CHECK(other_script.send_all(frame(61, 0, by_hash)));
+                CHECK(other_script.send_all(frame(61, 4, answer)));
+                auto learned = reopen_stale().vote_peer(other_peer, 61, 11, h.time, {});
+                CHECK(learned && learned->view == 11 && learned->vote.empty());
+                CHECK(reopen_stale().recover().value().block == genesis);
+                CHECK(reopen_stale().reserve_timeout(11).value().high_qc == decision);
+                CHECK(!reopen_stale().enter_timeout(11, proof, block));
+                auto rival = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, view, other.hash), other.hash);
+                CHECK(!reopen_stale().enter_commit(11, rival, conflict));
+                secret = secrets[3];
+                CHECK(reopen_stale().enter_commit(11, decision, block) == 11);
+                CHECK(reopen_stale().recover().value().block == h.hash);
                 // A future QC alone advances the view, without a TC or a decision.
                 auto future = [&](VotePhase phase, const Hash& hash) {
                     auto proof = quorum(vote_message(phase, vm.chain_id, genesis, 3, hash), hash);
@@ -1455,14 +1485,13 @@ int main(int argc, char** argv) {
                 } else if (view == 10) {
                     // The old TC still authenticates view 3. Its attached HighQC is independent.
                     std::ranges::copy(decision, tc.end() - decision.size());
-                    CHECK(!follower().enter_timeout(view, tc, block));
+                    CHECK(!follower().enter_timeout(view, tc, conflict));
                     std::ranges::copy(qc, tc.end() - qc.size());
                     CHECK(!follower().enter_timeout(view, tc));
                     CHECK(!follower().enter_timeout(view, tc, conflict));
                     auto unchanged = follower().reserve_timeout(view);
                     CHECK(unchanged && unchanged->high_qc == prior_qc);
-                    CHECK(!follower().enter_timeout(view, tc, block));
-                    CHECK(follower().adopt_prepare(view, qc, block));
+                    CHECK(follower().enter_timeout(view, tc, block) == view);
                 } else CHECK(follower().adopt_prepare(view, qc, block));
                 auto retry = follower().reserve_timeout(view);
                 CHECK(retry && retry->message == expected && retry->high_qc == qc);

@@ -297,7 +297,7 @@ bool RoundOne::adopt_verified(const Certificate& cert, Bytes qc, Bytes block, Vo
     if (!guard.acquire()) return false;
     auto record = load(*this);
     if (!record || !raise_lock(*this, *record, cert, qc, block, phase)) return false;
-    // Commit locks require a covering floor on reload. Timeout already barred these votes.
+    // Commit locks require a covering floor on reload.
     if (phase == VotePhase::commit) record->marks.floor = std::max(record->marks.floor, cert.view);
     return save(*this, *record);
 }
@@ -362,6 +362,12 @@ std::optional<uint64_t> RoundOne::enter_timeout(uint64_t current, Bytes tc,
     if (!timeout) return {};
     auto next = after_timeout(tenure, epoch_length, timeout->view);
     if (!next) return {};
+    // AM48 §1.3: a stale TC can raise the lock without leaving the current view.
+    if (*next <= current && timeout->high && timeout->high->view <= current) {
+        if (current == UINT64_MAX || std::ranges::find(keys, voter_key) == keys.end() ||
+            !adopt_verified(*timeout->high, timeout->high_qc, block, timeout->phase)) return {};
+        return current;
+    }
     return enter_view(*this, current, *next, timeout->high, timeout->high_qc, block, keys, timeout->phase);
 }
 
