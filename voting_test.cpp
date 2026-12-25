@@ -244,9 +244,89 @@ int main(int argc, char** argv) {
             CHECK(!receive(offer, conflict));
             CHECK(!receive(prepared, block));
             CHECK(!calls);
+            // A direct GossipSub peer opens its own stream during our negotiation.
+            int pair[2];
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+            timeval deadline{2, 0};
+            CHECK(!setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
+            PeerSocket client_peer(pair[0], genesis), script(pair[1]);
+            auto frame = [](unsigned char id, unsigned char flags, Bytes body, unsigned char kind = 0) {
+                Data out{0, kind, 0, flags, 0, 0, 0, id, 0, 0,
+                    static_cast<unsigned char>(body.size() >> 8), static_cast<unsigned char>(body.size())};
+                append(out, body);
+                return out;
+            };
+            auto line = [](std::string_view protocol) {
+                Data out{static_cast<unsigned char>(protocol.size() + 1)};
+                out.insert(out.end(), protocol.begin(), protocol.end());
+                out.push_back(10);
+                return out;
+            };
+            auto field = [](unsigned char tag, Bytes body) {
+                Data out;
+                if (tag) out.push_back(tag);
+                if (body.size() >= 128) out.push_back(body.size() | 128);
+                out.push_back(body.size() >= 128 ? body.size() >> 7 : body.size());
+                append(out, body);
+                return out;
+            };
+            auto name = "/n42/" + hex(Bytes(genesis).first(4)).substr(2) + "/hotstuff_consensus/ssz_snappy";
+            Data topic(name.begin(), name.end());
+            std::string e17 = "/n42/h2/4/ssz_snappy";
+            Data decisions(e17.begin(), e17.end()), subscriptions;
+            for (auto& t : {topic, decisions}) {
+                Data sub{8, 1};
+                append(sub, field(18, t));
+                append(subscriptions, field(10, sub));
+            }
+            auto publication = [&](Bytes t, Bytes payload) {
+                auto msg = field(18, payload);
+                append(msg, field(34, t));
+                return field(0, field(18, msg));
+            };
+            auto expect = [&](Bytes expected) {
+                Data got(expected.size());
+                return recv(pair[1], got.data(), got.size(), MSG_DONTWAIT) == ssize_t(got.size()) &&
+                       std::ranges::equal(got, expected);
+            };
+            auto hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
+            CHECK(script.send_all(frame(2, 1, hello)) && script.send_all(frame(2, 0, mesh)));
+            CHECK(script.send_all(frame(2, 0, field(0, subscriptions))));
+            CHECK(script.send_all(frame(1, 2, hello)) && script.send_all(frame(1, 0, mesh)));
+            CHECK(client_peer.subscribe(1));
+            CHECK(expect(frame(1, 1, {}, 1)) && expect(frame(1, 0, hello)) && expect(frame(2, 2, {}, 1)));
+            CHECK(expect(frame(2, 0, hello)) && expect(frame(2, 0, mesh)) && expect(frame(1, 0, mesh)));
+            CHECK(expect(frame(1, 0, field(0, subscriptions))));
+            unsigned char stream = 3;
+            auto exchange = [&](Bytes t, Bytes payload, bool rival = false) {
+                auto rpc = publication(t, payload);
+                auto by_hash = line("/rpc/block_by_hash/1/ssz_snappy");
+                Data answer{0};
+                append(answer, Bytes(genesis).first(4));
+                chunk(answer, rival ? conflict : block);
+                auto id = stream;
+                stream += 2;
+                if (!rival && (!script.send_all(frame(2, 0, Bytes(rpc).first(1))) ||
+                    !script.send_all(frame(2, 0, Bytes(rpc).subspan(1))))) std::abort();
+                if (!script.send_all(frame(id, 2, hello)) || !script.send_all(frame(id, 0, by_hash))) std::abort();
+                // Queue a conflicting proposal before the first body arrives.
+                if (id == 3 && view != 15 && view != 17 &&
+                    !script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(rival_offer)))))
+                    std::abort();
+                if (!script.send_all(frame(id, 4, answer))) std::abort();
+                auto result = ProfileVoter(wire, g).vote_peer(client_peer, id, view, other.time,
+                    [&](Bytes bytes) { ++calls; return sign(bytes); });
+                if (!expect(frame(id, 1, {}, 1)) || !expect(frame(id, 0, hello)) ||
+                    !expect(frame(id, 0, by_hash)) || !expect(frame(id, 4, rival ? other.hash : h.hash))) std::abort();
+                if (result && !result->vote.empty() && !expect(frame(1, 0, publication(topic, result->vote))))
+                    std::abort();
+                unsigned char extra;
+                if (recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) std::abort();
+                return result;
+            };
             if (view == 15) {
                 CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
-                CHECK(!receive(offer, block));
+                CHECK(!exchange(topic, encode_consensus_gossip(offer)));
                 CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
                 CHECK(!calls);
             } else if (view != 17) {
@@ -304,7 +384,7 @@ int main(int argc, char** argv) {
                 wrong.pop_back();
                 CHECK(!fetch(wrong) && !fetched);
                 CHECK(!calls);
-                auto first = fetch(response);
+                auto first = exchange(topic, compressed);
                 CHECK(first && first->view == view && decode_consensus_gossip(first->vote) == packet(2, h.hash, {}, sign(*prepare)));
                 auto collect = [&](Bytes request, const Data& reply) {
                     secret = secrets[0];
@@ -331,7 +411,7 @@ int main(int argc, char** argv) {
                 auto collected = collect(offer, first->vote);
                 CHECK(collected == prepared && published.empty());
                 prepared = std::move(collected);
-                CHECK(!gossip(encode_consensus_gossip(rival_offer), conflict, other.hash));
+                CHECK(!exchange({}, {}, true));
                 CHECK(!receive(offer, block));
                 CHECK(calls == 1);
                 if (view == 11) {
@@ -343,7 +423,7 @@ int main(int argc, char** argv) {
                     CHECK(!receive(prepared, block));
                     secret = secrets[2];
                 } else {
-                    auto second = receive(prepared, block);
+                    auto second = exchange(topic, encode_consensus_gossip(prepared));
                     CHECK(second && decode_consensus_gossip(second->vote) == packet(3, h.hash, {}, sign(*commit)));
                     collected = collect(prepared, second->vote);
                     CHECK(collected == decide && !published.empty());
@@ -391,7 +471,9 @@ int main(int argc, char** argv) {
             malformed[83 + 53 + 48] ^= 1;
             CHECK(!deliver(encode_consensus_gossip(malformed), block));
             CHECK(ProfileVoter(wire, g).recover().value().block == parent.hash);
-            auto final = deliver(published, block);
+            auto final = exchange(decisions, published);
+            close(pair[0]);
+            close(pair[1]);
             CHECK(final && final->view == view + 1 && final->vote.empty());
             CHECK(receive(decide, block));
             CHECK(ProfileVoter(a, g).handle_gossip(published, lookup, view + 1, h.time, {},

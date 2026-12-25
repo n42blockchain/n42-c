@@ -20,17 +20,30 @@ class PeerSocket {
     codec::Data read_packet();
     codec::Data identity_field, remote_key;
     codec::Data local_status;
+    std::optional<codec::Hash> gossip_genesis;
+    codec::Data consensus_topic, incoming;
+    size_t cursor{}, rpc_end{};
+    uint32_t gossip_in{}, gossip_out{}, credit{};
+    bool send_gossip(codec::Bytes rpc);
     struct Inbound {
         uint32_t id{};
-        size_t matched{};
-        bool status{};
+        size_t matched{}, consumed{};
+        bool status{}, mesh{};
         codec::Data request;
-    } inbound[2]; // The peer can open identify and status together.
+    } inbound[3]; // Identify, status and optional GossipSub.
     friend std::optional<uint64_t> peer_status(PeerSocket&, const codec::Hash&, uint64_t, bool);
     bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes);
     friend class PeerStream;
 public:
     explicit PeerSocket(int socket) : fd(socket) {}
+    PeerSocket(int socket, const codec::Hash& genesis);
+    bool subscribe(uint32_t stream);
+    struct Publication {
+        codec::Data packet;
+        bool decisions;
+    };
+    std::optional<Publication> next_publication(const codec::Hash& genesis);
+    bool publish_vote(codec::Bytes packet);
     PeerSocket(const PeerSocket&) = delete;
     PeerSocket& operator=(const PeerSocket&) = delete;
     bool noise(codec::Bytes identity);
@@ -47,6 +60,7 @@ class PeerStream {
     uint32_t id;
     uint32_t remaining{}, consumed{};
     bool ended{}, failed{};
+    friend class PeerSocket;
     bool next_frame();
 public:
     PeerStream(PeerSocket& connection, uint32_t stream = 0) : socket(connection), id(stream) {}

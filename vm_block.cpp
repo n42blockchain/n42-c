@@ -146,6 +146,17 @@ static Data decision_prefix(const RoundOne& local) {
     return prefix;
 }
 
+std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peer(PeerSocket& socket,
+    uint32_t lookup_stream, uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
+    auto message = socket.next_publication(local.genesis);
+    if (!message || !(lookup_stream & 1)) return {};
+    auto result = handle_gossip(message->packet, [&](const Hash& hash) {
+        return PeerStream(socket, lookup_stream).block_by_hash(local.genesis, hash);
+    }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
+    if (result && !result->vote.empty() && !socket.publish_vote(result->vote)) return {};
+    return result;
+}
+
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes packet,
     const std::function<Data(const Hash&)>& lookup, uint64_t current, uint64_t now,
     const std::function<Data(Bytes)>& sign, Topic topic) const {

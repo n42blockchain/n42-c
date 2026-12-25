@@ -3,6 +3,7 @@
 #include "voting.hpp"
 
 namespace n42 {
+class PeerSocket;
 struct ReplayVM {
     explicit ReplayVM(const boost::json::object& genesis, bool record = false);
     bool apply(const Header& h, const Header* child, std::span<const codec::Data> raw,
@@ -32,6 +33,8 @@ public:
         uint64_t view;
         codec::Data vote; // Empty after Decide.
     };
+    std::optional<ConsensusResult> vote_peer(PeerSocket& socket, uint32_t lookup_stream,
+        uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;
     // Bind the decoder to the subscribed topic, never infer it from packet contents.
     enum class Topic { hotstuff_consensus, decisions };
     std::optional<ConsensusResult> handle_gossip(codec::Bytes packet,
