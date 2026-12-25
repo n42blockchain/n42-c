@@ -1201,11 +1201,11 @@ int main(int argc, char** argv) {
                     CHECK(reopen().recover().value().block == h.hash);
                 }
                 // A late Timeout can raise the lock but cannot contribute to the current TC.
-                auto delayed = [&](Bytes packet) {
+                auto retime = [&](Bytes packet, unsigned char at, unsigned char sender) {
                     auto bare = decode_consensus_gossip(packet);
-                    bare[5] = 1;
-                    secret = secrets[1];
-                    auto signature = sign(vote_message(VotePhase::timeout, vm.chain_id, genesis, 1, {}));
+                    bare[5] = at;
+                    secret = secrets[sender];
+                    auto signature = sign(vote_message(VotePhase::timeout, vm.chain_id, genesis, at, {}));
                     std::ranges::copy(signature, bare.end() - 100);
                     secret = secrets[3];
                     return encode_consensus_gossip(bare);
@@ -1213,7 +1213,7 @@ int main(int argc, char** argv) {
                 RoundOne behind = late;
                 behind.directory = dir / "late-timeout";
                 CHECK(fs::create_directory(behind.directory) && behind.initialize({}));
-                CHECK(other_script.send_all(frame(2, 0, publication(topic, delayed(prepare_timeout)))));
+                CHECK(other_script.send_all(frame(2, 0, publication(topic, retime(prepare_timeout, 1, 1)))));
                 CHECK(other_script.send_all(frame(55, 2, hello)));
                 CHECK(other_script.send_all(frame(55, 0, by_hash)));
                 CHECK(other_script.send_all(frame(55, 4, answer)));
@@ -1273,37 +1273,58 @@ int main(int argc, char** argv) {
                     proof[0] = at;
                     return proof;
                 };
-                // AM48 §1.3: NewView(10) cannot rotate us, but its HighQC(12) can.
+                // AM48 §1.3: NewView(10) raises the lock. Only a future HighQC advances us before quorum.
                 auto final12 = future(VotePhase::commit, h.hash, 12);
                 auto rival12 = future(VotePhase::commit, other.hash, 12);
-                for (unsigned char current : {10, 11}) {
+                for (unsigned char current : {10, 11, 12, 13}) {
                     RoundOne waiting = late;
                     waiting.directory = dir / ("timeout-new-view-" + std::to_string(current));
                     CHECK(fs::create_directory(waiting.directory) && waiting.initialize({}));
                     auto reopen = [&] { return ProfileVoter(waiting, g); };
-                    auto high = current == 10 ? future(VotePhase::prepare, h.hash, 12) : final12;
+                    auto high = current % 2 == 0 ? future(VotePhase::prepare, h.hash, 12) : final12;
                     auto carried = rotation->tc;
                     std::ranges::copy(high, carried.end() - high.size());
                     auto notice = encode_consensus_gossip(announce(1, 10, carried));
-                    unsigned char id = current == 10 ? 85 : 87;
+                    unsigned char id = 85 + 2 * (current - 10);
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));
                     CHECK(other_script.send_all(frame(id, 4, answer)));
+                    if (current == 13) {
+                        // Interrupt collection before quorum. Recovery must already see the CommitQC.
+                        auto invalid = decode_consensus_gossip(retime(left_timeout, current, 0));
+                        invalid[invalid.size() - 5] ^= 1;
+                        CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(invalid)))));
+                        CHECK(!reopen().timeout_peers(partial, id, current, sign));
+                        CHECK(reopen().recover().value().block == genesis);
+                        CHECK(reopen().reserve_timeout(current).value().high_qc == high);
+                        id += 2;
+                    }
+                    if (current >= 12) {
+                        for (auto share : {retime(left_timeout, current, 0), retime(right_timeout, current, 1)})
+                            CHECK(other_script.send_all(frame(2, 0, publication(topic, share))));
+                    }
                     secret = secrets[3];
                     unsigned signatures = 0;
                     auto next = reopen().timeout_peers(partial, id, current, [&](Bytes bytes) {
                         ++signatures;
                         return sign(bytes);
                     });
-                    CHECK(next && next->view == 13 && next->tc == carried && signatures == 1);
+                    const unsigned target = current < 12 ? 13 : 20;
+                    CHECK(next && next->view == target && signatures == 1);
+                    if (current < 12) CHECK(next->tc == carried);
+                    else {
+                        CHECK(!reopen().enter_commit(target - 1, final12, block));
+                        CHECK(next->tc.size() == carried.size() && next->tc.front() == current);
+                        CHECK(std::ranges::equal(Bytes(next->tc).last(high.size()), high));
+                    }
                     CHECK(reopen().recover().value().block == genesis);
                     CHECK(!reopen().reserve_timeout(11));
-                    CHECK(!reopen().enter_commit(13, rival12, conflict));
-                    CHECK(reopen().reserve_timeout(13).value().high_qc == high);
+                    CHECK(!reopen().enter_commit(target, rival12, conflict));
+                    CHECK(reopen().reserve_timeout(target).value().high_qc == high);
                     auto final = packet(7, h.hash, final12);
                     final[5] = 12;
-                    CHECK(reopen().handle_consensus(final, block, 13, h.time, {}));
+                    CHECK(reopen().handle_consensus(final, block, target, h.time, {}));
                     CHECK(reopen().recover().value().block == h.hash);
                 }
                 // A future QC alone advances the view, without a TC or a decision.
@@ -1377,7 +1398,7 @@ int main(int argc, char** argv) {
                     std::ranges::copy(high, bare.begin() + 17);
                     unsigned char id = delayed_qc ? (commit ? 59 : 57) : (commit ? 9 : 7);
                     auto gossip = encode_consensus_gossip(bare);
-                    CHECK(other_script.send_all(frame(2, 0, publication(topic, delayed_qc ? delayed(gossip) : gossip))));
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, delayed_qc ? retime(gossip, 1, 1) : gossip))));
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));
                     CHECK(other_script.send_all(frame(id, 4, answer)));

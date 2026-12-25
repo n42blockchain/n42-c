@@ -335,14 +335,14 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             }
             if (bare[0] == 6) {
                 if (load_little_u64(bare.data() + 5) > current) return true;
-                // AM48 §1.3: a stale TC can carry a future HighQC. Its fixed prefix
+                // AM48 §1.3: a stale TC can still raise the lock. Its fixed prefix
                 // has the same committee bitmap length as the TC under construction.
                 auto input = bare.subspan(13);
                 Bytes proof, high_qc;
                 if (!read_field(input, proof) || proof.size() < tc.size()) return false;
                 auto tail = proof.subspan(tc.size());
                 return read_field(tail, high_qc) && high_qc.size() >= 8 &&
-                    load_little_u64(high_qc.data()) > current;
+                    load_little_u64(high_qc.data()) > highest;
             }
             if (bare[0] == 4) return load_little_u64(bare.data() + 5) > current;
             if (bare[0] == 7) return load_little_u64(bare.data() + 5) >= current;
@@ -354,16 +354,22 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         Bytes bare = item->decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
         auto view = load_little_u64(bare.data() + 5);
         if (bare[0] == 6) {
-            // The leader already has a quorum. Return its TC after durable NewView entry.
             auto input = bare.subspan(13);
             Bytes proof;
             if (!read_field(input, proof)) return {};
             auto next = handle_gossip(item->packet, [&](const Hash& parent) {
-                if (!block.empty()) return block;
-                return item->source.get().proposal_block(lookup_stream, parent);
+                if (block.empty()) block = item->source.get().proposal_block(lookup_stream, parent);
+                return block;
             }, current, 0, {});
             if (!next) return {};
-            return TimeoutResult{next->view, Data(proof.begin(), proof.end())};
+            if (next->view > current) return TimeoutResult{next->view, Data(proof.begin(), proof.end())};
+            // NewView verified and persisted the lock in place. Only current Timeout shares count.
+            auto tail = proof.subspan(tc.size());
+            Bytes high_qc;
+            if (!read_field(tail, high_qc) || high_qc.size() < 8) return {};
+            highest = load_little_u64(high_qc.data());
+            high.assign(high_qc.begin(), high_qc.end());
+            continue;
         }
         if (bare[0] == 1 || bare[0] == 4 || bare[0] == 7) {
             // Keep a held child for replay. Prepared and Decide can advance without a TC.
