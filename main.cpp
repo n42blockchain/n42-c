@@ -201,6 +201,9 @@ int main(int argc, char** argv) try {
             }
             if (!n42::save_headers(directory / "headers.txt", headers)) {
                 std::cerr << "Cannot save checkpoint headers\n";
+                if (extend)
+                    std::cerr << "If headers.txt still ends at height " << height
+                              << ", retry the entire suffix from block " << height + 1 << "\n";
                 return 1;
             }
         }

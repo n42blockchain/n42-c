@@ -3,8 +3,10 @@
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
 #include "checkpoint.hpp"
+#include <csignal>
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -32,9 +34,14 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     bool read_only = false;
     bool from_stdin = false;
     int batch[2] = {-1, -1};
-    auto run = [&](int expected, const char* height = nullptr, bool incremental = false) {
+    auto run = [&](int expected, const char* height = nullptr, bool incremental = false, rlim_t max_size = 0) {
         auto pid = fork();
         if (pid == 0) {
+            if (max_size) {
+                signal(SIGXFSZ, SIG_IGN);
+                rlimit limit{max_size, max_size};
+                if (setrlimit(RLIMIT_FSIZE, &limit)) _exit(127);
+            }
             if (height && !std::freopen((temp / "result").c_str(), "w", stdout)) _exit(127);
             if (incremental && from_stdin && !std::freopen((temp / "error").c_str(), "w", stderr)) _exit(127);
             if (from_stdin) {
@@ -255,12 +262,28 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     auto error = bytes(temp / "error");
     fs::remove(last);
     std::ofstream(fifth) << "damaged";
-    feed_pipe(longer_tail, true);
-    ok = ok && run(0, "auto", true) && bytes(history) == verified && bytes(checkpoints / "4.chk") == source &&
-         bytes(fifth) == before && bytes(last) == bytes(path) && !fs::exists(checkpoints / "7.chk") &&
-         boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 4;
-    close_batch();
+    auto retry_from_four = [&] {
+        feed_pipe(longer_tail, true);
+        ok = ok && run(0, "auto", true) && bytes(history) == verified && bytes(checkpoints / "4.chk") == source &&
+             bytes(fifth) == before && bytes(last) == bytes(path) && !fs::exists(checkpoints / "7.chk") &&
+             boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 4;
+        close_batch();
+    };
+    retry_from_four();
     ok = ok && error.find("height 6") != std::string::npos && error.find("block 5") != std::string::npos;
+
+    // Both checkpoints fit, but the new header file is one byte over the limit.
+    std::ofstream(history) << four_headers;
+    fs::remove(fifth);
+    fs::remove(last);
+    feed_pipe(longer_tail, true);
+    ok = ok && run(1, "auto", true, verified.size() - 1) && bytes(temp / "result").empty() &&
+         bytes(history) == four_headers && bytes(fifth) == before && bytes(last) == bytes(path);
+    close_batch();
+    error = bytes(temp / "error");
+    retry_from_four();
+    ok = ok && error.find("headers.txt still ends at height 4") != std::string::npos &&
+         error.find("block 5") != std::string::npos;
     from_stdin = false;
     std::ofstream(resumed) << "keep";
     ok = ok && run(1, "auto") && bytes(resumed) == "keep" && bytes(history) == verified;
