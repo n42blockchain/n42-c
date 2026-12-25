@@ -51,15 +51,7 @@ static codec::Hash hash_pair(const unsigned char* chunks) {
     return root;
 }
 
-codec::Hash hash_tree_root(const BeaconBlockHeader& header) {
-    // SSZ containers pad five field roots to eight chunks with no length mix-in.
-    std::array<unsigned char, 8 * 32> tree{};
-    boost::endian::store_little_u64(tree.data(), header.slot);
-    boost::endian::store_little_u64(tree.data() + 32, header.proposer_index);
-    std::ranges::copy(header.parent_root, tree.begin() + 64);
-    std::ranges::copy(header.state_root, tree.begin() + 96);
-    std::ranges::copy(header.body_root, tree.begin() + 128);
-
+static codec::Hash merkleize(std::span<unsigned char> tree) {
     codec::Hash root;
     for (size_t width = tree.size(); width > 32; width /= 2) {
         for (size_t i = 0; i < width; i += 64) {
@@ -68,6 +60,35 @@ codec::Hash hash_tree_root(const BeaconBlockHeader& header) {
         }
     }
     return root;
+}
+
+std::optional<codec::Hash> beacon_withdrawals_root(std::span<const BeaconWithdrawal> withdrawals) {
+    if (withdrawals.size() > 16) return {};
+    std::array<unsigned char, 16 * 32> tree{};
+    for (size_t i = 0; i < withdrawals.size(); ++i) {
+        const auto& w = withdrawals[i];
+        std::array<unsigned char, 4 * 32> fields{};
+        boost::endian::store_little_u64(fields.data(), w.index);
+        boost::endian::store_little_u64(fields.data() + 32, w.validator_index);
+        std::ranges::copy(w.address, fields.begin() + 64);
+        boost::endian::store_little_u64(fields.data() + 96, w.amount_gwei);
+        std::ranges::copy(merkleize(fields), tree.begin() + 32 * i);
+    }
+    std::array<unsigned char, 64> mixed{};
+    std::ranges::copy(merkleize(tree), mixed.begin());
+    boost::endian::store_little_u64(mixed.data() + 32, withdrawals.size());
+    return hash_pair(mixed.data());
+}
+
+codec::Hash hash_tree_root(const BeaconBlockHeader& header) {
+    // SSZ containers pad five field roots to eight chunks with no length mix-in.
+    std::array<unsigned char, 8 * 32> tree{};
+    boost::endian::store_little_u64(tree.data(), header.slot);
+    boost::endian::store_little_u64(tree.data() + 32, header.proposer_index);
+    std::ranges::copy(header.parent_root, tree.begin() + 64);
+    std::ranges::copy(header.state_root, tree.begin() + 96);
+    std::ranges::copy(header.body_root, tree.begin() + 128);
+    return merkleize(tree);
 }
 
 codec::Hash proposer_domain(std::array<unsigned char, 4> fork_version, const codec::Hash& genesis_validators_root) {

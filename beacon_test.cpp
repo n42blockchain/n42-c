@@ -1,10 +1,46 @@
 #include "beacon.hpp"
 #include <algorithm>
+#include <boost/json.hpp>
+#include <fstream>
 #include <iostream>
 
 using namespace n42;
 
-int main() {
+// N42-gov5 ListSSZ[*Withdrawal].HashSSZ and fastssz agree at the Ethereum limit of 16.
+static bool withdrawals_match(std::span<const BeaconWithdrawal> items, std::string_view hex) {
+    auto root = beacon_withdrawals_root(items);
+    return root && std::ranges::equal(*root, codec::unhex(hex));
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2) {
+        std::ifstream file(argv[1]);
+        const auto block = boost::json::parse(file);
+        const auto& payload = block.at("message").at("body").at("execution_payload");
+        std::vector<BeaconWithdrawal> items;
+        for (auto& entry : payload.at("withdrawals").as_array()) {
+            auto& w = items.emplace_back();
+            w.index = std::stoull(entry.at("index").as_string().c_str());
+            w.validator_index = std::stoull(entry.at("validator_index").as_string().c_str());
+            auto address = codec::unhex(entry.at("address").as_string());
+            if (address.size() != w.address.size()) return 1;
+            std::ranges::copy(address, w.address.begin());
+            w.amount_gwei = std::stoull(entry.at("amount").as_string().c_str());
+        }
+        return !withdrawals_match(items, "0xf9287a3d37bc6eb486c524fece883d94647467181c30658b2986b18cad215ce1");
+    }
+    std::array<BeaconWithdrawal, 17> withdrawals{};
+    if (!withdrawals_match({}, "0x792930bbd5baac43bcc798ee49aa8185ef76bb3b44ba62b91d86ae569e4bb535") ||
+        !withdrawals_match(std::span(withdrawals).first(1),
+                           "0xd51a185d30953f7287c1470e73a64b642ab3e3368e54660cad6fc4f43d8d0eb2")) return 1;
+    for (size_t i = 0; i < withdrawals.size(); ++i) {
+        withdrawals[i] = {i, i + 1000, {}, 32'000'000'000 + i};
+        withdrawals[i].address.back() = static_cast<unsigned char>(i);
+    }
+    if (beacon_withdrawals_root(withdrawals) ||
+        !withdrawals_match(std::span(withdrawals).first(16),
+                           "0x0011deab4ef283b9e55e994f404ccfe221b84399d00037c9fb0d1855744199d1")) return 1;
+
     // Roots from github.com/ferranbt/fastssz v1.0.0 spectests.BeaconBlockHeader.HashTreeRoot.
     BeaconBlockHeader header{};
     auto matches = [&](std::string_view hex) {

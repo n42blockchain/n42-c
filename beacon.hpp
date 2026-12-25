@@ -2,6 +2,15 @@
 #include "codec.hpp"
 
 namespace n42 {
+struct BeaconWithdrawal {
+    uint64_t index, validator_index;
+    std::array<unsigned char, 20> address;
+    uint64_t amount_gwei;
+};
+
+// Ethereum consensus SSZ list root, with MAX_WITHDRAWALS_PER_PAYLOAD = 16.
+std::optional<codec::Hash> beacon_withdrawals_root(std::span<const BeaconWithdrawal> withdrawals);
+
 struct BeaconBlockHeader {
     uint64_t slot, proposer_index;
     codec::Hash parent_root, state_root, body_root;
