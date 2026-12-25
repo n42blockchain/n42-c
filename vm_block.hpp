@@ -36,8 +36,12 @@ public:
     // Throws on invalid trusted genesis or signer configuration.
     ProfileVoter(RoundOne voter, const boost::json::object& config);
     // Seal only. propose_peers still reserves the proposal and vote together.
+    std::optional<codec::Data> build_block(uint64_t current, codec::Bytes commit_qc, uint64_t slot_time,
+        std::span<const codec::Data> transactions, const std::function<codec::Data(codec::Bytes)>& sign) const;
     std::optional<codec::Data> build_empty_block(uint64_t current, codec::Bytes commit_qc, uint64_t slot_time,
-        const std::function<codec::Data(codec::Bytes)>& sign) const;
+        const std::function<codec::Data(codec::Bytes)>& sign) const {
+        return build_block(current, commit_qc, slot_time, {}, sign);
+    }
     struct ConsensusResult {
         uint64_t view;
         codec::Data vote; // Empty after Decide or NewView.

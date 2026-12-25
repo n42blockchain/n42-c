@@ -101,6 +101,7 @@ struct ProfileVoter::Confirmed {
 
 struct ProfileVoter::BuildContext {
     Header parent, child;
+    std::optional<ReplayVM> vm;
 };
 
 std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate,
@@ -158,6 +159,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             }
             return vm.apply(h, child, raw, paid);
         })) return {};
+    if (build) build->vm.emplace(std::move(vm));
     // Under the write lock accept only the revalidated lock or the exact new body.
     Data prior;
     if (saved && saved < blocks.size()) prior = std::move(blocks[saved - 1]);
@@ -660,12 +662,12 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
     return ConsensusResult{view, std::move(vote)};
 }
 
-std::optional<Data> ProfileVoter::build_empty_block(uint64_t current, Bytes commit_qc, uint64_t slot_time,
-    const std::function<Data(Bytes)>& sign) const {
+std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc, uint64_t slot_time,
+    std::span<const Data> transactions, const std::function<Data(Bytes)>& sign) const {
     auto index = leader(keys.size(), tenure, current);
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
     auto zero = decode_header(block_zero(genesis).value()).value();
-    BuildContext build{zero, zero}; // Block 1 carries genesis results.
+    BuildContext build{zero, zero, {}}; // Block 1 carries genesis results.
     auto voter = local;
     auto tip = replay(voter, {}, nullptr, false, &build);
     if (!tip || current <= tip->view) return {};
@@ -696,7 +698,15 @@ std::optional<Data> ProfileVoter::build_empty_block(uint64_t current, Bytes comm
     Address faucet;
     std::ranges::copy(unhex(hs.at("devFaucetAddress").as_string()), faucet.begin());
     auto maker = members[*index];
-    auto paid = encode_rewards(block_rewards(maker, faucet, quantity(hs.at("devBlockReward"))));
+    auto rewards = block_rewards(maker, faucet, quantity(hs.at("devBlockReward")));
+    auto paid = encode_rewards(rewards);
+    if (transactions.size() > h.limit / 21000) return {};
+    Data encoded;
+    for (const auto& tx : transactions) {
+        if (tx.size() > (64 << 20) - encoded.size()) return {};
+        append(encoded, rlp(tx));
+        if (encoded.size() > 64 << 20) return {};
+    }
     Data extra{'N','4','2','H'};
     extra.resize(12);
     boost::endian::store_little_u64(extra.data() + 4, current);
@@ -707,20 +717,28 @@ std::optional<Data> ProfileVoter::build_empty_block(uint64_t current, Bytes comm
     Data fields;
     auto field = [&](const auto& value) { append(fields, rlp(value)); };
     field(h.parent); field(Hash{}); field(maker); field(h.state_root);
-    field(transaction_root({})); field(h.receipts_root); field(h.bloom); field(0);
+    field(transaction_root(transactions)); field(h.receipts_root); field(h.bloom); field(0);
     field(h.number); field(h.limit); field(h.used); field(h.time); field(extra);
     auto seal_offset = fields.size() - 96;
     field(Hash{}); field(Data(8)); field(fee_bytes); field(keccak(paid)); field(0); field(0);
     field(*evidence); field(h.requests_hash); field(0); field(h.number); field(parent.mobile_registry_root);
-    auto header = decode_header(list(fields));
+    auto body = list(fields);
+    auto header = decode_header(body);
     if (!header) return {};
+    seal_offset += body.size() - fields.size();
+    append(body, list(encoded));
+    body.push_back(0xc0);
+    append(body, list(paid));
+    auto block = list(body);
+    if (block.size() > 64 << 20) return {};
+    if (!transactions.empty()) {
+        if (!build.vm) build.vm.emplace(genesis);
+        if (!build.vm->apply(*header, nullptr, transactions, rewards)) return {};
+    }
     auto seal = sign(header->seal_hash);
     if (!verify_bls_signature(local.voter_key, header->seal_hash, seal)) return {};
-    std::ranges::copy(seal, fields.begin() + seal_offset);
-    auto body = list(fields);
-    append(body, Data{0xc0, 0xc0});
-    append(body, list(paid));
-    return list(body);
+    std::ranges::copy(seal, block.begin() + (block.size() - body.size()) + seal_offset);
+    return block;
 }
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(

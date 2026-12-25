@@ -73,6 +73,17 @@ int main(int argc, char** argv) {
             blst_p1_compress(pub.data(), &pk);
             members[i].as_object()["blsKey"] = hex(pub);
         }
+        std::ifstream vectors(fs::path(argv[1]).parent_path().parent_path() / "execute-blocks.txt");
+        std::string line, tag, raw;
+        while (std::getline(vectors, line) && line != "genesis logs") {}
+        std::array<Data, 2> transfers;
+        for (auto& tx : transfers) {
+            CHECK(std::getline(vectors, line) && vectors >> tag >> raw && tag == "raw");
+            tx = unhex("0x" + raw);
+            std::getline(vectors, line);
+        }
+        g.at("alloc").as_object()["0xbbe8de86315808f7d16c5ae2650a17bbb22355f7"] =
+            {{"balance", "0x33b2e3c9fd0803ce8000000"}};
         g["extraData"] = hex(config_digest(config).value());
         auto parent = decode_header(block_zero(g).value()).value();
         auto genesis = parent.hash;
@@ -93,6 +104,9 @@ int main(int argc, char** argv) {
         std::vector<Hash> roots;
         auto confirmed = wire.directory / "confirmed.chk";
         Hash requests = parent.requests_hash;
+        Hash receipts = parent.receipts_root;
+        auto bloom = parent.bloom;
+        uint64_t used = 0;
         Hash evidence{};
         Data justify, prior_qc;
         for (unsigned char view : {1, 2, 3, 9, 10, 11, 13, 14, 15, 17, 18}) {
@@ -109,6 +123,8 @@ int main(int argc, char** argv) {
                 append(entry, rlp(amount));
                 append(paid, list(entry));
             }
+            std::vector<Data> txs;
+            if (view <= 2) txs.push_back(transfers[view - 1]);
             auto build = [&](unsigned delay, bool wrong_root) {
                 std::array<Data, 24> fields;
                 for (auto i : {0, 1, 3, 4, 5, 13, 16, 19, 20, 23}) fields[i].resize(32);
@@ -116,9 +132,10 @@ int main(int argc, char** argv) {
                 fields[2] = maker;
                 std::ranges::copy(vm.state.root(), fields[3].begin());
                 if (wrong_root) fields[3][0] ^= 1;
-                std::ranges::copy(transaction_root({}), fields[4].begin());
-                std::ranges::copy(view == 1 ? parent.receipts_root : receipts_root({}), fields[5].begin());
-                fields[6].resize(256);
+                std::ranges::copy(transaction_root(txs), fields[4].begin());
+                std::ranges::copy(receipts, fields[5].begin());
+                fields[6].assign(bloom.begin(), bloom.end());
+                if (used) export_bits(Fee(used), std::back_inserter(fields[10]), 8);
                 fields[8] = fields[22] = {static_cast<unsigned char>(parent.number + 1)};
                 export_bits(Fee(parent.limit), std::back_inserter(fields[9]), 8);
                 export_bits(Fee(parent.time + delay), std::back_inserter(fields[11]), 8);
@@ -138,7 +155,10 @@ int main(int argc, char** argv) {
                 for (auto& field : fields) append(payload, rlp(field));
                 auto header = list(payload);
                 auto h = decode_header(header).value();
-                append(header, Data{0xc0, 0xc0});
+                Data encoded;
+                for (const auto& tx : txs) append(encoded, rlp(tx));
+                append(header, list(encoded));
+                header.push_back(0xc0);
                 append(header, list(paid));
                 return std::pair{h, list(header)};
             };
@@ -193,7 +213,20 @@ int main(int argc, char** argv) {
                 CHECK(!builder.build_empty_block(view, {}, h.time, sign));
                 CHECK(!builder.build_empty_block(view, prior_qc, h.time, sign));
             }
-            auto built = builder.build_empty_block(view, justify, h.time, sign);
+            if (view <= 2) {
+                unsigned seals = 0;
+                auto count = [&](Bytes msg) { ++seals; return sign(msg); };
+                txs.push_back(txs.front());
+                CHECK(!builder.build_block(view, justify, h.time, txs, count));
+                auto [duplicate, body] = build(8, false);
+                CHECK(!reserve(duplicate, body));
+                txs.pop_back();
+                txs.front().back() ^= 1;
+                CHECK(!builder.build_block(view, justify, h.time, txs, count));
+                txs.front().back() ^= 1;
+                CHECK(!seals);
+            }
+            auto built = builder.build_block(view, justify, h.time, txs, sign);
             CHECK(built && *built == block);
             block = std::move(*built);
             auto prepare = reserve(h, block);
@@ -1058,8 +1091,18 @@ int main(int argc, char** argv) {
             } else CHECK(voter().decide(justify));
             CHECK(voter().recover().value().block == h.hash);
             CHECK(load_checkpoint(dir / "confirmed.chk", roots));
-            auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, {}, rewards);
+            auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, txs, rewards);
             CHECK(result);
+            if (view <= 2) {
+                Address to{};
+                to.back() = 0xe1;
+                CHECK(result->receipts.size() == 1 && result->receipts.front().success);
+                CHECK(vm.accounts.at(to).balance == amount);
+                if (view == 1) CHECK(result->used == 183600);
+            }
+            used = result->used;
+            receipts = receipts_root(result->receipts);
+            bloom = logs_bloom(result->receipts);
             requests = result->requests;
             parent = h;
             CommitteePool pool{{}, 200000, 512, 1000000};
