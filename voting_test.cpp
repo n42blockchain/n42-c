@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
         RoundOne b{dir / "b", vm.chain_id, genesis, unhex(members[1].at("blsKey").as_string())};
         CHECK(fs::create_directory(a.directory) && a.initialize({}));
         CHECK(fs::create_directory(b.directory) && b.initialize({}));
-        Data tc, network_tc, old_vote;
+        Data tc, network_tc, old_vote, old_decision;
         std::vector<Hash> roots;
         auto confirmed = wire.directory / "confirmed.chk";
         Hash requests = parent.requests_hash;
@@ -416,6 +416,15 @@ int main(int argc, char** argv) {
                 // Receive Prepared and fetch its block on the pruned connection.
                 bool pruned_source = view == 10 && !rival && id != first_stream && std::ranges::equal(t, topic);
                 auto& source = pruned_source ? other_script : script;
+                if (view == 2 && id == first_stream) {
+                    int space = 65536;
+                    if (setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &space, sizeof space)) std::abort();
+                    Data backlog;
+                    for (int i = 0; i < 33; ++i) append(backlog, publication(topic, old_vote));
+                    append(backlog, publication(decisions, old_decision));
+                    append(backlog, rpc);
+                    rpc = std::move(backlog);
+                }
                 if (!payload.empty() && (!source.send_all(frame(2, 0, Bytes(rpc).first(1))) ||
                     !source.send_all(frame(2, 0, Bytes(rpc).subspan(1))))) std::abort();
                 if (!hit && (!source.send_all(frame(id, 2, hello)) || !source.send_all(frame(id, 0, by_hash)))) std::abort();
@@ -428,7 +437,8 @@ int main(int argc, char** argv) {
                 auto voter = ProfileVoter(wire, g);
                 // The proposal and queued conflict arrive on the second connection.
                 std::array routes{std::ref(other_peer), std::ref(client_peer)};
-                auto result = split ? voter.vote_peers(routes, id, view, other.time, signer)
+                auto result = view == 2 ? voter.vote_peers(std::span(routes).last(1), id, view, other.time, signer, 1)
+                            : split ? voter.vote_peers(routes, id, view, other.time, signer)
                                     : voter.vote_peer(client_peer, id, view, other.time, signer);
                 if (pushed && (!expect(frame(4, 2, {}, 1)) || !expect(frame(4, 0, hello)) ||
                     !expect(frame(4, 0, push)) || !expect(rejected ? frame(4, 8, {}, 1) : frame(4, 4, Data{0}))))
@@ -662,7 +672,7 @@ int main(int argc, char** argv) {
                     if (view == 2 && request.front() == 1) {
                         // Delayed copies must not fill the 32-message queue before current votes.
                         for (int i = 0; i < 33; ++i)
-                            if (!send(topic, old_vote)) return Data{};
+                            if (!send(i % 2 ? decisions : topic, i % 2 ? old_decision : old_vote)) return Data{};
                     }
                     if (view == 14) {
                         // The first peer stalls partway through a subscription RPC.
@@ -704,7 +714,8 @@ int main(int argc, char** argv) {
                         Bytes prune = view == 10 && request.front() == 1 ? Bytes(topic) : Bytes{};
                         if (!other_script.send_all(frame(2, 0, publication(topic, right->vote, prune)))) return Data{};
                     } else if (!send(topic, right->vote)) return Data{};
-                    auto result = split ? collector.collect_peers(peers, reply) : collector.collect_peer(client_peer, reply);
+                    auto result = view == 2 ? collector.collect_peers(std::span(peers).first(1), reply, {}, 1)
+                                : split ? collector.collect_peers(peers, reply) : collector.collect_peer(client_peer, reply);
                     int status;
                     if (responder && (waitpid(responder, &status, 0) != responder ||
                         !WIFEXITED(status) || WEXITSTATUS(status))) return Data{};
@@ -792,6 +803,7 @@ int main(int argc, char** argv) {
             append(envelope, decide);
             if (published.empty()) published = encode_consensus_gossip(envelope);
             CHECK(decode_consensus_gossip(published) == envelope);
+            if (view == 1) old_decision = published;
             CHECK(!receive(envelope, block));
             unsigned lookups = 0;
             auto deliver = [&](Bytes compressed, Bytes body) {

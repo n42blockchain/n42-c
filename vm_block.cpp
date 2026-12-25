@@ -328,6 +328,29 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     return TimeoutResult{*next, std::move(tc)};
 }
 
+// Consume obsolete traffic before it fills the deferred queue. A timeout alone
+// does not finalize a view, so late decisions above the confirmed tip still matter.
+static std::optional<PeerSocket::Publication> next_consensus(
+    std::span<const std::reference_wrapper<PeerSocket>> peers, const RoundOne& local,
+    uint64_t current, uint64_t finalized, auto accept) {
+    if (finalized && finalized >= current) return {};
+    for (;;) {
+        bool stale = false;
+        auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
+            auto decoded = decode_consensus_gossip(item.packet);
+            Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
+            if (bare.size() >= 13) {
+                auto view = boost::endian::load_little_u64(bare.data() + 5);
+                if (is_vote(bare)) stale = view < current;
+                else if (bare[0] == 1 || bare[0] == 4 || bare[0] == 7)
+                    stale = finalized && view <= finalized;
+            }
+            return stale || accept(bare, item.decisions);
+        });
+        if (!stale) return packet;
+    }
+}
+
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peer(PeerSocket& socket,
     uint32_t lookup_stream, uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
     auto peer = std::ref(socket);
@@ -336,15 +359,14 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peer(PeerSocket&
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t lookup_stream,
-    uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
+    uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign, uint64_t finalized) const {
     if (!(lookup_stream & 1)) return {};
     auto routed = [&] {
         return std::ranges::any_of(peers, [](PeerSocket& peer) { return peer.can_publish(); });
     };
     bool needs_vote = false;
-    auto message = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& packet) {
-        if (packet.decisions) return true;
-        auto bare = decode_consensus_gossip(packet.packet);
+    auto message = next_consensus(peers, local, current, finalized, [&](Bytes bare, bool decisions) {
+        if (decisions) return true;
         if (is_vote(bare) || (!bare.empty() && bare[0] == 5)) return false;
         needs_vote = !bare.empty() && (bare.front() == 1 || bare.front() == 4);
         return true;
@@ -440,7 +462,7 @@ std::optional<Data> ProfileVoter::collect_peer(PeerSocket& socket, Bytes local_v
 }
 
 std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
-    Bytes local_vote, Bytes block) const {
+    Bytes local_vote, Bytes block, uint64_t finalized) const {
     const auto quorum = quorum_size(keys.size());
     if (peers.empty() || peers.size() > std::max<size_t>(1, keys.size() - 1)) return {};
     auto first = decode_consensus_gossip(local_vote);
@@ -456,10 +478,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     std::optional<Data> certificate;
     const auto view = boost::endian::load_little_u64(votes.front().data() + 5);
     while (votes.size() < quorum) {
-        bool stale = false;
-        auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
-            auto decoded = decode_consensus_gossip(item.packet);
-            Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
+        auto packet = next_consensus(peers, local, view, finalized, [&](Bytes bare, bool) {
             // A CommitQC can arrive even before Prepared. Without the body leave it queued.
             if (bare.size() >= 49 && ((preparing && bare[0] == 4) ||
                 (bare[0] == 7 && (!preparing || !block.empty()))) &&
@@ -467,16 +486,11 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 certificate.emplace(bare.begin(), bare.end());
                 return true;
             }
-            if (is_vote(bare)) {
-                // A relayed vote from a previous view cannot contribute to this or a later quorum.
-                stale = boost::endian::load_little_u64(bare.data() + 5) < view;
-                return stale || same_round(bare, votes.front());
-            }
+            if (is_vote(bare)) return same_round(bare, votes.front());
             // Leave proposals and other certificates for vote_peer. Fail on unsupported input.
             return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 5 && bare[0] != 7);
         });
         if (!packet) return {};
-        if (stale) continue;
         if (certificate) break;
         if (packet->decisions) return {};
         auto vote = decode_consensus_gossip(packet->packet);

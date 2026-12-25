@@ -47,10 +47,10 @@ public:
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream = 0) const;
     std::optional<ConsensusResult> vote_peer(PeerSocket& socket, uint32_t lookup_stream,
         uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;
-    // Use a lookup stream ID fresh on every selected connection.
+    // Use a fresh lookup stream ID. Only pass a finalized view after durable confirmation.
     std::optional<ConsensusResult> vote_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint32_t lookup_stream, uint64_t current, uint64_t now,
-        const std::function<codec::Data(codec::Bytes)>& sign) const;
+        const std::function<codec::Data(codec::Bytes)>& sign, uint64_t finalized = 0) const;
     // Vote directly on a collected Prepared without waiting for a peer echo.
     std::optional<ConsensusResult> commit_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         codec::Bytes prepared, codec::Bytes block, uint64_t current,
@@ -66,7 +66,7 @@ public:
     std::optional<codec::Data> collect_peer(PeerSocket& socket, codec::Bytes local_vote, codec::Bytes block = {}) const;
     // Collect a signer quorum across ready connections, then publish on all open routes.
     std::optional<codec::Data> collect_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
-        codec::Bytes local_vote, codec::Bytes block = {}) const;
+        codec::Bytes local_vote, codec::Bytes block = {}, uint64_t finalized = 0) const;
     // Bind the decoder to the subscribed topic, never infer it from packet contents.
     enum class Topic { hotstuff_consensus, decisions };
     std::optional<ConsensusResult> handle_gossip(codec::Bytes packet,
