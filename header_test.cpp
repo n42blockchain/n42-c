@@ -7,7 +7,30 @@
 
 using namespace n42;
 int main(int argc, char** argv) {
-    if (argc != 2) return 1;
+    if (argc != 3) return 1;
+    CommitteePool standard{{}, 200000, 512, 1000000};
+    standard.seed.fill(1);
+    CommitteePool small{standard.seed, 64, 8, 100};
+    std::ifstream cases(argv[2]);
+    Header parent{}, child{};
+    unsigned count = 0;
+    uint64_t active;
+    for (std::string kind, hash, receipts, bytes, root;
+         cases >> kind >> parent.number >> hash >> receipts >> active >> bytes >> root;) {
+        auto pool = kind == "standard" ? standard : small;
+        if (hash.size() != 64 || receipts.size() != 64 || root.size() != 64) return 1;
+        boost::algorithm::unhex(hash, parent.hash.begin());
+        boost::algorithm::unhex(receipts, parent.receipts_root.begin());
+        boost::algorithm::unhex(root, child.evidence_root.begin());
+        if (!check_evidence(child, parent, pool)) return 1;
+        parent.receipts_root[0] ^= 1;
+        if (check_evidence(child, parent, pool)) return 1;
+        ++count;
+    }
+    if (count != 11 || check_evidence(child, parent, {small.seed, 65536, 65536, 0}) ||
+        check_evidence(child, parent, {small.seed, 7, 8, 0}) ||
+        check_evidence(child, parent, {small.seed, 1, 0, 0}) ||
+        check_evidence(child, parent, {small.seed, UINT64_MAX, 1, 2})) return 1;
     std::ifstream file(argv[1]);
     // Validator order from genesis/unbound.json.
     std::vector<Address> validators;
@@ -46,6 +69,7 @@ int main(int argc, char** argv) {
                 if (links(wrong, chain.front(), chain.front().time, 8000)) return 1;
             }
             if (!chain.empty() && !links(*h, chain.back(), chain.front().time, 8000)) return 1;
+            if (h->number && !check_evidence(*h, chain.back(), standard)) return 1;
             if (h->number && !check_committee(*h, validators, 1, chain)) return 1;
             if (h->number == 2) {
                 if (check_committee(*h, std::span(validators).first(3), 1, chain)) return 1;

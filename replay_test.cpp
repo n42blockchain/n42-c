@@ -92,6 +92,12 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
     if (!genesis) return false;
     const auto& config = genesis->at("config");
     const auto& hs = config.at("hotstuff");
+    const auto& params = hs.at("committeePool");
+    CommitteePool pool{{}, params.at("poolSize").to_number<uint64_t>(),
+                       params.at("committeeSize").to_number<uint64_t>(), params.at("rampBlocks").to_number<uint64_t>()};
+    auto seed = unhex(params.at("seedHex").as_string());
+    if (seed.size() != pool.seed.size()) return false;
+    std::ranges::copy(seed, pool.seed.begin());
     auto tenure = hs.at("leaderTenure").to_number<uint64_t>();
     auto interval = hs.at("blockIntervalMs").to_number<uint64_t>();
     auto faucet = address(hs.at("devFaucetAddress").as_string());
@@ -152,6 +158,7 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
 #endif
             raw.clear();
             if (!links(h, chain.back(), chain.front().time, interval) ||
+                !check_evidence(h, chain.back(), pool) ||
                 !check_committee(h, members, tenure, chain) ||
                 !verify_seal(h, keys.at(*leader(keys.size(), tenure, h.view)))) return false;
             if (h.qc) {

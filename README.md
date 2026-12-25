@@ -65,9 +65,10 @@ With both fixture sets, CTest runs 23 tests. The checks cover the following case
 | State updates | Eight state roots and three roots across a 2,048-slot boundary, including replacements and deletions |
 | Transactions | Envelope types 0, 1, 2 and 4, sender recovery, eight transaction roots and a 1,000-item trie |
 | Pre-vote checks | 16 gas and fee cases plus 126 batch verdicts covering balances, nonces and authorization conflicts |
+| Committee evidence | 11 reference roots covering pool growth, plus altered parent receipt roots |
 | Recorded chains | 47 blocks, 45 commit certificates, 94 rewards and 174 transactions across two chains |
 
-Run `ctest --test-dir build -R replay -V` to check the recorded chains. This test reconstructs headers and signed transactions from RPC rows. It checks links, signatures, fee rules and transaction roots. The default build reads post-genesis state roots from the recordings. Enable the VM tests below to recompute them.
+Run `ctest --test-dir build -R replay -V` to check the recorded chains. This test reconstructs headers and signed transactions from RPC rows. It checks links, signatures, fee rules and transaction roots. It also recomputes the B5 evidence root for each header using the genesis committee pool. The seed is public. This check confirms deterministic encoding and provides no proof of a vote. Commit certificates are verified separately. The default build reads post-genesis state roots from the recordings. Enable the VM tests below to recompute them.
 
 The in-memory account map stores balances, nonces, code and storage. Its change set updates the state tree, including deleted accounts and cleared slots. Reversible batches can be undone in reverse order, including across twig boundaries. Persistent historical reads are pending. Pre-vote checks apply before a validator signs a proposal. Importing a certified block requires separate execution checks.
 

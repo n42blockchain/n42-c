@@ -1,6 +1,10 @@
 #include "header.hpp"
 #include <algorithm>
 #include <bit>
+#include <blake3.h>
+#include <blst.h>
+#include <openssl/sha.h>
+#include <map>
 #include <boost/endian/conversion.hpp>
 #include "seal.hpp"
 
@@ -93,6 +97,66 @@ bool check_committee(const Header& h, std::span<const Address> validators, uint6
         return false;
     return std::ranges::any_of(ancestors.rbegin(), ancestors.rend(),
                                [&](const Header& a) { return a.hash == h.qc->block; });
+}
+
+bool check_evidence(const Header& child, const Header& parent, const CommitteePool& pool) {
+    using namespace boost::endian;
+    if (!parent.number) return child.evidence_root == codec::Hash{};
+    const auto size = pool.committee_size;
+    if (!size || size > UINT16_MAX || size > pool.pool_size ||
+        pool.ramp_blocks > UINT64_MAX / pool.pool_size) return false;
+    const auto active = parent.number >= pool.ramp_blocks ? pool.pool_size :
+        size + (pool.pool_size - size) * parent.number / pool.ramp_blocks;
+
+    // Partial Fisher-Yates shuffle. Only the selected public simulation keys are needed.
+    std::array<unsigned char, 40> message, draw, input;
+    store_little_u64(message.data(), parent.number);
+    std::ranges::copy(parent.hash, message.begin() + 8);
+    if (!SHA256(message.data(), message.size(), draw.data())) return false;
+    std::ranges::copy(pool.seed, input.begin());
+    std::map<uint64_t, uint64_t> moved;
+    auto slot = [&](uint64_t i) { auto it = moved.find(i); return it == moved.end() ? i : it->second; };
+    blst_fr sum{};
+    for (uint64_t i = 0; i < size; ++i) {
+        codec::Hash hash;
+        store_little_u64(draw.data() + 32, i);
+        if (!SHA256(draw.data(), draw.size(), hash.data())) return false;
+        auto j = i + load_little_u64(hash.data()) % (active - i);
+        store_big_u64(input.data() + 32, slot(j));
+        moved[j] = slot(i);
+        if (!SHA256(input.data(), input.size(), hash.data())) return false;
+        blst_scalar key;
+        blst_keygen(&key, hash.data(), hash.size(), nullptr, 0);
+        blst_fr term;
+        blst_fr_from_scalar(&term, &key);
+        blst_fr_add(&sum, &sum, &term);
+    }
+
+    static constexpr unsigned char dst[] = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+    blst_scalar key;
+    blst_scalar_from_fr(&key, &sum);
+    if (!blst_sk_check(&key)) return false;
+    blst_p2 point, signature;
+    blst_hash_to_g2(&point, message.data(), message.size(), dst, sizeof(dst) - 1, nullptr, 0);
+    blst_sign_pk_in_g1(&signature, &point, &key);
+
+    // Both attestations use the same aggregate signature, count and all-member bitmap.
+    codec::Data signed_by(98 + (size + 7) / 8, 0xff);
+    blst_p2_compress(signed_by.data(), &signature);
+    store_little_u16(signed_by.data() + 96, size);
+    if (size % 8) signed_by.back() = (1u << (size % 8)) - 1;
+    codec::Data evidence(message.begin(), message.end());
+    codec::append(evidence, signed_by);
+    evidence.push_back(1);
+    codec::append(evidence, parent.receipts_root);
+    codec::append(evidence, signed_by);
+    evidence.resize(evidence.size() + 8); // Zero mobile timestamp.
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    blake3_hasher_update(&hasher, evidence.data(), evidence.size());
+    codec::Hash root;
+    blake3_hasher_finalize(&hasher, root.data(), root.size());
+    return root == child.evidence_root;
 }
 
 bool links(const Header& child, const Header& parent, uint64_t genesis_time, uint64_t interval_ms) {
