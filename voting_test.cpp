@@ -615,6 +615,15 @@ int main(int argc, char** argv) {
                             collector.collect_peer(client_peer, reply) ||
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
+                    if (view == 1 && request.front() == 4) {
+                        if (!send(topic, left->vote) || !send(topic, right->vote) ||
+                            setenv("N42_TEST_FAIL_DIR_SYNC", "decision-1", 1)) return Data{};
+                        auto failed = collector.collect_peer(client_peer, reply);
+                        unsigned char extra;
+                        if (unsetenv("N42_TEST_FAIL_DIR_SYNC") || failed ||
+                            recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0 ||
+                            ProfileVoter(wire, g).recover().value().block != parent.hash) return Data{};
+                    }
                     // Keep all three remote routes in view 14, even though only two votes are needed.
                     std::array routes{std::ref(client_peer), std::ref(other_peer), std::ref(idle_peer)};
                     auto peers = std::span(routes).first(view == 14 ? 3 : 2);
@@ -688,6 +697,9 @@ int main(int argc, char** argv) {
                 };
                 auto collected = collect(offer, first->vote);
                 CHECK(collected == prepared && published.empty());
+                // A prepared child cannot confirm its parent's execution.
+                if (roots.empty()) CHECK(!fs::exists(confirmed));
+                else CHECK(load_checkpoint(confirmed, roots));
                 CHECK(!exchange({}, {}, true));
                 prepared = std::move(collected);
                 CHECK(!receive(offer, block));
@@ -712,18 +724,21 @@ int main(int argc, char** argv) {
                     CHECK(second && decode_consensus_gossip(second->vote) == packet(3, h.hash, {}, sign(*commit)));
                     collected = collect(prepared, second->vote);
                     CHECK(collected == decide && !published.empty());
+                    // Restart before receiving either copy of our own Decide.
+                    CHECK(ProfileVoter(wire, g).recover().value().block == h.hash);
                     decide = std::move(collected);
                 }
                 CHECK(!receive(prepared, block));
                 CHECK(calls == (view == 11 ? 1 : 2));
             }
+            const auto expected_tip = published.empty() ? parent.hash : h.hash;
             malformed = decide;
             malformed[5] ^= 1;
             CHECK(!receive(malformed, block));
             malformed = decide;
             malformed[17] ^= 1;
             CHECK(!receive(malformed, block));
-            CHECK(ProfileVoter(wire, g).recover().value().block == parent.hash);
+            CHECK(ProfileVoter(wire, g).recover().value().block == expected_tip);
             CHECK(ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
             CHECK(ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
             // E17 repeats the bare decision inside a chain-bound v4 envelope.
@@ -755,10 +770,7 @@ int main(int argc, char** argv) {
             malformed = envelope;
             malformed[83 + 53 + 48] ^= 1;
             CHECK(!deliver(encode_consensus_gossip(malformed), block));
-            CHECK(ProfileVoter(wire, g).recover().value().block == parent.hash);
-            // A prepared child cannot confirm its parent's execution.
-            if (roots.empty()) CHECK(!fs::exists(confirmed));
-            else CHECK(load_checkpoint(confirmed, roots));
+            CHECK(ProfileVoter(wire, g).recover().value().block == expected_tip);
             auto final = view == 2 ? exchange({}, {}) : exchange(decisions, published);
             CHECK(final && final->view == view + 1 && final->vote.empty());
             roots.push_back(h.state_root);

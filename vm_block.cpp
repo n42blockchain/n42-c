@@ -411,7 +411,9 @@ std::optional<Data> ProfileVoter::collect_gossip(std::span<const Data> packets, 
         if (!is_vote(vote)) return {};
         votes.push_back(std::move(vote));
     }
-    return encode_certificate(votes, decisions);
+    auto certificate = collect_votes(votes);
+    if (!certificate) return {};
+    return encode_certificate(*certificate, decisions);
 }
 
 std::optional<Data> ProfileVoter::collect_peer(PeerSocket& socket, Bytes local_vote) const {
@@ -457,7 +459,11 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         votes.push_back(std::move(vote));
     }
     Data decisions;
-    auto result = encode_certificate(votes, &decisions);
+    auto certificate = collect_votes(votes);
+    if (!certificate) return {};
+    // The locally encoded E16 Decide ends with the CommitQC after its length field.
+    if (certificate->front() == 7 && !decide(Bytes(*certificate).subspan(53))) return {};
+    auto result = encode_certificate(*certificate, &decisions);
     if (!result) return {};
     bool sent = false;
     for (PeerSocket& socket : peers) {
@@ -474,19 +480,17 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     return result;
 }
 
-std::optional<Data> ProfileVoter::encode_certificate(std::span<const Data> votes, Data* decisions) const {
-    auto result = collect_votes(votes);
-    if (!result) return {};
-    if (decisions && result->front() == 7) {
+std::optional<Data> ProfileVoter::encode_certificate(Bytes certificate, Data* decisions) const {
+    if (decisions && certificate.front() == 7) {
         auto envelope = decision_prefix(local);
         auto offset = envelope.size();
         envelope.resize(offset + 4);
-        boost::endian::store_little_u32(envelope.data() + offset, result->size());
-        append(envelope, *result);
+        boost::endian::store_little_u32(envelope.data() + offset, certificate.size());
+        append(envelope, certificate);
         *decisions = encode_consensus_gossip(envelope);
         if (decisions->empty()) return {};
     }
-    return encode_consensus_gossip(*result);
+    return encode_consensus_gossip(certificate);
 }
 
 std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) const {

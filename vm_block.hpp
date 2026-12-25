@@ -24,7 +24,7 @@ class ProfileVoter {
     std::vector<codec::Data> keys;
     uint64_t tenure, epoch_length;
 
-    std::optional<codec::Data> encode_certificate(std::span<const codec::Data> votes, codec::Data* decisions) const;
+    std::optional<codec::Data> encode_certificate(codec::Bytes certificate, codec::Data* decisions) const;
     std::optional<codec::Data> reserve_round(const Header& h, codec::Bytes block, uint64_t view,
         codec::Bytes justify, std::optional<codec::Bytes> signature, uint64_t now) const;
     struct Confirmed;
@@ -57,7 +57,7 @@ public:
     };
     std::optional<TimeoutResult> timeout_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint32_t lookup_stream, uint64_t current, const std::function<codec::Data(codec::Bytes)>& sign) const;
-    // Complete one quorum from our signed packet and consecutive peer votes.
+    // Both peer collectors persist a matching decision before publishing it.
     std::optional<codec::Data> collect_peer(PeerSocket& socket, codec::Bytes local_vote) const;
     // Collect a signer quorum across ready connections, then publish on all open routes.
     std::optional<codec::Data> collect_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
