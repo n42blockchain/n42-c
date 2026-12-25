@@ -2,6 +2,10 @@
 #include "recording.hpp"
 #include <boost/crc.hpp>
 #include <bit>
+#include <cerrno>
+#include <cstdio>
+#include <netinet/in.h>
+#include <poll.h>
 #include <fstream>
 #include <string>
 #include <sys/socket.h>
@@ -172,12 +176,64 @@ static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset,
     return true;
 }
 
+static bool dial(const char* cli, const char* path, const char* head) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof address;
+    if (listener < 0) return false;
+    if (bind(listener, reinterpret_cast<sockaddr*>(&address), size)) {
+        if (errno != EPERM && errno != EACCES) return false;
+        std::puts("TCP loopback unavailable: bind denied");
+        close(listener);
+        listener = -1;
+    } else if (listen(listener, 1) || getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size)) return false;
+
+    const char* pin = "noise:0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    auto run = [&](std::string endpoint, const char* mode, bool valid) {
+        int input[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, input)) return false;
+        auto pid = fork();
+        if (!pid) {
+            if (listener >= 0) close(listener);
+            close(input[1]);
+            dup2(input[0], STDIN_FILENO);
+            execl(cli, cli, "peer-sync", path, endpoint.c_str(), mode, head, nullptr);
+            _exit(127);
+        }
+        close(input[0]);
+        shutdown(input[1], SHUT_WR);
+        bool ok = true;
+        if (valid) {
+            pollfd event{listener, POLLIN, 0};
+            if (poll(&event, 1, 5000) != 1) return false;
+            int fd = accept(listener, nullptr, nullptr);
+            ok = fd >= 0 && multiplex(fd, {}, {}, {}, false, true, {}, false);
+            close(fd);
+        }
+        char byte;
+        int result;
+        ok = pid > 0 && waitpid(pid, &result, 0) == pid && WIFEXITED(result) &&
+             WEXITSTATUS(result) == 1 && ok && recv(input[1], &byte, 1, 0) == 0;
+        close(input[1]);
+        return ok;
+    };
+    // Invalid TCP arguments must never start plaintext status negotiation on stdin.
+    if (!run("tcp:65536", pin, false) || !run("tcp:35001", "yamux", false)) return false;
+    if (listener < 0) return true;
+    bool ok = run("tcp:" + std::to_string(ntohs(address.sin_port)), pin, true);
+    close(listener);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) return 1;
     std::string prefix = argv[1], path = prefix + "-genesis.json";
     std::ifstream file(path), rows(prefix + ".txt");
     auto genesis = parse_genesis_json(std::string(std::istreambuf_iterator<char>{file}, {}));
     auto head = "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96";
+    if (!dial(argv[2], path.c_str(), head)) return 1;
     Data status{0}, answer;
     Hash chain;
     size_t last{};

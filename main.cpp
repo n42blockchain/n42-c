@@ -10,6 +10,7 @@
 #include "checkpoint.hpp"
 #include <algorithm>
 #include <charconv>
+#include <netinet/in.h>
 #include <vector>
 #include <sstream>
 #endif
@@ -45,7 +46,7 @@ int main(int argc, char** argv) try {
     if (!sync && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | noise:PUBLIC_KEY) HEAD_HASH\n"
+        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) HEAD_HASH\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
@@ -295,11 +296,31 @@ int main(int argc, char** argv) try {
         return 1;
     }
     if (sync || command == "peer-status") {
+        int fd = STDIN_FILENO;
+        std::string_view mode = sync && argc == 5 ? argv[3] : "";
+#ifdef N42_WITH_VM
+        sockaddr_in address{};
+        if (sync && std::string_view(argv[3]).starts_with("tcp:")) {
+            if (argc != 6 || !std::string_view(argv[4]).starts_with("noise:")) return 1;
+            mode = argv[4];
+            auto text = std::string_view(argv[3]).substr(4);
+            uint16_t port{};
+            auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), port);
+            if (ec != std::errc{} || end != text.data() + text.size() || !port) return 1;
+            address.sin_family = AF_INET;
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            address.sin_port = htons(port);
+            fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) return 1;
+        }
+#endif
         timeval timeout{5, 0};
         for (int option : {SO_RCVTIMEO, SO_SNDTIMEO})
-            if (setsockopt(STDIN_FILENO, SOL_SOCKET, option, &timeout, sizeof timeout)) return 1;
-        n42::PeerSocket socket(STDIN_FILENO);
-        std::string_view mode = sync && argc == 5 ? argv[3] : "";
+            if (setsockopt(fd, SOL_SOCKET, option, &timeout, sizeof timeout)) return 1;
+#ifdef N42_WITH_VM
+        if (address.sin_port && connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address)) return 1;
+#endif
+        n42::PeerSocket socket(fd);
         bool yamux = mode == "yamux" || mode.starts_with("noise:");
         if (mode.starts_with("noise:") && !socket.noise(n42::codec::unhex(mode.substr(6)))) return 1;
         auto head = n42::peer_status(socket, header->hash, 0, yamux);

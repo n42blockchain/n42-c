@@ -4,7 +4,7 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can import consecutive peer ranges in memory. Continuous sync, general EVM execution, voting and an RPC server are pending. Keep real keys and funds out of tests.
+**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges in memory. Continuous sync, general EVM execution, voting and an RPC server are pending. Keep real keys and funds out of tests.
 
 ## Build
 
@@ -56,12 +56,20 @@ The height is an unverified peer claim. This command does not dial a node, authe
 
 Run `./build/vm/n42-c peer-sync GENESIS RANGE_FD... HEAD_HASH` with a trusted local peer. Supply the status socket on standard input and one or more inherited duplex sockets (descriptors 3 or higher) as separate arguments. For example, `peer-sync GENESIS 3 4 HEAD_HASH` can make two range requests. The parent must dial and authenticate the peer and bridge each socket to a fresh substream on the same connection.
 
-For one connection, pass a connected duplex socket on standard input and choose one of these modes.
+To dial a trusted sibling node directly, run
+
+```sh
+./build/vm/n42-c peer-sync GENESIS tcp:PORT noise:PUBLIC_KEY HEAD_HASH
+```
+
+Use the node's libp2p port (decimal 1–65535) and the pinned identity key described below. The CLI connects only to IPv4 loopback (`127.0.0.1`). It requires Noise, ignores standard input and never retries on a different transport. It sets five-second socket send and receive timeouts.
+
+For an existing connection, pass a connected duplex socket on standard input and choose one of these modes.
 
 - `./build/vm/n42-c peer-sync GENESIS noise:PUBLIC_KEY HEAD_HASH` starts at the first byte of a raw connection. Replace `PUBLIC_KEY` with the independently trusted peer identity key in `0x` hex (33-byte compressed secp256k1 or 32-byte Ed25519). The CLI negotiates `/noise`, runs Noise XX with X25519, ChaCha20-Poly1305 and SHA-256, and verifies the pinned key and its signature on the responder's Noise static key. It generates a disposable Ed25519 identity and fresh X25519 keys for each run. It accepts canonical key and signature fields without protobuf extensions. Authentication failure ends the run without a plaintext retry.
 - `./build/vm/n42-c peer-sync GENESIS yamux HEAD_HASH` starts with a plaintext stream after the parent has authenticated the peer with Noise and before multiplexer selection.
 
-In both modes the CLI negotiates `/yamux/1.0.0`, checks status on stream 1, requests identify on stream 3 and opens streams 5, 7 and so on for successive ranges. It handles one outbound RPC at a time, replenishes the receive window and answers pings. A reset of the active stream or loss of the connection before its FIN fails the run.
+On both dialed and supplied single connections the CLI negotiates `/yamux/1.0.0`, checks status on stream 1, requests identify on stream 3 and opens streams 5, 7 and so on for successive ranges. It handles one outbound RPC at a time, replenishes the receive window and answers pings. A reset of the active stream or loss of the connection before its FIN fails the run.
 
 While reading yamux frames, the CLI handles up to two inbound streams so the peer can open identify and status together. Its `/ipfs/id/1.0.0` response reports protocol version `/n42/1.0.0`, agent `n42-c` and support for identify and `/rpc/status/1/ssz_snappy`. Noise mode includes the disposable public key used in the handshake. The parent-authenticated mode omits the key. The CLI resets excess streams and unsupported protocols. It does not advertise listening addresses.
 
@@ -69,11 +77,11 @@ Before requesting bodies, the CLI negotiates `/ipfs/id/1.0.0` and closes its wri
 
 For inbound status, the CLI buffers up to 1024 encoded request bytes until the peer closes its write side. It resets oversized requests. A malformed completed request or a different genesis hash aborts sync. The reply reports the trusted genesis and height zero throughout the run. Staged blocks are private and the CLI does not serve bodies.
 
-After the genesis check, the CLI requests committed blocks 1 through N with stride 1 over AM30 `/rpc/bodies_by_range/1/ssz_snappy`. In both single-connection modes N is the reported height. With separate sockets N is the smaller of the reported height and 1024 times the number of range sockets. Supply the independently trusted hash of block N as `HEAD_HASH`. The peer must report at least height 2.
+After the genesis check, the CLI requests committed blocks 1 through N with stride 1 over AM30 `/rpc/bodies_by_range/1/ssz_snappy`. For a single connection N is the reported height. With separate sockets N is the smaller of the reported height and 1024 times the number of range sockets. Supply the independently trusted hash of block N as `HEAD_HASH`. The peer must report at least height 2.
 
 Each request asks for up to 1024 remaining blocks. After a clean EOF following one or more complete bodies, the CLI requests the next missing height on a fresh stream until it reaches N. Each body needs a success code, the first four genesis bytes and a checksummed Snappy chunk containing at most 64 MiB of decoded block RLP. An empty reply, a truncated body, extra data beyond the requested count, too few streams, a wrong hash or a validation failure discards the entire run.
 
-The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. State lasts only until the command exits. The command takes one status snapshot. It does not dial TCP or track later head changes. The VM limitations below apply.
+The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. State lasts only until the command exits. The command takes one status snapshot. It does not track later head changes. The VM limitations below apply.
 
 For the seven-block `requests` fixture, stdout is
 
@@ -83,7 +91,9 @@ For the seven-block `requests` fixture, stdout is
 
 Run `ctest --test-dir build/vm -R '^peer_sync$' -V` for the Unix socket loopback. It checks the same output for a single reply and a split after block 6. The Noise case checks protocol selection and rejection of an invalid responder key before yamux. The yamux case splits replies across frames, checks a ping response, interleaves fragmented identify and reverse status requests, checks the height-zero response and resets a third inbound stream. It reads a fragmented identify reply. It rejects a duplicate public key before requesting bodies, a reverse request with a different genesis but the same four-byte prefix and a reset after the last body. The separate-socket cases reject an incomplete range without another socket, a wrong trusted hash, a wrong chain prefix, trailing data, truncation and a missing reward.
 
-A separate local harness used n42-ra's `Connection::listen` with a disposable secp256k1 identity, its RPC decoder and its response encoder over a Unix socket pair. It negotiated Noise and yamux, accepted the CLI's identify response with a public key matching the Noise identity, decoded the height-zero reply to its own status request on stream 4, served status on stream 1, answered identify on stream 3 and decoded range requests (start 1, count 7) and (start 7, count 1) on streams 5 and 7. With six recorded blocks followed by one, the CLI produced the output above. A wrong pin stopped the handshake before status. In a separate run the harness used different disposable keys for Noise and identify. The CLI rejected the mismatch after status and before any range request. A changed ciphertext byte or a missing reward in the second reply failed without success output. This tested sibling protocol modules with recorded bodies. A remote Ed25519 identity, a full sibling node over TCP and a chain longer than 1024 blocks remain unverified.
+The same test rejects an out-of-range port and plaintext TCP mode without writing to standard input. Where binding is allowed, it also listens on an ephemeral loopback port, checks the Noise opening and sends an invalid responder message. If the sandbox denies the bind, the test reports that it skipped this TCP exchange.
+
+A separate local harness used n42-ra's `Connection::listen` with a disposable secp256k1 identity, its RPC decoder and its response encoder over a Unix socket pair. It negotiated Noise and yamux, accepted the CLI's identify response with a public key matching the Noise identity, decoded the height-zero reply to its own status request on stream 4, served status on stream 1, answered identify on stream 3 and decoded range requests (start 1, count 7) and (start 7, count 1) on streams 5 and 7. With six recorded blocks followed by one, the CLI produced the output above. A wrong pin stopped the handshake before status. In a separate run the harness used different disposable keys for Noise and identify. The CLI rejected the mismatch after status and before any range request. A changed ciphertext byte or a missing reward in the second reply failed without success output. This tested sibling protocol modules with recorded bodies. A temporary test double for `connect` checked the destination `127.0.0.1:35001` and supplied a Unix socket for the same five cases through the dial command. The sandbox denied TCP bind and connect. A real TCP exchange, a full sibling node, a remote Ed25519 identity and a chain longer than 1024 blocks remain unverified.
 
 ## Verify an offline recording
 
