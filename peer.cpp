@@ -168,11 +168,11 @@ bool PeerStream::next_frame() {
         consumed = 0;
     }
     // Bound control traffic between data frames. Never treat transport EOF as FIN.
-    unsigned push_frames = 0;
+    unsigned inbound_frames = 0;
     for (int i = 0; i < 128; ++i) {
         // Yield between yamux frames while collecting gossip, keeping the same limits.
-        if (!id && (i || push_frames)) {
-            socket.pushes += push_frames;
+        if (!id && (i || inbound_frames)) {
+            socket.pushes += inbound_frames;
             socket.controls += i;
             return socket.pushes <= 16384 && socket.controls < 128;
         }
@@ -194,11 +194,12 @@ bool PeerStream::next_frame() {
                 socket.controls = socket.pushes = 0;
                 return true;
             }
-            // A large push can span many data frames. Count them separately from control traffic.
-            if (!payload.empty() && std::ranges::any_of(socket.inbound, [&](const auto& slot) {
+            // Interleaved gossip and block bodies share a data frame budget, separate from controls.
+            if (socket.incoming.size() > before ||
+                (!payload.empty() && std::ranges::any_of(socket.inbound, [&](const auto& slot) {
                     return slot.id == stream && slot.push;
-                })) {
-                if (++push_frames > 16384) return false;
+                }))) {
+                if (++inbound_frames > 16384) return false;
                 --i;
             }
             continue;

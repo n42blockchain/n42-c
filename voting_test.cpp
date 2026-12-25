@@ -480,6 +480,12 @@ int main(int argc, char** argv) {
                            remote.send_all(frame(3, 4, ack));
                 };
                 if (pushing) {
+                    if (view == 1) {
+                        // Gossip data can precede the push response on a busy connection.
+                        Data pending;
+                        for (auto& byte : join_rpc) append(pending, frame(2, 0, Bytes(&byte, 1)));
+                        CHECK(join_rpc.size() > 128 && script.send_all(pending));
+                    }
                     CHECK(accept(script, view == 17 ? Data{1} : Data{}));
                     if (split) CHECK(accept(other_script, Data{0}));
                 }
