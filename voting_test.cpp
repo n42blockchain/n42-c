@@ -547,19 +547,25 @@ int main(int argc, char** argv) {
                             !send(decisions, left->vote) || collector.collect_peer(client_peer, reply) ||
                             !send(topic, left->vote) || !send(topic, encode_consensus_gossip(bad)) ||
                             collector.collect_peer(client_peer, reply) ||
-                            !send(topic, left->vote) || !send(topic, left->vote) ||
-                            collector.collect_peer(client_peer, reply) ||
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
                     std::array peers{std::ref(client_peer), std::ref(other_peer)};
-                    if (view == 10) {
-                        unsigned char extra;
-                        if (!send(topic, left->vote) ||
-                            !other_script.send_all(frame(2, 0, publication(topic, left->vote))) ||
-                            collector.collect_peers(peers, reply) ||
-                            recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0 ||
-                            recv(other_pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
+                    if (view == 10 || view == 11) {
+                        // n42-ra also relays the last TC in subsequent views.
+                        auto attached = decode_consensus_gossip(right->vote);
+                        attached[153] = network_tc.size();
+                        attached[154] = network_tc.size() >> 8;
+                        append(attached, network_tc);
+                        attached[1] = attached.size() - 5;
+                        attached[2] = (attached.size() - 5) >> 8;
+                        right->vote = encode_consensus_gossip(attached);
+                        attached.back() ^= 1;
+                        if (!send(topic, left->vote) || !send(topic, encode_consensus_gossip(attached)) ||
+                            collector.collect_peer(client_peer, reply)) return Data{};
                     }
+                    // The same vote may arrive on both routes before the next signer.
+                    if (view == 10 && !other_script.send_all(frame(2, 0, publication(topic, left->vote))))
+                        return Data{};
                     if (view == 14) {
                         // The first peer stalls partway through a subscription RPC.
                         if (!script.send_all(frame(2, 0, Bytes(subscription_rpc).first(1))) ||

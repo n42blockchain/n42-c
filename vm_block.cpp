@@ -171,10 +171,15 @@ static Data decision_prefix(const RoundOne& local) {
 }
 
 // Bare header, view, hash field, signer, signature field and empty TC.
-static constexpr size_t vote_size = 5 + 8 + 36 + 4 + 100 + 4;
+static constexpr size_t min_vote_size = 5 + 8 + 36 + 4 + 100 + 4;
 
 static bool is_vote(Bytes bare) {
-    return bare.size() == vote_size && (bare[0] == 2 || bare[0] == 3);
+    return bare.size() >= min_vote_size && bare.size() <= 5 + 8192 && (bare[0] == 2 || bare[0] == 3) &&
+        boost::endian::load_little_u32(bare.data() + 1) == bare.size() - 5;
+}
+
+static bool same_round(Bytes a, Bytes b) {
+    return a[0] == b[0] && std::ranges::equal(a.subspan(5, 44), b.subspan(5, 44));
 }
 
 static void finish_vote(Data& vote, uint32_t index, Bytes signature) {
@@ -384,7 +389,7 @@ std::optional<Data> ProfileVoter::collect_gossip(std::span<const Data> packets, 
     std::vector<Data> votes;
     for (Bytes packet : packets) {
         auto vote = decode_consensus_gossip(packet);
-        if (vote.size() != vote_size) return {};
+        if (!is_vote(vote)) return {};
         votes.push_back(std::move(vote));
     }
     return encode_certificate(votes, decisions);
@@ -405,6 +410,8 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     if (index >= keys.size() || keys[index] != local.voter_key) return {};
 
     std::vector<Data> votes;
+    std::vector<size_t> positions(keys.size(), quorum);
+    positions[index] = 0;
     votes.push_back(std::move(first));
     while (votes.size() < quorum) {
         auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
@@ -414,13 +421,20 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 return bare.size() < prefix.size() || !std::ranges::equal(Bytes(bare).first(prefix.size()), prefix);
             }
             if (is_vote(bare))
-                return std::ranges::equal(Bytes(bare).first(49), Bytes(votes.front()).first(49));
+                return same_round(bare, votes.front());
             // Leave Proposal, Prepared and Decide for vote_peer. Fail on unsupported input.
             return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 5 && bare[0] != 7);
         });
         if (!packet || packet->decisions) return {};
         auto vote = decode_consensus_gossip(packet->packet);
-        if (vote.size() != vote_size) return {};
+        if (!is_vote(vote)) return {};
+        auto sender = boost::endian::load_little_u32(vote.data() + 49);
+        if (sender >= keys.size()) return {};
+        if (positions[sender] != quorum) {
+            if (votes[positions[sender]] != vote) return {};
+            continue;
+        }
+        positions[sender] = votes.size();
         votes.push_back(std::move(vote));
     }
     Data decisions;
@@ -460,8 +474,7 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) con
     using namespace boost::endian;
     if (votes.empty() || votes.size() > keys.size()) return {};
     Bytes first = votes.front();
-    if (!is_vote(first) ||
-        load_little_u32(first.data() + 1) != vote_size - 5 || load_little_u32(first.data() + 13) != 32)
+    if (!is_vote(first) || load_little_u32(first.data() + 13) != 32)
         return {};
     auto phase = first[0] == 2 ? VotePhase::prepare : VotePhase::commit;
     auto view = load_little_u64(first.data() + 5);
@@ -478,12 +491,17 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) con
     store_little_u16(qc.data() + 148, keys.size());
     blst_p2 aggregate{};
     for (Bytes vote : votes) {
-        if (vote.size() != vote_size || !std::ranges::equal(first.first(49), vote.first(49))) return {};
+        if (!is_vote(vote) || !same_round(first, vote)) return {};
         auto index = load_little_u32(vote.data() + 49);
         auto input = vote.subspan(53);
         Bytes signature, tc;
         if (index >= keys.size() || !read_field(input, signature) || !read_field(input, tc) ||
-            !tc.empty() || !input.empty()) return {};
+            !input.empty()) return {};
+        if (!tc.empty()) {
+            auto timeout = verify_timeout(tc, keys, local.chain_id, local.genesis);
+            if (!timeout || after_timeout(tenure, epoch_length, timeout->view).value_or(UINT64_MAX) > view)
+                return {};
+        }
         auto& bits = qc[150 + index / 8];
         auto bit = 1u << (index % 8);
         if ((bits & bit) || !verify_bls_signature(keys[index], message, signature) ||
