@@ -211,7 +211,7 @@ int main(int argc, char** argv) try {
                 else
                     failure = "Cannot save execution checkpoint at height " + std::to_string(h.number) + "\n";
                 if (extend) failure += "Retry the entire suffix from block " + std::to_string(height + 1) + "\n";
-                else if (h.number > 1) failure += retry_full;
+                else if (h.number > 1 || publication == n42::PublishResult::renamed_unsynced) failure += retry_full;
                 return false;
             };
         }

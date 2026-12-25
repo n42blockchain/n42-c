@@ -587,6 +587,20 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     const auto clean = cache();
     for (const auto& entry : clean) std::ofstream(entry.first) << "bad";
     const auto unusable = cache();
+    // The first rename is visible, but its directory sync fails.
+    auto first_saved = unusable;
+    first_saved.at(checkpoints / "1.chk") = clean.at(checkpoints / "1.chk");
+    fail_sync = "1.chk";
+    feed_pipe(full, true);
+    ok = ok && run(1, nullptr, true) && bytes(temp / "result").empty() && cache() == first_saved &&
+         bytes(temp / "error") == "Replaced execution checkpoint at height 1 but directory sync failed\n" + retry_repair;
+    close_batch();
+    fail_sync = nullptr;
+    feed_pipe(full, true);
+    ok = ok && recover(1, true) && cache() == clean;
+    close_batch();
+    // Model the same interruption with the old first checkpoint still present.
+    for (const auto& entry : unusable) std::ofstream(entry.first) << entry.second;
     feed_pipe(full, true);
     ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() && cache() == unusable &&
          bytes(temp / "error") == "No valid confirmed execution checkpoint\n"

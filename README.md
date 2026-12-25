@@ -215,6 +215,8 @@ If no confirmed checkpoint passes, `checkpoint-recording` with `auto` exits with
 
 If a checkpoint write fails after height 1, the command suggests retrying with `auto`. Fix the storage error and resend the full recording from block 1 with the same trusted head. The VM test limits file size to one byte less than `4.chk` during a genesis rebuild. Only checkpoints 1–3 are replaced. The retry resumes at 3 and reproduces all seven files byte for byte. This tests a short write, not power loss.
 
+If the directory sync fails after replacing even the first checkpoint, the command exits with an error and suggests the same `auto` retry. The VM test forces this failure during a genesis rebuild with all seven files damaged. With the new `1.chk` visible, replay resumes at 1. With the old file restored, `auto` leaves the cache unchanged and directs the caller to rebuild without `auto`. Both recovery paths reproduce all seven files byte for byte. The test models both rename outcomes without simulating a crash.
+
 Both forms of `checkpoint-recording` accept `-` for the full recording on standard input. To recover after a failed suffix replay, send all blocks starting at 1 and close the pipe.
 
 ```sh
