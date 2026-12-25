@@ -7,29 +7,7 @@
 namespace n42 {
 using Bytes = std::span<const unsigned char>;
 
-// A Profile 1 header and each of its strings fit in two RLP length bytes.
-static std::optional<Bytes> take(Bytes& in, bool list = false) {
-    if (in.empty()) return {};
-    const unsigned tag = in.front();
-    if ((tag >= 0xc0) != list) return {};
-    size_t offset = 0, size = 1;
-    if (tag >= 0x80) {
-        offset = 1;
-        size = tag - (list ? 0xc0 : 0x80);
-        if (size > 55) {
-            const size_t width = size - 55;
-            if (width > 2 || in.size() <= width || !in[1]) return {};
-            size = in[1];
-            if (width == 2) size = size * 256 + in[2];
-            if (size <= 55) return {};
-            offset += width;
-        }
-    }
-    if (offset + size > in.size() || (tag == 0x81 && in[1] < 128)) return {};
-    auto value = in.subspan(offset, size);
-    in = in.subspan(offset + size);
-    return value;
-}
+using codec::take;
 
 static uint64_t number(Bytes value) {
     uint64_t n = 0;

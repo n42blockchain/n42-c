@@ -5,7 +5,28 @@
 #include <stdexcept>
 
 namespace n42::codec {
-using Bytes = std::span<const unsigned char>;
+std::optional<Bytes> take(Bytes& in, bool list) {
+    if (in.empty()) return {};
+    const unsigned tag = in.front();
+    if ((tag >= 0xc0) != list) return {};
+    size_t offset = 0, size = 1;
+    if (tag >= 0x80) {
+        offset = 1;
+        size = tag - (list ? 0xc0 : 0x80);
+        if (size > 55) {
+            const size_t width = size - 55;
+            if (width > 4 || in.size() <= width || !in[1]) return {};
+            size = 0;
+            for (size_t i = 1; i <= width; ++i) size = size * 256 + in[i];
+            if (size <= 55) return {};
+            offset += width;
+        }
+    }
+    if (size > in.size() - offset || (tag == 0x81 && in[1] < 128)) return {};
+    auto value = in.subspan(offset, size);
+    in = in.subspan(offset + size);
+    return value;
+}
 
 Hash keccak(Bytes bytes) {
     Hash hash;
