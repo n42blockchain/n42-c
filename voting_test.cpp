@@ -279,6 +279,7 @@ int main(int argc, char** argv) {
                 append(sub, field(18, t));
                 append(subscriptions, field(10, sub));
             }
+            auto subscription_rpc = field(0, subscriptions);
             auto publication = [&](Bytes t, Bytes payload) {
                 auto msg = field(18, payload);
                 append(msg, field(34, t));
@@ -292,12 +293,12 @@ int main(int argc, char** argv) {
             auto hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
             auto connect_peer = [&](PeerSocket& client, PeerSocket& remote, int fd) {
                 CHECK(remote.send_all(frame(2, 1, hello)) && remote.send_all(frame(2, 0, mesh)));
-                CHECK(remote.send_all(frame(2, 0, field(0, subscriptions))));
+                CHECK(remote.send_all(frame(2, 0, subscription_rpc)));
                 CHECK(remote.send_all(frame(1, 2, hello)) && remote.send_all(frame(1, 0, mesh)));
                 CHECK(client.subscribe(1));
                 CHECK(received(fd, frame(1, 1, {}, 1)) && received(fd, frame(1, 0, hello)) && received(fd, frame(2, 2, {}, 1)));
                 CHECK(received(fd, frame(2, 0, hello)) && received(fd, frame(2, 0, mesh)) && received(fd, frame(1, 0, mesh)));
-                CHECK(received(fd, frame(1, 0, field(0, subscriptions))));
+                CHECK(received(fd, frame(1, 0, subscription_rpc)));
                 return 0;
             };
             CHECK(!connect_peer(client_peer, script, pair[1]));
@@ -306,7 +307,7 @@ int main(int argc, char** argv) {
             CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, other_pair));
             CHECK(!setsockopt(other_pair[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
             PeerSocket other_peer(other_pair[0], genesis), other_script(other_pair[1]);
-            const bool split = view == 10;
+            const bool split = view == 10 || view == 14;
             if (split) CHECK(!connect_peer(other_peer, other_script, other_pair[1]));
             unsigned char stream = 3;
             auto exchange = [&](Bytes t, Bytes payload, bool rival = false) {
@@ -459,7 +460,7 @@ int main(int argc, char** argv) {
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
                     std::array peers{std::ref(client_peer), std::ref(other_peer)};
-                    if (split) {
+                    if (view == 10) {
                         unsigned char extra;
                         if (!send(topic, left->vote) ||
                             !other_script.send_all(frame(2, 0, publication(topic, left->vote))) ||
@@ -467,7 +468,11 @@ int main(int argc, char** argv) {
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0 ||
                             recv(other_pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
-                    if (!early && !send(topic, left->vote)) return Data{};
+                    if (view == 14) {
+                        // The first peer stalls partway through a subscription RPC.
+                        if (!script.send_all(frame(2, 0, Bytes(subscription_rpc).first(1))) ||
+                            !other_script.send_all(frame(2, 0, publication(topic, left->vote)))) return Data{};
+                    } else if (!early && !send(topic, left->vote)) return Data{};
                     if (view == 2 && request.front() == 1) {
                         secret = secrets[0];
                         early = ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(prepared), lookup, view, h.time, sign);
@@ -479,6 +484,7 @@ int main(int argc, char** argv) {
                         if (!other_script.send_all(frame(2, 0, publication(topic, right->vote)))) return Data{};
                     } else if (!send(topic, right->vote)) return Data{};
                     auto result = split ? collector.collect_peers(peers, reply) : collector.collect_peer(client_peer, reply);
+                    if (view == 14 && !script.send_all(frame(2, 0, Bytes(subscription_rpc).subspan(1)))) return Data{};
                     auto certificate = [&](int fd) {
                         return received(fd, frame(1, 0, publication(topic, *result))) &&
                             (published.empty() || received(fd, frame(1, 0, publication(decisions, published))));

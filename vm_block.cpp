@@ -216,8 +216,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     std::vector<Data> votes;
     votes.push_back(std::move(first));
     while (votes.size() < quorum) {
-        auto& socket = peers[(votes.size() - 1) % peers.size()].get();
-        auto packet = socket.next_publication(local.genesis, [&](const PeerSocket::Publication& item) {
+        auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
             auto bare = decode_consensus_gossip(item.packet);
             if (item.decisions) {
                 auto prefix = decision_prefix(local);

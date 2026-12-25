@@ -7,6 +7,8 @@
 #include <boost/algorithm/hex.hpp>
 #include <string>
 #include <cerrno>
+#include <climits>
+#include <poll.h>
 #include <sys/socket.h>
 
 namespace n42 {
@@ -167,6 +169,12 @@ bool PeerStream::next_frame() {
     // Bound control traffic between data frames. Never treat transport EOF as FIN.
     unsigned push_frames = 0;
     for (int i = 0; i < 128; ++i) {
+        // Yield between yamux frames while collecting gossip, keeping the same limits.
+        if (!id && (i || push_frames)) {
+            socket.pushes += push_frames;
+            socket.controls += i;
+            return socket.pushes <= 16384 && socket.controls < 128;
+        }
         uint32_t words[3];
         if (!socket.receive({reinterpret_cast<unsigned char*>(words), sizeof words})) return false;
         auto tag = ntohl(words[0]), stream = ntohl(words[1]), value = ntohl(words[2]);
@@ -181,7 +189,10 @@ bool PeerStream::next_frame() {
             Data payload(kind == data ? value : 0);
             auto before = socket.incoming.size();
             if (!socket.receive(payload) || !socket.respond(stream, flags, payload)) return false;
-            if (!id && socket.incoming.size() > before) return true;
+            if (!id && socket.incoming.size() > before) {
+                socket.controls = socket.pushes = 0;
+                return true;
+            }
             // A large push can span many data frames. Count them separately from control traffic.
             if (!payload.empty() && std::ranges::any_of(socket.inbound, [&](const auto& slot) {
                     return slot.id == stream && slot.push;
@@ -531,45 +542,91 @@ bool PeerSocket::publish_vote(Bytes packet, bool decision) {
 
 std::optional<PeerSocket::Publication> PeerSocket::next_publication(const Hash& genesis,
     const std::function<bool(const Publication&)>& accept) {
-    if (!gossip_out || gossip_genesis != genesis) return {};
-    for (auto it = deferred.begin(); it != deferred.end(); ++it) {
-        if (accept && !accept(*it)) continue;
-        auto packet = std::move(*it);
-        deferred.erase(it);
-        return packet;
+    auto peer = std::ref(*this);
+    return next_from({&peer, 1}, genesis, accept);
+}
+
+std::optional<PeerSocket::Publication> PeerSocket::next_from(
+    std::span<const std::reference_wrapper<PeerSocket>> peers, const Hash& genesis,
+    const std::function<bool(const Publication&)>& accept) {
+    if (peers.empty()) return {};
+    std::vector<pollfd> sockets;
+    int timeout = -1;
+    for (PeerSocket& peer : peers) {
+        if (!peer.gossip_out || peer.gossip_genesis != genesis) return {};
+        sockets.push_back({peer.fd, POLLIN, 0});
+        // poll does not honor SO_RCVTIMEO. Use the shortest configured idle timeout.
+        timeval limit{};
+        socklen_t size = sizeof limit;
+        if (getsockopt(peer.fd, SOL_SOCKET, SO_RCVTIMEO, &limit, &size)) return {};
+        if (limit.tv_sec || limit.tv_usec) {
+            auto ms = std::min<int64_t>(limit.tv_sec, INT_MAX) * 1000 + (limit.tv_usec + 999) / 1000;
+            timeout = std::min<int64_t>(timeout < 0 ? INT_MAX : timeout, ms);
+        }
     }
+    for (PeerSocket& peer : peers) {
+        auto& queue = peer.deferred;
+        for (auto it = queue.begin(); it != queue.end(); ++it) {
+            if (accept && !accept(*it)) continue;
+            auto packet = std::move(*it);
+            queue.erase(it);
+            return packet;
+        }
+    }
+    size_t start = 0;
     for (;;) {
-        auto packet = read_publication();
-        if (!packet || !accept || accept(*packet)) return packet;
-        if (deferred.size() == 32) return {};
-        deferred.push_back(std::move(*packet));
+        bool buffered = false;
+        for (PeerSocket& peer : peers) {
+            while (peer.cursor < peer.incoming.size()) {
+                bool incomplete = false;
+                auto packet = peer.read_publication(incomplete);
+                if (incomplete) break;
+                if (!packet || !accept || accept(*packet)) return packet;
+                if (peer.deferred.size() == 32) return {};
+                peer.deferred.push_back(std::move(*packet));
+            }
+            buffered |= peer.offset < peer.pending.size();
+        }
+        int ready = poll(sockets.data(), sockets.size(), buffered ? 0 : timeout);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (!ready && !buffered)) return {};
+        for (size_t i = 0; i < peers.size(); ++i) {
+            auto index = (start + i) % peers.size();
+            PeerSocket& peer = peers[index];
+            if (!sockets[index].revents && peer.offset == peer.pending.size()) continue;
+            if (!PeerStream(peer).next_frame()) return {};
+            start = (index + 1) % peers.size();
+            break;
+        }
     }
 }
 
-std::optional<PeerSocket::Publication> PeerSocket::read_publication() {
-    // The remote writes on a separate stream, including during our block requests.
-    auto fill = [&](size_t end) {
-        while (incoming.size() < end)
-            if (!PeerStream(*this).next_frame()) return false;
-        return true;
-    };
-    for (unsigned i = 0; i < 5000; ++i) {
+std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomplete) {
+    // Inspect buffered RPCs only. Keep the length prefix until the whole RPC arrives.
+    while (fields < 5000) {
         if (cursor == rpc_end) {
             if (cursor == incoming.size() || cursor >= 1 << 16) {
                 incoming.erase(incoming.begin(), incoming.begin() + cursor);
-                cursor = 0;
+                cursor = rpc_end = 0;
             }
+            auto pos = cursor;
             auto n = read_length([&](unsigned char& byte) {
-                if (!fill(cursor + 1)) return false;
-                byte = incoming[cursor++];
+                if (pos == incoming.size()) {
+                    incomplete = true;
+                    return false;
+                }
+                byte = incoming[pos++];
                 return true;
             }, 1 << 20);
-            if (!n || !fill(cursor + n)) {
-                gossip_out = 0;
+            if (!n) return {};
+            if (pos + n > incoming.size()) {
+                incomplete = true;
                 return {};
             }
+            cursor = pos;
             rpc_end = cursor + n;
         }
+        ++fields;
         Bytes rest = Bytes(incoming).subspan(cursor, rpc_end - cursor), message;
         unsigned char tag;
         if (!take_field(rest, tag, message)) return {};
@@ -586,6 +643,7 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication() {
         bool decision = std::ranges::equal(topic, decisions);
         if (!decision && !std::ranges::equal(topic, consensus_topic)) continue;
         if (packet.empty() || packet.size() > 65536) return {};
+        fields = 0;
         return Publication{Data(packet.begin(), packet.end()), decision};
     }
     return {};

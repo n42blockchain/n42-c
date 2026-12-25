@@ -25,6 +25,7 @@ class PeerSocket {
     codec::Data consensus_topic, incoming, pushed;
     codec::Hash pushed_hash{};
     size_t cursor{}, rpc_end{};
+    unsigned controls{}, pushes{}, fields{};
     uint32_t gossip_in{}, gossip_out{}, credit{};
     bool send_gossip(codec::Bytes rpc);
     struct Inbound {
@@ -46,10 +47,12 @@ public:
     };
 private:
     std::vector<Publication> deferred;
-    std::optional<Publication> read_publication();
+    std::optional<Publication> read_publication(bool& incomplete);
 public:
     std::optional<Publication> next_publication(const codec::Hash& genesis,
         const std::function<bool(const Publication&)>& accept = {});
+    static std::optional<Publication> next_from(std::span<const std::reference_wrapper<PeerSocket>> peers,
+        const codec::Hash& genesis, const std::function<bool(const Publication&)>& accept);
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash);
     bool publish_vote(codec::Bytes packet, bool decision = false);
     PeerSocket(const PeerSocket&) = delete;
