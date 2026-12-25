@@ -607,9 +607,13 @@ int main(int argc, char** argv) {
                     }
                     auto parent_decide = packet(7, parent.hash, justify);
                     parent_decide[5] = 1;
-                    CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(parent_decide)))));
-                    CHECK(reply(id + 2, first_block));
-                    CHECK(active.vote_peers(routes, id + 2, pending && !delivered && !timed_out ? 1 : 2, h.time, {}));
+                    // The peer no longer serves the locked parent. Keep pending delivery state if needed.
+                    auto payload = early_prepare ? old_decision : encode_consensus_gossip(parent_decide);
+                    CHECK(idle_script.send_all(frame(2, 0, publication(early_prepare ? decisions : topic, payload))));
+                    bool waiting = pending && !delivered && !timed_out;
+                    auto finalized = waiting ? active.vote_peers(routes, id + 2, 1, h.time, {})
+                                             : reopen().vote_peers(routes, id + 2, 2, h.time, {});
+                    CHECK(finalized && finalized->view == 2 && finalized->vote.empty());
                     auto tip = reopen().recover().value();
                     CHECK(tip.block == parent.hash);
                     // The attachment proves the parent but Start cannot justify the child.
@@ -673,6 +677,8 @@ int main(int argc, char** argv) {
                 bool pushed = id == first_stream && view != 18;
                 bool rejected = view == 10 || view == 11 || view == 13;
                 bool hit = view == 14 ? rival : pushed && !rejected;
+                // Directory sync or signing failed after the CommitVote record was replaced.
+                if ((view == 11 || view == 13) && std::ranges::equal(t, decisions)) hit = true;
                 if (pushed) {
                     Data request;
                     if (view == 2) request.push_back(0); // n42-ra block response prefix
