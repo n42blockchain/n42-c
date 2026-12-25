@@ -50,6 +50,7 @@ public:
     bool write(codec::Bytes bytes, bool finish = false);
     bool read(std::span<unsigned char> bytes);
     bool finished();
+    std::optional<uint64_t> status();
     bool identify();
     bool request_range(uint64_t start, uint64_t count);
     codec::Data read_body(const codec::Hash& genesis);

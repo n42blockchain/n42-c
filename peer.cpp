@@ -380,18 +380,22 @@ bool PeerStream::identify() {
 
 std::optional<uint64_t> peer_status(PeerSocket& socket, const codec::Hash& genesis, uint64_t height, bool yamux) {
     if (yamux && !PeerStream(socket).negotiate("/yamux/1.0.0")) return {};
-    PeerStream stream(socket, yamux ? 1 : 0);
     auto& local = socket.local_status;
     local.assign(status_size, 0);
     std::copy(std::begin(offsets), std::end(offsets), local.begin());
     // SSZ reverses each 8-byte limb independently.
     for (size_t i = 0; i < genesis.size(); ++i) local[8 + i] = genesis[i ^ 7];
     for (size_t i = 0; i < 8; ++i) local[64 + i] = height >> (8 * i);
-    if (!stream.negotiate("/rpc/status/1/ssz_snappy") || !stream.write(frame(local), true)) return {};
+    return PeerStream(socket, yamux ? 1 : 0).status();
+}
+
+std::optional<uint64_t> PeerStream::status() {
+    const auto& local = socket.local_status;
+    if (local.size() != status_size || !negotiate("/rpc/status/1/ssz_snappy") || !write(frame(local), true)) return {};
     unsigned char code;
-    if (!stream.read({&code, 1}) || code) return {};
-    auto remote = read_chunk(stream, status_size);
-    if (yamux && !stream.finished()) return {};
+    if (!read({&code, 1}) || code) return {};
+    auto remote = read_chunk(*this, status_size);
+    if (id && !finished()) return {};
     if (!same_chain(remote, local)) return {};
     uint64_t head = 0;
     for (size_t i = 0; i < 8; ++i) head |= uint64_t(remote[64 + i]) << (8 * i);

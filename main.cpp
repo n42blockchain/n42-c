@@ -340,20 +340,22 @@ int main(int argc, char** argv) try {
             }
             auto count = yamux ? *head : std::min<uint64_t>(*head, 1024 * ranges.size());
             std::string_view target_arg = argv[argc - 1];
+            bool follow = yamux && target_arg.starts_with("follow:");
+            if (follow) target_arg.remove_prefix(7);
             if (auto colon = target_arg.find(':'); colon != std::string_view::npos) {
                 uint64_t height{};
                 auto end = target_arg.data() + colon;
                 auto [ptr, ec] = std::from_chars(target_arg.data(), end, height);
-                if (ec != std::errc{} || ptr != end || height < 2 || height > count) return 1;
+                if (ec != std::errc{} || ptr != end || height < 2 || (!follow && height > count)) return 1;
                 count = height;
                 target_arg.remove_prefix(colon + 1);
-            }
+            } else if (follow) return 1;
             auto target = n42::codec::unhex(target_arg);
             n42::ReplayVM vm(*genesis);
             auto apply = [&](const auto& h, const auto* child, auto raw, auto paid) {
                 return !child || vm.apply(h, child, raw, paid);
             };
-            if (!n42::verify_range(*genesis, ranges, count, target, apply, yamux ? &socket : nullptr)) return 1;
+            if (!n42::verify_range(*genesis, ranges, count, target, apply, yamux ? &socket : nullptr, *head)) return 1;
             std::cout << "{\"importedHeight\":" << vm.checked_blocks
                       << ",\"checkedTransactions\":" << vm.checked_txs << "}\n";
             return std::cout ? 0 : 1;

@@ -74,7 +74,8 @@ static bool serve(int fd, std::string_view protocol, Bytes reply, bool resumed =
     return send(fd, reply.data(), reply.size(), MSG_NOSIGNAL) == ssize_t(reply.size()) && !shutdown(fd, SHUT_WR);
 }
 
-static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset, bool noise, Bytes wrong_chain, bool duplicate_key) {
+static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset, bool noise,
+                      Bytes wrong_chain, bool duplicate_key, Bytes refresh = {}) {
     auto expect = [&](Bytes bytes) {
         Data msg(bytes.size());
         return recv(fd, msg.data(), msg.size(), MSG_WAITALL) == ssize_t(msg.size()) &&
@@ -128,7 +129,9 @@ static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset,
     if (!select(0, "/yamux/1.0.0\n")) return false;
     if (!send_bytes(header(2, 1, 0, 42))) return false;
     unsigned char id = 1;
-    for (Bytes reply : {status, first, last}) {
+    for (Bytes reply : {status, first, refresh, last}) {
+        if (reply.empty()) continue;
+        bool query = id == 1 || (id == 7 && !refresh.empty());
         if (id == 3) {
             if (!expect(header(1, 1, id, 0)) || !send_bytes(header(1, 2, id, 0)) ||
                 !select(id, "/ipfs/id/1.0.0\n") || !expect(header(0, 4, id, 0))) return false;
@@ -145,12 +148,12 @@ static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset,
             id += 2;
         }
         if (!expect(header(1, 1, id, 0)) || !send_bytes(header(1, 2, id, 0)) ||
-            !select(id, id == 1 ? "/rpc/status/1/ssz_snappy\n" : "/rpc/bodies_by_range/1/ssz_snappy\n")) return false;
+            !select(id, query ? "/rpc/status/1/ssz_snappy\n" : "/rpc/bodies_by_range/1/ssz_snappy\n")) return false;
         Data h(12);
         if (recv(fd, h.data(), h.size(), MSG_WAITALL) != 12 || h != header(0, 4, id, h.back())) return false;
         Data request(h.back());
         if (request.size() < 19 || recv(fd, request.data(), request.size(), MSG_WAITALL) != ssize_t(request.size()) ||
-            request[0] != (id == 1 ? 72 : 52)) return false;
+            request[0] != (query ? 72 : 52)) return false;
         if (id == 1) {
             for (std::string_view line : {"\x13/multistream/1.0.0\n", "\x19/rpc/status/1/ssz_snappy\n"}) {
                 Data msg(line.begin(), line.end());
@@ -169,8 +172,12 @@ static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset,
         }
         if (!send_bytes(header(0, 0, id, 3)) || !send_bytes(reply.first(3)) ||
             !send_bytes(header(0, 0, id, reply.size() - 3)) || !send_bytes(reply.subspan(3))) return false;
-        if (reset && id == 7) return send_bytes(header(1, 8, id, 0));
+        if (reset && id == 7 && !query) return send_bytes(header(1, 8, id, 0));
         if (!send_bytes(header(1, 4, id, 0))) return false;
+        if (reset && id == 7 && query) {
+            unsigned char byte;
+            return recv(fd, &byte, 1, 0) == 0;
+        }
         id += 2;
     }
     return true;
@@ -235,7 +242,7 @@ int main(int argc, char** argv) {
     auto head = "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96";
     bool emit = std::string_view(argv[2]) == "--emit-range";
     if (!emit && !dial(argv[2], path.c_str(), head)) return 1;
-    Data status{0}, ahead{0}, answer;
+    Data status{0}, ahead{0}, behind{0}, answer;
     Hash chain;
     size_t last{};
     Data invalid, wrong_chain;
@@ -246,6 +253,8 @@ int main(int argc, char** argv) {
             ssz[0] = 8; ssz[4] = 40; ssz[64] = 7;
             for (size_t i = 0; i < 32; ++i) ssz[8 + i] = chain[i ^ 7];
             chunk(status, ssz);
+            ssz[64] = 6;
+            chunk(behind, ssz);
             ssz[64] = 8;
             chunk(ahead, ssz);
             ssz[39] ^= 1; // Keep the four-byte prefix and recompute the checksum.
@@ -261,6 +270,7 @@ int main(int argc, char** argv) {
     };
     if (!genesis || !verify_recording(*genesis, rows, unhex(head), encode)) return 1;
     if (emit) return std::fwrite(answer.data(), 1, answer.size(), stdout) != answer.size();
+    Bytes refresh;
     auto run = [&](int expected, size_t split = 0, bool mux = false, bool noise = false, Bytes reverse = {}, bool duplicate_key = false) {
         int a[2], b[2], c[2], out[2];
         if (split && socketpair(AF_UNIX, SOCK_STREAM, 0, c)) return false;
@@ -283,7 +293,8 @@ int main(int argc, char** argv) {
         }
         close(a[0]); close(b[0]); close(out[1]);
         if (split) close(c[0]);
-        bool ok = mux ? multiplex(a[1], status, Bytes(answer).first(last), Bytes(answer).subspan(last), expected, noise, reverse, duplicate_key) :
+        bool ok = mux ? multiplex(a[1], status, Bytes(answer).first(last), Bytes(answer).subspan(last),
+                                  expected, noise, reverse, duplicate_key, refresh) :
                   serve(a[1], "/rpc/status/1/ssz_snappy\n", status) &&
                   serve(b[1], "/rpc/bodies_by_range/1/ssz_snappy\n", Bytes(answer).first(split ? split : answer.size()));
         if (split) {
@@ -310,6 +321,20 @@ int main(int argc, char** argv) {
     if (!run(0, last) || !run(0, 0, true)) return 1;
     head = trusted;
     std::swap(status, ahead);
+    auto follow = "follow:" + pinned;
+    head = follow.c_str();
+    std::swap(status, behind);
+    Data changed{0};
+    append(changed, wrong_chain);
+    refresh = ahead;
+    if (!run(0, 0, true)) return 1;
+    refresh = status;
+    if (!run(1, 0, true)) return 1;
+    refresh = changed;
+    if (!run(1, 0, true)) return 1;
+    refresh = {};
+    std::swap(status, behind);
+    head = trusted;
     auto full = answer;
     answer.resize(last);
     if (!run(1)) return 1;

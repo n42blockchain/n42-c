@@ -69,7 +69,7 @@ For an existing connection, pass a connected duplex socket on standard input and
 - `./build/vm/n42-c peer-sync GENESIS noise:PUBLIC_KEY HEAD_HASH` starts at the first byte of a raw connection. Replace `PUBLIC_KEY` with the independently trusted peer identity key in `0x` hex (33-byte compressed secp256k1 or 32-byte Ed25519). The CLI negotiates `/noise`, runs Noise XX with X25519, ChaCha20-Poly1305 and SHA-256, and verifies the pinned key and its signature on the responder's Noise static key. It generates a disposable Ed25519 identity and fresh X25519 keys for each run. It accepts canonical key and signature fields, optionally followed by the exact Noise extension that offers only `/yamux/1.0.0`. It rejects other extensions. The CLI sends no early muxer selection and negotiates yamux after Noise. Authentication failure ends the run without a plaintext retry.
 - `./build/vm/n42-c peer-sync GENESIS yamux HEAD_HASH` starts with a plaintext stream after the parent has authenticated the peer with Noise and before multiplexer selection.
 
-On both dialed and supplied single connections the CLI negotiates `/yamux/1.0.0`, checks status on stream 1, requests identify on stream 3 and opens streams 5, 7 and so on for successive ranges. It handles one outbound RPC at a time, replenishes the receive window and answers pings. A reset of the active stream or loss of the connection before its FIN fails the run.
+On both dialed and supplied single connections the CLI negotiates `/yamux/1.0.0`, checks status on stream 1, requests identify on stream 3 and opens streams 5, 7 and so on for range requests and any status refreshes. It handles one outbound RPC at a time, replenishes the receive window and answers pings. A reset of the active stream or loss of the connection before its FIN fails the run.
 
 While reading yamux frames, the CLI handles up to two inbound streams so the peer can open identify and status together. Its `/ipfs/id/1.0.0` response reports protocol version `/n42/1.0.0`, agent `n42-c` and support for identify and `/rpc/status/1/ssz_snappy`. Noise mode includes the disposable public key used in the handshake. The parent-authenticated mode omits the key. The CLI resets excess streams and unsupported protocols. It does not advertise listening addresses.
 
@@ -85,9 +85,17 @@ If the peer may advance after you obtain the trusted hash, use `HEIGHT:HEAD_HASH
 ./build/vm/n42-c peer-sync ../n42-ra/testdata/recorded/requests-genesis.json tcp:PORT noise:PUBLIC_KEY 7:0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96
 ```
 
+If a sibling is catching up to an independently trusted block, use `follow:HEIGHT:HEAD_HASH` on a single Noise or yamux connection. For example, to follow a peer starting at height 6 to block 7, run
+
+```sh
+./build/vm/n42-c peer-sync ../n42-ra/testdata/recorded/requests-genesis.json tcp:PORT noise:PUBLIC_KEY follow:7:0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96
+```
+
+The CLI requests blocks through the smaller of the advertised height and the target. If it still needs blocks, it opens a fresh status stream and checks the full genesis hash again. The reported height must increase on each refresh. A stalled or regressing peer fails the run immediately. The CLI keeps the staged VM and resumes at the next missing block. It stops at the pinned height even if the peer advances further. It never waits for new blocks or reconnects.
+
 Each request asks for up to 1024 remaining blocks. After a clean EOF following one or more complete bodies, the CLI requests the next missing height on a fresh stream until it reaches N. Each body needs a success code, the first four genesis bytes and a checksummed Snappy chunk containing at most 64 MiB of decoded block RLP. An empty reply, a truncated body, extra data beyond the requested count, too few streams, a wrong hash or a validation failure discards the entire run.
 
-The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. State lasts only until the command exits. The command takes one status snapshot. It does not track later head changes. The VM limitations below apply.
+The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. State lasts only until the command exits. Without `follow:`, the command takes one status snapshot. The VM limitations below apply.
 
 For the seven-block `requests` fixture, stdout is
 
@@ -95,7 +103,7 @@ For the seven-block `requests` fixture, stdout is
 {"importedHeight":6,"checkedTransactions":3}
 ```
 
-Run `ctest --test-dir build/vm -R '^peer_sync$' -V` for the Unix socket loopback. It checks the same output for a single reply and a split after block 6. Both separate sockets and yamux also stop at the pinned height 7 when status reports 8. The Noise case checks protocol selection and rejection of an invalid responder key before yamux. The yamux case splits replies across frames, checks a ping response, interleaves fragmented identify and reverse status requests, checks the height-zero response and resets a third inbound stream. It reads a fragmented identify reply. It rejects a duplicate public key before requesting bodies, a reverse request with a different genesis but the same four-byte prefix and a reset after the last body. The separate-socket cases reject an incomplete range without another socket, a wrong trusted hash, a wrong chain prefix, trailing data, truncation and a missing reward.
+Run `ctest --test-dir build/vm -R '^peer_sync$' -V` for the Unix socket loopback. It checks the same output for a single reply and a split after block 6. Both separate sockets and yamux also stop at the pinned height 7 when status reports 8. The follow case advances from height 6 to 8 with a target of 7 and rejects a stalled height or a changed genesis on refresh. The Noise case checks protocol selection and rejection of an invalid responder key before yamux. The yamux case splits replies across frames, checks a ping response, interleaves fragmented identify and reverse status requests, checks the height-zero response and resets a third inbound stream. It reads a fragmented identify reply. It rejects a duplicate public key before requesting bodies, a reverse request with a different genesis but the same four-byte prefix and a reset after the last body. The separate-socket cases reject an incomplete range without another socket, a wrong trusted hash, a wrong chain prefix, trailing data, truncation and a missing reward.
 
 The same test rejects an out-of-range port and plaintext TCP mode without writing to standard input. Where binding is allowed, it also listens on an ephemeral loopback port, checks the Noise opening and sends an invalid responder message. If the sandbox denies the bind, the test reports that it skipped this TCP exchange.
 
@@ -112,7 +120,9 @@ cmake --build build/vm --target n42-c peer_sync_test
 go -C ../N42-gov5 run -mod=readonly "$PWD/tools/gov5_peer.go" "$PWD/build/vm"
 ```
 
-The test connects the CLI to a disposable Ed25519 responder over a Unix socket pair. Go libp2p offers yamux in Noise, then negotiates it over the encrypted connection. The harness checks the genesis and height-zero request with gov5's SSZ decoder, reports height 8, answers identify and decodes the AM30 request for blocks 1–7. It serves one reply from `peer_sync_test --emit-range` using the recorded `requests` blocks. It checks the JSON above (six imports and three transactions). This exercises gov5 codecs and transport dependencies with a test responder. It does not start the gov5 node or read its chain database.
+The test connects the CLI to a disposable Ed25519 responder over a Unix socket pair. Go libp2p offers yamux in Noise, then negotiates it over the encrypted connection. The harness loads six recorded `requests` blocks from `peer_sync_test --emit-range` into a temporary gov5 MDBX database. It reads the full block height from gov5 rawdb, checks the genesis and height-zero request with gov5's SSZ decoder and answers identify. It serves canonical blocks 1–6 from rawdb using gov5 RLP and Go Snappy, adds block 7, then answers the second status and serves block 7 alone. It checks both AM30 requests and the JSON above. The database test needs cgo and a writable temporary directory.
+
+A separate Unix socket test with n42-ra protocol modules and recorded bodies also advanced from 6 to 7. It checked reverse status, decoded requests (1, 6) and (7, 1), and produced the same six imports and three checked transactions. A wrong identity pin, missing reward or changed ciphertext failed without success output. Both tests use disposable responders. Full sibling nodes and live block production remain unverified.
 
 ## Verify an offline recording
 
