@@ -1,0 +1,18 @@
+#pragma once
+#include <boost/multiprecision/cpp_int.hpp>
+#include <cstdint>
+#include <optional>
+
+namespace n42 {
+using Fee = boost::multiprecision::uint256_t;
+struct Epoch {
+    uint64_t index;
+    bool boundary;
+    bool operator==(const Epoch&) const = default;
+};
+
+std::optional<uint64_t> leader(uint64_t members, uint64_t tenure, uint64_t view);
+std::optional<Epoch> epoch(uint64_t length, uint64_t view);
+std::optional<uint64_t> after_timeout(uint64_t tenure, uint64_t length, uint64_t view);
+std::optional<Fee> next_fee(Fee parent_fee, uint64_t parent_used, uint64_t parent_limit);
+}
