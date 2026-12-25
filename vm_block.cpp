@@ -155,12 +155,20 @@ static bool is_vote(Bytes bare) {
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peer(PeerSocket& socket,
     uint32_t lookup_stream, uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
-    auto message = socket.next_publication(local.genesis, [](const PeerSocket::Publication& packet) {
-        return packet.decisions || !is_vote(decode_consensus_gossip(packet.packet));
+    bool needs_vote = false;
+    auto message = socket.next_publication(local.genesis, [&](const PeerSocket::Publication& packet) {
+        if (packet.decisions) return true;
+        auto bare = decode_consensus_gossip(packet.packet);
+        if (is_vote(bare)) return false;
+        needs_vote = !bare.empty() && (bare.front() == 1 || bare.front() == 4);
+        return true;
     });
-    if (!message || !(lookup_stream & 1)) return {};
+    if (!message || !(lookup_stream & 1) || (needs_vote && !socket.can_publish())) return {};
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
-        return socket.proposal_block(lookup_stream, hash);
+        auto block = socket.proposal_block(lookup_stream, hash);
+        // A PRUNE can arrive during lookup. Do not consume a vote without a route.
+        if (needs_vote && !socket.can_publish()) return Data{};
+        return block;
     }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
     if (result && !result->vote.empty() && !socket.publish_vote(result->vote)) return {};
     return result;
@@ -235,10 +243,18 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     Data decisions;
     auto result = encode_certificate(votes, &decisions);
     if (!result) return {};
+    bool sent = false;
     for (PeerSocket& socket : peers) {
-        if (!socket.publish_vote(*result) ||
-            (!decisions.empty() && !socket.publish_vote(decisions, true))) return {};
+        if (socket.can_publish()) {
+            if (!socket.publish_vote(*result)) return {};
+            sent = true;
+        }
+        if (!decisions.empty() && socket.can_publish(true)) {
+            if (!socket.publish_vote(decisions, true)) return {};
+            sent = true;
+        }
     }
+    if (!sent) return {};
     return result;
 }
 

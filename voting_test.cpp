@@ -283,10 +283,16 @@ int main(int argc, char** argv) {
             auto subscription_rpc = field(0, subscriptions);
             append(subscriptions, field(26, grafts));
             auto join_rpc = field(0, subscriptions);
-            auto publication = [&](Bytes t, Bytes payload) {
+            auto publication = [&](Bytes t, Bytes payload, Bytes prune = {}) {
                 auto msg = field(18, payload);
                 append(msg, field(34, t));
-                return field(0, field(18, msg));
+                auto rpc = field(18, msg);
+                if (!prune.empty()) {
+                    auto control = field(10, prune);
+                    append(control, Data{24, 60}); // Backoff in seconds.
+                    append(rpc, field(26, field(34, control)));
+                }
+                return field(0, rpc);
             };
             auto received = [](int fd, Bytes expected) {
                 Data got(expected.size());
@@ -476,6 +482,8 @@ int main(int argc, char** argv) {
                         // The first peer stalls partway through a subscription RPC.
                         if (!script.send_all(frame(2, 0, Bytes(subscription_rpc).first(1))) ||
                             !other_script.send_all(frame(2, 0, publication(topic, left->vote)))) return Data{};
+                    } else if (view == 10 && request.front() == 4) {
+                        if (!script.send_all(frame(2, 0, publication(topic, left->vote, decisions)))) return Data{};
                     } else if (!early && !send(topic, left->vote)) return Data{};
                     if (view == 2 && request.front() == 1) {
                         secret = secrets[0];
@@ -485,13 +493,18 @@ int main(int argc, char** argv) {
                     }
                     if (view == 2 && request.front() == 4 && !send(decisions, published)) return Data{};
                     if (split) {
-                        if (!other_script.send_all(frame(2, 0, publication(topic, right->vote)))) return Data{};
+                        Bytes prune = view == 10 && request.front() == 1 ? Bytes(topic) : Bytes{};
+                        if (!other_script.send_all(frame(2, 0, publication(topic, right->vote, prune)))) return Data{};
                     } else if (!send(topic, right->vote)) return Data{};
                     auto result = split ? collector.collect_peers(peers, reply) : collector.collect_peer(client_peer, reply);
                     if (view == 14 && !script.send_all(frame(2, 0, Bytes(subscription_rpc).subspan(1)))) return Data{};
                     auto certificate = [&](int fd) {
-                        return received(fd, frame(1, 0, publication(topic, *result))) &&
-                            (published.empty() || received(fd, frame(1, 0, publication(decisions, published))));
+                        if ((view != 10 || fd == pair[1]) &&
+                            !received(fd, frame(1, 0, publication(topic, *result)))) return false;
+                        if (!published.empty() && (view != 10 || fd == other_pair[1]) &&
+                            !received(fd, frame(1, 0, publication(decisions, published)))) return false;
+                        unsigned char extra;
+                        return recv(fd, &extra, 1, MSG_DONTWAIT) < 0;
                     };
                     if (!result || result != expected || !certificate(pair[1]) ||
                         (split && !certificate(other_pair[1]))) return Data{};
@@ -512,6 +525,13 @@ int main(int argc, char** argv) {
                     CHECK(!receive(prepared, block));
                     secret = secrets[2];
                 } else {
+                    if (view == 10) {
+                        CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(prepared)))));
+                        CHECK(!ProfileVoter(wire, g).vote_peer(other_peer, 3, view, h.time,
+                            [&](Bytes bytes) { ++calls; return sign(bytes); }));
+                        unsigned char extra;
+                        CHECK(calls == 1 && recv(other_pair[1], &extra, 1, MSG_DONTWAIT) < 0);
+                    }
                     auto second = exchange(topic, encode_consensus_gossip(prepared));
                     CHECK(second && decode_consensus_gossip(second->vote) == packet(3, h.hash, {}, sign(*commit)));
                     collected = collect(prepared, second->vote);

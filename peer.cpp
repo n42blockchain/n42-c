@@ -120,6 +120,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
         gossip_in = stream;
         if (incoming.size() + bytes.size() > 2 << 20) return false;
         append(incoming, bytes);
+        if (!scan_controls()) return false;
     }
     if (slot->mesh || slot->push) {
         slot->consumed += bytes.size();
@@ -498,6 +499,63 @@ bool take_field(Bytes& input, unsigned char& tag, Bytes& value) {
     input = input.subspan(n);
     return true;
 }
+
+bool read_prune(Bytes input, Bytes& topic) {
+    while (!input.empty()) {
+        if (input.front() == 24) { // uint64 backoff. No re-graft on this connection.
+            input = input.subspan(1);
+            for (unsigned i = 0; ; ++i) {
+                if (input.empty() || (i == 9 && input.front() > 1)) return false;
+                auto byte = input.front();
+                input = input.subspan(1);
+                if (!(byte & 128)) break;
+            }
+            continue;
+        }
+        unsigned char tag;
+        Bytes value;
+        if (!take_field(input, tag, value)) return false;
+        if (tag == 18) continue; // Ignore peer exchange records.
+        if (tag != 10 || value.empty() || !topic.empty()) return false;
+        topic = value;
+    }
+    return !topic.empty();
+}
+}
+
+// Apply controls before delivering any publication, including during block lookup.
+bool PeerSocket::scan_controls() {
+    while (scanned < incoming.size()) {
+        auto pos = scanned;
+        bool partial = false;
+        auto n = read_length([&](unsigned char& byte) {
+            if (pos == incoming.size()) {
+                partial = true;
+                return false;
+            }
+            byte = incoming[pos++];
+            return true;
+        }, 1 << 20);
+        if (!n) return partial;
+        if (pos + n > incoming.size()) break;
+        Bytes rpc = Bytes(incoming).subspan(pos, n);
+        while (!rpc.empty()) {
+            unsigned char tag;
+            Bytes control;
+            if (!take_field(rpc, tag, control)) return false;
+            if (tag != 26) continue;
+            while (!control.empty()) {
+                Bytes prune, topic;
+                if (!take_field(control, tag, prune)) return false;
+                if (tag != 34) continue;
+                if (!read_prune(prune, topic)) return false;
+                if (std::ranges::equal(topic, consensus_topic)) consensus_pruned = true;
+                if (std::ranges::equal(topic, decisions)) decisions_pruned = true;
+            }
+        }
+        scanned = pos + n;
+    }
+    return true;
 }
 
 PeerSocket::PeerSocket(int socket, const Hash& genesis) : fd(socket), gossip_genesis(genesis) {
@@ -535,7 +593,7 @@ bool PeerSocket::subscribe(uint32_t stream) {
 }
 
 bool PeerSocket::publish_vote(Bytes packet, bool decision) {
-    if (packet.empty() || packet.size() > 65536) return false;
+    if (!can_publish(decision) || packet.empty() || packet.size() > 65536) return false;
     Data message, rpc;
     put_field(message, 18, packet);
     if (decision) put_field(message, 34, Data(decisions.begin(), decisions.end()));
@@ -606,28 +664,23 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
 }
 
 std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomplete) {
-    // Inspect buffered RPCs only. Keep the length prefix until the whole RPC arrives.
+    // Only consume complete RPCs checked by scan_controls.
     while (fields < 5000) {
         if (cursor == rpc_end) {
             if (cursor == incoming.size() || cursor >= 1 << 16) {
                 incoming.erase(incoming.begin(), incoming.begin() + cursor);
+                scanned -= cursor;
                 cursor = rpc_end = 0;
             }
-            auto pos = cursor;
-            auto n = read_length([&](unsigned char& byte) {
-                if (pos == incoming.size()) {
-                    incomplete = true;
-                    return false;
-                }
-                byte = incoming[pos++];
-                return true;
-            }, 1 << 20);
-            if (!n) return {};
-            if (pos + n > incoming.size()) {
+            if (cursor == scanned) {
                 incomplete = true;
                 return {};
             }
-            cursor = pos;
+            // scan_controls already checked this complete RPC.
+            auto n = read_length([&](unsigned char& byte) {
+                byte = incoming[cursor++];
+                return true;
+            }, 1 << 20);
             rpc_end = cursor + n;
         }
         ++fields;
