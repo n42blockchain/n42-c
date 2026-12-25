@@ -239,9 +239,9 @@ std::optional<Certificate> ProfileVoter::verify_high(Bytes qc, VotePhase& phase)
 }
 
 // Route by HighQC view only. Verify both signatures before lookup.
-static bool higher_timeout(Bytes bare, uint64_t current, uint64_t min_qc) {
+static bool timeout_with_qc(Bytes bare, uint64_t min_qc) {
     using namespace boost::endian;
-    return bare.size() >= 25 && bare[0] == 5 && load_little_u64(bare.data() + 5) > current &&
+    return bare.size() >= 25 && bare[0] == 5 && load_little_u64(bare.data() + 5) != 0 &&
         load_little_u64(bare.data() + 17) >= min_qc;
 }
 
@@ -355,7 +355,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             }
             if (bare[0] != 5) return false;
             // A future share can also raise the lock without advancing the view.
-            return load_little_u64(bare.data() + 5) <= current || higher_timeout(bare, current, current) ||
+            return load_little_u64(bare.data() + 5) <= current || timeout_with_qc(bare, current) ||
                 (bare.size() >= 25 && load_little_u64(bare.data() + 17) > highest);
         });
         if (!item) return {};
@@ -527,12 +527,12 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     auto routed = [&] {
         return std::ranges::any_of(peers, [](PeerSocket& peer) { return peer.can_publish(); });
     };
-    bool needs_vote = false, timeout = false;
+    bool needs_vote = false, retain_share = false;
     Data parent;
     auto message = next_consensus(peers, local, current, finalized, [&](Bytes bare, bool decisions) {
         if (decisions) return true;
-        if (higher_timeout(bare, current, finalized + 1)) {
-            timeout = true;
+        if (timeout_with_qc(bare, finalized + 1)) {
+            retain_share = boost::endian::load_little_u64(bare.data() + 5) >= current;
             return true;
         }
         if (!bare.empty() && bare[0] == 5) return false;
@@ -556,7 +556,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     }
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         // Only verified Timeout shares may stay queued for their own view.
-        if (timeout && !message->retain_timeout()) return Data{};
+        if (retain_share && !message->retain_timeout()) return Data{};
         auto block = message->source.get().proposal_block(lookup_stream, hash);
         // A PRUNE can arrive during lookup. Do not consume a vote without a route.
         if (needs_vote && !routed()) return Data{};
@@ -596,7 +596,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
     const std::function<Data(Bytes)>& sign, Topic topic) const {
     auto decoded = decode_consensus_gossip(packet);
     Bytes bare = topic == Topic::decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
-    if (higher_timeout(bare, current, 1)) {
+    if (timeout_with_qc(bare, 1)) {
         auto view = boost::endian::load_little_u64(bare.data() + 5);
         Bytes qc, sig;
         uint32_t sender;
@@ -608,7 +608,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         if (!cert) return {};
         auto next = adopt_high(current, *cert, qc, lookup(cert->block), phase, view);
         // Only a B+ hold returns the current view without adopting the proof.
-        if (!next || (*next == current && cert->view == current)) return {};
+        if (!next || (view > current && *next == current && cert->view == current)) return {};
         return ConsensusResult{*next, {}};
     }
     if (bare.size() >= 13 && bare[0] == 6) {

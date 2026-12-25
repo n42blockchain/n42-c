@@ -1283,23 +1283,25 @@ int main(int argc, char** argv) {
                 // AM48 §§1.2–1.3: Proposal, Prepared or NewView raises the lock. Only a future HighQC advances us before quorum.
                 auto final12 = future(VotePhase::commit, h.hash, 12);
                 auto rival12 = future(VotePhase::commit, other.hash, 12);
-                struct LockDelivery { unsigned char current, stream; bool prepared; unsigned char proposal = 0; };
-                for (auto [current, stream, prepared, carrier] : {
+                struct LockDelivery { unsigned char current, stream; bool prepared; unsigned char proposal = 0, timeout = 0; };
+                for (auto [current, stream, prepared, carrier, timeout] : {
                         LockDelivery{10, 85, false}, LockDelivery{11, 87, false},
                         LockDelivery{12, 89, false}, LockDelivery{13, 91, false},
                         LockDelivery{12, 95, true}, LockDelivery{13, 97, true},
                         LockDelivery{12, 105, false, 12}, LockDelivery{13, 107, false, 12},
                         LockDelivery{14, 111, false, 14}, LockDelivery{15, 113, false, 16},
-                        LockDelivery{16, 117, false, 17}, LockDelivery{17, 119, false},
-                        LockDelivery{18, 123, false}, LockDelivery{19, 125, false}}) {
+                        LockDelivery{16, 117, false, 17}, LockDelivery{17, 119, false, 0, 20},
+                        LockDelivery{18, 123, false, 0, 20}, LockDelivery{19, 125, false, 0, 20},
+                        LockDelivery{19, 129, false, 0, 19}, LockDelivery{19, 133, false, 0, 18},
+                        LockDelivery{12, 137, false, 0, 12}}) {
                     // Drain outgoing requests and timeouts from the preceding case.
                     unsigned char sent[4096];
                     while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
                     RoundOne waiting = late;
-                    const bool future_timeout = current >= 17;
-                    auto prefix = future_timeout ? "timeout-future-share-" : carrier ? "timeout-proposal-" :
+                    const bool future_timeout = timeout > current;
+                    auto prefix = timeout ? "timeout-share-" : carrier ? "timeout-proposal-" :
                         prepared ? "timeout-prepared-" : "timeout-new-view-";
-                    waiting.directory = dir / (prefix + std::to_string(current));
+                    waiting.directory = dir / (prefix + std::to_string(current) + "-" + std::to_string(timeout));
                     CHECK(fs::create_directory(waiting.directory) && waiting.initialize({}));
                     auto reopen = [&] { return ProfileVoter(waiting, g); };
                     auto high = prepared || current % 2 == 0 ? future(VotePhase::prepare, h.hash, 12) : final12;
@@ -1316,8 +1318,10 @@ int main(int argc, char** argv) {
                         secret = secrets[3];
                     }
                     auto notice = encode_consensus_gossip(message);
-                    if (future_timeout) {
-                        auto share = decode_consensus_gossip(retime(right_timeout, 20, 1));
+                    if (timeout) {
+                        // A late share from seat 2 must stay out of the current TC (seats 0, 1, 3).
+                        auto share = decode_consensus_gossip(timeout < current
+                            ? retime(own_timeout, timeout, 2) : retime(right_timeout, timeout, 1));
                         std::ranges::copy(high, share.begin() + 17);
                         notice = encode_consensus_gossip(share);
                     }
@@ -1326,7 +1330,7 @@ int main(int argc, char** argv) {
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));
                     CHECK(other_script.send_all(frame(id, 4, answer)));
-                    if (current == 19) {
+                    if (timeout && (current == 19 || !future_timeout)) {
                         // Learn the QC on the voting path, before reserving a local Timeout.
                         unsigned calls = 0;
                         auto learned = reopen().vote_peers(partial, id, current, h.time, [&](Bytes bytes) {
@@ -1352,8 +1356,9 @@ int main(int argc, char** argv) {
                         id += 2;
                     }
                     if (current >= 12) {
-                        for (auto share : {retime(left_timeout, current, 0), retime(right_timeout, current, 1)})
-                            CHECK(other_script.send_all(frame(2, 0, publication(topic, share))));
+                        CHECK(other_script.send_all(frame(2, 0, publication(topic, retime(left_timeout, current, 0)))));
+                        if (timeout != current)
+                            CHECK(other_script.send_all(frame(2, 0, publication(topic, retime(right_timeout, current, 1)))));
                     }
                     secret = secrets[3];
                     unsigned signatures = 0;
@@ -1367,6 +1372,7 @@ int main(int argc, char** argv) {
                     else {
                         CHECK(!reopen().enter_commit(target - 1, final12, block));
                         CHECK(next->tc.size() == carried.size() && next->tc.front() == current);
+                        if (timeout) CHECK(next->tc[114] == 0x0b);
                         CHECK(std::ranges::equal(Bytes(next->tc).last(high.size()), high));
                     }
                     CHECK(reopen().recover().value().block == genesis);
