@@ -29,6 +29,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     auto checkpoints = temp / "checkpoints";
     bool suffix = false;
     bool read_only = false;
+    bool from_stdin = false;
     auto run = [&](int expected, const char* height = nullptr, bool incremental = false) {
         auto pid = fork();
         if (pid == 0) {
@@ -39,8 +40,10 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 _exit(127);
             }
             if (height) {
+                if (from_stdin && !std::freopen(recording.c_str(), "r", stdin)) _exit(127);
                 execl(cli, cli, suffix ? "resume-suffix" : "resume-recording", (dir / "requests-genesis.json").c_str(),
-                      recording.c_str(), head.c_str(), prefix.c_str(), height, read_only ? nullptr : resumed.c_str(), nullptr);
+                      from_stdin ? "-" : recording.c_str(), head.c_str(), prefix.c_str(), height,
+                      read_only ? nullptr : resumed.c_str(), nullptr);
                 _exit(127);
             }
             execl(cli, cli, "execute-recording", (dir / "requests-genesis.json").c_str(),
@@ -92,6 +95,9 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     read_only = true;
     ok = ok && run(0, "5") && !fs::exists(resumed);
     auto report = bytes(temp / "result");
+    from_stdin = true;
+    ok = ok && run(0, "5") && bytes(temp / "result") == report && !fs::exists(resumed);
+    from_stdin = false;
     read_only = false;
     ok = ok && run(0, "5") && bytes(temp / "result") == report && bytes(resumed) == bytes(path) &&
          boost::json::parse(bytes(temp / "result")).as_object().at("transactions").as_int64() == 5;
@@ -157,6 +163,13 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     auto before = bytes(checkpoints / "5.chk");
     ok = ok && run(0, "auto") && bytes(temp / "result") == report && bytes(resumed) == "keep" &&
          bytes(checkpoints / "5.chk") == before && !fs::exists(last) && bytes(history) == headers;
+    from_stdin = true;
+    ok = ok && run(0, "auto") && bytes(temp / "result") == report;
+    head.back() = '7';
+    ok = ok && run(1, "auto") && bytes(temp / "result").empty() &&
+         bytes(checkpoints / "5.chk") == before && !fs::exists(last) && bytes(history) == headers;
+    head = full_head;
+    from_stdin = false;
     read_only = false;
     ok = ok && run(0, "auto") && bytes(resumed) == bytes(path) && !fs::exists(last) &&
          bytes(history) == headers &&

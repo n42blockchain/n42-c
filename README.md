@@ -217,6 +217,15 @@ For read-only replay, omit the output path from any `resume-suffix` command. Wit
 
 Both explicit heights and `auto` run the same checks and print the same JSON as replay with export. No checkpoint or header file is written. Block 7 still lacks a child header to confirm its execution.
 
+For read-only `resume-suffix`, use `-` as the recording path to read from standard input. This pipe produces the same JSON without creating `tail.txt`.
+
+```sh
+awk '$1 == "block" { ++n } n > 5' "$D/requests.txt" |
+  ./build/vm/n42-c resume-suffix "$D/requests-genesis.json" - 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" 5
+```
+
+The input format still depends on the checkpoint argument. With a checkpoint file, include the first H header rows. With a directory, send only the tail and use an explicit height or `auto`. Directory mode still buffers the combined recording. Close the pipe to finish verification. This is offline replay of one trusted recording, without network sync.
+
 If the cache ends at height 5, the following command produces the same JSON and checkpoint as the explicit height example. It reads the cache without updating it.
 
 ```sh

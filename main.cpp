@@ -22,6 +22,7 @@ static std::string hex(std::span<const unsigned char> bytes) {
 int main(int argc, char** argv) try {
     const std::string_view command = argc > 1 ? argv[1] : "";
     bool recording = argc == 5 && command == "verify-recording";
+    bool from_stdin = false;
 #ifdef N42_WITH_VM
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
     const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
@@ -30,6 +31,7 @@ int main(int argc, char** argv) try {
     const bool resume = suffix || repair || (argc == 8 && command == "resume-recording");
     const bool incremental = extend || repair || (argc == 6 && command == "checkpoint-recording");
     const bool export_checkpoint = (execute && argc == 6) || (resume && argc == 8);
+    from_stdin = argc == 7 && command == "resume-suffix" && std::string_view(argv[3]) == "-";
     recording |= execute || resume || incremental;
 #endif
     if (!recording && (argc != 3 || command != "genesis")) {
@@ -41,6 +43,7 @@ int main(int argc, char** argv) try {
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT [OUTPUT]\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH DIRECTORY auto [OUTPUT]\n"
+                     "       Use - for RECORDING in resume-suffix only when OUTPUT is omitted.\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
 #endif
         return 2;
@@ -53,10 +56,11 @@ int main(int argc, char** argv) try {
     const std::string text(std::istreambuf_iterator<char>{file}, {});
     auto genesis = n42::parse_genesis_json(text);
     if (recording) {
-        std::ifstream recording_file(argv[3]);
-        if (!genesis || !recording_file) return 1;
+        std::ifstream recording_file;
+        if (!from_stdin) recording_file.open(argv[3]);
+        std::istream* blocks = from_stdin ? &std::cin : &recording_file;
+        if (!genesis || !*blocks) return 1;
         auto head = n42::codec::unhex(argv[4]);
-        std::istream* blocks = &recording_file;
         const char* failure = "Invalid recording, genesis or expected head\n";
         n42::BlockVisitor visit;
         uint64_t headers_only{};
@@ -95,7 +99,7 @@ int main(int argc, char** argv) try {
                 std::cerr << "Checkpoint history must end at the supplied height\n";
                 return 1;
             }
-            combined.append(std::istreambuf_iterator<char>{recording_file}, {});
+            combined.append(std::istreambuf_iterator<char>{*blocks}, {});
             snapshot.str(std::move(combined));
             blocks = &snapshot;
             checkpoint /= std::to_string(height) + ".chk";
