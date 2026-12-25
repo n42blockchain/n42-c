@@ -4,6 +4,8 @@
 #include "execution.hpp"
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "recording.hpp"
+#include "transaction.hpp"
 #include "checkpoint.hpp"
 #include "peer.hpp"
 #include "peer_test_chunk.hpp"
@@ -95,6 +97,26 @@ int main(int argc, char** argv) {
         g.at("alloc").as_object()[contract] = boost::json::parse(logs).at("alloc").at(contract);
         g.at("alloc").as_object()["0xbbe8de86315808f7d16c5ae2650a17bbb22355f7"] =
             {{"balance", "0x33b2e3c9fd0803ce8000000"}};
+        std::ifstream contracts(fixtures / "recorded/contracts.txt");
+        std::ifstream original(fixtures / "recorded/contracts-genesis.json");
+        auto head = unhex("0xc97b14849f0dca9b63ac411531ca65ce66d620a233c766dfd5ce1d67b516499a");
+        std::vector<Data> deployment;
+        auto collect = [&](const Header&, const Header*, std::span<const Data> batch, auto) {
+            for (const auto& tx : batch)
+                if (deployment.size() < 9) deployment.push_back(tx);
+            return true;
+        };
+        CHECK(verify_recording(boost::json::parse(original).as_object(), contracts, head, collect));
+        CHECK(deployment.size() == 9);
+        // Keep the deployment and its sender's next five calls, excluding funding transfers.
+        deployment.erase(deployment.begin() + 5);
+        deployment.erase(deployment.begin(), deployment.begin() + 2);
+        auto authorization = deployment.back();
+        deployment.pop_back();
+        auto delegated = decode_transaction(authorization, 1144, 480000000);
+        CHECK(delegated && delegated->type == 4 && delegated->to);
+        g.at("alloc").as_object()[hex(recover_sender(*delegated).value())] =
+            {{"balance", "0x33b2e3c9fd0803ce8000000"}};
         g["extraData"] = hex(config_digest(config).value());
         auto parent = decode_header(block_zero(g).value()).value();
         auto genesis = parent.hash;
@@ -138,6 +160,8 @@ int main(int argc, char** argv) {
             if (view == 1) txs = {transactions[0]};
             if (view == 2) txs = {transactions[1], recover_call};
             if (view == 10) txs = {transactions[3], transactions[4]};
+            if (view == 11) txs = deployment;
+            if (view == 13) txs = {authorization};
             auto build = [&](unsigned delay, bool wrong_root) {
                 std::array<Data, 24> fields;
                 for (auto i : {0, 1, 3, 4, 5, 13, 16, 19, 20, 23}) fields[i].resize(32);
@@ -240,16 +264,20 @@ int main(int argc, char** argv) {
                 CHECK(!seals);
             }
             CHECK(builder.build_block(view, justify, h.time, txs, sign) == block);
-            // Retry the same pool after each decision. A nonce gap waits for the next pass.
-            std::array pending{Data{0xff}, transactions[1], transactions[0], transactions[0],
-                               transactions[3], transactions[4], recover_call, transactions[2]};
+            // A nonce gap waits for the next pass.
+            std::vector<Data> pending{Data{0xff}, transactions[1], transactions[0], transactions[0],
+                                      transactions[3], transactions[4], recover_call, transactions[2]};
+            if (view >= 11) {
+                pending.push_back(authorization);
+                pending.insert(pending.end(), deployment.begin(), deployment.end());
+            }
             using Batch = ProfileVoter::Batch;
             if (view == 2) {
                 txs.back() = transactions[2];
                 CHECK(builder.build_block(view, justify, h.time, pending, sign, Batch::transfer_pool) == build(8, false).second);
                 txs.back() = recover_call;
             }
-            if (view == 10) {
+            if (view == 10 || view == 13) {
                 auto empty = builder.build_empty_block(view, justify, h.time, sign);
                 CHECK(empty && builder.build_block(view, justify, h.time, pending, sign, Batch::transfer_pool) == empty);
             }
@@ -1139,6 +1167,17 @@ int main(int argc, char** argv) {
                 std::ranges::copy(unhex(contract), target.begin());
                 CHECK(result->receipts.size() == 2 && result->receipts[0].success && result->receipts[1].success);
                 CHECK(vm.accounts.at(target).balance == 980 && vm.accounts.at(target).nonce == 3);
+            }
+            if (view == 13) {
+                CHECK(result->receipts.size() == 1 && result->receipts.front().success);
+                const auto& authority = vm.accounts.at(*delegated->to);
+                Data code{0xef, 1, 0};
+                append(code, delegated->authorizations.front().address);
+                CHECK(authority.nonce == 1 && authority.code == code);
+                Hash slot{}, value{};
+                slot.back() = 1;
+                value.back() = 2;
+                CHECK(authority.storage.at(slot) == value);
             }
             used = result->used;
             receipts = receipts_root(result->receipts);

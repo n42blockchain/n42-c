@@ -706,18 +706,18 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     if (batch != Batch::exact) {
         if (!build.vm) build.vm.emplace(genesis);
         const auto& accounts = build.vm->accounts;
-        std::map<Address, SenderState> senders;
+        InclusionState inclusion;
         uint64_t remaining = h.limit;
         size_t space = 64 << 20;
         for (const auto& raw : transactions) {
             if (selected.size() == h.limit / 21000) break;
             if (raw.size() > space) continue;
             auto tx = decode_transaction(raw, local.chain_id, h.limit);
-            if (!tx || !tx->chain || tx->gas > remaining || tx->type == 4) continue;
+            if (!tx || !tx->chain || tx->gas > remaining) continue;
             const bool builtin = tx->to && precompile(*tx->to);
-            if (builtin && !precompile_cost(*tx->to, tx->data.size())) continue;
+            if (builtin && (tx->type == 4 || !precompile_cost(*tx->to, tx->data.size()))) continue;
             auto target = tx->to ? accounts.find(*tx->to) : accounts.end();
-            if (!tx->to || builtin || (target != accounts.end() && !target->second.code.empty())) {
+            if (tx->type == 4 || !tx->to || builtin || (target != accounts.end() && !target->second.code.empty())) {
                 if (batch != Batch::contract_pool || !tx->access.empty() || tx->gas > (1 << 24)) continue;
             }
             auto sender = recover_sender(*tx);
@@ -725,9 +725,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             auto payer = accounts.find(*sender);
             if (payer == accounts.end()) continue;
             const auto& account = payer->second;
-            auto it = senders.try_emplace(*sender,
-                SenderState{account.nonce, account.balance, !account.code.empty()}).first;
-            if (!it->second.reserve(*tx)) continue;
+            if (!inclusion.reserve(*tx, *sender, {account.nonce, account.balance, !account.code.empty()})) continue;
             remaining -= tx->gas;
             space -= raw.size();
             selected.push_back(raw);
