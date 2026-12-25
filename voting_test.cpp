@@ -4,6 +4,7 @@
 #include "execution.hpp"
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "peer.hpp"
 #include "genesis.hpp"
 #include "block_zero.hpp"
 #include <boost/algorithm/hex.hpp>
@@ -219,10 +220,18 @@ int main(int argc, char** argv) {
                 sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, other.hash)));
             secret = secrets[2];
             unsigned calls = 0;
-            auto receive = [&](Bytes message, Bytes body) {
-                return ProfileVoter(wire, g).handle_consensus(message, body, view, other.time,
-                    [&](Bytes bytes) { ++calls; return sign(bytes); });
+            auto lookup = [&](const Hash& hash) { return hash == h.hash ? block : Data{}; };
+            auto gossip = [&](Bytes message, Bytes body, const Hash& expected) {
+                return ProfileVoter(wire, g).handle_gossip(message, [&](const Hash& hash) {
+                    return hash == expected ? Data(body.begin(), body.end()) : Data{};
+                }, view, other.time, [&](Bytes bytes) { ++calls; return sign(bytes); });
             };
+            auto receive = [&](Bytes message, Bytes body) {
+                return gossip(encode_consensus_gossip(message), body, h.hash);
+            };
+            CHECK(!gossip(offer, block, h.hash));
+            CHECK(!gossip(Data{0x86, 0x40}, block, h.hash));
+            CHECK(!receive(offer, {}));
             auto malformed = offer;
             malformed.pop_back();
             CHECK(!receive(malformed, block));
@@ -238,32 +247,43 @@ int main(int argc, char** argv) {
                 CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
                 CHECK(!calls);
             } else if (view != 17) {
-                auto first = receive(offer, block);
-                CHECK(first && first->view == view && first->vote == packet(2, h.hash, {}, sign(*prepare)));
+                // Encode the final zero hint with a Snappy copy from the preceding zero byte.
+                auto length = offer.size() - 32;
+                Data compressed{static_cast<unsigned char>(128 | (offer.size() & 127)),
+                    static_cast<unsigned char>(offer.size() >> 7), static_cast<unsigned char>(length > 256 ? 244 : 240),
+                    static_cast<unsigned char>(length - 1)};
+                if (length > 256) compressed.push_back((length - 1) >> 8);
+                append(compressed, Bytes(offer).first(length));
+                append(compressed, Data{126, 1, 0});
+                CHECK(!gossip(Bytes(compressed).first(compressed.size() - 1), block, h.hash));
+                auto first = gossip(compressed, block, h.hash);
+                CHECK(first && first->view == view && decode_consensus_gossip(first->vote) == packet(2, h.hash, {}, sign(*prepare)));
                 auto collect = [&](Bytes request, const Data& reply) {
                     secret = secrets[0];
-                    auto left = ProfileVoter(a, g).handle_consensus(request, block, view, h.time, sign);
+                    auto left = ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
                     secret = secrets[1];
-                    auto right = ProfileVoter(b, g).handle_consensus(request, block, view, h.time, sign);
+                    auto right = ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
                     secret = secrets[2];
                     if (!left || !right) return Data{};
                     auto leader = voter();
                     std::array votes{reply, left->vote, right->vote};
-                    if (leader.collect_votes(std::span(votes).first(2))) return Data{};
+                    if (leader.collect_gossip(std::span(votes).first(2))) return Data{};
                     auto invalid = votes;
                     invalid[2] = reply;
-                    if (leader.collect_votes(invalid)) return Data{};
+                    if (leader.collect_gossip(invalid)) return Data{};
                     for (auto offset : {0, 1, 5, 17, 49, 53, 57, 153}) {
                         invalid = votes;
-                        invalid[2][offset] ^= offset == 49 ? 4 : 1;
-                        if (leader.collect_votes(invalid)) return Data{};
+                        auto changed = decode_consensus_gossip(votes[2]);
+                        changed[offset] ^= offset == 49 ? 4 : 1;
+                        invalid[2] = encode_consensus_gossip(changed);
+                        if (leader.collect_gossip(invalid)) return Data{};
                     }
-                    return leader.collect_votes(votes).value_or(Data{});
+                    return decode_consensus_gossip(leader.collect_gossip(votes).value_or(Data{}));
                 };
                 auto collected = collect(offer, first->vote);
                 CHECK(collected == prepared);
                 prepared = std::move(collected);
-                CHECK(!receive(rival_offer, conflict));
+                CHECK(!gossip(encode_consensus_gossip(rival_offer), conflict, other.hash));
                 CHECK(!receive(offer, block));
                 CHECK(calls == 1);
                 if (view == 11) {
@@ -276,7 +296,7 @@ int main(int argc, char** argv) {
                     secret = secrets[2];
                 } else {
                     auto second = receive(prepared, block);
-                    CHECK(second && second->vote == packet(3, h.hash, {}, sign(*commit)));
+                    CHECK(second && decode_consensus_gossip(second->vote) == packet(3, h.hash, {}, sign(*commit)));
                     collected = collect(prepared, second->vote);
                     CHECK(collected == decide);
                     decide = std::move(collected);
@@ -291,8 +311,8 @@ int main(int argc, char** argv) {
             malformed[17] ^= 1;
             CHECK(!receive(malformed, block));
             CHECK(ProfileVoter(wire, g).recover().value().block == parent.hash);
-            CHECK(ProfileVoter(a, g).handle_consensus(decide, block, view, h.time, {}));
-            CHECK(ProfileVoter(b, g).handle_consensus(decide, block, view, h.time, {}));
+            CHECK(ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
+            CHECK(ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
             auto final = receive(decide, block);
             CHECK(final && final->view == view + 1 && final->vote.empty());
             CHECK(ProfileVoter(wire, g).recover().value().block == h.hash);

@@ -1,5 +1,6 @@
 #include "vm_block.hpp"
 #include "block_zero.hpp"
+#include "peer.hpp"
 #include "recording.hpp"
 #include "seal.hpp"
 #include "contract.hpp"
@@ -135,14 +136,42 @@ static bool read_field(Bytes& input, Bytes& field) {
     return true;
 }
 
+std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes packet,
+    const std::function<Data(const Hash&)>& lookup, uint64_t current, uint64_t now,
+    const std::function<Data(Bytes)>& sign) const {
+    auto bare = decode_consensus_gossip(packet);
+    if (!lookup || bare.size() < 49 || (bare[0] != 1 && bare[0] != 4 && bare[0] != 7) ||
+        boost::endian::load_little_u32(bare.data() + 1) != bare.size() - 5 ||
+        boost::endian::load_little_u32(bare.data() + 13) != 32) return {};
+    Hash hash;
+    std::ranges::copy(Bytes(bare).subspan(17, 32), hash.begin());
+    auto result = handle_consensus(bare, lookup(hash), current, now, sign);
+    if (result && !result->vote.empty()) result->vote = encode_consensus_gossip(result->vote);
+    return result;
+}
+
+// Bare header, view, hash field, signer, signature field and empty TC.
+static constexpr size_t vote_size = 5 + 8 + 36 + 4 + 100 + 4;
+
+std::optional<Data> ProfileVoter::collect_gossip(std::span<const Data> packets) const {
+    if (packets.size() > keys.size()) return {};
+    std::vector<Data> votes;
+    for (Bytes packet : packets) {
+        auto vote = decode_consensus_gossip(packet);
+        if (vote.size() != vote_size) return {};
+        votes.push_back(std::move(vote));
+    }
+    auto result = collect_votes(votes);
+    if (!result) return {};
+    return encode_consensus_gossip(*result);
+}
+
 std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) const {
     using namespace boost::endian;
     if (votes.empty() || votes.size() > keys.size()) return {};
-    // Bare header, view, hash field, signer, signature field and empty TC.
-    constexpr size_t size = 5 + 8 + 36 + 4 + 100 + 4;
     Bytes first = votes.front();
-    if (first.size() != size || (first[0] != 2 && first[0] != 3) ||
-        load_little_u32(first.data() + 1) != size - 5 || load_little_u32(first.data() + 13) != 32)
+    if (first.size() != vote_size || (first[0] != 2 && first[0] != 3) ||
+        load_little_u32(first.data() + 1) != vote_size - 5 || load_little_u32(first.data() + 13) != 32)
         return {};
     auto phase = first[0] == 2 ? VotePhase::prepare : VotePhase::commit;
     auto view = load_little_u64(first.data() + 5);
@@ -159,7 +188,7 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) con
     store_little_u16(qc.data() + 148, keys.size());
     blst_p2 aggregate{};
     for (Bytes vote : votes) {
-        if (vote.size() != size || !std::ranges::equal(first.first(49), vote.first(49))) return {};
+        if (vote.size() != vote_size || !std::ranges::equal(first.first(49), vote.first(49))) return {};
         auto index = load_little_u32(vote.data() + 49);
         auto input = vote.subspan(53);
         Bytes signature, tc;

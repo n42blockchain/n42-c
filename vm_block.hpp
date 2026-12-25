@@ -32,6 +32,11 @@ public:
         uint64_t view;
         codec::Data vote; // Empty after Decide.
     };
+    // Raw Snappy in and out on the genesis-specific hotstuff_consensus topic.
+    std::optional<ConsensusResult> handle_gossip(codec::Bytes packet,
+        const std::function<codec::Data(const codec::Hash&)>& lookup, uint64_t current,
+        uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;
+    std::optional<codec::Data> collect_gossip(std::span<const codec::Data> packets) const;
     // A single batch of bare votes for one phase, view and block. Returns Prepared or Decide.
     std::optional<codec::Data> collect_votes(std::span<const codec::Data> votes) const;
     // Decompressed E16 bare messages. Sign only after a durable reservation.

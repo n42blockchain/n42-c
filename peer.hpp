@@ -2,6 +2,10 @@
 #include "codec.hpp"
 
 namespace n42 {
+// E16 hotstuff_consensus payloads. Empty means invalid.
+codec::Data encode_consensus_gossip(codec::Bytes bare);
+codec::Data decode_consensus_gossip(codec::Bytes packet);
+
 // One borrowed connection. Keep transport counters and unread plaintext across streams.
 class PeerSocket {
     int fd;

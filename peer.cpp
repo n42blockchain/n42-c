@@ -348,6 +348,34 @@ bool answer_status(PeerStream& reply, Bytes request, Bytes local) {
 }
 }
 
+// E16 uses raw Snappy with no RPC framing. One literal suffices for small messages.
+static constexpr size_t consensus_limit = 5 + 8192;
+
+Data encode_consensus_gossip(Bytes bare) {
+    auto size = bare.size();
+    if (!size || size > consensus_limit) return {};
+    Data packet;
+    if (size < 128) packet.push_back(size);
+    else {
+        packet.push_back(128 | (size & 127));
+        packet.push_back(size >> 7);
+    }
+    if (size <= 60) packet.push_back((size - 1) << 2);
+    else {
+        packet.push_back((size <= 256 ? 60 : 61) << 2);
+        packet.push_back((size - 1) & 255);
+        if (size > 256) packet.push_back((size - 1) >> 8);
+    }
+    append(packet, bare);
+    return packet;
+}
+
+Data decode_consensus_gossip(Bytes packet) {
+    Data bare;
+    if (!decompress(packet, bare, consensus_limit)) return {};
+    return bare;
+}
+
 bool PeerStream::identify() {
     if (!negotiate("/ipfs/id/1.0.0") || !write({}, true)) return false;
     auto size = read_length([&](unsigned char& byte) { return read({&byte, 1}); }, 8192);
