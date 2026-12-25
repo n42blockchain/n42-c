@@ -54,7 +54,7 @@ struct RoundOne {
 private:
     friend class ProfileVoter;
     codec::Data locked_block(const codec::Hash& hash) const;
-    codec::Data locked_block(uint64_t view, bool require_commit_vote) const;
+    codec::Data locked_block(std::optional<uint64_t> view, bool require_commit_vote) const;
     std::optional<codec::Data> process_prepare(uint64_t current, codec::Bytes prepare_qc,
         codec::Bytes block, std::span<const codec::Data> keys, bool allow_adoption) const;
     bool adopt_verified(const Certificate& cert, codec::Bytes qc, codec::Bytes block, VotePhase phase,

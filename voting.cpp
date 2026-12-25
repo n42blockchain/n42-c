@@ -279,11 +279,11 @@ Data RoundOne::locked_block(const Hash& hash) const {
     return std::move(record->block);
 }
 
-Data RoundOne::locked_block(uint64_t view, bool require_commit_vote) const {
+Data RoundOne::locked_block(std::optional<uint64_t> view, bool require_commit_vote) const {
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};
     auto record = load(*this, true);
-    if (!record || !record->lock || record->lock->view != view || record->tip == record->lock->block ||
+    if (!record || !record->lock || (view && record->lock->view != *view) || record->tip == record->lock->block ||
         (require_commit_vote && record->marks.committed != view)) return {};
     return std::move(record->block);
 }

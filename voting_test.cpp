@@ -1402,11 +1402,21 @@ int main(int argc, char** argv) {
                         std::ranges::copy(high, share.begin() + 17);
                         notice = encode_consensus_gossip(share);
                     }
+                    // NewView(10) carries a view 12 QC for the block locked before restart.
+                    bool locked = current < 12;
+                    if (locked) {
+                        secret = secrets[3];
+                        CHECK(reopen().handle_consensus(offer, block, 1, h.time, sign));
+                        CHECK(!reopen().handle_consensus(rival_offer, conflict, 1, other.time, sign));
+                        CHECK(reopen().handle_consensus(packet(4, h.hash, qc), block, 1, h.time, sign));
+                    }
                     unsigned char id = stream;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
-                    CHECK(other_script.send_all(frame(id, 2, hello)));
-                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
-                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    if (!locked) {
+                        CHECK(other_script.send_all(frame(id, 2, hello)));
+                        CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                        CHECK(other_script.send_all(frame(id, 4, answer)));
+                    }
                     if (timeout && (current == 19 || !future_timeout)) {
                         // Learn the QC on the voting path, before reserving a local Timeout.
                         unsigned calls = 0;

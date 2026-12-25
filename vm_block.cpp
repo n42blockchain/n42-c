@@ -666,8 +666,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         if (!tip) return {};
         Data block;
         if (timeout->high && timeout->high->block != tip->block) {
-            // Recovery above already replayed any outstanding lock.
-            block = local.locked_block(timeout->high->view, false);
+            // Replay checked the outstanding body. A later HighQC can certify it again.
+            block = local.locked_block(std::nullopt, false);
             if (block.empty()) {
                 if (!lookup) return {};
                 block = lookup(timeout->high->block);
