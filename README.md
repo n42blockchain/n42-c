@@ -227,7 +227,7 @@ If the directory sync fails after replacing `headers.txt`, `checkpoint-recording
 
 The VM test also truncates `6.chk` to one byte after the directory sync fails in each of these four cases. Piping the full recording into read-only `resume-recording` with `auto` resumes at 5 and rechecks block 6, even when the restored `headers.txt` ends at 4. The report matches the height 5 export, and the cache keeps the same files and bytes. A subsequent `checkpoint-recording` retry with `auto` restores all seven files byte for byte. The test models file outcomes without simulating power loss.
 
-With the old headers through 4 restored, the test also appends invalid bytes to `5.chk` and truncates `6.chk`. Read-only `auto` resumes at 4 and rechecks blocks 5 and 6 without changing the cache or creating an export. The report matches the height 4 export. Retrying with `checkpoint-recording` and `auto` produces the same report and restores all seven files byte for byte.
+With the old headers through 4 restored, the test also appends invalid bytes to `5.chk` and truncates `6.chk`. In read-only `auto` mode, both `resume-recording` with the full recording and `resume-suffix` with only blocks 5–7 resume at 4 and recheck blocks 5 and 6. Neither changes the cache or creates an export. Both reports match the height 4 export byte for byte because blocks 1–4 of `requests` contain no transactions. Retrying with `checkpoint-recording` and `auto` produces the same report and restores all seven files byte for byte.
 
 Both forms of `checkpoint-recording` accept `-` for the full recording on standard input. To recover after a failed suffix replay, send all blocks starting at 1 and close the pipe.
 

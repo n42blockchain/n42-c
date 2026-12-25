@@ -690,10 +690,18 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 if (ok) fs::resize_file(last, 1);
                 const auto truncated = cache();
                 read_only = true;
-                feed_pipe(full, true);
-                ok = ok && run(0, "auto") && bytes(temp / "result") == report &&
-                     bytes(temp / "error").empty() && cache() == truncated && !fs::exists(resumed);
-                close_batch();
+                auto check_read_only = [&](const auto& input) {
+                    feed_pipe(input, true);
+                    ok = ok && run(0, "auto") && bytes(temp / "result") == report &&
+                         bytes(temp / "error").empty() && cache() == truncated && !fs::exists(resumed);
+                    close_batch();
+                };
+                check_read_only(full);
+                if (height == 4) {
+                    suffix = true;
+                    check_read_only(longer_tail);
+                    suffix = false;
+                }
                 read_only = false;
                 retry_headers(height, report);
             };
