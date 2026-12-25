@@ -35,9 +35,11 @@ class ProfileVoter {
 public:
     // Throws on invalid trusted genesis or signer configuration.
     ProfileVoter(RoundOne voter, const boost::json::object& config);
+    enum class Batch { exact, transfer_pool };
     // Seal only. propose_peers still reserves the proposal and vote together.
     std::optional<codec::Data> build_block(uint64_t current, codec::Bytes commit_qc, uint64_t slot_time,
-        std::span<const codec::Data> transactions, const std::function<codec::Data(codec::Bytes)>& sign) const;
+        std::span<const codec::Data> transactions, const std::function<codec::Data(codec::Bytes)>& sign,
+        Batch batch = Batch::exact) const;
     std::optional<codec::Data> build_empty_block(uint64_t current, codec::Bytes commit_qc, uint64_t slot_time,
         const std::function<codec::Data(codec::Bytes)>& sign) const {
         return build_block(current, commit_qc, slot_time, {}, sign);

@@ -7,6 +7,9 @@ struct SenderState {
     uint64_t nonce;
     Fee balance;
     bool has_code;
+
+    // Reserve the next nonce and worst-case cost, leaving state unchanged on failure.
+    bool reserve(const Transaction& tx);
 };
 
 // AM19 pre-vote rule only. Certified imports follow execution rules instead.

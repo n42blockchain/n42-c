@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
         std::ifstream vectors(fs::path(argv[1]).parent_path().parent_path() / "execute-blocks.txt");
         std::string line, tag, raw;
         while (std::getline(vectors, line) && line != "genesis logs") {}
-        std::array<Data, 2> transfers;
+        std::array<Data, 3> transfers;
         for (auto& tx : transfers) {
             CHECK(std::getline(vectors, line) && vectors >> tag >> raw && tag == "raw");
             tx = unhex("0x" + raw);
@@ -124,7 +124,8 @@ int main(int argc, char** argv) {
                 append(paid, list(entry));
             }
             std::vector<Data> txs;
-            if (view <= 2) txs.push_back(transfers[view - 1]);
+            if (view == 1) txs = {transfers[0]};
+            if (view == 2) txs = {transfers[1], transfers[2]};
             auto build = [&](unsigned delay, bool wrong_root) {
                 std::array<Data, 24> fields;
                 for (auto i : {0, 1, 3, 4, 5, 13, 16, 19, 20, 23}) fields[i].resize(32);
@@ -226,7 +227,10 @@ int main(int argc, char** argv) {
                 txs.front().back() ^= 1;
                 CHECK(!seals);
             }
-            auto built = builder.build_block(view, justify, h.time, txs, sign);
+            CHECK(builder.build_block(view, justify, h.time, txs, sign) == block);
+            // Retry the same pool after each decision. A nonce gap waits for the next pass.
+            std::array pending{Data{0xff}, transfers[1], transfers[0], transfers[0], transfers[2]};
+            auto built = builder.build_block(view, justify, h.time, pending, sign, ProfileVoter::Batch::transfer_pool);
             CHECK(built && *built == block);
             block = std::move(*built);
             auto prepare = reserve(h, block);
@@ -1096,7 +1100,8 @@ int main(int argc, char** argv) {
             if (view <= 2) {
                 Address to{};
                 to.back() = 0xe1;
-                CHECK(result->receipts.size() == 1 && result->receipts.front().success);
+                CHECK(result->receipts.size() == txs.size());
+                for (const auto& receipt : result->receipts) CHECK(receipt.success);
                 CHECK(vm.accounts.at(to).balance == amount);
                 if (view == 1) CHECK(result->used == 183600);
             }

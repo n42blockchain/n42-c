@@ -2,6 +2,8 @@
 #include "block_zero.hpp"
 #include "allocation.hpp"
 #include "trie.hpp"
+#include "inclusion.hpp"
+#include "gas.hpp"
 #include "checkpoint.hpp"
 #include "peer.hpp"
 #include "recording.hpp"
@@ -663,7 +665,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
 }
 
 std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc, uint64_t slot_time,
-    std::span<const Data> transactions, const std::function<Data(Bytes)>& sign) const {
+    std::span<const Data> transactions, const std::function<Data(Bytes)>& sign, Batch batch) const {
     auto index = leader(keys.size(), tenure, current);
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
     auto zero = decode_header(block_zero(genesis).value()).value();
@@ -700,6 +702,34 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto maker = members[*index];
     auto rewards = block_rewards(maker, faucet, quantity(hs.at("devBlockReward")));
     auto paid = encode_rewards(rewards);
+    std::vector<Data> selected;
+    if (batch == Batch::transfer_pool) {
+        if (!build.vm) build.vm.emplace(genesis);
+        const auto& accounts = build.vm->accounts;
+        std::map<Address, SenderState> senders;
+        uint64_t remaining = h.limit;
+        size_t space = 64 << 20;
+        for (const auto& raw : transactions) {
+            if (selected.size() == h.limit / 21000) break;
+            if (raw.size() > space) continue;
+            auto tx = decode_transaction(raw, local.chain_id, h.limit);
+            if (!tx || !tx->chain || tx->gas > remaining || tx->type == 4 || !tx->to || precompile(*tx->to)) continue;
+            auto target = accounts.find(*tx->to);
+            if (target != accounts.end() && !target->second.code.empty()) continue;
+            auto sender = recover_sender(*tx);
+            if (!sender || !check_gas(*tx, *sender, h.fee)) continue;
+            auto payer = accounts.find(*sender);
+            if (payer == accounts.end()) continue;
+            const auto& account = payer->second;
+            auto it = senders.try_emplace(*sender,
+                SenderState{account.nonce, account.balance, !account.code.empty()}).first;
+            if (!it->second.reserve(*tx)) continue;
+            remaining -= tx->gas;
+            space -= raw.size();
+            selected.push_back(raw);
+        }
+        transactions = selected;
+    }
     if (transactions.size() > h.limit / 21000) return {};
     Data encoded;
     for (const auto& tx : transactions) {
