@@ -24,6 +24,7 @@ struct Receipt {
 
 // A8 applies from block 1 with the validated genesis settings.
 std::vector<Reward> block_rewards(Address maker, Address faucet, Fee wei);
+codec::Data encode_rewards(std::span<const Reward> rewards);
 codec::Hash rewards_root(std::span<const Reward> rewards);
 bool check_rewards(const Header& h, std::span<const Reward> paid, std::span<const Reward> body);
 codec::Hash receipts_root(std::span<const Receipt> receipts);

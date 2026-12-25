@@ -55,7 +55,8 @@ int main(int argc, char** argv) {
         auto& config = g.at("config").as_object();
         auto& hs = config.at("hotstuff").as_object();
         hs["leaderTenure"] = 10;
-        hs["devBlockReward"] = "0";
+        Address faucet;
+        std::ranges::copy(unhex(hs.at("devFaucetAddress").as_string()), faucet.begin());
         auto hex = [](Bytes bytes) {
             std::string text = "0x";
             boost::algorithm::hex_lower(bytes.begin(), bytes.end(), std::back_inserter(text));
@@ -98,6 +99,16 @@ int main(int argc, char** argv) {
             auto proposer = view / 10;
             secret = secrets[proposer];
             auto maker = unhex(members[proposer].at("address").as_string());
+            Address recipient;
+            std::ranges::copy(maker, recipient.begin());
+            constexpr uint64_t amount = 1'000'000'000'000'000'000ULL;
+            std::array rewards{Reward{recipient, amount}, Reward{faucet, amount}};
+            Data paid;
+            for (auto& reward : rewards) {
+                auto entry = rlp(reward.address);
+                append(entry, rlp(amount));
+                append(paid, list(entry));
+            }
             auto build = [&](unsigned delay, bool wrong_root) {
                 std::array<Data, 24> fields;
                 for (auto i : {0, 1, 3, 4, 5, 13, 16, 19, 20, 23}) fields[i].resize(32);
@@ -117,7 +128,7 @@ int main(int argc, char** argv) {
                 fields[12].resize(fields[12].size() + 96);
                 fields[14].resize(8);
                 export_bits(*next_fee(parent.fee, parent.used, parent.limit), std::back_inserter(fields[15]), 8);
-                std::ranges::copy(rewards_root({}), fields[16].begin());
+                std::ranges::copy(rewards_root(rewards), fields[16].begin());
                 std::ranges::copy(evidence, fields[19].begin());
                 std::ranges::copy(requests, fields[20].begin());
                 std::array<Bytes, 24> spans;
@@ -127,7 +138,8 @@ int main(int argc, char** argv) {
                 for (auto& field : fields) append(payload, rlp(field));
                 auto header = list(payload);
                 auto h = decode_header(header).value();
-                append(header, Data{0xc0, 0xc0, 0xc0});
+                append(header, Data{0xc0, 0xc0});
+                append(header, list(paid));
                 return std::pair{h, list(header)};
             };
             auto [h, block] = build(8, false);
@@ -137,9 +149,9 @@ int main(int argc, char** argv) {
             };
             auto [bad, invalid] = build(8, true);
             CHECK(!reserve(bad, invalid));
-            block.back() = 0x80;
+            block.back() ^= 1;
             CHECK(!reserve(h, block));
-            block.back() = 0xc0;
+            block.back() ^= 1;
             if (view == 2) {
                 justify[48] ^= 1;
                 CHECK(!reserve(h, block));
@@ -169,6 +181,21 @@ int main(int argc, char** argv) {
                 CHECK(!reserve(h, block));
                 continue;
             }
+            ProfileVoter builder(proposer ? b : a, g);
+            if (view == 1) {
+                CHECK(!ProfileVoter(b, g).build_empty_block(view, justify, h.time, sign));
+                CHECK(!builder.build_empty_block(view, justify, parent.time, sign));
+                secret = secrets[1];
+                CHECK(!builder.build_empty_block(view, justify, h.time, sign));
+                secret = secrets[0];
+            }
+            if (view == 2) {
+                CHECK(!builder.build_empty_block(view, {}, h.time, sign));
+                CHECK(!builder.build_empty_block(view, prior_qc, h.time, sign));
+            }
+            auto built = builder.build_empty_block(view, justify, h.time, sign);
+            CHECK(built && *built == block);
+            block = std::move(*built);
             auto prepare = reserve(h, block);
             CHECK(prepare);
             auto [other, conflict] = build(16, false);
@@ -197,6 +224,7 @@ int main(int argc, char** argv) {
             auto qc = quorum(*prepare, h.hash);
             auto commit = voter().reserve_commit(view, qc, block);
             CHECK(commit && voter().recover().value().block == parent.hash);
+            if (view == 1) CHECK(!voter().build_empty_block(2, {}, other.time, sign));
             auto decision = quorum(*commit, h.hash);
             auto proposal = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, h.hash));
             // Bare E16 messages. The block travels separately.
@@ -893,7 +921,7 @@ int main(int argc, char** argv) {
             } else CHECK(voter().decide(justify));
             CHECK(voter().recover().value().block == h.hash);
             CHECK(load_checkpoint(dir / "confirmed.chk", roots));
-            auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, {}, {});
+            auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, {}, rewards);
             CHECK(result);
             requests = result->requests;
             parent = h;

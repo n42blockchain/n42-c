@@ -10,7 +10,7 @@ std::vector<Reward> block_rewards(Address maker, Address faucet, Fee wei) {
 }
 
 // B6 and B7 hash concatenated RLP items without an outer list or trie.
-Hash rewards_root(std::span<const Reward> rewards) {
+Data encode_rewards(std::span<const Reward> rewards) {
     Data encoded;
     for (const auto& reward : rewards) {
         Data amount;
@@ -19,7 +19,11 @@ Hash rewards_root(std::span<const Reward> rewards) {
         append(fields, rlp(amount));
         append(encoded, list(fields));
     }
-    return keccak(encoded);
+    return encoded;
+}
+
+Hash rewards_root(std::span<const Reward> rewards) {
+    return keccak(encode_rewards(rewards));
 }
 
 bool check_rewards(const Header& h, std::span<const Reward> paid, std::span<const Reward> body) {

@@ -28,12 +28,16 @@ class ProfileVoter {
     std::optional<codec::Data> reserve_round(const Header& h, codec::Bytes block, uint64_t view,
         codec::Bytes justify, std::optional<codec::Bytes> signature, uint64_t now) const;
     struct Confirmed;
+    struct BuildContext;
     std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {},
-        Confirmed* confirmed = nullptr, bool recovering = false) const;
+        Confirmed* confirmed = nullptr, bool recovering = false, BuildContext* build = nullptr) const;
 
 public:
     // Throws on invalid trusted genesis or signer configuration.
     ProfileVoter(RoundOne voter, const boost::json::object& config);
+    // Seal only. propose_peers still reserves the proposal and vote together.
+    std::optional<codec::Data> build_empty_block(uint64_t current, codec::Bytes commit_qc, uint64_t slot_time,
+        const std::function<codec::Data(codec::Bytes)>& sign) const;
     struct ConsensusResult {
         uint64_t view;
         codec::Data vote; // Empty after Decide or NewView.

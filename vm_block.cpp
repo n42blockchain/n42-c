@@ -1,5 +1,7 @@
 #include "vm_block.hpp"
 #include "block_zero.hpp"
+#include "allocation.hpp"
+#include "trie.hpp"
 #include "checkpoint.hpp"
 #include "peer.hpp"
 #include "recording.hpp"
@@ -97,8 +99,12 @@ struct ProfileVoter::Confirmed {
     }
 };
 
+struct ProfileVoter::BuildContext {
+    Header parent, child;
+};
+
 std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate,
-    Confirmed* confirmed, bool recovering) const {
+    Confirmed* confirmed, bool recovering, BuildContext* build) const {
     if (candidate.size() > 64 << 20) return {};
     std::vector<Data> blocks;
     Hash head = local.genesis;
@@ -122,6 +128,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             head = h->hash;
         } else if (!std::ranges::equal(blocks.back(), candidate)) return {};
     }
+    if (build && head != tip->block) return {}; // Never rebuild over an outstanding lock.
     if (blocks.empty()) return tip;
     // Recovery may also replay an uncommitted lock above the published tip.
     const auto target = recovering ? tip->block : head;
@@ -136,6 +143,18 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
                     confirmed->journal = std::move(*vm.journal);
                     vm.journal.reset();
                 }
+            }
+            if (build && !child) {
+                auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, raw, paid);
+                if (!result) return false;
+                build->parent = h;
+                auto& next = build->child;
+                next.state_root = vm.state.root();
+                next.used = result->used;
+                next.requests_hash = result->requests;
+                next.receipts_root = receipts_root(result->receipts);
+                next.bloom = logs_bloom(result->receipts);
+                return true;
             }
             return vm.apply(h, child, raw, paid);
         })) return {};
@@ -572,6 +591,69 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
     if (!verify_bls_signature(local.voter_key, *reserved, signature)) return {};
     finish_vote(vote, std::ranges::find(keys, local.voter_key) - keys.begin(), signature);
     return ConsensusResult{view, std::move(vote)};
+}
+
+std::optional<Data> ProfileVoter::build_empty_block(uint64_t current, Bytes commit_qc, uint64_t slot_time,
+    const std::function<Data(Bytes)>& sign) const {
+    auto index = leader(keys.size(), tenure, current);
+    if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
+    auto zero = decode_header(block_zero(genesis).value()).value();
+    BuildContext build{zero, zero}; // Block 1 carries genesis results.
+    auto voter = local;
+    auto tip = replay(voter, {}, nullptr, false, &build);
+    if (!tip || current <= tip->view) return {};
+    if (tip->view) {
+        auto qc = verify_qc(commit_qc, keys, local.chain_id, local.genesis, VotePhase::commit);
+        if (!qc || qc->view != tip->view || qc->block != tip->block) return {};
+    } else if (!commit_qc.empty()) return {};
+
+    const auto& parent = build.parent;
+    auto& h = build.child;
+    const auto& hs = genesis.at("config").at("hotstuff");
+    auto fee = next_fee(parent.fee, parent.used, parent.limit);
+    if (!fee) return {};
+    h.parent = parent.hash;
+    h.number = parent.number + 1;
+    h.limit = parent.limit;
+    h.fee = *fee;
+    h.time = slot_time;
+    h.view = current;
+    if (!links(h, parent, zero.time, hs.at("blockIntervalMs").to_number<uint64_t>())) return {};
+
+    const auto& params = hs.at("committeePool");
+    CommitteePool pool{{}, params.at("poolSize").to_number<uint64_t>(),
+                       params.at("committeeSize").to_number<uint64_t>(), params.at("rampBlocks").to_number<uint64_t>()};
+    std::ranges::copy(unhex(params.at("seedHex").as_string()), pool.seed.begin());
+    auto evidence = evidence_root(parent, pool);
+    if (!evidence) return {};
+    Address faucet;
+    std::ranges::copy(unhex(hs.at("devFaucetAddress").as_string()), faucet.begin());
+    auto maker = members[*index];
+    auto paid = encode_rewards(block_rewards(maker, faucet, quantity(hs.at("devBlockReward"))));
+    Data extra{'N','4','2','H'};
+    extra.resize(12);
+    boost::endian::store_little_u64(extra.data() + 4, current);
+    append(extra, commit_qc);
+    extra.resize(extra.size() + 96);
+    Data fee_bytes;
+    if (h.fee) export_bits(h.fee, std::back_inserter(fee_bytes), 8);
+    Data fields;
+    auto field = [&](const auto& value) { append(fields, rlp(value)); };
+    field(h.parent); field(Hash{}); field(maker); field(h.state_root);
+    field(transaction_root({})); field(h.receipts_root); field(h.bloom); field(0);
+    field(h.number); field(h.limit); field(h.used); field(h.time); field(extra);
+    auto seal_offset = fields.size() - 96;
+    field(Hash{}); field(Data(8)); field(fee_bytes); field(keccak(paid)); field(0); field(0);
+    field(*evidence); field(h.requests_hash); field(0); field(h.number); field(parent.mobile_registry_root);
+    auto header = decode_header(list(fields));
+    if (!header) return {};
+    auto seal = sign(header->seal_hash);
+    if (!verify_bls_signature(local.voter_key, header->seal_hash, seal)) return {};
+    std::ranges::copy(seal, fields.begin() + seal_offset);
+    auto body = list(fields);
+    append(body, Data{0xc0, 0xc0});
+    append(body, list(paid));
+    return list(body);
 }
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
