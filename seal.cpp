@@ -35,10 +35,14 @@ static bool verify(const blst_p1_affine& pk, Bytes message, Bytes signature) {
                                      dst, sizeof(dst) - 1) == BLST_SUCCESS;
 }
 
-bool verify_seal(const Header& h, Bytes proposer_key) {
+bool verify_bls_signature(Bytes key, Bytes message, Bytes signature) {
     blst_p1_affine pk;
-    return h.number && h.extra.size() >= 108 && public_key(proposer_key, pk) &&
-           verify(pk, h.seal_hash, Bytes(h.extra).last(96));
+    return public_key(key, pk) && verify(pk, message, signature);
+}
+
+bool verify_seal(const Header& h, Bytes proposer_key) {
+    return h.number && h.extra.size() >= 108 &&
+           verify_bls_signature(proposer_key, h.seal_hash, Bytes(h.extra).last(96));
 }
 
 bool verify_commit_qc(const Header& h, std::span<const codec::Data> keys, uint64_t chain_id,

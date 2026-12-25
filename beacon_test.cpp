@@ -34,5 +34,36 @@ int main() {
         if (decode_beacon_header(codec::Bytes(expected).first(n))) return 1;
     expected.push_back(0);
     if (decode_beacon_header(expected)) return 1;
-    std::cout << "3 BeaconBlockHeader SSZ roots and wire round trips\n";
+    // N42-gov5 internal/cl/fork ComputeDomain and ComputeSigningRoot, cross-checked with fastssz.
+    codec::Hash genesis{};
+    auto check = [&](std::array<unsigned char, 4> version, std::string_view domain, std::string_view root) {
+        auto actual = proposer_domain(version, genesis);
+        return std::ranges::equal(actual, codec::unhex(domain)) &&
+               std::ranges::equal(signing_root(header, actual), codec::unhex(root));
+    };
+    if (!check({}, "0x00000000f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a9",
+                   "0x1d55ef6f3f0e4d88a601a7b11334f5780847e993a6cca8b702f167c4da448521")) return 1;
+    auto mainnet = codec::unhex("0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95");
+    std::ranges::copy(mainnet, genesis.begin());
+    if (!check({3}, "0x00000000bba4da96354c9f25476cf1bc69bf583a7f9e0af049305b62de676640",
+                    "0x3558fda75b29380bed3b9da3f2e90f154efd487cadfea58c9317ec36735c2a86")) return 1;
+    if (!check({1, 2, 3, 4}, "0x00000000b0ce706cabdbc9fc7b8d86df66063add6205320535bfe2f1655342a7",
+                             "0x09eec7f1d069836ecd3fe2f285b88f09eb0461daee949722475f8142a1511feb")) return 1;
+    // Go blst v0.3.17, KeyGen(32 bytes of 0x42), signing the {3} fixture above.
+    auto key = codec::unhex("0x95e8938e0974808cacb1926f1cf87561b1b98e76a7a74291"
+                            "285b4f7d84092ffae92609a21a56394d6aa19be7195c7a65");
+    auto sig = codec::unhex("0xad637de7bace3fe5b75400055dfbb0b431b62e9e5401435224f989ba0d21b096"
+                            "ae9547f73fe562248d34ca50dcbc1f9c0706d9aa14a31fcf21c276360b9e22ef"
+                            "59dd060c07304c8b8bde3f957dfb4f56bcf1b6907231ef8e02e835a40f5deabd");
+    auto domain = proposer_domain({3}, genesis);
+    if (!verify_beacon_proposer(header, domain, key, sig) ||
+        verify_beacon_proposer(header, proposer_domain({4}, genesis), key, sig) ||
+        verify_beacon_proposer(header, domain, codec::Bytes(key).first(47), sig) ||
+        verify_beacon_proposer(header, domain, key, codec::Bytes(sig).first(95))) return 1;
+    sig[0] ^= 0x20; // Opposite point, still a valid encoding.
+    if (verify_beacon_proposer(header, domain, key, sig)) return 1;
+    sig[0] ^= 0x20;
+    ++header.slot;
+    if (verify_beacon_proposer(header, domain, key, sig)) return 1;
+    std::cout << "3 BeaconBlockHeader SSZ round trips and signing roots, proposer signature checked\n";
 }

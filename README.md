@@ -89,7 +89,7 @@ The execution layer checks canonical RLP fields for a caller-selected header for
 
 For this extra test, place [N42-gov5 at 829708224](https://github.com/n42blockchain/N42-gov5/tree/829708224e328a3f4ac0ae0d38fec8b1089585b5) in `../N42-gov5` and rerun CMake. With all three sibling repositories, CTest runs 24 tests by default and 26 with the VM enabled.
 
-The consensus layer encodes and decodes a 112-byte SSZ `BeaconBlockHeader` and computes its tree root. Tests reject truncated and oversized headers. Three cases use independent fastssz v1.0.0 reference roots. These checks do not verify signatures, select a fork or execute an Ethereum block.
+The consensus layer encodes and decodes a 112-byte SSZ `BeaconBlockHeader` and computes its tree root. Tests reject truncated and oversized headers. Three cases check SSZ roots, proposer domains and signing roots against fastssz and N42-gov5. The verifier accepts a Go blst test signature and rejects a changed slot, wrong fork domain, altered signature and truncated inputs. Callers must supply the trusted proposer key, fork version and genesis validators root from beacon state. Fork choice and Ethereum block execution are pending.
 
 ## Optional Amsterdam VM tests
 

@@ -1,4 +1,5 @@
 #include "beacon.hpp"
+#include "seal.hpp"
 #include <algorithm>
 #include <boost/endian/conversion.hpp>
 #include <openssl/sha.h>
@@ -26,6 +27,12 @@ std::optional<BeaconBlockHeader> decode_beacon_header(codec::Bytes bytes) {
     return h;
 }
 
+static codec::Hash hash_pair(const unsigned char* chunks) {
+    codec::Hash root;
+    if (!SHA256(chunks, 64, root.data())) throw std::runtime_error("SHA256 unavailable");
+    return root;
+}
+
 codec::Hash hash_tree_root(const BeaconBlockHeader& header) {
     // SSZ containers pad five field roots to eight chunks with no length mix-in.
     std::array<unsigned char, 8 * 32> tree{};
@@ -38,10 +45,32 @@ codec::Hash hash_tree_root(const BeaconBlockHeader& header) {
     codec::Hash root;
     for (size_t width = tree.size(); width > 32; width /= 2) {
         for (size_t i = 0; i < width; i += 64) {
-            if (!SHA256(tree.data() + i, 64, root.data())) throw std::runtime_error("SHA256 unavailable");
+            root = hash_pair(tree.data() + i);
             std::ranges::copy(root, tree.begin() + i / 2);
         }
     }
     return root;
+}
+
+codec::Hash proposer_domain(std::array<unsigned char, 4> fork_version, const codec::Hash& genesis_validators_root) {
+    std::array<unsigned char, 64> fork_data{};
+    std::ranges::copy(fork_version, fork_data.begin());
+    std::ranges::copy(genesis_validators_root, fork_data.begin() + 32);
+    codec::Hash domain{}; // DOMAIN_BEACON_PROPOSER is four zero bytes.
+    std::copy_n(hash_pair(fork_data.data()).begin(), 28, domain.begin() + 4);
+    return domain;
+}
+
+codec::Hash signing_root(const BeaconBlockHeader& header, const codec::Hash& domain) {
+    std::array<unsigned char, 64> data;
+    std::ranges::copy(hash_tree_root(header), data.begin());
+    std::ranges::copy(domain, data.begin() + 32);
+    return hash_pair(data.data());
+}
+
+bool verify_beacon_proposer(const BeaconBlockHeader& header, const codec::Hash& domain,
+                            codec::Bytes public_key, codec::Bytes signature) {
+    return boost::endian::load_little_u32(domain.data()) == 0 &&
+           verify_bls_signature(public_key, signing_root(header, domain), signature);
 }
 }
