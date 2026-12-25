@@ -73,15 +73,19 @@ int main(int argc, char** argv) {
             blst_p1_compress(pub.data(), &pk);
             members[i].as_object()["blsKey"] = hex(pub);
         }
-        std::ifstream vectors(fs::path(argv[1]).parent_path().parent_path() / "execute-blocks.txt");
+        auto fixtures = fs::path(argv[1]).parent_path().parent_path();
+        std::ifstream vectors(fixtures / "execute-blocks.txt");
         std::string line, tag, raw;
         while (std::getline(vectors, line) && line != "genesis logs") {}
-        std::array<Data, 3> transfers;
-        for (auto& tx : transfers) {
+        std::array<Data, 5> transactions;
+        for (auto& tx : transactions) {
             CHECK(std::getline(vectors, line) && vectors >> tag >> raw && tag == "raw");
             tx = unhex("0x" + raw);
             std::getline(vectors, line);
         }
+        std::ifstream logs(fixtures / "genesis/logs.json");
+        constexpr auto contract = "0x000000000000000000000000000000000000c002";
+        g.at("alloc").as_object()[contract] = boost::json::parse(logs).at("alloc").at(contract);
         g.at("alloc").as_object()["0xbbe8de86315808f7d16c5ae2650a17bbb22355f7"] =
             {{"balance", "0x33b2e3c9fd0803ce8000000"}};
         g["extraData"] = hex(config_digest(config).value());
@@ -124,8 +128,9 @@ int main(int argc, char** argv) {
                 append(paid, list(entry));
             }
             std::vector<Data> txs;
-            if (view == 1) txs = {transfers[0]};
-            if (view == 2) txs = {transfers[1], transfers[2]};
+            if (view == 1) txs = {transactions[0]};
+            if (view == 2) txs = {transactions[1], transactions[2]};
+            if (view == 10) txs = {transactions[3], transactions[4]};
             auto build = [&](unsigned delay, bool wrong_root) {
                 std::array<Data, 24> fields;
                 for (auto i : {0, 1, 3, 4, 5, 13, 16, 19, 20, 23}) fields[i].resize(32);
@@ -229,8 +234,14 @@ int main(int argc, char** argv) {
             }
             CHECK(builder.build_block(view, justify, h.time, txs, sign) == block);
             // Retry the same pool after each decision. A nonce gap waits for the next pass.
-            std::array pending{Data{0xff}, transfers[1], transfers[0], transfers[0], transfers[2]};
-            auto built = builder.build_block(view, justify, h.time, pending, sign, ProfileVoter::Batch::transfer_pool);
+            std::array pending{Data{0xff}, transactions[1], transactions[0], transactions[0],
+                               transactions[3], transactions[4], transactions[2]};
+            using Batch = ProfileVoter::Batch;
+            if (view == 10) {
+                auto empty = builder.build_empty_block(view, justify, h.time, sign);
+                CHECK(empty && builder.build_block(view, justify, h.time, pending, sign, Batch::transfer_pool) == empty);
+            }
+            auto built = builder.build_block(view, justify, h.time, pending, sign, Batch::contract_pool);
             CHECK(built && *built == block);
             block = std::move(*built);
             auto prepare = reserve(h, block);
@@ -1104,6 +1115,12 @@ int main(int argc, char** argv) {
                 for (const auto& receipt : result->receipts) CHECK(receipt.success);
                 CHECK(vm.accounts.at(to).balance == amount);
                 if (view == 1) CHECK(result->used == 183600);
+            }
+            if (view == 10) {
+                Address target{};
+                std::ranges::copy(unhex(contract), target.begin());
+                CHECK(result->receipts.size() == 2 && result->receipts[0].success && result->receipts[1].success);
+                CHECK(vm.accounts.at(target).balance == 980 && vm.accounts.at(target).nonce == 3);
             }
             used = result->used;
             receipts = receipts_root(result->receipts);

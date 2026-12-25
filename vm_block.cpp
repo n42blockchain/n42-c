@@ -703,7 +703,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto rewards = block_rewards(maker, faucet, quantity(hs.at("devBlockReward")));
     auto paid = encode_rewards(rewards);
     std::vector<Data> selected;
-    if (batch == Batch::transfer_pool) {
+    if (batch != Batch::exact) {
         if (!build.vm) build.vm.emplace(genesis);
         const auto& accounts = build.vm->accounts;
         std::map<Address, SenderState> senders;
@@ -713,9 +713,12 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             if (selected.size() == h.limit / 21000) break;
             if (raw.size() > space) continue;
             auto tx = decode_transaction(raw, local.chain_id, h.limit);
-            if (!tx || !tx->chain || tx->gas > remaining || tx->type == 4 || !tx->to || precompile(*tx->to)) continue;
-            auto target = accounts.find(*tx->to);
-            if (target != accounts.end() && !target->second.code.empty()) continue;
+            if (!tx || !tx->chain || tx->gas > remaining || tx->type == 4) continue;
+            if (tx->to && precompile(*tx->to)) continue;
+            auto target = tx->to ? accounts.find(*tx->to) : accounts.end();
+            if (!tx->to || (target != accounts.end() && !target->second.code.empty())) {
+                if (batch != Batch::contract_pool || !tx->access.empty() || tx->gas > (1 << 24)) continue;
+            }
             auto sender = recover_sender(*tx);
             if (!sender || !check_gas(*tx, *sender, h.fee)) continue;
             auto payer = accounts.find(*sender);
