@@ -256,6 +256,18 @@ static bool read_timeout(Bytes bare, uint32_t& sender, Bytes& qc, Bytes& sig) {
     return read_field(input, sig) && read_field(input, attached) && input.empty() && attached.empty();
 }
 
+// Route by the scheduled view or the E11 HighQC. handle_gossip verifies both.
+static bool relevant_new_view(Bytes bare, uint64_t current, uint64_t highest, size_t committee) {
+    using namespace boost::endian;
+    if (load_little_u64(bare.data() + 5) > current) return true;
+    auto input = bare.subspan(13);
+    Bytes proof, high_qc;
+    const auto prefix = 114 + (committee + 7) / 8;
+    if (!read_field(input, proof) || proof.size() < prefix) return false;
+    auto tail = proof.subspan(prefix);
+    return read_field(tail, high_qc) && high_qc.size() >= 8 && load_little_u64(high_qc.data()) > highest;
+}
+
 std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t lookup_stream,
     uint64_t current, const std::function<Data(Bytes)>& sign) const {
@@ -336,17 +348,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 proposal_qc.assign(proof.begin(), proof.end());
                 return true;
             }
-            if (bare[0] == 6) {
-                if (load_little_u64(bare.data() + 5) > current) return true;
-                // AM48 §1.3: a stale TC can still raise the lock. Its fixed prefix
-                // has the same committee bitmap length as the TC under construction.
-                auto input = bare.subspan(13);
-                Bytes proof, high_qc;
-                if (!read_field(input, proof) || proof.size() < tc.size()) return false;
-                auto tail = proof.subspan(tc.size());
-                return read_field(tail, high_qc) && high_qc.size() >= 8 &&
-                    load_little_u64(high_qc.data()) > highest;
-            }
+            if (bare[0] == 6) return relevant_new_view(bare, current, highest, keys.size());
             if (bare[0] == 4) return load_little_u64(bare.data() + 5) > highest;
             if (bare[0] == 7) {
                 // A late Decide can finish an outstanding lock without advancing the view.
@@ -722,7 +724,12 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     const auto view = boost::endian::load_little_u64(votes.front().data() + 5);
     Data locked;
     while (votes.size() < quorum) {
+        bool new_view = false;
         auto packet = next_consensus(peers, local, view, finalized, [&](Bytes bare, bool) {
+            if (bare.size() >= 13 && bare[0] == 6) {
+                new_view = relevant_new_view(bare, view, view, keys.size());
+                return new_view;
+            }
             if (bare.size() >= 49 && (bare[0] == 4 || bare[0] == 7) &&
                 std::ranges::equal(bare.subspan(13, 36), Bytes(votes.front()).subspan(13, 36))) {
                 const auto proof_view = boost::endian::load_little_u64(bare.data() + 5);
@@ -746,6 +753,13 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         if (!packet) return {};
         if (certificate) break;
         if (packet->decisions) return {};
+        if (new_view) {
+            auto next = handle_gossip(packet->packet, [&](const Hash&) {
+                return Data(block.begin(), block.end());
+            }, view, 0, {});
+            if (!next || next->view <= view) return {};
+            return std::move(packet->packet);
+        }
         auto vote = decode_consensus_gossip(packet->packet);
         if (!is_vote(vote)) return {};
         auto sender = boost::endian::load_little_u32(vote.data() + 49);

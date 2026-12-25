@@ -1498,6 +1498,50 @@ int main(int argc, char** argv) {
                 // A future QC alone advances the view, without a TC or a decision.
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
+                // NewView(10) carries a higher QC than the rotation target in either round.
+                for (auto [committing, fail_sync] : {std::pair{false, false}, {true, false}, {true, true}}) {
+                    unsigned char sent[4096];
+                    while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
+                    auto receiver = late;
+                    receiver.directory = dir / (fail_sync ? "new-view-sync-failure" :
+                        committing ? "new-view-during-commit" : "new-view-during-vote");
+                    CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                    auto reopen = [&] { return ProfileVoter(receiver, g); };
+                    secret = secrets[3];
+                    auto vote = reopen().handle_consensus(offer, block, 1, h.time, sign);
+                    CHECK(vote && !vote->vote.empty());
+                    CHECK(!reopen().handle_consensus(rival_offer, conflict, 1, other.time, sign));
+                    if (committing) {
+                        vote = reopen().handle_consensus(prepared, block, 1, h.time, sign);
+                        CHECK(vote && !vote->vote.empty());
+                    }
+                    auto high = committing ? final12 : future(VotePhase::prepare, h.hash, 12);
+                    auto carried = rotation->tc;
+                    std::ranges::copy(high, carried.end() - high.size());
+                    auto notice = encode_consensus_gossip(announce(1, 10, carried));
+                    auto collect = [&]() {
+                        return reopen().collect_peer(other_peer, encode_consensus_gossip(vote->vote),
+                                                     committing ? Bytes{} : Bytes(block));
+                    };
+                    auto forged = decode_consensus_gossip(notice);
+                    forged.back() ^= 1;
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(forged)))));
+                    CHECK(!collect());
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
+                    if (fail_sync) CHECK(!setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1));
+                    auto result = collect();
+                    if (fail_sync) {
+                        CHECK(!unsetenv("N42_TEST_FAIL_DIR_SYNC"));
+                        CHECK(!result);
+                    } else CHECK(result == notice);
+                    CHECK(recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) < 0);
+                    CHECK(reopen().recover().value().block == genesis);
+                    CHECK(!reopen().reserve_timeout(11));
+                    CHECK(!reopen().enter_commit(13, rival12, conflict));
+                    CHECK(reopen().reserve_timeout(13).value().high_qc == high);
+                    CHECK(reopen().enter_commit(13, final12, block) == 13);
+                    CHECK(reopen().recover().value().block == h.hash);
+                }
                 // A future Prepared advances either collector without deciding the block.
                 for (auto [committing, fail_sync] : {std::pair{false, false}, {true, false}, {true, true}}) {
                     unsigned char sent[4096];
