@@ -1151,10 +1151,11 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(refused, g).enter_commit(4, current == 1 ? decision : final_qc, block) == 4);
                     CHECK(ProfileVoter(refused, g).recover().value().block == h.hash);
                 }
-                // A view 4 proposal can reveal a view 3 parent QC before or after its round.
+                // A view 4 proposal can reveal a view 3 parent QC before, during or after its round.
                 enum LocalVote { no_vote, awaiting_commit, commit_signed, voted_other };
                 struct Carrier { unsigned current; bool commit, locked; unsigned char id; LocalVote vote = no_vote; };
                 for (auto [current, commit, locked, id, vote] : {
+                    Carrier{4, false, false, 63}, Carrier{4, true, false, 65},
                     Carrier{5, false, false, 31}, Carrier{5, true, false, 33},
                     Carrier{2, false, false, 35}, Carrier{2, true, false, 37},
                     Carrier{3, true, true, 39}, Carrier{3, true, false, 41},
@@ -1209,7 +1210,7 @@ int main(int argc, char** argv) {
                     unsigned signatures = 0;
                     auto result = reopen().vote_peer(other_peer, id, current, h.time,
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
-                    unsigned target = current <= 3 ? 4 : 5;
+                    unsigned target = std::max(current, 4u);
                     CHECK(result && result->view == target && result->vote.empty() && !signatures);
                     CHECK(reopen().recover().value().block == genesis);
                     if (current == 3) CHECK(!reopen().reserve_commit(current, high, block));

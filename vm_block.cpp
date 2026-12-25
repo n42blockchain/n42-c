@@ -730,31 +730,32 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         if (qc.empty()) return {};
         if (std::ranges::equal(qc, start)) qc = {};
         // AM36 item 5 and AM48 §1.2: process the highest independent proof before voting.
-        bool refused = qc.size() >= 8 && (view != current || load_little_u64(qc.data()) >= view);
-        if (refused || attached) {
+        if (!qc.empty() || attached) {
             auto domain = vote_message(VotePhase::proposal, local.chain_id, local.genesis, view, requested);
             if (!verify_bls_signature(keys[*proposer], domain, signature)) return {};
-            if (!refused && view == current && attached->view < current) {
-                // A proof covered by the published tip must not suppress a child vote.
-                auto voter = local;
-                auto tip = replay(voter, {});
-                if (!tip) return {};
-                if (attached->view <= tip->view) attached.reset();
-            }
             auto phase = VotePhase::prepare;
             std::optional<Certificate> cert;
-            if (refused) {
+            if (!qc.empty()) {
                 cert = verify_high(qc, phase);
                 if (!cert) return {};
             }
+            Bytes proof = qc;
             if (attached && (!cert || attached->view > cert->view)) {
                 cert = attached;
-                qc = prepared;
+                proof = prepared;
                 phase = VotePhase::prepare;
+            }
+            // A current proposal can reveal an unpublished parent. Only a covered
+            // proof permits normal validation of the proposed child below.
+            if (view == current && cert->view < current) {
+                auto voter = local;
+                auto tip = replay(voter, {});
+                if (!tip) return {};
+                if (cert->view <= tip->view) cert.reset();
             }
             if (cert) {
                 if (!load_block(cert->block)) return {};
-                auto next = adopt_high(current, *cert, qc, block, phase, view);
+                auto next = adopt_high(current, *cert, proof, block, phase, view);
                 if (!next) return {};
                 return ConsensusResult{*next, {}};
             }
