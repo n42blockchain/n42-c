@@ -53,6 +53,7 @@ struct RoundOne {
         codec::Bytes proposal_signature, uint64_t now) const;
 private:
     friend class ProfileVoter;
+    std::optional<uint64_t> lock_view() const;
     codec::Data locked_block(const codec::Hash& hash) const;
     codec::Data locked_block(std::optional<uint64_t> view, bool require_commit_vote) const;
     std::optional<codec::Data> process_prepare(uint64_t current, codec::Bytes prepare_qc,

@@ -1574,6 +1574,44 @@ int main(int argc, char** argv) {
                         CHECK(child && child->packet == notice && child->replay_after == 12);
                     }
                 }
+                // A Timeout raises the lock between two Votes without ending collection.
+                for (unsigned char at : {1, 2, 3}) {
+                    auto receiver = late;
+                    receiver.directory = dir / ("in-place-collection-" + std::to_string(at));
+                    CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                    auto reopen = [&] { return ProfileVoter(receiver, g); };
+                    secret = secrets[0];
+                    auto sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, 2, h.hash));
+                    secret = secrets[3];
+                    auto vote = reopen().handle_consensus(packet(1, h.hash, start, sig, {}, 2), block, 2, h.time, sign);
+                    CHECK(vote && !vote->vote.empty());
+                    auto high = at == 2 ? future(VotePhase::prepare, h.hash, 2) : decision;
+                    auto share = decode_consensus_gossip(retime(right_timeout, at, 1));
+                    std::ranges::copy(high, share.begin() + 17);
+                    auto notice = encode_consensus_gossip(share);
+                    auto send_vote = [&](unsigned char sender) {
+                        secret = secrets[sender];
+                        auto signature = sign(vote_message(VotePhase::prepare, vm.chain_id, genesis, 2, h.hash));
+                        auto remote = packet(2, h.hash, {}, signature, {}, 2);
+                        remote[49] = sender;
+                        return other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(remote))));
+                    };
+                    CHECK(send_vote(0));
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
+                    CHECK(send_vote(1));
+                    auto result = reopen().collect_peer(other_peer, encode_consensus_gossip(vote->vote), block);
+                    CHECK(result && decode_consensus_gossip(*result).at(0) == 4);
+                    CHECK(received(other_pair[1], frame(1, 0, publication(topic, *result))));
+                    CHECK(reopen().recover().value().block == genesis);
+                    CHECK(!reopen().enter_commit(2, rival, conflict));
+                    CHECK(reopen().reserve_timeout(2).value().high_qc == high);
+                    if (at >= 2) {
+                        auto saved = other_peer.next_publication(genesis);
+                        CHECK(saved && saved->packet == notice && saved->inspected_timeout);
+                    }
+                    CHECK(reopen().enter_commit(2, future(VotePhase::commit, h.hash, 2), block) == 3);
+                    CHECK(reopen().recover().value().block == h.hash);
+                }
                 // A higher Proposal or Timeout with CommitQC(1) can interrupt either collector.
                 for (bool timeout : {false, true})
                 for (bool committing : {false, true}) {

@@ -729,6 +729,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     std::optional<Data> certificate;
     const auto view = boost::endian::load_little_u64(votes.front().data() + 5);
     Data locked;
+    std::optional<uint64_t> highest;
     while (votes.size() < quorum) {
         bool view_change = false;
         uint64_t timeout_view = 0;
@@ -740,11 +741,21 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 return at > view || (at == view && boost::endian::load_little_u64(bare.data() + 5) > view &&
                     verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit).has_value());
             };
-            if (timeout_with_qc(bare, view)) {
+            if (timeout_with_qc(bare, finalized + 1)) {
                 auto input = bare.subspan(13);
                 Bytes proof;
-                if (!read_field(input, proof) || !interrupts(proof)) return false;
-                timeout_view = boost::endian::load_little_u64(bare.data() + 5);
+                if (!read_field(input, proof)) return false;
+                auto carrier = boost::endian::load_little_u64(bare.data() + 5);
+                auto at = proof_view(proof);
+                if (at < view || (at == view && carrier <= view)) {
+                    // A CommitVote already locked this view. Only a newer lock needs replay.
+                    if (!preparing) return false;
+                    if (!highest) highest = local.lock_view();
+                    if (!highest) return true; // Fail collection on an unreadable journal.
+                    if (at <= *highest) return false;
+                    highest = at;
+                } else if (!interrupts(proof)) return false;
+                timeout_view = carrier;
                 return true;
             }
             if (bare.size() >= 13 && bare[0] == 6) {
@@ -786,12 +797,14 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 }
                 return Data(block.begin(), block.end());
             }, view, 0, {});
-            if (!next || next->view <= view) return {};
+            if (!next) return {};
+            if (timeout_view >= next->view && !packet->retain_timeout()) return {};
+            if (timeout_view && next->view == view) continue;
+            if (next->view <= view) return {};
             if (next->replay_after) {
                 packet->replay_after = next->replay_after;
                 if (!packet->retain()) return {};
             }
-            if (timeout_view >= next->view && !packet->retain_timeout()) return {};
             return std::move(packet->packet);
         }
         auto vote = decode_consensus_gossip(packet->packet);
