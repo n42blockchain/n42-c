@@ -420,22 +420,34 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     };
     // The full recording supplies the missing headers even when the suffix cannot.
     ok = ok && fs::remove(history) && recover(6) && !fs::exists(history);
-    const auto without_headers = cache();
     const auto height_six_report = bytes(temp / "result");
     from_stdin = true;
     read_only = true;
-    suffix = true;
-    for (const char* height : {"auto", "6"}) {
-        feed_pipe(tail.substr(tail.find("block ", 1)), true);
-        ok = ok && run(1, height) && bytes(temp / "result").empty() &&
-             bytes(temp / "error") == "Cannot open headers.txt\n" + retry_full && cache() == without_headers;
+    auto retry_with_full = [&](std::string explicit_error, std::string auto_error) {
+        const auto original = cache();
+        suffix = true;
+        for (const char* height : {"auto", "6"}) {
+            feed_pipe(tail.substr(tail.find("block ", 1)), true);
+            const auto& expected = std::string_view(height) == "auto" ? auto_error : explicit_error;
+            ok = ok && run(1, height) && bytes(temp / "result").empty() &&
+                 bytes(temp / "error") == expected + retry_full && cache() == original;
+            close_batch();
+        }
+        suffix = false;
+        feed_pipe(bytes(recording), true);
+        ok = ok && run(0, "auto") && bytes(temp / "result") == height_six_report &&
+             bytes(temp / "error").empty() && cache() == original;
         close_batch();
-    }
-    suffix = false;
-    feed_pipe(bytes(recording), true);
-    ok = ok && run(0, "auto") && bytes(temp / "result") == height_six_report &&
-         bytes(temp / "error").empty() && cache() == without_headers;
-    close_batch();
+    };
+    retry_with_full("Cannot open headers.txt\n", "Cannot open headers.txt\n");
+    std::ofstream(history) << "";
+    const std::string missing = "Missing checkpoint headers\n";
+    retry_with_full(missing, missing);
+    std::ofstream(history) << headers;
+    const std::string invalid = "Invalid recording, genesis or expected head\n";
+    retry_with_full(missing, invalid + "Suffix must start at block 6\n");
+    std::ofstream(history) << verified.substr(0, headers.size() + 12);
+    retry_with_full(invalid, invalid + "Suffix must start at block 7\n");
     read_only = false;
     // Recover stale headers and a damaged checkpoint range from full standard input.
     std::ofstream(history) << four_headers;

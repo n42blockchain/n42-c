@@ -91,9 +91,10 @@ int main(int argc, char** argv) try {
         const bool full_history = extend || infer_height;
         if (full_history || (suffix && std::filesystem::is_directory(directory))) {
             std::ifstream history(checkpoint / "headers.txt");
+            const bool read_only = !extend && !export_checkpoint;
             if (!history && (full_history || height)) {
                 std::cerr << "Cannot open headers.txt\n";
-                if (!extend && !export_checkpoint) std::cerr << retry_full;
+                if (read_only) std::cerr << retry_full;
                 return 1;
             }
             std::string combined, line;
@@ -105,6 +106,7 @@ int main(int argc, char** argv) try {
             if (infer_height) height = count;
             if (count != height || (infer_height && !height)) {
                 std::cerr << "Missing checkpoint headers\n";
+                if (read_only) std::cerr << retry_full;
                 return 1;
             }
             if (full_history && (history.peek() != std::char_traits<char>::eof() || history.bad())) {
@@ -117,6 +119,7 @@ int main(int argc, char** argv) try {
             } else {
                 cached_headers = &snapshot;
                 if (infer_height) failure += "Suffix must start at block " + std::to_string(height + 1) + "\n";
+                if (read_only && height) failure += retry_full;
             }
             snapshot.str(std::move(combined));
             checkpoint /= std::to_string(height) + ".chk";
