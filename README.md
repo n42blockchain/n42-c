@@ -224,7 +224,11 @@ awk '$1 == "block" { ++n } n > 5' "$D/requests.txt" |
   ./build/vm/n42-c resume-suffix "$D/requests-genesis.json" - 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" 5
 ```
 
-The input format still depends on the checkpoint argument. With a checkpoint file, include the first H header rows. With a directory, send only the tail and use an explicit height or `auto`. A malformed block header can fail as soon as its row arrives, even while the pipe is open. Close the pipe to finish verification. A truncated chain fails the expected head or body checks. The verifier still retains decoded headers and VM state. This is offline replay of one trusted recording, without network sync.
+The input format still depends on the checkpoint argument. With a checkpoint file, include the first H header rows. With a directory, send only the tail and use an explicit height or `auto`. A malformed block header can fail as soon as its row arrives, even while the pipe is open. Close the pipe to finish verification. A truncated chain fails the expected head or body checks.
+
+A standard input read error, including `EAGAIN` on a nonblocking pipe, stops replay without a success report even if the last block is complete. To retry, rerun the command with the entire suffix from H + 1 for directory mode. The VM replay test sends the same suffix in batches, first with the writer open and then with a clean close. It checks that the retry matches the file replay report and leaves the checkpoint and header history unchanged.
+
+The verifier still retains decoded headers and VM state. This is offline replay of one trusted recording, without network sync.
 
 If the cache ends at height 5, the following command produces the same JSON and checkpoint as the explicit height example. It reads the cache without updating it.
 

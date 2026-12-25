@@ -9,6 +9,7 @@
 #include <sstream>
 #endif
 #include <boost/algorithm/hex.hpp>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -171,6 +172,10 @@ int main(int argc, char** argv) try {
         }
 #endif
         auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only, cached_headers);
+        if (from_stdin && std::ferror(stdin)) {
+            std::cerr << "Cannot read recording from standard input\n";
+            return 1;
+        }
         if (!result) {
             std::cerr << failure;
             return 1;

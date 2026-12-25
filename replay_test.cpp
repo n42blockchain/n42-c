@@ -4,6 +4,7 @@
 #include "vm_block.hpp"
 #include "checkpoint.hpp"
 #include <cstdio>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -45,7 +46,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                     close(batch[1]);
                     if (dup2(batch[0], STDIN_FILENO) < 0) _exit(127);
                     close(batch[0]);
-                    alarm(5); // Reject the bad header before the producer closes the pipe.
+                    alarm(5); // Bound tests that keep the producer open.
                 } else if (from_stdin && !std::freopen(recording.c_str(), "r", stdin)) _exit(127);
                 execl(cli, cli, suffix ? "resume-suffix" : "resume-recording", (dir / "requests-genesis.json").c_str(),
                       from_stdin ? "-" : recording.c_str(), head.c_str(), prefix.c_str(), height,
@@ -174,14 +175,34 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     std::ofstream(recording) << tail.substr(0, tail.find("block ", 1));
     ok = ok && run(1, "auto") && bytes(temp / "result").empty();
     std::ofstream(recording) << tail;
+    auto close_batch = [&] {
+        for (auto& fd : batch) {
+            if (fd >= 0) close(fd);
+            fd = -1;
+        }
+    };
+    // A nonblocking read after the last batch returns EAGAIN until the writer closes.
+    for (bool retry : {false, true}) {
+        ok = ok && pipe(batch) == 0 && fcntl(batch[0], F_SETFL, O_NONBLOCK) == 0 &&
+             fcntl(batch[1], F_SETFL, O_NONBLOCK) == 0;
+        for (std::string_view data(tail); ok && !data.empty();) {
+            auto chunk = data.substr(0, 317);
+            ok = write(batch[1], chunk.data(), chunk.size()) == ssize_t(chunk.size());
+            data.remove_prefix(chunk.size());
+        }
+        if (retry && ok) {
+            close(batch[1]);
+            batch[1] = -1;
+        }
+        ok = ok && run(retry ? 0 : 1, "auto") && bytes(temp / "result") == (retry ? report : "") &&
+             bytes(checkpoints / "5.chk") == before && !fs::exists(last) && bytes(history) == headers;
+        close_batch();
+    }
     auto bad = tail.substr(0, tail.find('\n') + 1);
     bad[6] = bad[6] == '0' ? '1' : '0';
     ok = ok && pipe(batch) == 0 && write(batch[1], bad.data(), bad.size()) == ssize_t(bad.size()) &&
          run(1, "auto") && bytes(temp / "result").empty();
-    for (auto& fd : batch) {
-        if (fd >= 0) close(fd);
-        fd = -1;
-    }
+    close_batch();
     head.back() = '7';
     ok = ok && run(1, "auto") && bytes(temp / "result").empty() &&
          bytes(checkpoints / "5.chk") == before && !fs::exists(last) && bytes(history) == headers;
