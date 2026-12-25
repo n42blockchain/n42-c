@@ -677,7 +677,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         if (qc.empty()) return {};
         if (std::ranges::equal(qc, start)) qc = {};
         // AM36 item 5 and AM48 §1.2: process the highest independent proof before voting.
-        bool refused = qc.size() >= 8 && (view < current || load_little_u64(qc.data()) >= view);
+        bool refused = qc.size() >= 8 && (view != current || load_little_u64(qc.data()) >= view);
         if (refused || attached) {
             auto domain = vote_message(VotePhase::proposal, local.chain_id, local.genesis, view, requested);
             if (!verify_bls_signature(keys[*proposer], domain, signature)) return {};
@@ -695,13 +695,13 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 if (!cert) return {};
             }
             if (attached && (!cert || attached->view > cert->view)) {
-                // Higher-view carriers of QC(current) require the B+ hold decision.
-                if (view > current && attached->view == current) return {};
                 cert = attached;
                 qc = prepared;
                 phase = VotePhase::prepare;
             }
             if (cert) {
+                // QC(current) on a higher-view carrier needs separate entry and B+ handling.
+                if (view > current && cert->view == current) return {};
                 if (!load_block(cert->block)) return {};
                 auto next = adopt_high(current, *cert, qc, block, phase);
                 if (!next) return {};
