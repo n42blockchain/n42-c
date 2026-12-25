@@ -18,7 +18,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-A standalone checkout runs two local tests. For the full suite, add the sibling repositories below and rerun CMake.
+A standalone checkout runs three local tests. For the full suite, add the sibling repositories below and rerun CMake.
 
 ## Check a genesis file
 
@@ -54,7 +54,7 @@ cmake --build build --parallel 4
 ctest --test-dir build -V
 ```
 
-With both fixture sets, CTest runs 19 tests. The checks cover the following cases.
+With both fixture sets, CTest runs 21 tests. The checks cover the following cases.
 
 | Area | Evidence |
 | --- | --- |
@@ -73,6 +73,12 @@ The in-memory account map stores balances, nonces, code and storage. Its change 
 
 The header cases exercise separate checks. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. The tests do not establish full block validity.
 
+## Ethereum header checks
+
+The execution layer checks canonical RLP fields for a caller-selected header format from Frontier through Prague. Tests reconstruct Mainnet, Sepolia and Holesky genesis headers using the supplied state roots. Holesky matches [Geth v1.15.11](https://github.com/ethereum/go-ethereum/blob/v1.15.11/params/config.go#L29). Later fork extensions use synthetic fields.
+
+The consensus layer computes the SSZ root of a `BeaconBlockHeader`. Three cases use independent fastssz v1.0.0 reference roots. These checks do not verify signatures, select a fork or execute an Ethereum block.
+
 ## Optional Amsterdam VM tests
 
 Build [evmone v0.26.0](https://github.com/ipsilon/evmone/tree/ec946179872b3b9827b855e52b0840c4ea4cb165) separately with CMake 3.25+ and Ninja. Keeping the VM build separate avoids mixing its dependency versions with the node libraries.
@@ -87,7 +93,7 @@ cmake --build build/vm --parallel 4
 ctest --test-dir build/vm --output-on-failure
 ```
 
-With both fixture repositories, the VM build runs 21 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
+With both fixture repositories, the VM build runs 23 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
 
