@@ -43,8 +43,27 @@ static bool check(const std::filesystem::path& path, EthFork fork, std::string_v
     return !eth_header_hash(list(fields), fork);
 }
 
+static bool link(Bytes parent, Bytes child) {
+    auto valid = [&](Bytes raw) { return eth_header_link(parent, raw, EthFork::Prague); };
+    if (!valid(child)) return false;
+    auto body = take(child, true).value();
+    std::array<Bytes, 21> fields;
+    for (auto& field : fields) field = take(body).value();
+    auto replace = [&](size_t index, Data encoded) {
+        Data out;
+        for (size_t i = 0; i < fields.size(); ++i)
+            append(out, i == index ? encoded : rlp(fields[i]));
+        return valid(list(out));
+    };
+    constexpr uint64_t limit = 60'000'000, bound = limit / 1024;
+    return !replace(0, rlp(Hash{})) && !replace(8, rlp(1)) && !replace(11, rlp(1)) &&
+           !replace(15, rlp(1)) && !replace(10, rlp(limit + 1)) &&
+           !replace(9, rlp(limit + bound)) && !replace(9, rlp(limit - bound)) &&
+           replace(9, rlp(limit + bound - 1)) && replace(9, rlp(limit - bound + 1));
+}
+
 // Beacon API uses decimal strings and snake_case, Engine API uses hex and camelCase.
-static bool payload(const std::filesystem::path& path, EthFork fork) {
+static bool payload(const std::filesystem::path& path, EthFork fork, Data* previous = nullptr) {
     std::ifstream in(path);
     auto doc = boost::json::parse(in);
     const bool prague = fork == EthFork::Prague;
@@ -89,8 +108,13 @@ static bool payload(const std::filesystem::path& path, EthFork fork) {
         if (!sidecar.at("prague").at("fields").at("requests").as_array().empty()) return false;
         field(unhex("0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
     }
-    auto hash = eth_header_hash(list(fields), fork);
+    auto raw = list(fields);
+    auto hash = eth_header_hash(raw, fork);
     if (!hash || !std::ranges::equal(*hash, bytes("block_hash", "blockHash"))) return false;
+    if (previous) {
+        if (!previous->empty() && !link(*previous, raw)) return false;
+        *previous = std::move(raw);
+    }
     for (auto pos : {ommers + 1, difficulty, nonce}) {
         auto changed = fields;
         changed[pos] = 1;
@@ -118,12 +142,13 @@ int main(int argc, char** argv) {
     auto fixtures = dir.parent_path().parent_path().parent_path() / "n42";
     if (!payload(fixtures / "alloy-rpc-types-beacon/src/examples/relay_single_payload.json", EthFork::Shanghai))
         return 4;
-    unsigned count = 0;
+    std::vector<std::filesystem::path> paths;
     for (auto& entry : std::filesystem::directory_iterator(fixtures / "alloy-rpc-types-engine/testdata/payload")) {
-        if (entry.path().extension() != ".json") continue;
-        if (!payload(entry.path(), EthFork::Prague)) return 5;
-        ++count;
+        if (entry.path().extension() == ".json") paths.push_back(entry.path());
     }
-    if (count != 5) return 6;
-    std::cout << "3 genesis hashes, 1 Shanghai and 5 Prague payload hashes verified\n";
+    if (paths.size() != 5) return 6;
+    std::ranges::sort(paths);
+    Data previous;
+    for (auto& path : paths) if (!payload(path, EthFork::Prague, &previous)) return 5;
+    std::cout << "3 genesis hashes, 1 Shanghai and 5 Prague payload hashes, 4 Prague links verified\n";
 }
