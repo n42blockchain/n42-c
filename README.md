@@ -163,6 +163,18 @@ Use a checkpoint from a previously verified execution of the same chain. Supply 
 
 The command verifies the full recording and checks the checkpoint journal and accounts against the parent state roots in headers 1 through height + 1. It skips VM execution through the saved height, so it does not recompute earlier receipts, gas or requests. Only newly executed blocks with a child count toward `checkedBlocks` and `checkedTransactions`. The height must be below the tip. The same export rules apply. The replay test compares the output byte for byte with a full replay.
 
+To select the highest valid checkpoint from the directory created by `checkpoint-recording`, run
+
+```sh
+./build/vm/n42-c resume-recording "$D/requests-genesis.json" "$D/requests.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" auto "$D_OUT/recovered.chk"
+```
+
+```json
+{"blocks":7,"certificates":6,"transactions":7,"resumedHeight":6,"checkedBlocks":0,"checkedTransactions":0,"unconfirmedTipTransactions":4}
+```
+
+Automatic recovery buffers the full recording in memory and verifies the trusted head before checking files. It tries regular files named `HEIGHT.chk` from the last confirmed height down to 1, skipping missing files, symlinks and invalid snapshots. If none pass, it exits with an error and leaves the output untouched. It replays the buffered recording from the selected state and does not repair skipped files. The test truncates `6.chk`, then corrupts `5.chk`. Recovery from heights 5 and 4 produces the same checkpoint bytes as full execution.
+
 With both fixture repositories, the VM build runs 28 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.

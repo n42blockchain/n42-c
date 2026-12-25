@@ -33,7 +33,8 @@ int main(int argc, char** argv) try {
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY\n"
-                     "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n";
+                     "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
+                     "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
 #endif
         return 2;
     }
@@ -56,18 +57,42 @@ int main(int argc, char** argv) try {
         std::vector<n42::codec::Hash> roots;
         n42::Accounts confirmed;
         uint64_t height{};
-        if (resume) {
+        const bool automatic = resume && std::string_view(argv[6]) == "auto";
+        std::optional<n42::Checkpoint> saved;
+        if (resume && !automatic) {
             std::string_view arg(argv[6]);
             auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), height);
             if (ec != std::errc{} || end != arg.data() + arg.size()) return 2;
         }
         std::istringstream snapshot;
-        if (incremental) {
-            // Authenticate the exact input before publishing any intermediate state.
+        if (incremental || automatic) {
+            // Authenticate the exact input before selecting or publishing checkpoints.
+            if (automatic) {
+                visit = [&](const auto& h, const auto*, auto, auto) {
+                    roots.push_back(h.state_root);
+                    return true;
+                };
+            }
             snapshot.str(std::string(std::istreambuf_iterator<char>{recording_file}, {}));
-            if (!n42::verify_recording(*genesis, snapshot, head)) {
+            if (!n42::verify_recording(*genesis, snapshot, head, visit)) {
                 std::cerr << failure;
                 return 1;
+            }
+            if (automatic) {
+                // Header H + 1 confirms height H. Never load the speculative tip.
+                while (roots.size() > 1) {
+                    height = roots.size() - 1;
+                    auto path = std::filesystem::path(argv[5]) / (std::to_string(height) + ".chk");
+                    if (std::filesystem::is_regular_file(std::filesystem::symlink_status(path)))
+                        saved = n42::load_checkpoint(path, roots);
+                    if (saved) break;
+                    roots.pop_back();
+                }
+                if (!saved) {
+                    std::cerr << "No valid confirmed execution checkpoint\n";
+                    return 1;
+                }
+                roots.clear();
             }
             snapshot.clear();
             snapshot.seekg(0);
@@ -91,7 +116,7 @@ int main(int argc, char** argv) try {
                     roots.push_back(h.state_root);
                     if (resume && h.number <= height) return child != nullptr;
                     if (resume && h.number - 1 == height) {
-                        auto saved = n42::load_checkpoint(argv[5], roots);
+                        if (!automatic) saved = n42::load_checkpoint(argv[5], roots);
                         if (!saved) return false;
                         vm->accounts = std::move(saved->accounts);
                         vm->state = std::move(saved->tree);

@@ -3,6 +3,7 @@
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
 #include "checkpoint.hpp"
+#include <cstdio>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -35,6 +36,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 _exit(127);
             }
             if (height) {
+                if (!std::freopen((temp / "result").c_str(), "w", stdout)) _exit(127);
                 execl(cli, cli, "resume-recording", (dir / "requests-genesis.json").c_str(),
                       recording.c_str(), head.c_str(), prefix.c_str(), height, resumed.c_str(), nullptr);
                 _exit(127);
@@ -89,8 +91,32 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         ok = ok && load_checkpoint(checkpoints / (std::to_string(i) + ".chk"),
                                    std::span(roots).first(i + 1)).has_value();
     fs::remove(resumed);
+    prefix = checkpoints;
+    auto recover = [&](int height) {
+        fs::remove(resumed);
+        if (!run(0, "auto") || bytes(resumed) != bytes(path)) return false;
+        auto result = boost::json::parse(bytes(temp / "result")).as_object();
+        return result.at("resumedHeight").as_int64() == height &&
+               result.at("checkedBlocks").as_int64() == 6 - height;
+    };
+    ok = ok && recover(6);
+    fs::resize_file(last, 1);
+    ok = ok && recover(5);
+    prefix = checkpoints / "5.chk";
+    fs::remove(resumed);
     std::ofstream(prefix, std::ios::app) << "bad";
     ok = ok && run(1, "5") && !fs::exists(resumed);
+    prefix = checkpoints;
+    ok = ok && recover(4);
+    fs::remove(resumed);
+    head.back() = '7';
+    ok = ok && run(1, "auto") && !fs::exists(resumed);
+    head = full_head;
+    fs::remove_all(checkpoints);
+    fs::create_directory(checkpoints);
+    fs::copy_file(path, checkpoints / "5.chk");
+    std::ofstream(resumed) << "keep";
+    ok = ok && run(1, "auto") && bytes(resumed) == "keep";
     fs::remove(path);
     fs::create_directory(path);
     ok = ok && run(1);
