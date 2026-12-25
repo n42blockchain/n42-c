@@ -12,6 +12,8 @@ struct RecordingStats {
 // A10 commits each block's execution in the next header. The tip has no child.
 using BlockVisitor = std::function<bool(const Header&, const Header*, std::span<const codec::Data>,
                                         std::span<const Reward>)>;
+// Through headers_only, require bare headers and pass empty body spans to the visitor.
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
-                                                codec::Bytes expected_head, const BlockVisitor& visit = {});
+                                                codec::Bytes expected_head, const BlockVisitor& visit = {},
+                                                uint64_t headers_only = 0);
 }

@@ -94,7 +94,7 @@ static Header recorded_header(std::istringstream& row, bool empty_parent) {
 }
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
-                                                Bytes expected_head, const BlockVisitor& visit) try {
+                                                Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only) try {
     if (expected_head.size() != 32) return {};
     auto zero = block_zero(genesis);
     if (!zero) return {};
@@ -123,6 +123,7 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
     std::vector<Data> raw;
     auto body_ok = [&](const Header* child) {
         const auto& h = chain.back();
+        if (h.number && h.number <= headers_only) return child && (!visit || visit(h, child, {}, {}));
         return !h.number || (check_rewards(h, block_rewards(h.maker, faucet, reward), paid) &&
                              transaction_root(raw) == h.tx_root && (!visit || visit(h, child, raw, paid)));
     };
@@ -131,7 +132,10 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
         std::string tag;
         row >> tag;
         if (tag == "block") {
-            auto h = recorded_header(row, chain.back().number && raw.empty());
+            const auto& parent = chain.back();
+            const bool empty = parent.number && (parent.number <= headers_only
+                ? parent.tx_root == transaction_root({}) : raw.empty());
+            auto h = recorded_header(row, empty);
             if (!links(h, chain.back(), chain.front().time, interval) ||
                 !check_evidence(h, chain.back(), pool) ||
                 !check_committee(h, members, tenure, chain) ||
@@ -146,7 +150,7 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
             paid.clear();
             chain.push_back(std::move(h));
             ++stats.blocks;
-        } else if (!stats.blocks) return {};
+        } else if (stats.blocks <= headers_only) return {};
         else if (tag == "reward") {
             std::string recipient, amount;
             if (!(row >> recipient >> amount)) return {};

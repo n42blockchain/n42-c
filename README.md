@@ -183,6 +183,23 @@ To continue writing checkpoints in the same directory after an interruption, app
 
 This prints the same JSON as the height 5 resume example and writes `6.chk`. The command uses the same automatic selection rules and replaces missing or damaged checkpoints only above the selected height, through the last confirmed block. It leaves earlier gaps untouched. If no checkpoint passes, it writes nothing and exits with an error. Omit `auto` to rebuild from genesis. The replay test forces a write failure at height 6 after rebuilding height 5, then retries from height 5 and compares both files with full replay.
 
+### Resume without earlier block bodies
+
+Use `resume-suffix` with a trusted checkpoint and an explicit height H below the tip. Keep only the `block` rows for heights 1 through H, followed by complete rows from H + 1 onward. For example, using the same checkpoint directory, run
+
+```sh
+awk '$1 == "block" { ++n } n > 5 || $1 == "block"' "$D/requests.txt" > "$D_OUT/suffix.txt"
+./build/vm/n42-c resume-suffix "$D/requests-genesis.json" "$D_OUT/suffix.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT/5.chk" 5 "$D_OUT/height6.chk"
+```
+
+```json
+{"blocks":7,"certificates":6,"transactions":5,"resumedHeight":5,"checkedBlocks":1,"checkedTransactions":1,"unconfirmedTipTransactions":4}
+```
+
+All headers are still required for ancestry and checkpoint root checks. The command verifies the header chain, certificates and expected head. It rejects transaction and reward rows through H and relies on prior verification of those bodies and their execution. Only transactions after H count toward `transactions`. The replay test compares the exported checkpoint byte for byte with full execution.
+
+### VM test coverage
+
 With both fixture repositories, the VM build runs 28 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.

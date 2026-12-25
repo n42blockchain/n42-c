@@ -27,6 +27,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     auto prefix = temp / "prefix";
     auto resumed = temp / "resumed";
     auto checkpoints = temp / "checkpoints";
+    bool suffix = false;
     auto run = [&](int expected, const char* height = nullptr, bool incremental = false) {
         auto pid = fork();
         if (pid == 0) {
@@ -37,7 +38,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 _exit(127);
             }
             if (height) {
-                execl(cli, cli, "resume-recording", (dir / "requests-genesis.json").c_str(),
+                execl(cli, cli, suffix ? "resume-suffix" : "resume-recording", (dir / "requests-genesis.json").c_str(),
                       recording.c_str(), head.c_str(), prefix.c_str(), height, resumed.c_str(), nullptr);
                 _exit(127);
             }
@@ -74,6 +75,30 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     ok = ok && run(0) && load_checkpoint(path, roots).has_value() &&
          run(1, "2") && run(1, "7") && !fs::exists(resumed) &&
          run(0, "5") && bytes(resumed) == bytes(path);
+    std::istringstream input(bytes(recording));
+    std::string headers, tail;
+    unsigned number = 0;
+    for (std::string line; std::getline(input, line);) {
+        if (line.starts_with("block ")) ++number;
+        if (number > 5) tail += line + '\n';
+        else if (line.starts_with("block ")) headers += line + '\n';
+    }
+    recording = temp / "suffix";
+    std::ofstream(recording) << headers << tail;
+    fs::remove(resumed);
+    ok = ok && run(1, "5");
+    suffix = true;
+    ok = ok && run(0, "5") && bytes(resumed) == bytes(path) &&
+         boost::json::parse(bytes(temp / "result")).as_object().at("transactions").as_int64() == 5;
+    head.back() = '7';
+    ok = ok && run(1, "5") && bytes(resumed) == bytes(path);
+    head = full_head;
+    std::ofstream(recording) << headers << tail.substr(tail.find("reward "));
+    ok = ok && run(1, "5") && bytes(resumed) == bytes(path);
+    std::ofstream(recording) << headers << tail.substr(0, tail.find("tx ")) << tail.substr(tail.find("reward "));
+    ok = ok && run(1, "5") && bytes(resumed) == bytes(path);
+    suffix = false;
+    recording = dir / "requests.txt";
     head.back() = '7';
     ok = ok && run(1, "5") && bytes(resumed) == bytes(path);
     fs::create_directory(checkpoints);
@@ -100,7 +125,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                result.at("checkedBlocks").as_int64() == 6 - height;
     };
     ok = ok && recover(6);
-    fs::resize_file(last, 1);
+    if (ok) fs::resize_file(last, 1);
     ok = ok && recover(5);
     prefix = checkpoints / "5.chk";
     fs::remove(resumed);

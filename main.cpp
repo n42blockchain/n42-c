@@ -25,7 +25,8 @@ int main(int argc, char** argv) try {
 #ifdef N42_WITH_VM
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
     const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
-    const bool resume = repair || (argc == 8 && command == "resume-recording");
+    const bool suffix = argc == 8 && command == "resume-suffix";
+    const bool resume = suffix || repair || (argc == 8 && command == "resume-recording");
     const bool incremental = repair || (argc == 6 && command == "checkpoint-recording");
     recording |= execute || resume || incremental;
 #endif
@@ -35,6 +36,7 @@ int main(int argc, char** argv) try {
         std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
+                     "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
 #endif
         return 2;
@@ -53,17 +55,19 @@ int main(int argc, char** argv) try {
         std::istream* blocks = &recording_file;
         const char* failure = "Invalid recording, genesis or expected head\n";
         n42::BlockVisitor visit;
+        uint64_t headers_only{};
 #ifdef N42_WITH_VM
         std::optional<n42::ReplayVM> vm;
         std::vector<n42::codec::Hash> roots;
         n42::Accounts confirmed;
         uint64_t height{};
-        const bool automatic = resume && std::string_view(argv[6]) == "auto";
+        const bool automatic = resume && !suffix && std::string_view(argv[6]) == "auto";
         std::optional<n42::Checkpoint> saved;
         if (resume && !automatic) {
             std::string_view arg(argv[6]);
             auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), height);
             if (ec != std::errc{} || end != arg.data() + arg.size()) return 2;
+            if (suffix) headers_only = height;
         }
         std::istringstream snapshot;
         if (incremental || automatic) {
@@ -126,7 +130,7 @@ int main(int argc, char** argv) try {
             };
         }
 #endif
-        auto result = n42::verify_recording(*genesis, *blocks, head, visit);
+        auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only);
         if (!result) {
             std::cerr << failure;
             return 1;
