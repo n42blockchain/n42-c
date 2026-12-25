@@ -1574,6 +1574,39 @@ int main(int argc, char** argv) {
                         CHECK(child && child->packet == notice && child->replay_after == 12);
                     }
                 }
+                // A higher Proposal with CommitQC(1) can interrupt even an open commit collector.
+                for (bool committing : {false, true}) {
+                    auto receiver = late;
+                    receiver.directory = dir / (committing ? "child-during-commit" : "child-during-vote");
+                    CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                    auto reopen = [&] { return ProfileVoter(receiver, g); };
+                    secret = secrets[3];
+                    auto vote = reopen().handle_consensus(offer, block, 1, h.time, sign);
+                    CHECK(vote && !vote->vote.empty());
+                    CHECK(!reopen().handle_consensus(rival_offer, conflict, 1, other.time, sign));
+                    if (committing) {
+                        vote = reopen().handle_consensus(prepared, block, 1, h.time, sign);
+                        CHECK(vote && !vote->vote.empty());
+                    }
+                    secret = secrets[0];
+                    auto sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, 2, other.hash));
+                    auto pending = encode_consensus_gossip(packet(1, other.hash, qc, sig, {}, 2));
+                    auto child = encode_consensus_gossip(packet(1, other.hash, decision, sig, {}, 2));
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, pending))));
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, child))));
+                    auto result = reopen().collect_peer(other_peer, encode_consensus_gossip(vote->vote),
+                                                        committing ? Bytes{} : Bytes(block));
+                    CHECK(result == child);
+                    CHECK(reopen().recover().value().block == genesis);
+                    CHECK(!reopen().reserve_commit(1, qc, block));
+                    CHECK(!reopen().enter_commit(2, rival, conflict));
+                    CHECK(reopen().handle_consensus(decide, block, 2, h.time, {}));
+                    CHECK(reopen().recover().value().block == h.hash);
+                    auto saved = other_peer.next_publication(genesis);
+                    CHECK(saved && saved->packet == child && saved->replay_after == 1);
+                    auto deferred = other_peer.next_publication(genesis);
+                    CHECK(deferred && deferred->packet == pending);
+                }
                 // A future Prepared advances either collector without deciding the block.
                 for (auto [committing, fail_sync] : {std::pair{false, false}, {true, false}, {true, true}}) {
                     unsigned char sent[4096];

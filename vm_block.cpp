@@ -742,7 +742,12 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 return view_change;
             }
             if (bare.size() >= 13 && bare[0] == 1) {
-                view_change = proof_view(proposal_proof(bare)) > view;
+                auto proof = proposal_proof(bare);
+                view_change = proof_view(proof) > view;
+                // AM48 B+: leave PrepareQC(V) queued while collecting. Only a higher
+                // Proposal carrying CommitQC(V) can interrupt this round on QC(V).
+                if (proof_view(proof) == view && boost::endian::load_little_u64(bare.data() + 5) > view)
+                    view_change = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit).has_value();
                 return view_change;
             }
             if (bare.size() >= 49 && (bare[0] == 4 || bare[0] == 7) &&
