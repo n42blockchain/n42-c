@@ -1,3 +1,4 @@
+#include "peer.hpp"
 #include "json_input.hpp"
 #include "recording.hpp"
 #include "peer_test_chunk.hpp"
@@ -226,6 +227,13 @@ static bool dial(const char* cli, const char* path, const char* head) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--noise-pair") {
+        PeerSocket first(3), second(4);
+        NoiseIdentity sender;
+        auto key = sender.public_key();
+        if (!first.noise(unhex(argv[2]), sender) || !second.noise(unhex(argv[3]), sender)) return 1;
+        return fwrite(key.data(), 1, key.size(), stdout) == key.size() ? 0 : 1;
+    }
     if (argc != 3) return 1;
     std::string prefix = argv[1], path = prefix + "-genesis.json";
     std::ifstream file(path), rows(prefix + ".txt");

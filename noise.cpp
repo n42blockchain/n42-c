@@ -117,8 +117,7 @@ bool authenticated(Bytes pin, Bytes remote, Bytes payload) {
            secp256k1_ecdsa_verify(ctx, &sig, digest(message).data(), &key);
 }
 
-Data introduction(Bytes local, Data& identity_field) {
-    Key identity(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"), EVP_PKEY_free);
+Data introduction(Bytes local, Data& identity_field, const Key& identity) {
     Data payload{10, 36, 8, 1, 18, 32};
     append(payload, public_key(identity));
     identity_field = payload; // Identify uses the same protobuf public key field.
@@ -134,6 +133,15 @@ Data introduction(Bytes local, Data& identity_field) {
 }
 }
 
+NoiseIdentity::NoiseIdentity()
+    : key(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"), EVP_PKEY_free) {
+    require(bool(key));
+}
+
+Hash NoiseIdentity::public_key() const {
+    return n42::public_key(key);
+}
+
 bool PeerSocket::send_packet(Bytes bytes) {
     unsigned char length[]{static_cast<unsigned char>(bytes.size() >> 8), static_cast<unsigned char>(bytes.size())};
     return bytes.size() <= 65535 && send_raw(length) && send_raw(bytes);
@@ -147,7 +155,7 @@ Data PeerSocket::read_packet() {
     return packet;
 }
 
-bool PeerSocket::noise(Bytes identity) {
+bool PeerSocket::noise(Bytes identity, const NoiseIdentity& sender) {
     if (encrypted || (identity.size() != 32 && identity.size() != 33) ||
         !PeerStream(*this).negotiate("/noise")) return false;
     constexpr std::string_view name = "Noise_XX_25519_ChaChaPoly_SHA256";
@@ -184,13 +192,13 @@ bool PeerSocket::noise(Bytes identity) {
     remote_key.assign(payload.begin() + 2, payload.begin() + 2 + payload[1]);
     mix(reply.subspan(80));
 
-    // Initiator: s, se, signed identity. All local keys last one connection.
+    // Initiator: s, se, signed identity. Both X25519 keys are connection-local.
     Key local(EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519"), EVP_PKEY_free);
     auto pub = public_key(local);
     auto response = crypt(true, key, 1, transcript, pub);
     mix(response);
     key = derive(chain, agree(local, peer_e));
-    append(response, crypt(true, key, 0, transcript, introduction(pub, identity_field)));
+    append(response, crypt(true, key, 0, transcript, introduction(pub, identity_field, sender.key)));
     if (!send_packet(response)) return false;
     receiving = derive(chain, {});
     sending = chain;

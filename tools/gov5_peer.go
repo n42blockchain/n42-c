@@ -17,6 +17,7 @@ import (
 
 	"github.com/golang/snappy"
 	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/sec"
 	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/libp2p/go-libp2p/p2p/net/upgrader"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
@@ -62,6 +63,7 @@ func main() {
 		panic("expected the VM build directory")
 	}
 	dir := os.Args[1]
+	checkIdentity(dir)
 	bodies, err := exec.Command(dir+"/peer_sync_test", prefix, "--emit-range").Output()
 	check(err)
 	store, err := os.MkdirTemp("", "n42-peer-")
@@ -74,10 +76,14 @@ func main() {
 	run(dir, prefix, bodies, head, 6, 7, 1, store)
 }
 
-func run(dir, prefix string, bodies []byte, target string, start, height, checked uint64, store string) {
-	key, pub, err := crypto.GenerateEd25519Key(rand.Reader)
-	check(err)
+func pin(pub crypto.PubKey) string {
 	raw, err := pub.Raw()
+	check(err)
+	return fmt.Sprintf("0x%x", raw)
+}
+
+func responder(ctx context.Context) (*os.File, crypto.PubKey, func() sec.SecureConn) {
+	key, pub, err := crypto.GenerateEd25519Key(rand.Reader)
 	check(err)
 	transport, err := noise.New(noise.ID, key, []upgrader.StreamMuxer{{ID: yamux.ID, Muxer: yamux.DefaultTransport}})
 	check(err)
@@ -89,10 +95,48 @@ func run(dir, prefix string, bodies []byte, target string, start, height, checke
 	conn, err := net.FileConn(server)
 	check(err)
 	server.Close()
-	defer conn.Close()
+	check(conn.SetDeadline(time.Now().Add(15 * time.Second)))
+	return client, pub, func() sec.SecureConn {
+		negotiate(conn, noise.ID)
+		secure, err := transport.SecureInbound(ctx, conn, "")
+		check(err)
+		return secure
+	}
+}
+
+func checkIdentity(dir string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, dir+"/n42-c", "peer-sync", prefix+"-genesis.json", fmt.Sprintf("noise:0x%x", raw), target)
+	a, pubA, acceptA := responder(ctx)
+	b, pubB, acceptB := responder(ctx)
+	cmd := exec.CommandContext(ctx, dir+"/peer_sync_test", "--noise-pair", pin(pubA), pin(pubB))
+	cmd.ExtraFiles = []*os.File{a, b}
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, os.Stderr
+	check(cmd.Start())
+	a.Close()
+	b.Close()
+	first := acceptA()
+	defer first.Close()
+	second := acceptB()
+	defer second.Close()
+	check(cmd.Wait())
+	if first.RemotePeer() != second.RemotePeer() {
+		panic("different sender identities across connections")
+	}
+	raw, err := first.RemotePublicKey().Raw()
+	check(err)
+	if !bytes.Equal(raw, out.Bytes()) {
+		panic("sender differs from advertised identity")
+	}
+	fmt.Println("both Noise responders authenticated the advertised sender")
+}
+
+func run(dir, prefix string, bodies []byte, target string, start, height, checked uint64, store string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	client, pub, acceptNoise := responder(ctx)
+	cmd := exec.CommandContext(ctx, dir+"/n42-c", "peer-sync", prefix+"-genesis.json", "noise:"+pin(pub), target)
 	if store != "" {
 		cmd.Args = append(cmd.Args, "--store", store)
 	}
@@ -101,9 +145,8 @@ func run(dir, prefix string, bodies []byte, target string, start, height, checke
 	check(cmd.Start())
 	client.Close()
 
-	negotiate(conn, noise.ID)
-	secure, err := transport.SecureInbound(ctx, conn, "")
-	check(err)
+	secure := acceptNoise()
+	defer secure.Close()
 	negotiate(secure, yamux.ID)
 	mux, err := yamux.DefaultTransport.NewConn(secure, true, nil)
 	check(err)

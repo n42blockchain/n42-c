@@ -2,11 +2,22 @@
 #include "codec.hpp"
 #include <chrono>
 #include <functional>
+#include <memory>
+#include <openssl/evp.h>
 
 namespace n42 {
 // E16 hotstuff_consensus payloads. Empty means invalid.
 codec::Data encode_consensus_gossip(codec::Bytes bare);
 codec::Data decode_consensus_gossip(codec::Bytes packet);
+
+// Share one disposable libp2p identity across a validator's connections.
+class NoiseIdentity {
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key;
+    friend class PeerSocket;
+public:
+    NoiseIdentity();
+    codec::Hash public_key() const;
+};
 
 // One borrowed connection. Keep transport counters and unread plaintext across streams.
 class PeerSocket {
@@ -69,7 +80,7 @@ public:
     bool publish_vote(codec::Bytes packet, bool decision = false);
     PeerSocket(const PeerSocket&) = delete;
     PeerSocket& operator=(const PeerSocket&) = delete;
-    bool noise(codec::Bytes identity);
+    bool noise(codec::Bytes identity, const NoiseIdentity& sender = NoiseIdentity{});
     bool send_all(codec::Bytes bytes);
     bool receive(std::span<unsigned char> bytes);
 };
