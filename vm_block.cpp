@@ -283,6 +283,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     tc[114 + index / 8] |= 1u << (index % 8);
     PeerSocket* source = nullptr;
     Hash hash{};
+    Data block;
     for (unsigned count = 1; count < quorum_size(keys.size());) {
         auto item = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& pub) {
             if (pub.decisions) return false;
@@ -307,9 +308,11 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         bits |= bit;
         ++count;
         if (std::ranges::equal(qc, start)) continue;
-        auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare);
+        auto phase = VotePhase::prepare;
+        auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, phase);
         if (!cert) {
-            cert = verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::commit);
+            phase = VotePhase::commit;
+            cert = verify_qc(qc, keys, local.chain_id, local.genesis, phase);
             if (!cert) return {};
         }
         if (cert->view > highest) {
@@ -317,13 +320,21 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             high.assign(qc.begin(), qc.end());
             source = &item->source.get();
             hash = cert->block;
+            // AM48 1.2: persist an in-place raise before waiting for another sender.
+            if (count < quorum_size(keys.size()) && highest <= current) {
+                // An outstanding lock allows only the same body for a later QC.
+                if (block.empty()) block = source->proposal_block(lookup_stream, hash);
+                auto voter = local;
+                if (block.empty() || !replay(voter, block) ||
+                    !voter.adopt_verified(*cert, qc, block, phase)) return {};
+            }
         }
     }
     blst_p2_compress(tc.data() + 12, &aggregate);
     tc.resize(tc.size() + 4);
     store_little_u32(tc.data() + tc.size() - 4, high.size());
     append(tc, high);
-    auto block = source ? source->proposal_block(lookup_stream, hash) : Data{};
+    if (source && block.empty()) block = source->proposal_block(lookup_stream, hash);
     auto next = enter_timeout(current, tc, block);
     if (!next) return {};
     // AM48 names the scheduled view even when the HighQC moved us further.

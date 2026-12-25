@@ -446,7 +446,7 @@ int main(int argc, char** argv) {
             PeerSocket idle_peer(idle_pair[0], genesis), idle_script(idle_pair[1]);
             if (view == 14) CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
             // An early Timeout must survive the proposal, both vote batches and Decide.
-            Data left_timeout, right_timeout, own_timeout, notice;
+            Data left_timeout, right_timeout, own_timeout, notice, prepare_timeout;
             if (view == 1 || view == 2 || view == 19) {
                 const auto stalled = static_cast<unsigned char>(view + 1);
                 auto message = vote_message(VotePhase::timeout, vm.chain_id, genesis, stalled, {});
@@ -464,10 +464,11 @@ int main(int argc, char** argv) {
                     return encode_consensus_gossip(bare);
                 };
                 left_timeout = timeout(0, start);
+                if (view == 1) prepare_timeout = timeout(1, qc);
                 right_timeout = timeout(1, view == 2 ? qc : decision);
                 own_timeout = view == 19 ? timeout(3, decision) : timeout(2, qc);
                 secret = secrets[2];
-                CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
+                CHECK(script.send_all(frame(2, 0, publication(topic, view == 1 ? right_timeout : left_timeout))));
             }
             const bool pushing = view == 1 || view == 10 || view == 17;
             unsigned char first_stream = pushing ? 5 : 3, stream = first_stream;
@@ -949,7 +950,6 @@ int main(int argc, char** argv) {
                 RoundOne lagging = late;
                 lagging.directory = dir / "lagging";
                 CHECK(fs::create_directory(lagging.directory) && lagging.initialize({}));
-                CHECK(script.send_all(frame(2, 0, publication(topic, right_timeout))));
                 Data answer{0};
                 append(answer, Bytes(genesis).first(4));
                 chunk(answer, block);
@@ -959,6 +959,32 @@ int main(int argc, char** argv) {
                 CHECK(script.send_all(frame(stream, 4, answer)));
                 std::array routes{std::ref(client_peer)};
                 secret = secrets[3];
+                // One remote Timeout raises the lock even if the last signature fails.
+                CHECK(!connect_peer(other_peer, other_script, other_pair[1]));
+                std::array partial{std::ref(other_peer)};
+                auto bad = decode_consensus_gossip(left_timeout);
+                bad[bad.size() - 5] ^= 1;
+                for (bool commit : {false, true}) {
+                    RoundOne interrupted = late;
+                    interrupted.directory = dir / (commit ? "partial-commit" : "partial-prepare");
+                    CHECK(fs::create_directory(interrupted.directory) && interrupted.initialize({}));
+                    auto packet = commit ? right_timeout : prepare_timeout;
+                    unsigned char id = commit ? 5 : 3;
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, packet))));
+                    CHECK(other_script.send_all(frame(id, 2, hello)));
+                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bad)))));
+                    CHECK(!ProfileVoter(interrupted, g).timeout_peers(partial, id, 2, sign));
+                    auto tip = ProfileVoter(interrupted, g).recover();
+                    CHECK(tip && tip->block == genesis);
+                    auto retry = ProfileVoter(interrupted, g).reserve_timeout(2);
+                    CHECK(retry && retry->high_qc == (commit ? decision : qc));
+                    CHECK(!ProfileVoter(interrupted, g).enter_commit(2, decision, conflict));
+                    CHECK(ProfileVoter(interrupted, g).enter_commit(2, decision, block) == 2);
+                    CHECK(ProfileVoter(interrupted, g).recover().value().block == h.hash);
+                }
+                CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
                 auto next = ProfileVoter(lagging, g).timeout_peers(routes, stream, 2, sign);
                 CHECK(next && next->view == 10);
                 CHECK(ProfileVoter(lagging, g).recover().value().block == genesis);

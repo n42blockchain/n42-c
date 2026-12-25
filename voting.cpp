@@ -282,12 +282,17 @@ bool RoundOne::adopt_prepare(uint64_t current, Bytes prepare_qc, Bytes block,
                              std::span<const Data> keys) const {
     if (std::ranges::find(keys, voter_key) == keys.end()) return false;
     auto cert = verify_qc(prepare_qc, keys, chain_id, genesis, VotePhase::prepare);
-    if (!cert || cert->view > current) return false;
+    return cert && cert->view <= current && adopt_verified(*cert, prepare_qc, block, VotePhase::prepare);
+}
+
+bool RoundOne::adopt_verified(const Certificate& cert, Bytes qc, Bytes block, VotePhase phase) const {
 
     DirectoryLock guard(directory);
     if (!guard.acquire()) return false;
     auto record = load(*this);
-    if (!record || !raise_lock(*this, *record, *cert, prepare_qc, block)) return false;
+    if (!record || !raise_lock(*this, *record, cert, qc, block, phase)) return false;
+    // Commit locks require a covering floor on reload. Timeout already barred these votes.
+    if (phase == VotePhase::commit) record->marks.floor = std::max(record->marks.floor, cert.view);
     return save(*this, *record);
 }
 
