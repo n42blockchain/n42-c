@@ -1498,6 +1498,38 @@ int main(int argc, char** argv) {
                 // A future QC alone advances the view, without a TC or a decision.
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
+                // A later Decide overtakes either collection round after restart.
+                for (bool committing : {false, true}) {
+                    unsigned char sent[4096];
+                    while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
+                    auto receiver = late;
+                    receiver.directory = dir / (committing ? "future-commit-collection" : "future-vote-collection");
+                    CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                    auto reopen = [&] { return ProfileVoter(receiver, g); };
+                    secret = secrets[3];
+                    auto local_vote = reopen().handle_consensus(offer, block, 1, h.time, sign);
+                    CHECK(local_vote && !local_vote->vote.empty());
+                    CHECK(!reopen().handle_consensus(rival_offer, conflict, 1, other.time, sign));
+                    if (committing) {
+                        local_vote = reopen().handle_consensus(prepared, block, 1, h.time, sign);
+                        CHECK(local_vote && !local_vote->vote.empty());
+                    } else CHECK(reopen().adopt_prepare(1, qc, block));
+                    auto proof = packet(7, h.hash, final_qc);
+                    proof[5] = 3;
+                    auto wrapped = envelope;
+                    std::ranges::copy(proof, wrapped.end() - proof.size());
+                    auto payload = encode_consensus_gossip(committing ? wrapped : proof);
+                    CHECK(other_script.send_all(frame(2, 0, publication(committing ? decisions : topic, payload))));
+                    auto result = reopen().collect_peer(other_peer, encode_consensus_gossip(local_vote->vote));
+                    CHECK(result && decode_consensus_gossip(*result) == proof);
+                    CHECK(received(other_pair[1], frame(1, 0, publication(topic, *result))));
+                    CHECK(received(other_pair[1], frame(1, 0, publication(decisions, encode_consensus_gossip(wrapped)))));
+                    auto tip = reopen().recover();
+                    CHECK(tip && tip->view == 3 && tip->block == h.hash);
+                    CHECK(!reopen().enter_commit(4, rival_qc, conflict));
+                    CHECK(!reopen().reserve_timeout(2));
+                    CHECK(reopen().reserve_timeout(4).value().high_qc == final_qc);
+                }
                 // A late Decide finishes Timeout(5) in place. Future proofs advance Timeout(2) to view 4.
                 struct Delivery {
                     const char* name;
