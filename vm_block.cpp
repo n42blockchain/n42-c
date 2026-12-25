@@ -953,7 +953,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                           : decode_qc(qc);
         if (!cert || cert->view != view || !std::ranges::equal(hash, cert->block)) return {};
         // A newer PrepareQC can certify the same block across views.
-        if (learn && block.empty()) {
+        if (kind == 4 && block.empty()) {
             fetched = local.locked_block(requested);
             block = fetched;
         }

@@ -1692,8 +1692,8 @@ int main(int argc, char** argv) {
                     CHECK(reopen().handle_consensus(final, block, target, h.time, {}));
                     CHECK(reopen().recover().value().block == h.hash);
                 }
-                // AM48 §1.2: Prepared outside the voting view carries an independent lock.
-                for (unsigned current : {1, 2, 4}) {
+                // AM48 §1.2: Prepared can raise a lock without a local Round-1 vote.
+                for (unsigned current : {1, 2, 3, 4}) {
                     RoundOne receiver = late;
                     receiver.directory = dir / ("prepared-" + std::to_string(current));
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
@@ -1701,16 +1701,17 @@ int main(int argc, char** argv) {
                     auto proof = packet(4, h.hash, high);
                     proof[5] = 3;
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
-                    if (current == 1) CHECK(reopen().adopt_prepare(current, qc, block));
+                    bool locked = current == 1 || current == 3;
+                    if (locked) CHECK(reopen().adopt_prepare(current, qc, block));
                     auto wrong = packet(4, h.hash, final_qc);
                     wrong[5] = 3;
                     CHECK(!reopen().handle_consensus(wrong, block, current, h.time, {}));
                     CHECK(!reopen().handle_consensus(proof, conflict, current, h.time, {}));
                     auto gossip = encode_consensus_gossip(proof);
-                    CHECK(!reopen().commit_peers(partial, gossip, block, current, sign));
-                    unsigned char id = current == 1 ? 107 : 25 + current;
+                    if (current != 3) CHECK(!reopen().commit_peers(partial, gossip, block, current, sign));
+                    unsigned char id = current == 3 ? 119 : current == 1 ? 107 : 25 + current;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, gossip))));
-                    if (current != 1) {
+                    if (!locked) {
                         CHECK(other_script.send_all(frame(id, 2, hello)));
                         CHECK(other_script.send_all(frame(id, 0, by_hash)));
                         CHECK(other_script.send_all(frame(id, 4, answer)));
@@ -1718,13 +1719,14 @@ int main(int argc, char** argv) {
                     unsigned signatures = 0;
                     auto result = reopen().vote_peer(other_peer, id, current, h.time,
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
-                    CHECK(result && result->view == 4 && result->vote.empty() && !signatures);
+                    unsigned target = current == 3 ? 3 : 4;
+                    CHECK(result && result->view == target && result->vote.empty() && !signatures);
                     CHECK(reopen().recover().value().block == genesis);
-                    CHECK(!reopen().enter_commit(4, rival_qc, conflict));
-                    CHECK(reopen().reserve_timeout(4).value().high_qc == high);
+                    CHECK(!reopen().enter_commit(target, rival_qc, conflict));
+                    CHECK(reopen().reserve_timeout(target).value().high_qc == high);
                     auto final = packet(7, h.hash, final_qc);
                     final[5] = 3;
-                    CHECK(reopen().handle_consensus(final, block, 4, h.time, {}));
+                    CHECK(reopen().handle_consensus(final, block, target, h.time, {}));
                     CHECK(reopen().recover().value().block == h.hash);
                 }
                 secret = secrets[3];
