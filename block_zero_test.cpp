@@ -1,4 +1,5 @@
 #include "block_zero.hpp"
+#include "json_input.hpp"
 #include <boost/algorithm/hex.hpp>
 #include <boost/json.hpp>
 #include <filesystem>
@@ -32,9 +33,19 @@ int main(int argc, char** argv) {
         wrong[name] = "0x1";
         if (n42::block_zero(wrong)) return 1;
     }
-    for (auto name : {"bound-empty_extra_data", "bound-epoch_length_changed", "bound-extra_data_31_bytes",
-                      "bound-extra_data_33_bytes", "bound-other_config_digest"}) {
-        if (n42::block_zero(read(dir / "genesis/refused" / (std::string(name) + ".json")))) return 1;
+    unsigned refused = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir / "genesis/refused")) {
+        if (entry.path().extension() != ".json") continue;
+        std::ifstream file(entry.path());
+        if (!file) return 1;
+        std::string text(std::istreambuf_iterator<char>{file}, {});
+        auto g = n42::parse_genesis_json(text);
+        if (g && n42::block_zero(*g)) {
+            std::cerr << "Accepted " << entry.path() << '\n';
+            return 1;
+        }
+        ++refused;
     }
-    std::cout << "2 recorded genesis hashes, 1 accepted, 12 rejected\n";
+    std::cout << "2 recorded genesis hashes, " << refused << " invalid files rejected\n";
+    return refused < 51;
 }
