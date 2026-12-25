@@ -166,6 +166,14 @@ On Apple Silicon with Clang `-O3`, caching empty subtrees reduced median root co
 
 For each size, insert sequential 64-bit little-endian values starting at zero, using the value padded on the right to 32 bytes as the key. Warm up with 20 calls to `StateTree::root()`, then time 500 calls. Take the median of five runs alternating the old and new builds. All 4,101 intermediate roots matched the [previous implementation](https://github.com/n42blockchain/n42-c/blob/306568e/state.cpp).
 
+## Maintainer automation
+
+`python3 tools/continue.py` starts a continuous development loop **with automatic commits and pushes to n42blockchain/n42-c main**. Use it only in a clean, dedicated checkout with authorized GitHub access, Codex CLI login and Python 3.9+. Configure the default, VM Release and ASan/UBSan builds in `build`, `build/vm` and `build/san` first. The VM builds use the same evmone inputs. For the sanitizer build, set `CMAKE_CXX_FLAGS` to `-fsanitize=address,undefined -fno-sanitize-recover=all`.
+
+Each segment runs Codex in workspace-write mode. The runner checks the reported file list, builds and tests all three configurations, commits and verifies the pushed SHA. It starts the next segment immediately. One process holds the checkout lock. A failed check, unexpected edit, blocked task or completed roadmap stops the loop. Review the worktree before resuming.
+
+Create `.git/n42-run/STOP` to stop after the current segment. Remove it before restarting. The latest handoff and published history are local to `.git/n42-run/last.json` and `.git/n42-run/history.jsonl`. Each segment consumes Codex usage.
+
 ## Roadmap
 
 1. Replace account snapshots with a journal and extend contract and precompile coverage. Verify each change against recorded execution results.
