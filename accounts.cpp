@@ -33,15 +33,17 @@ StateTree::Batch changes(const Accounts& before, const Accounts& after) {
     const Account empty;
     auto diff = [&](const Address& address, const Account& old, const Account& now) {
         const auto start = batch.size();
-        for (const auto& [key, value] : old.storage) {
-            auto it = now.storage.find(key);
-            if (value != Hash{} && (it == now.storage.end() || it->second == Hash{}))
-                batch.emplace(slot_key(address, key), std::nullopt);
-        }
-        for (const auto& [key, value] : now.storage) {
-            auto it = old.storage.find(key);
-            if (value != Hash{} && (it == old.storage.end() || it->second != value))
-                batch.emplace(slot_key(address, key), Data(value.begin(), value.end()));
+        // Walk the two ordered slot maps once.
+        auto prior = old.storage.begin();
+        auto current = now.storage.begin();
+        while (prior != old.storage.end() || current != now.storage.end()) {
+            const auto& key = current == now.storage.end() ? prior->first :
+                prior == old.storage.end() ? current->first : std::min(prior->first, current->first);
+            const auto from = prior != old.storage.end() && prior->first == key ? (prior++)->second : Hash{};
+            const auto to = current != now.storage.end() && current->first == key ? (current++)->second : Hash{};
+            if (from == to) continue;
+            if (to == Hash{}) batch.emplace(slot_key(address, key), std::nullopt);
+            else batch.emplace(slot_key(address, key), Data(to.begin(), to.end()));
         }
         // V3 rewrites the account leaf even when only a slot changed.
         if (batch.size() == start && old.balance == now.balance &&
