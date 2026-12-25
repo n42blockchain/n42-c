@@ -44,7 +44,7 @@ std::optional<uint16_t> quorum_members(Bytes joined) {
         return {};
     unsigned votes = 0;
     for (auto b : bits) votes += std::popcount(b);
-    if (votes < n - (n - 1) / 3) return {};
+    if (votes < quorum_size(n)) return {};
     return n;
 }
 

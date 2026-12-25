@@ -24,6 +24,7 @@ class ProfileVoter {
     std::vector<codec::Data> keys;
     uint64_t tenure;
 
+    std::optional<codec::Data> encode_certificate(std::span<const codec::Data> votes, codec::Data* decisions) const;
     std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {}) const;
 
 public:
@@ -35,6 +36,8 @@ public:
     };
     std::optional<ConsensusResult> vote_peer(PeerSocket& socket, uint32_t lookup_stream,
         uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;
+    // Complete one quorum from our signed packet and consecutive peer votes.
+    std::optional<codec::Data> collect_peer(PeerSocket& socket, codec::Bytes local_vote) const;
     // Bind the decoder to the subscribed topic, never infer it from packet contents.
     enum class Topic { hotstuff_consensus, decisions };
     std::optional<ConsensusResult> handle_gossip(codec::Bytes packet,

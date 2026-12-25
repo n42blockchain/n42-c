@@ -409,6 +409,7 @@ int main(int argc, char** argv) {
                 CHECK(!calls);
                 auto first = exchange(topic, compressed);
                 CHECK(first && first->view == view && decode_consensus_gossip(first->vote) == packet(2, h.hash, {}, sign(*prepare)));
+                CHECK(!exchange({}, {}, true));
                 auto collect = [&](Bytes request, const Data& reply) {
                     secret = secrets[0];
                     auto left = ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
@@ -429,12 +430,33 @@ int main(int argc, char** argv) {
                         invalid[2] = encode_consensus_gossip(changed);
                         if (leader.collect_gossip(invalid)) return Data{};
                     }
-                    return decode_consensus_gossip(leader.collect_gossip(votes, &published).value_or(Data{}));
+                    auto expected = leader.collect_gossip(votes, &published);
+                    auto send = [&](Bytes channel, Bytes vote) {
+                        return script.send_all(frame(2, 0, publication(channel, vote)));
+                    };
+                    auto collector = ProfileVoter(wire, g);
+                    if (view == 1) {
+                        unsigned char extra;
+                        auto bad = decode_consensus_gossip(right->vote);
+                        bad[57] ^= 1;
+                        if (collector.collect_peer(client_peer, left->vote) ||
+                            !send(decisions, left->vote) || collector.collect_peer(client_peer, reply) ||
+                            !send(topic, left->vote) || !send(topic, encode_consensus_gossip(bad)) ||
+                            collector.collect_peer(client_peer, reply) ||
+                            !send(topic, left->vote) || !send(topic, left->vote) ||
+                            collector.collect_peer(client_peer, reply) ||
+                            recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
+                    }
+                    if (!send(topic, left->vote) || !send(topic, right->vote)) return Data{};
+                    auto result = collector.collect_peer(client_peer, reply);
+                    if (!result || result != expected || !expect(frame(1, 0, publication(topic, *result))) ||
+                        (!published.empty() && !expect(frame(1, 0, publication(decisions, published)))))
+                        return Data{};
+                    return decode_consensus_gossip(*result);
                 };
                 auto collected = collect(offer, first->vote);
                 CHECK(collected == prepared && published.empty());
                 prepared = std::move(collected);
-                CHECK(!exchange({}, {}, true));
                 CHECK(!receive(offer, block));
                 CHECK(calls == 1);
                 if (view == 11) {

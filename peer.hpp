@@ -45,7 +45,7 @@ public:
     };
     std::optional<Publication> next_publication(const codec::Hash& genesis);
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash);
-    bool publish_vote(codec::Bytes packet);
+    bool publish_vote(codec::Bytes packet, bool decision = false);
     PeerSocket(const PeerSocket&) = delete;
     PeerSocket& operator=(const PeerSocket&) = delete;
     bool noise(codec::Bytes identity);

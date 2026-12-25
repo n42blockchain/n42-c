@@ -519,11 +519,12 @@ bool PeerSocket::subscribe(uint32_t stream) {
     return send_gossip(rpc);
 }
 
-bool PeerSocket::publish_vote(Bytes packet) {
+bool PeerSocket::publish_vote(Bytes packet, bool decision) {
     if (packet.empty() || packet.size() > 65536) return false;
     Data message, rpc;
     put_field(message, 18, packet);
-    put_field(message, 34, consensus_topic);
+    if (decision) put_field(message, 34, Data(decisions.begin(), decisions.end()));
+    else put_field(message, 34, consensus_topic);
     put_field(rpc, 18, message);
     return send_gossip(rpc);
 }
