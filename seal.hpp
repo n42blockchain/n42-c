@@ -7,6 +7,12 @@ codec::Hash seal_hash(const std::array<std::span<const unsigned char>, 24>& fiel
 bool valid_bls_key(std::span<const unsigned char> key);
 bool verify_bls_signature(codec::Bytes key, codec::Bytes message, codec::Bytes signature);
 bool verify_seal(const Header& h, std::span<const unsigned char> proposer_key);
+enum class VotePhase { proposal = 1, prepare = 2, commit = 3 };
+codec::Data vote_message(VotePhase phase, uint64_t chain_id, const codec::Hash& genesis_hash,
+                         uint64_t view, const codec::Hash& block);
+// Supply trusted keys in genesis order.
+std::optional<Certificate> verify_qc(codec::Bytes qc, std::span<const codec::Data> keys,
+    uint64_t chain_id, const codec::Hash& genesis_hash, VotePhase phase);
 // Requires a decoded header and trusted committee keys in genesis order.
 bool verify_commit_qc(const Header& h, std::span<const codec::Data> keys, uint64_t chain_id,
                       const codec::Hash& genesis_hash);

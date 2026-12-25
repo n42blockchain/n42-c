@@ -4,7 +4,7 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. The library can reserve a durable Round-1 vote for an external signer. Continuous sync, general EVM execution, network voting and an RPC server are pending. Keep real keys and funds out of tests.
+**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. The library can reserve durable Round-1 votes and CommitVotes for an external signer and check paired certificates locally. Continuous sync, general EVM execution, network voting and an RPC server are pending. Keep real keys and funds out of tests.
 
 ## Build
 
@@ -150,15 +150,19 @@ A separate Unix socket test with n42-ra protocol modules and recorded bodies als
 
 This local experiment used a temporary rustc build of the n42-ra Rust dialect sources with proof annotations removed and adaptations for Rust and macOS. The standard Rattle build and a network with all four sibling clients remain unverified.
 
-## Reserve a HotStuff-2 Round-1 vote
+## Reserve HotStuff-2 votes
 
-The C++ library exposes `RoundOne` in `voting.hpp`. For a new disposable validator, provision a dedicated, durable empty directory and call `initialize` once with the trusted vote watermarks. Use the same directory, chain ID, genesis hash and voter public key on every restart. Never initialize on recovery, restore an older copy or use a second directory for that signer. The checksum detects corruption but cannot detect rollback.
+The C++ library exposes `RoundOne` in `voting.hpp`. For a new disposable validator, provision a dedicated, durable empty directory and call `initialize` once with the trusted vote watermarks and a zero CommitVote watermark. Existing Round-1 records with a nonzero CommitVote watermark but no lock fail closed. Use the same directory, chain ID, genesis hash and voter public key on every restart. Never initialize on recovery, restore an older copy or use a second directory for that signer. The checksum detects corruption but cannot detect rollback.
 
 Call `reserve` on a serialized consensus path after validating the block, execution prerequisites and justify certificate. Supply the trusted leader key, committee, current view, lock and verified ancestry. The gate checks proposal binding, lock safety, live time, seal and E10 proposal signature. Under an exclusive directory lock it reloads the record and applies `VoteWatermarks::may_vote`. It saves the advanced marks and block hash in `round1` with file sync, rename and directory sync before returning the 88-byte E10 vote message. Sign only those bytes. Missing or invalid state and storage errors yield no message. A crash before signing can consume a view. A failed directory sync can leave a visible replacement with uncertain crash durability.
 
-Run `ctest --test-dir build -R '^voting$' -V`. This local test signs two conflicting proposals over linked RLP headers with a disposable BLS key. It checks the vote bytes and signature, process restart, duplicate and conflicting votes, the restart floor, lock checks, short writes, directory sync failure and corruption. It does not simulate power loss or run a mixed network.
+For the local two-phase path, set `import_block` to a trusted, idempotent local importer. It must validate the complete raw block, check durable ancestors by hash, independently execute or confirm its own prior import and return the imported header hash. Return no hash on failure. It runs under the directory lock and must not reenter the voter. The caller must keep earlier ancestors durable when replacing the journal entry. Use a fixed trusted committee in genesis order for both certificates.
 
-The gate advances only the Round-1 watermark. It does not track subsequent timeouts, recover locks, store bodies, issue CommitVotes or finalize blocks. Do not use it as a live validator.
+Call `reserve_commit` with the current view, encoded PrepareQC, raw block (up to 64 MiB) and committee keys. This path requires a matching local Round-1 reservation. It verifies the quorum bitmap and aggregate signature in the Round-1 domain, applies `may_commit` and checks the imported hash. It syncs the PrepareQC, block and CommitVote watermark together in `round1` before returning the 120-byte CommitVote message. Later reservations reload and re-import the saved block or fail closed. Round-1 checks both the supplied lock and the saved lock.
+
+`verify_decide` checks a CommitQC against the saved PrepareQC, including both signatures, view and block hash. This verifies the order of that block only. It does not persist the CommitQC or certify execution. Execution needs a committed descendant that carries the checked results. There is no general restart manager, timeout journal, highQC adoption, network vote exchange or RPC finality. Do not use this path as a live validator.
+
+Run `ctest --test-dir build -R '^voting$' -V`. The disposable one-member chain exercises signed conflicting proposals, both vote phases, restart, lock enforcement, Decide verification, short writes, directory sync failure and corruption. Its importer checks a known empty genesis child. The VM and sanitizer builds also execute that block with test system contracts containing STOP. These are local tests. They do not simulate power loss or exercise mixed-client voting.
 
 ## Verify an offline recording
 
@@ -507,7 +511,7 @@ Create `.git/n42-run/STOP` to stop after the current segment. Remove it before r
 ## Roadmap
 
 1. Read-only Profile 1 sync and restart demonstrated against local n42-ra members as described above.
-2. Complete HotStuff-2 voting and crash recovery. Round-1 reservation is local. Persist the PrepareQC lock and linked block data before CommitVote, then verify recovery and finalization on a throwaway chain. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
+2. Complete HotStuff-2 voting and crash recovery. Local reservations now persist the PrepareQC and block before CommitVote. Persist the verified CommitQC and recover the committed chain, then check execution finality with a committed child on a throwaway chain. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
 3. Benchmark a journal against account snapshots. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
 4. Build Ethereum execution and consensus layers with separate fork rules, state commitments and interoperability tests.
 

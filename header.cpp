@@ -29,21 +29,28 @@ static bool parse_extra(Header& h) {
     const auto qc = extra.subspan(12, extra.size() - 108);
     if (qc.empty()) return true;
 
+    h.qc = decode_qc(qc);
+    return h.qc && h.qc->view < h.view;
+}
+
+std::optional<Certificate> decode_qc(Bytes qc) {
+    using namespace boost::endian;
     // QC fields after the view are length-prefixed: block, signature, signer bitmap.
     if (qc.size() < 151 || load_little_u32(qc.data() + 8) != 32 ||
         load_little_u32(qc.data() + 44) != 96 || load_little_u32(qc.data() + 144) != qc.size() - 148)
-        return false;
-    auto& cert = h.qc.emplace();
+        return {};
+    Certificate cert;
     cert.view = load_little_u64(qc.data());
-    if (!cert.view || cert.view >= h.view) return false;
+    if (!cert.view || cert.view == UINT64_MAX) return {};
     std::copy_n(qc.begin() + 12, 32, cert.block.begin());
     const unsigned n = cert.members = load_little_u16(qc.data() + 148);
     auto bits = qc.subspan(150);
     if (!n || n > 4096 || bits.size() != (n + 7) / 8 || (n % 8 && bits.back() >> (n % 8)))
-        return false;
+        return {};
     unsigned votes = 0;
     for (auto b : bits) votes += std::popcount(b);
-    return votes >= n - (n - 1) / 3;
+    if (votes < n - (n - 1) / 3) return {};
+    return cert;
 }
 
 std::optional<Header> decode_header(Bytes encoded) {

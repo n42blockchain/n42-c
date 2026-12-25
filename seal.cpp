@@ -49,23 +49,37 @@ bool verify_commit_qc(const Header& h, std::span<const codec::Data> keys, uint64
                       const codec::Hash& genesis_hash) {
     if (!h.qc || h.qc->members != keys.size() || h.extra.size() != 258 + (keys.size() + 7) / 8)
         return false;
-    // After the 12-byte extra prefix, the QC signature starts at 48 and signer bits at 150.
-    const auto qc = Bytes(h.extra).subspan(12);
+    auto cert = verify_qc(Bytes(h.extra).subspan(12, h.extra.size() - 108), keys,
+                          chain_id, genesis_hash, VotePhase::commit);
+    return cert && cert->view == h.qc->view && cert->block == h.qc->block;
+}
+
+codec::Data vote_message(VotePhase phase, uint64_t chain_id, const codec::Hash& genesis_hash,
+                         uint64_t view, const codec::Hash& block) {
+    codec::Data message{'N','4','2','H','2','V','4',static_cast<unsigned char>(phase)};
+    message.resize(phase == VotePhase::prepare ? 88 : 120);
+    boost::endian::store_little_u64(message.data() + 8, chain_id);
+    std::ranges::copy(genesis_hash, message.begin() + 16);
+    boost::endian::store_little_u64(message.data() + 48, view);
+    std::ranges::copy(block, message.begin() + 56);
+    return message;
+}
+
+std::optional<Certificate> verify_qc(Bytes qc, std::span<const codec::Data> keys,
+    uint64_t chain_id, const codec::Hash& genesis_hash, VotePhase phase) {
+    auto cert = decode_qc(qc);
+    if (!cert || cert->members != keys.size() || phase == VotePhase::proposal) return {};
     blst_p1 aggregate{};
     for (size_t i = 0; i < keys.size(); ++i) {
         if (!(qc[150 + i / 8] & (1u << (i % 8)))) continue;
         blst_p1_affine pk;
-        if (!public_key(keys[i], pk)) return false;
+        if (!public_key(keys[i], pk)) return {};
         blst_p1_add_or_double_affine(&aggregate, &aggregate, &pk);
     }
     blst_p1_affine joined;
     blst_p1_to_affine(&joined, &aggregate);
-    // H2-v4 commit domain, including the all-zero changes hash.
-    std::array<unsigned char, 120> message{'N','4','2','H','2','V','4',3};
-    boost::endian::store_little_u64(message.data() + 8, chain_id);
-    std::ranges::copy(genesis_hash, message.begin() + 16);
-    boost::endian::store_little_u64(message.data() + 48, h.qc->view);
-    std::ranges::copy(h.qc->block, message.begin() + 56);
-    return verify(joined, message, qc.subspan(48, 96));
+    auto message = vote_message(phase, chain_id, genesis_hash, cert->view, cert->block);
+    if (!verify(joined, message, qc.subspan(48, 96))) return {};
+    return cert;
 }
 }

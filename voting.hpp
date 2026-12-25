@@ -2,6 +2,7 @@
 #include "header.hpp"
 #include "codec.hpp"
 #include <filesystem>
+#include <functional>
 
 namespace n42 {
 struct RoundOne {
@@ -9,6 +10,14 @@ struct RoundOne {
     uint64_t chain_id;
     codec::Hash genesis;
     codec::Data voter_key;
+
+    // Independently import or confirm the full block and durable ancestry by hash.
+    // Called under the directory lock, including on recovery. Must be idempotent.
+    std::function<std::optional<codec::Hash>(codec::Bytes)> import_block{};
+
+    std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare_qc,
+        codec::Bytes block, std::span<const codec::Data> keys) const;
+    bool verify_decide(codec::Bytes commit_qc, std::span<const codec::Data> keys) const;
 
     // Provision once for a new signer. Never initialize during recovery.
     bool initialize(VoteWatermarks marks) const;
