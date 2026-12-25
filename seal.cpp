@@ -86,6 +86,7 @@ std::optional<VerifiedTimeout> verify_timeout(Bytes tc, std::span<const codec::D
     if (tc.size() < end + 4 || load_little_u32(tc.data() + end) != tc.size() - end - 4) return {};
     auto high = tc.subspan(end + 4);
     std::optional<Certificate> cert;
+    auto phase = VotePhase::prepare;
     if (high.size() == 52) {
         codec::Data start(52);
         start[8] = 32;
@@ -93,7 +94,11 @@ std::optional<VerifiedTimeout> verify_timeout(Bytes tc, std::span<const codec::D
         high = {};
     } else {
         // The timeout signature covers only the view within this chain.
-        cert = verify_qc(high, keys, chain_id, genesis_hash, VotePhase::prepare);
+        cert = verify_qc(high, keys, chain_id, genesis_hash, phase);
+        if (!cert) {
+            phase = VotePhase::commit;
+            cert = verify_qc(high, keys, chain_id, genesis_hash, phase);
+        }
         if (!cert) return {};
     }
     auto view = load_little_u64(tc.data());
@@ -101,7 +106,7 @@ std::optional<VerifiedTimeout> verify_timeout(Bytes tc, std::span<const codec::D
     if (!view || view == UINT64_MAX || quorum_members(joined) != keys.size()) return {};
     auto message = vote_message(VotePhase::timeout, chain_id, genesis_hash, view, {});
     if (!verify_joined(joined, keys, message)) return {};
-    return VerifiedTimeout{view, {high.begin(), high.end()}, cert};
+    return VerifiedTimeout{view, {high.begin(), high.end()}, cert, phase};
 }
 
 std::optional<Certificate> verify_qc(Bytes qc, std::span<const codec::Data> keys,

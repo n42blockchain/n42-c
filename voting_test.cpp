@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
         uint64_t used = 0;
         Hash evidence{};
         Data justify, prior_qc;
-        for (unsigned char view : {1, 2, 3, 9, 10, 11, 13, 14, 15, 17, 18}) {
+        for (unsigned char view : {1, 2, 3, 9, 10, 11, 13, 14, 15, 17, 18, 19}) {
             auto proposer = view / 10;
             secret = secrets[proposer];
             auto maker = unhex(members[proposer].at("address").as_string());
@@ -447,11 +447,12 @@ int main(int argc, char** argv) {
             if (view == 14) CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
             // An early Timeout must survive the proposal, both vote batches and Decide.
             Data left_timeout, right_timeout, own_timeout, notice;
-            if (view == 2) {
-                auto message = vote_message(VotePhase::timeout, vm.chain_id, genesis, 3, {});
+            if (view == 2 || view == 19) {
+                const auto stalled = static_cast<unsigned char>(view + 1);
+                auto message = vote_message(VotePhase::timeout, vm.chain_id, genesis, stalled, {});
                 auto timeout = [&](unsigned char sender, const Data& high) {
                     secret = secrets[sender];
-                    Data bare{5, 0, 0, 0, 0, 3};
+                    Data bare{5, 0, 0, 0, 0, stalled};
                     bare.resize(13);
                     append(bare, Data{static_cast<unsigned char>(high.size()), 0, 0, 0});
                     append(bare, high);
@@ -463,8 +464,9 @@ int main(int argc, char** argv) {
                     return encode_consensus_gossip(bare);
                 };
                 left_timeout = timeout(0, start);
-                right_timeout = timeout(1, qc);
-                own_timeout = timeout(2, qc);
+                right_timeout = timeout(1, view == 19 ? decision : qc);
+                own_timeout = view == 19 ? timeout(3, decision) : timeout(2, qc);
+                secret = secrets[2];
                 CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
             }
             const bool pushing = view == 1 || view == 10 || view == 17;
@@ -928,6 +930,20 @@ int main(int argc, char** argv) {
             CHECK(ProfileVoter(a, g).handle_gossip(published, lookup, view + 1, h.time, {},
                 ProfileVoter::Topic::decisions));
             CHECK(ProfileVoter(wire, g).recover().value().block == h.hash);
+            auto announce = [&](unsigned char sender, unsigned char target, Bytes proof) {
+                secret = secrets[sender];
+                auto domain = vote_message(VotePhase::timeout, vm.chain_id, genesis, target, {});
+                domain[7] = 5;
+                Data bare{6, 0, 0, 0, 0, target};
+                bare.resize(13);
+                append(bare, Data{14, 1, 0, 0}); // 270-byte TC.
+                append(bare, proof);
+                append(bare, Data{sender, 0, 0, 0, 96, 0, 0, 0});
+                append(bare, sign(domain));
+                bare[1] = bare.size() - 5;
+                bare[2] = (bare.size() - 5) >> 8;
+                return bare;
+            };
             if (view == 2) {
                 // The third view stalls after Decide. The next leader starts at view 10.
                 std::array routes{std::ref(client_peer)};
@@ -976,28 +992,14 @@ int main(int argc, char** argv) {
                     if (fail) CHECK(!next && calls == before + 4);
                     else CHECK(next && next->view == 10 && next->tc == network_tc);
                 }
-                auto announce = [&](unsigned char sender, unsigned char target) {
-                    secret = secrets[sender];
-                    auto domain = vote_message(VotePhase::timeout, vm.chain_id, genesis, target, {});
-                    domain[7] = 5;
-                    Data bare{6, 0, 0, 0, 0, target};
-                    bare.resize(13);
-                    append(bare, Data{14, 1, 0, 0}); // 270-byte TC.
-                    append(bare, network_tc);
-                    append(bare, Data{sender, 0, 0, 0, 96, 0, 0, 0});
-                    append(bare, sign(domain));
-                    bare[1] = bare.size() - 5;
-                    bare[2] = (bare.size() - 5) >> 8;
-                    return bare;
-                };
-                auto announcement = announce(1, 10);
+                auto announcement = announce(1, 10, network_tc);
                 notice = encode_consensus_gossip(announcement);
                 CHECK(expect(frame(1, 0, publication(topic, notice))));
                 CHECK(calls == before + 6);
                 auto damaged_tc = announcement, damaged_sig = announcement;
                 damaged_tc[17 + 12] ^= 1;
                 damaged_sig.back() ^= 1;
-                for (auto& bad_notice : {announce(0, 10), announce(1, 11), damaged_tc, damaged_sig})
+                for (auto& bad_notice : {announce(0, 10, network_tc), announce(1, 11, network_tc), damaged_tc, damaged_sig})
                     CHECK(!ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(bad_notice), lookup, 3, h.time, {}));
                 CHECK(script.send_all(frame(2, 0, publication(topic, notice))));
                 auto entered = ProfileVoter(a, g).vote_peer(client_peer, stream, 3, h.time, {});
@@ -1080,6 +1082,33 @@ int main(int argc, char** argv) {
                     CHECK(follower().reserve_timeout(16).value().high_qc == decision);
                     CHECK(follower().enter_commit(16, decision, block) == 16);
                 }
+            } else if (view == 19) {
+                // Decide arrived without Prepared. The restarted voter must still rotate.
+                CHECK(follower().enter_commit(view, decision, block) == 20);
+                CHECK(script.send_all(frame(2, 0, publication(topic, right_timeout))));
+                std::array routes{std::ref(client_peer)};
+                secret = secrets[3];
+                auto next = follower().timeout_peers(routes, stream, 20, sign);
+                CHECK(next && next->view == 30);
+                CHECK(expect(frame(1, 0, publication(topic, own_timeout))));
+                CHECK(follower().recover().value().block == h.hash);
+                CHECK(!follower().enter_commit(29, decision, block));
+                CHECK(follower().reserve_timeout(30).value().high_qc == decision);
+                CHECK(!voter().enter_timeout(20, next->tc, block)); // Not yet decided here.
+                CHECK(voter().recover().value().block == parent.hash);
+                auto damaged = next->tc;
+                damaged.back() ^= 1;
+                CHECK(!ProfileVoter(a, g).enter_timeout(20, damaged));
+                auto rival = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, view, other.hash), other.hash);
+                std::ranges::copy(rival, damaged.end() - rival.size());
+                CHECK(!ProfileVoter(a, g).enter_timeout(20, damaged, conflict));
+                auto rotation = encode_consensus_gossip(announce(3, 30, next->tc));
+                CHECK(expect(frame(1, 0, publication(topic, rotation))));
+                CHECK(script.send_all(frame(2, 0, publication(topic, rotation))));
+                auto entered = ProfileVoter(a, g).vote_peer(client_peer, stream, 20, h.time, {});
+                CHECK(entered && entered->view == 30 && entered->vote.empty());
+                CHECK(ProfileVoter(a, g).reserve_timeout(30).value().high_qc == qc);
+                secret = secrets[proposer];
             } else if (view == 14 || view == 18) {
                 CHECK(follower().reserve(block, view, view, justify, proposal, h.time) == prepare);
                 CHECK(follower().reserve_commit(view, qc, block) == commit);
@@ -1132,7 +1161,7 @@ int main(int argc, char** argv) {
             prior_qc = qc;
             auto competing = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view + 1, other.hash));
             CHECK(!follower().reserve(conflict, view + 1, view + 1, justify, competing, other.time));
-            if (view != 15 && view != 17) {
+            if (view != 15 && view != 17 && view != 19) {
                 CHECK(follower().recover().value().block == parent.hash);
                 CHECK(follower().decide(decision));
             }
@@ -1189,7 +1218,7 @@ int main(int argc, char** argv) {
             evidence = evidence_root(parent, pool).value();
         }
         fs::remove_all(dir);
-        std::cout << "Verified nine Profile 1 decisions with four disposable validators and VM replay\n";
+        std::cout << "Verified ten Profile 1 decisions with four disposable validators and VM replay\n";
         return 0;
     }
 #endif

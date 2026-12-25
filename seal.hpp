@@ -13,8 +13,9 @@ codec::Data vote_message(VotePhase phase, uint64_t chain_id, const codec::Hash& 
 // Supply trusted keys in genesis order.
 struct VerifiedTimeout {
     uint64_t view;
-    codec::Data prepare; // Empty for Start.
+    codec::Data high_qc; // Empty for Start.
     std::optional<Certificate> high;
+    VotePhase phase; // Only meaningful with a HighQC.
 };
 std::optional<VerifiedTimeout> verify_timeout(codec::Bytes tc, std::span<const codec::Data> keys,
     uint64_t chain_id, const codec::Hash& genesis_hash);

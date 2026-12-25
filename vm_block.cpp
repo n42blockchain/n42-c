@@ -245,7 +245,8 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     auto high = reserved->high_qc.empty() ? start : reserved->high_qc;
     uint64_t highest = 0;
     if (!reserved->high_qc.empty()) {
-        auto cert = verify_qc(high, keys, local.chain_id, local.genesis, VotePhase::prepare);
+        // reserve_timeout already checked the journal signature in its saved domain.
+        auto cert = decode_qc(high);
         if (!cert) return {};
         highest = cert->view;
     }
@@ -271,7 +272,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     };
     if (!broadcast(5, current, high, signature)) return {};
 
-    // E11 TC: view, joined signatures and bitmap, then the highest verified PrepareQC.
+    // E11 TC: view, joined signatures and bitmap, then the highest verified QC.
     Data tc(114 + (keys.size() + 7) / 8);
     store_little_u64(tc.data(), current);
     store_little_u32(tc.data() + 8, 96);
@@ -307,7 +308,10 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         ++count;
         if (std::ranges::equal(qc, start)) continue;
         auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare);
-        if (!cert) return {};
+        if (!cert) {
+            cert = verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::commit);
+            if (!cert || cert->view > highest) return {};
+        }
         if (cert->view > highest) {
             highest = cert->view;
             high.assign(qc.begin(), qc.end());
@@ -428,7 +432,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         if (!tip) return {};
         Data block;
         if (timeout->high && timeout->high->block != tip->block) {
-            if (!lookup) return {};
+            if (timeout->phase == VotePhase::commit || !lookup) return {};
             block = lookup(timeout->high->block);
             if (block.empty() || !replay(voter, block)) return {};
         }

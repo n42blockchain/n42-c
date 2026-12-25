@@ -153,7 +153,8 @@ bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, 
 }
 
 std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint64_t target,
-    const std::optional<Certificate>& high, Bytes prepare, Bytes block, std::span<const Data> keys) {
+    const std::optional<Certificate>& high, Bytes qc, Bytes block, std::span<const Data> keys,
+    VotePhase phase = VotePhase::prepare) {
     // AM48 1.2–1.3: a stale TC is only a QC source. A current-view lock cannot force entry.
     if (!current || (target <= current && (!high || high->view <= current)) ||
         std::ranges::find(keys, voter.voter_key) == keys.end()) return {};
@@ -162,10 +163,16 @@ std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint
     if (!guard.acquire()) return {};
     auto record = load(voter);
     if (!record || !record->marks.may_vote(target, target)) return {};
-    if (!std::ranges::equal(prepare, record->lock_qc)) {
+    // A TC must never publish a decision or install a CommitQC as a PrepareQC.
+    if (phase == VotePhase::commit) {
+        if (!high || !record->height || !record->lock || record->tip != high->block ||
+            record->lock->block != high->block || record->lock->view != high->view ||
+            !verify_qc(record->lock_qc, keys, voter.chain_id, voter.genesis, record->phase) ||
+            (!block.empty() && !std::ranges::equal(block, record->block))) return {};
+    } else if (!std::ranges::equal(qc, record->lock_qc)) {
         if (!high || (record->lock &&
             !verify_qc(record->lock_qc, keys, voter.chain_id, voter.genesis, record->phase)) ||
-            !raise_lock(voter, *record, *high, prepare, block)) return {};
+            !raise_lock(voter, *record, *high, qc, block)) return {};
     } else if (!block.empty() && !std::ranges::equal(block, record->block)) return {};
     record->marks.floor = target - 1;
     if (!save(voter, *record)) return {};
@@ -329,7 +336,7 @@ std::optional<uint64_t> RoundOne::enter_timeout(uint64_t current, Bytes tc,
     if (!timeout) return {};
     auto next = after_timeout(tenure, epoch_length, timeout->view);
     if (!next) return {};
-    return enter_view(*this, current, *next, timeout->high, timeout->prepare, block, keys);
+    return enter_view(*this, current, *next, timeout->high, timeout->high_qc, block, keys, timeout->phase);
 }
 
 bool RoundOne::verify_decide(Bytes commit_qc, std::span<const Data> keys) const {
