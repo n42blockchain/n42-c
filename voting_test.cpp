@@ -316,7 +316,8 @@ int main(int argc, char** argv) {
             auto decision = quorum(*commit, h.hash);
             auto proposal = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, h.hash));
             // Bare E16 messages. The block travels separately.
-            auto packet = [&](unsigned char kind, const Hash& hash, Bytes certificate, Bytes signature = {}) {
+            auto packet = [&](unsigned char kind, const Hash& hash, Bytes certificate, Bytes signature = {},
+                              Bytes attachment = {}) {
                 Data out{kind, 0, 0, 0, 0, view};
                 out.resize(13);
                 auto field = [&](Bytes bytes) {
@@ -328,7 +329,7 @@ int main(int argc, char** argv) {
                 if (!signature.empty()) {
                     append(out, Data{static_cast<unsigned char>(kind == 1 ? proposer : 2), 0, 0, 0});
                     field(signature);
-                    field({});
+                    field(attachment);
                     if (kind == 1) field(Hash{});
                 }
                 out[1] = out.size() - 5;
@@ -1017,20 +1018,25 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(early, g).enter_commit(4, final_qc, block) == 4);
                     CHECK(ProfileVoter(early, g).recover().value().block == h.hash);
                 }
-                // AM36: reject view 1, but import the block certified by its justify.
-                for (unsigned current : {1, 2, 3, 4}) {
+                // AM36/AM48: the certified block differs from the proposed block.
+                for (bool attached : {false, true}) for (unsigned current : {1, 2, 3, 4}) {
                     RoundOne refused = late;
-                    refused.directory = dir / ("refused-" + std::to_string(current));
+                    refused.directory = dir / ((attached ? "attached-" : "refused-") + std::to_string(current));
                     CHECK(fs::create_directory(refused.directory) && refused.initialize({}));
-                    auto high = current == 1 ? qc : current == 2 ? final_qc : future(VotePhase::prepare, h.hash);
+                    auto high = current == 1 ? qc : future(VotePhase::prepare, h.hash);
+                    if (!attached && current == 2) high = final_qc;
                     secret = secrets[proposer];
-                    auto offer = packet(1, other.hash, high,
-                        sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, other.hash)));
+                    auto offer = packet(1, other.hash, attached ? start : high,
+                        sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, other.hash)),
+                        attached ? Bytes(high) : Bytes{});
                     auto damaged = offer;
-                    damaged[53 + 48] ^= 1; // Justify aggregate signature.
+                    damaged[(attached ? offer.size() - 36 - high.size() : 53) + 48] ^= 1; // QC signature.
+                    CHECK(!ProfileVoter(refused, g).handle_consensus(damaged, block, current, h.time, {}));
+                    damaged = offer;
+                    damaged[53 + (attached ? start.size() : high.size()) + 8] ^= 1; // Proposal signature.
                     CHECK(!ProfileVoter(refused, g).handle_consensus(damaged, block, current, h.time, {}));
                     CHECK(!ProfileVoter(refused, g).handle_consensus(offer, conflict, current, h.time, {}));
-                    unsigned char id = 9 + current * 2;
+                    unsigned char id = (attached ? 17 : 9) + current * 2;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));
@@ -1149,7 +1155,9 @@ int main(int argc, char** argv) {
                 Data vote;
                 if (view == 15) {
                     secret = secrets[3];
-                    auto first = follower().handle_gossip(encode_consensus_gossip(offer), lookup, view, h.time, sign);
+                    // The parent's PrepareQC is already covered by the published decision.
+                    auto child = packet(1, h.hash, justify, proposal, prior_qc);
+                    auto first = follower().handle_gossip(encode_consensus_gossip(child), lookup, view, h.time, sign);
                     secret = secrets[proposer];
                     CHECK(first && !first->vote.empty());
                     vote = first->vote;

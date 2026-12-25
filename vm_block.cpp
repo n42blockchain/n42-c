@@ -666,22 +666,46 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         if (!read_field(input, signature) || signature.size() != 96 ||
             !read_field(input, prepared) || !read_field(input, transactions) ||
             !std::ranges::equal(transactions, Hash{}) || !input.empty()) return {};
-        if (!prepared.empty() && !verify_qc(prepared, keys, local.chain_id, local.genesis, VotePhase::prepare))
-            return {};
+        std::optional<Certificate> attached;
+        if (!prepared.empty()) {
+            attached = verify_qc(prepared, keys, local.chain_id, local.genesis, VotePhase::prepare);
+            if (!attached) return {};
+        }
         Data start(52);
         start[8] = 32;
         if (qc.empty()) return {};
         if (std::ranges::equal(qc, start)) qc = {};
-        // AM36 item 5: refuse the proposal, but process its independently signed justify.
-        if (qc.size() >= 8 && load_little_u64(qc.data()) >= view) {
+        // AM36 item 5 and AM48 §1.2: process the highest independent proof before voting.
+        bool refused = qc.size() >= 8 && load_little_u64(qc.data()) >= view;
+        if (refused || attached) {
             auto domain = vote_message(VotePhase::proposal, local.chain_id, local.genesis, view, requested);
             if (!verify_bls_signature(keys[*proposer], domain, signature)) return {};
-            VotePhase phase;
-            auto cert = verify_high(qc, phase);
-            if (!cert || !load_block(cert->block)) return {};
-            auto next = adopt_high(current, *cert, qc, block, phase);
-            if (!next) return {};
-            return ConsensusResult{*next, {}};
+            if (!refused && view == current && attached->view < current) {
+                // A proof covered by the published tip must not suppress a child vote.
+                auto voter = local;
+                auto tip = replay(voter, {});
+                if (!tip) return {};
+                if (attached->view <= tip->view) attached.reset();
+            }
+            auto phase = VotePhase::prepare;
+            std::optional<Certificate> cert;
+            if (refused) {
+                cert = verify_high(qc, phase);
+                if (!cert) return {};
+            }
+            if (attached && (!cert || attached->view > cert->view)) {
+                // Higher-view carriers of QC(current) require the B+ hold decision.
+                if (view > current && attached->view == current) return {};
+                cert = attached;
+                qc = prepared;
+                phase = VotePhase::prepare;
+            }
+            if (cert) {
+                if (!load_block(cert->block)) return {};
+                auto next = adopt_high(current, *cert, qc, block, phase);
+                if (!next) return {};
+                return ConsensusResult{*next, {}};
+            }
         }
         if (!sign || current != view || !load_block(requested)) return {};
         auto h = block_header(block);
