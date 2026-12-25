@@ -60,6 +60,9 @@ public:
     static std::optional<Publication> next_from(std::span<const std::reference_wrapper<PeerSocket>> peers,
         const codec::Hash& genesis, const std::function<bool(const Publication&)>& accept);
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash);
+    bool subscribed_to(const codec::Hash& genesis) const {
+        return gossip_out && gossip_genesis == genesis;
+    }
     bool can_publish(bool decision = false) const {
         return gossip_out && retry[decision] == Clock::time_point{};
     }

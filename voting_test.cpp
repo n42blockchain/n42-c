@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
         RoundOne b{dir / "b", vm.chain_id, genesis, unhex(members[1].at("blsKey").as_string())};
         CHECK(fs::create_directory(a.directory) && a.initialize({}));
         CHECK(fs::create_directory(b.directory) && b.initialize({}));
-        Data tc;
+        Data tc, network_tc;
         std::vector<Hash> roots;
         auto confirmed = wire.directory / "confirmed.chk";
         Hash requests = parent.requests_hash;
@@ -162,6 +162,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (view == 9) {
+                auto old = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, h.hash));
+                CHECK(!ProfileVoter(wire, g).reserve(block, view, view, justify, old, h.time));
                 auto signature = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, h.hash));
                 CHECK(!follower().reserve(block, view, view, justify, signature, h.time));
                 CHECK(!reserve(h, block));
@@ -323,6 +325,28 @@ int main(int argc, char** argv) {
             PeerSocket other_peer(other_pair[0], genesis), other_script(other_pair[1]);
             const bool split = view == 10 || view == 14;
             if (split) CHECK(!connect_peer(other_peer, other_script, other_pair[1]));
+            // An early Timeout must survive the proposal, both vote batches and Decide.
+            Data left_timeout, right_timeout, own_timeout;
+            if (view == 2) {
+                auto message = vote_message(VotePhase::timeout, vm.chain_id, genesis, 3, {});
+                auto timeout = [&](unsigned char sender, const Data& high) {
+                    secret = secrets[sender];
+                    Data bare{5, 0, 0, 0, 0, 3};
+                    bare.resize(13);
+                    append(bare, Data{static_cast<unsigned char>(high.size()), 0, 0, 0});
+                    append(bare, high);
+                    append(bare, Data{sender, 0, 0, 0, 96, 0, 0, 0});
+                    append(bare, sign(message));
+                    bare.resize(bare.size() + 4);
+                    bare[1] = bare.size() - 5;
+                    bare[2] = (bare.size() - 5) >> 8;
+                    return encode_consensus_gossip(bare);
+                };
+                left_timeout = timeout(0, start);
+                right_timeout = timeout(1, qc);
+                own_timeout = timeout(2, qc);
+                CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
+            }
             unsigned char stream = 3;
             auto exchange = [&](Bytes t, Bytes payload, bool rival = false) {
                 auto rpc = publication(t, payload);
@@ -625,10 +649,6 @@ int main(int argc, char** argv) {
             if (roots.empty()) CHECK(!fs::exists(confirmed));
             else CHECK(load_checkpoint(confirmed, roots));
             auto final = view == 2 ? exchange({}, {}) : exchange(decisions, published);
-            close(pair[0]);
-            close(pair[1]);
-            close(other_pair[0]);
-            close(other_pair[1]);
             CHECK(final && final->view == view + 1 && final->vote.empty());
             roots.push_back(h.state_root);
             auto saved = load_checkpoint(confirmed, roots);
@@ -637,6 +657,40 @@ int main(int argc, char** argv) {
             CHECK(ProfileVoter(a, g).handle_gossip(published, lookup, view + 1, h.time, {},
                 ProfileVoter::Topic::decisions));
             CHECK(ProfileVoter(wire, g).recover().value().block == h.hash);
+            if (view == 2) {
+                // The third view stalls after Decide. The next leader starts at view 10.
+                std::array routes{std::ref(client_peer)};
+                auto run = [&] {
+                    return ProfileVoter(wire, g).timeout_peers(routes, stream, 3,
+                        [&](Bytes bytes) { ++calls; return sign(bytes); });
+                };
+                auto before = calls;
+                CHECK(!setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1));
+                CHECK(!run() && calls == before);
+                CHECK(!unsetenv("N42_TEST_FAIL_DIR_SYNC"));
+                auto bad = decode_consensus_gossip(right_timeout);
+                bad[17 + 48] ^= 1; // HighQC is outside the timeout signature.
+                auto forged = decode_consensus_gossip(right_timeout);
+                forged[forged.size() - 5] ^= 1;
+                for (auto& last : {encode_consensus_gossip(bad), encode_consensus_gossip(forged), right_timeout}) {
+                    CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
+                    // The same timeout can arrive twice before the last distinct voter.
+                    if (last == right_timeout) CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
+                    CHECK(script.send_all(frame(2, 0, publication(topic, last))));
+                    auto next = run();
+                    CHECK(expect(frame(1, 0, publication(topic, own_timeout))));
+                    if (last != right_timeout) CHECK(!next);
+                    else {
+                        CHECK(next && next->view == 10);
+                        network_tc = next->tc;
+                    }
+                }
+                CHECK(calls == before + 3);
+            }
+            close(pair[0]);
+            close(pair[1]);
+            close(other_pair[0]);
+            close(other_pair[1]);
             secret = secrets[proposer];
             if (view == 11) {
                 // A stale TC can still relay a future PrepareQC.
@@ -714,6 +768,7 @@ int main(int argc, char** argv) {
                     append(tc, Bytes(aggregate).subspan(44));
                     append(tc, Data{151, 0, 0, 0});
                     append(tc, qc);
+                    CHECK(network_tc == tc);
                     CHECK(follower().enter_timeout(view, tc, block) == 10);
                 } else if (view == 10) {
                     // The old TC still authenticates view 3. Its attached HighQC is independent.

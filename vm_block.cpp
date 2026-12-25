@@ -176,6 +176,105 @@ static bool is_vote(Bytes bare) {
     return bare.size() == vote_size && (bare[0] == 2 || bare[0] == 3);
 }
 
+static void finish_vote(Data& vote, uint32_t index, Bytes signature) {
+    using namespace boost::endian;
+    auto put = [&](uint32_t value) {
+        vote.resize(vote.size() + 4);
+        store_little_u32(vote.data() + vote.size() - 4, value);
+    };
+    put(index);
+    put(signature.size());
+    append(vote, signature);
+    put(0);
+    store_little_u32(vote.data() + 1, vote.size() - 5);
+}
+
+std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
+    std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t lookup_stream,
+    uint64_t current, const std::function<Data(Bytes)>& sign) const {
+    using namespace boost::endian;
+    if (!sign || !(lookup_stream & 1) ||
+        !std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
+        !std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return {};
+    auto reserved = reserve_timeout(current);
+    if (!reserved) return {};
+    Data start(52);
+    start[8] = 32;
+    auto high = reserved->high_qc.empty() ? start : reserved->high_qc;
+    uint64_t highest = 0;
+    if (!reserved->high_qc.empty()) {
+        auto cert = verify_qc(high, keys, local.chain_id, local.genesis, VotePhase::prepare);
+        if (!cert) return {};
+        highest = cert->view;
+    }
+    auto index = std::ranges::find(keys, local.voter_key) - keys.begin();
+    auto signature = sign(reserved->message);
+    if (!verify_bls_signature(local.voter_key, reserved->message, signature)) return {};
+    Data vote(17);
+    vote[0] = 5;
+    store_little_u64(vote.data() + 5, current);
+    store_little_u32(vote.data() + 13, high.size());
+    append(vote, high);
+    finish_vote(vote, index, signature);
+    auto packet = encode_consensus_gossip(vote);
+    if (packet.empty()) return {};
+    for (PeerSocket& peer : peers)
+        if (peer.can_publish() && !peer.publish_vote(packet)) return {};
+
+    // E11 TC: view, joined signatures and bitmap, then the highest verified PrepareQC.
+    Data tc(114 + (keys.size() + 7) / 8);
+    store_little_u64(tc.data(), current);
+    store_little_u32(tc.data() + 8, 96);
+    store_little_u32(tc.data() + 108, tc.size() - 112);
+    store_little_u16(tc.data() + 112, keys.size());
+    blst_p2 aggregate{};
+    if (blst_aggregate_in_g2(&aggregate, &aggregate, signature.data()) != BLST_SUCCESS) return {};
+    tc[114 + index / 8] |= 1u << (index % 8);
+    PeerSocket* source = nullptr;
+    Hash hash{};
+    for (unsigned count = 1; count < quorum_size(keys.size());) {
+        auto item = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& pub) {
+            if (pub.decisions) return false;
+            auto bare = decode_consensus_gossip(pub.packet);
+            return bare.size() >= 13 && bare[0] == 5 && load_little_u64(bare.data() + 5) == current;
+        });
+        if (!item) return {};
+        auto bare = decode_consensus_gossip(item->packet);
+        auto input = Bytes(bare).subspan(13);
+        Bytes qc, sig, attached;
+        if (load_little_u32(bare.data() + 1) != bare.size() - 5 ||
+            !read_field(input, qc) || input.size() < 4) return {};
+        auto sender = load_little_u32(input.data());
+        input = input.subspan(4);
+        if (sender >= keys.size() || !read_field(input, sig) || !read_field(input, attached) ||
+            !input.empty() || !attached.empty()) return {};
+        auto& bits = tc[114 + sender / 8];
+        auto bit = 1u << (sender % 8);
+        if (bits & bit) continue;
+        if (!verify_bls_signature(keys[sender], reserved->message, sig) ||
+            blst_aggregate_in_g2(&aggregate, &aggregate, sig.data()) != BLST_SUCCESS) return {};
+        bits |= bit;
+        ++count;
+        if (std::ranges::equal(qc, start)) continue;
+        auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare);
+        if (!cert) return {};
+        if (cert->view > highest) {
+            highest = cert->view;
+            high.assign(qc.begin(), qc.end());
+            source = &item->source.get();
+            hash = cert->block;
+        }
+    }
+    blst_p2_compress(tc.data() + 12, &aggregate);
+    tc.resize(tc.size() + 4);
+    store_little_u32(tc.data() + tc.size() - 4, high.size());
+    append(tc, high);
+    auto block = source ? source->proposal_block(lookup_stream, hash) : Data{};
+    auto next = enter_timeout(current, tc, block);
+    if (!next) return {};
+    return TimeoutResult{*next, std::move(tc)};
+}
+
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peer(PeerSocket& socket,
     uint32_t lookup_stream, uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
     auto peer = std::ref(socket);
@@ -193,7 +292,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     auto message = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& packet) {
         if (packet.decisions) return true;
         auto bare = decode_consensus_gossip(packet.packet);
-        if (is_vote(bare)) return false;
+        if (is_vote(bare) || (!bare.empty() && bare[0] == 5)) return false;
         needs_vote = !bare.empty() && (bare.front() == 1 || bare.front() == 4);
         return true;
     });
@@ -270,7 +369,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
             if (is_vote(bare))
                 return std::ranges::equal(Bytes(bare).first(49), Bytes(votes.front()).first(49));
             // Leave Proposal, Prepared and Decide for vote_peer. Fail on unsupported input.
-            return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 7);
+            return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 5 && bare[0] != 7);
         });
         if (!packet || packet->decisions) return {};
         auto vote = decode_consensus_gossip(packet->packet);
@@ -406,15 +505,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
     append(vote, message.subspan(5, 44));
     auto signature = sign(*reserved);
     if (!verify_bls_signature(local.voter_key, *reserved, signature)) return {};
-    auto put = [&](uint32_t value) {
-        vote.resize(vote.size() + 4);
-        store_little_u32(vote.data() + vote.size() - 4, value);
-    };
-    put(std::ranges::find(keys, local.voter_key) - keys.begin());
-    put(signature.size());
-    append(vote, signature);
-    put(0);
-    store_little_u32(vote.data() + 1, vote.size() - 5);
+    finish_vote(vote, std::ranges::find(keys, local.voter_key) - keys.begin(), signature);
     return ConsensusResult{view, std::move(vote)};
 }
 
