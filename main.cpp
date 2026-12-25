@@ -71,6 +71,8 @@ int main(int argc, char** argv) try {
         n42::BlockVisitor visit;
         uint64_t headers_only{};
         std::istream* cached_headers = nullptr;
+        uint64_t failed_row{};
+        std::optional<uint64_t> unexpected_height;
 #ifdef N42_WITH_VM
         std::optional<n42::ReplayVM> vm;
         std::vector<n42::codec::Hash> roots;
@@ -88,6 +90,12 @@ int main(int argc, char** argv) try {
         const std::filesystem::path directory(argc > 5 ? argv[5] : "");
         auto checkpoint = directory;
         constexpr auto retry_full = "Retry with resume-recording from block 1 using auto\n";
+        auto header_error = [&] {
+            std::cerr << "Cannot verify headers.txt at height " << failed_row;
+            if (unexpected_height) std::cerr << ": found block " << *unexpected_height;
+            std::cerr << '\n' << (extend ? "Retry with checkpoint-recording from block 1 using auto\n" : retry_full);
+            return 1;
+        };
         const bool full_history = extend || infer_height;
         if (full_history || (suffix && std::filesystem::is_directory(directory))) {
             std::ifstream history(checkpoint / "headers.txt");
@@ -135,7 +143,10 @@ int main(int argc, char** argv) try {
             }
             if (!extend) snapshot.str(std::string(std::istreambuf_iterator<char>{*blocks}, {}));
             if (from_stdin && std::ferror(stdin)) return read_error();
-            if (!n42::verify_recording(*genesis, snapshot, head, visit, headers_only)) {
+            // For extension the first H rows of the same stream are cached headers.
+            if (!n42::verify_recording(*genesis, snapshot, head, visit, headers_only,
+                                       extend ? &snapshot : nullptr, &failed_row, &unexpected_height)) {
+                if (failed_row) return header_error();
                 std::cerr << failure;
                 if (extend) std::cerr << "Suffix must start at block " << height + 1 << "\n";
                 return 1;
@@ -201,19 +212,12 @@ int main(int argc, char** argv) try {
             };
         }
 #endif
-        uint64_t failed_row{};
-        std::optional<uint64_t> unexpected_height;
         auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only, cached_headers,
                                             &failed_row, &unexpected_height);
         if (from_stdin && std::ferror(stdin)) return read_error();
         if (!result) {
 #ifdef N42_WITH_VM
-            if (failed_row && !export_checkpoint) {
-                failure = "Cannot verify headers.txt at height " + std::to_string(failed_row);
-                if (unexpected_height) failure += ": found block " + std::to_string(*unexpected_height);
-                failure += "\n";
-                failure += retry_full;
-            }
+            if (failed_row && !export_checkpoint) return header_error();
 #endif
             std::cerr << failure;
             return 1;

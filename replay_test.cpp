@@ -423,19 +423,21 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     const auto height_six_report = bytes(temp / "result");
     from_stdin = true;
     read_only = true;
-    auto retry_with_full = [&](std::string explicit_error, std::string auto_error) {
-        const auto original = cache();
+    auto retry_with_full = [&](std::string explicit_error, std::string auto_error, bool repair = false) {
+        auto original = cache();
+        const std::string retry = repair ? "Retry with checkpoint-recording from block 1 using auto\n" : retry_full;
         suffix = true;
         for (const char* height : {"auto", "6"}) {
             feed_pipe(tail.substr(tail.find("block ", 1)), true);
             const auto& expected = std::string_view(height) == "auto" ? auto_error : explicit_error;
-            ok = ok && run(1, height) && bytes(temp / "result").empty() &&
-                 bytes(temp / "error") == expected + retry_full && cache() == original;
+            ok = ok && run(1, height, repair) && bytes(temp / "result").empty() &&
+                 bytes(temp / "error") == expected + retry && cache() == original;
             close_batch();
         }
         suffix = false;
         feed_pipe(bytes(recording), true);
-        ok = ok && run(0, "auto") && bytes(temp / "result") == height_six_report &&
+        if (repair) original[history] = verified;
+        ok = ok && run(0, "auto", repair) && bytes(temp / "result") == height_six_report &&
              bytes(temp / "error").empty() && cache() == original;
         close_batch();
     };
@@ -456,9 +458,11 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     std::ofstream(history) << four_headers << sixth_row << headers.substr(four_headers.size());
     const std::string swapped = "Cannot verify headers.txt at height 5: found block 6\n";
     retry_with_full(swapped, swapped);
+    retry_with_full(swapped, swapped, true);
     std::ofstream(history) << headers << headers.substr(four_headers.size());
     const std::string duplicate = "Cannot verify headers.txt at height 6: found block 5\n";
     retry_with_full(duplicate, duplicate);
+    retry_with_full(duplicate, duplicate, true);
     read_only = false;
     // Recover stale headers and a damaged checkpoint range from full standard input.
     std::ofstream(history) << four_headers;
