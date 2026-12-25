@@ -1268,12 +1268,45 @@ int main(int argc, char** argv) {
                 CHECK(restart().reserve_timeout(10).value().high_qc == qc);
                 CHECK(restart().handle_consensus(decide, block, 10, h.time, {}));
                 CHECK(restart().recover().value().block == h.hash);
-                // A future QC alone advances the view, without a TC or a decision.
-                auto future = [&](VotePhase phase, const Hash& hash) {
-                    auto proof = quorum(vote_message(phase, vm.chain_id, genesis, 3, hash), hash);
-                    proof[0] = 3;
+                auto future = [&](VotePhase phase, const Hash& hash, unsigned char at = 3) {
+                    auto proof = quorum(vote_message(phase, vm.chain_id, genesis, at, hash), hash);
+                    proof[0] = at;
                     return proof;
                 };
+                // AM48 §1.3: NewView(10) cannot rotate us, but its HighQC(12) can.
+                auto final12 = future(VotePhase::commit, h.hash, 12);
+                auto rival12 = future(VotePhase::commit, other.hash, 12);
+                for (unsigned char current : {10, 11}) {
+                    RoundOne waiting = late;
+                    waiting.directory = dir / ("timeout-new-view-" + std::to_string(current));
+                    CHECK(fs::create_directory(waiting.directory) && waiting.initialize({}));
+                    auto reopen = [&] { return ProfileVoter(waiting, g); };
+                    auto high = current == 10 ? future(VotePhase::prepare, h.hash, 12) : final12;
+                    auto carried = rotation->tc;
+                    std::ranges::copy(high, carried.end() - high.size());
+                    auto notice = encode_consensus_gossip(announce(1, 10, carried));
+                    unsigned char id = current == 10 ? 85 : 87;
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
+                    CHECK(other_script.send_all(frame(id, 2, hello)));
+                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    secret = secrets[3];
+                    unsigned signatures = 0;
+                    auto next = reopen().timeout_peers(partial, id, current, [&](Bytes bytes) {
+                        ++signatures;
+                        return sign(bytes);
+                    });
+                    CHECK(next && next->view == 13 && next->tc == carried && signatures == 1);
+                    CHECK(reopen().recover().value().block == genesis);
+                    CHECK(!reopen().reserve_timeout(11));
+                    CHECK(!reopen().enter_commit(13, rival12, conflict));
+                    CHECK(reopen().reserve_timeout(13).value().high_qc == high);
+                    auto final = packet(7, h.hash, final12);
+                    final[5] = 12;
+                    CHECK(reopen().handle_consensus(final, block, 13, h.time, {}));
+                    CHECK(reopen().recover().value().block == h.hash);
+                }
+                // A future QC alone advances the view, without a TC or a decision.
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
                 // Prepared(3), Decide(3) or a Proposal with QC(3) can finish Timeout(2) without a single remote timeout share.

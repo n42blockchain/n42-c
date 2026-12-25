@@ -333,7 +333,18 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 return read_field(input, signature) && read_field(input, prepared) &&
                     advances(prepared);
             }
-            if (bare[0] == 4 || bare[0] == 6) return load_little_u64(bare.data() + 5) > current;
+            if (bare[0] == 6) {
+                if (load_little_u64(bare.data() + 5) > current) return true;
+                // AM48 §1.3: a stale TC can carry a future HighQC. Its fixed prefix
+                // has the same committee bitmap length as the TC under construction.
+                auto input = bare.subspan(13);
+                Bytes proof, high_qc;
+                if (!read_field(input, proof) || proof.size() < tc.size()) return false;
+                auto tail = proof.subspan(tc.size());
+                return read_field(tail, high_qc) && high_qc.size() >= 8 &&
+                    load_little_u64(high_qc.data()) > current;
+            }
+            if (bare[0] == 4) return load_little_u64(bare.data() + 5) > current;
             if (bare[0] == 7) return load_little_u64(bare.data() + 5) >= current;
             return bare[0] == 5 &&
                 (load_little_u64(bare.data() + 5) <= current || higher_timeout(bare, current));
