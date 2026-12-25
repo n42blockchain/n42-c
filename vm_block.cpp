@@ -694,13 +694,13 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) con
 }
 
 std::optional<uint64_t> ProfileVoter::adopt_high(uint64_t current, const Certificate& cert, Bytes qc,
-    Bytes block, VotePhase phase, uint64_t carrier) const {
+    Bytes block, VotePhase phase, uint64_t carrier, bool allow_locked_parent) const {
     auto voter = local;
     if (!current || current == UINT64_MAX || block.empty() || !replay(voter, block)) return {};
     if (cert.view > current || (cert.view == current && carrier > current))
         return voter.enter_verified(current, cert, qc, block, phase, keys,
             pending_commit_view == current || collecting_commit_view == current);
-    if (!voter.adopt_verified(cert, qc, block, phase)) return {};
+    if (!voter.adopt_verified(cert, qc, block, phase, allow_locked_parent)) return {};
     return current;
 }
 
@@ -773,12 +773,12 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             }
             if (cert) {
                 if (!load_block(cert->block)) return {};
-                auto next = adopt_high(current, *cert, proof, block, phase, view);
+                bool parent = !use_attachment && requested != cert->block && cert->view < view;
+                auto next = adopt_high(current, *cert, proof, block, phase, view, parent && view == current);
                 if (!next) return {};
                 // AM48 §1.2: keep the child until Decide publishes its parent.
                 bool held = view > current && cert->view == current && *next == current;
-                bool child = !use_attachment && requested != cert->block && cert->view < view &&
-                    view == (held ? current + 1 : *next);
+                bool child = parent && view == (held ? current + 1 : *next);
                 if (held && !child) return {};
                 return ConsensusResult{*next, {}, child ? cert->view : 0};
             }

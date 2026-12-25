@@ -307,12 +307,17 @@ bool RoundOne::adopt_prepare(uint64_t current, Bytes prepare_qc, Bytes block,
     return cert && cert->view <= current && adopt_verified(*cert, prepare_qc, block, VotePhase::prepare);
 }
 
-bool RoundOne::adopt_verified(const Certificate& cert, Bytes qc, Bytes block, VotePhase phase) const {
-
+bool RoundOne::adopt_verified(const Certificate& cert, Bytes qc, Bytes block, VotePhase phase,
+                              bool allow_locked_parent) const {
     DirectoryLock guard(directory);
     if (!guard.acquire()) return false;
     auto record = load(*this);
-    if (!record || !raise_lock(*this, *record, cert, qc, block, phase)) return false;
+    if (!record) return false;
+    // A child can arrive after Prepared locked its parent but before Decide publishes it.
+    if (allow_locked_parent && record->lock && record->lock->view == cert.view &&
+        record->lock->block == cert.block && record->tip != cert.block)
+        return std::ranges::equal(record->block, block);
+    if (!raise_lock(*this, *record, cert, qc, block, phase)) return false;
     // Commit locks require a covering floor on reload.
     if (phase == VotePhase::commit) record->marks.floor = std::max(record->marks.floor, cert.view);
     return save(*this, *record);

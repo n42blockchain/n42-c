@@ -54,7 +54,8 @@ private:
     friend class ProfileVoter;
     std::optional<codec::Data> process_prepare(uint64_t current, codec::Bytes prepare_qc,
         codec::Bytes block, std::span<const codec::Data> keys, bool allow_adoption) const;
-    bool adopt_verified(const Certificate& cert, codec::Bytes qc, codec::Bytes block, VotePhase phase) const;
+    bool adopt_verified(const Certificate& cert, codec::Bytes qc, codec::Bytes block, VotePhase phase,
+        bool allow_locked_parent = false) const;
     std::optional<uint64_t> enter_verified(uint64_t current, const Certificate& cert, codec::Bytes qc,
         codec::Bytes block, VotePhase phase, std::span<const codec::Data> keys, bool commit_work = false) const;
     std::optional<codec::Data> reserve_round(const Header& h, uint64_t current, uint64_t view,
