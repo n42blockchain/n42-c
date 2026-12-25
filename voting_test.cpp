@@ -447,7 +447,7 @@ int main(int argc, char** argv) {
             if (view == 14) CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
             // An early Timeout must survive the proposal, both vote batches and Decide.
             Data left_timeout, right_timeout, own_timeout, notice;
-            if (view == 2 || view == 19) {
+            if (view == 1 || view == 2 || view == 19) {
                 const auto stalled = static_cast<unsigned char>(view + 1);
                 auto message = vote_message(VotePhase::timeout, vm.chain_id, genesis, stalled, {});
                 auto timeout = [&](unsigned char sender, const Data& high) {
@@ -464,7 +464,7 @@ int main(int argc, char** argv) {
                     return encode_consensus_gossip(bare);
                 };
                 left_timeout = timeout(0, start);
-                right_timeout = timeout(1, view == 19 ? decision : qc);
+                right_timeout = timeout(1, view == 2 ? qc : decision);
                 own_timeout = view == 19 ? timeout(3, decision) : timeout(2, qc);
                 secret = secrets[2];
                 CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
@@ -944,6 +944,29 @@ int main(int argc, char** argv) {
                 bare[2] = (bare.size() - 5) >> 8;
                 return bare;
             };
+            if (view == 1) {
+                // A separate voter starts at genesis and learns block 1 from a Timeout.
+                RoundOne lagging = late;
+                lagging.directory = dir / "lagging";
+                CHECK(fs::create_directory(lagging.directory) && lagging.initialize({}));
+                CHECK(script.send_all(frame(2, 0, publication(topic, right_timeout))));
+                Data answer{0};
+                append(answer, Bytes(genesis).first(4));
+                chunk(answer, block);
+                auto by_hash = line("/rpc/block_by_hash/1/ssz_snappy");
+                CHECK(script.send_all(frame(stream, 2, hello)));
+                CHECK(script.send_all(frame(stream, 0, by_hash)));
+                CHECK(script.send_all(frame(stream, 4, answer)));
+                std::array routes{std::ref(client_peer)};
+                secret = secrets[3];
+                auto next = ProfileVoter(lagging, g).timeout_peers(routes, stream, 2, sign);
+                CHECK(next && next->view == 10);
+                CHECK(ProfileVoter(lagging, g).recover().value().block == genesis);
+                CHECK(!ProfileVoter(lagging, g).enter_commit(9, decision, block));
+                CHECK(ProfileVoter(lagging, g).reserve_timeout(10).value().high_qc == decision);
+                CHECK(ProfileVoter(lagging, g).enter_commit(10, decision, block) == 10);
+                CHECK(ProfileVoter(lagging, g).recover().value().block == h.hash);
+            }
             if (view == 2) {
                 // The third view stalls after Decide. The next leader starts at view 10.
                 std::array routes{std::ref(client_peer)};
@@ -1056,6 +1079,27 @@ int main(int argc, char** argv) {
                 CHECK(!follower().enter_commit(current, decision, {}));
                 auto wrong = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, view, bad.hash), bad.hash);
                 CHECK(!follower().enter_commit(current, wrong, invalid));
+                if (view == 17) {
+                    // A stale NewView carries a future CommitQC, independently of Decide.
+                    std::ranges::copy(wrong, tc.end() - wrong.size());
+                    CHECK(!follower().enter_timeout(current, tc, invalid));
+                    std::ranges::copy(decision, tc.end() - decision.size());
+                    auto rotation = encode_consensus_gossip(announce(1, 10, tc));
+                    CHECK(!follower().handle_gossip(rotation, {}, current, h.time, {}));
+                    CHECK(!follower().handle_gossip(rotation, [&](const Hash&) { return conflict; }, current, h.time, {}));
+                    CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
+                    CHECK(!follower().handle_gossip(rotation, lookup, current, h.time, {}));
+                    CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+                    auto entered = follower().handle_gossip(rotation, lookup, current, h.time, {});
+                    CHECK(entered && entered->view == 18 && entered->vote.empty());
+                    CHECK(follower().recover().value().block == parent.hash);
+                    CHECK(!fs::exists(late.directory / "decision-8"));
+                    CHECK(!follower().decide(decision));
+                    CHECK(!follower().reserve_commit(view, qc, block));
+                    auto competing = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, view, other.hash), other.hash);
+                    CHECK(!follower().enter_commit(18, competing, conflict));
+                    current = 18;
+                }
                 CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", view == 15 ? "decision-7" : "round1", 1) == 0);
                 if (view == 15) {
                     CHECK(script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(decide)))));

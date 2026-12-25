@@ -310,7 +310,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare);
         if (!cert) {
             cert = verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::commit);
-            if (!cert || cert->view > highest) return {};
+            if (!cert) return {};
         }
         if (cert->view > highest) {
             highest = cert->view;
@@ -432,7 +432,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         if (!tip) return {};
         Data block;
         if (timeout->high && timeout->high->block != tip->block) {
-            if (timeout->phase == VotePhase::commit || !lookup) return {};
+            if (!lookup) return {};
             block = lookup(timeout->high->block);
             if (block.empty() || !replay(voter, block)) return {};
         }

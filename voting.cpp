@@ -89,6 +89,11 @@ std::optional<Data> read_checked(const std::filesystem::path& path) {
     return bytes;
 }
 
+bool direct_successor(const RoundOne& voter, const Record& record, const Certificate& cert, const Header& h) {
+    return h.hash == cert.block && h.view <= cert.view && h.number == record.height + 1 &&
+           h.parent == (record.height ? record.tip : voter.genesis);
+}
+
 std::optional<Record> load(const RoundOne& voter, bool replay = false) {
     auto prefix = identity(voter);
     const auto base = prefix.size() + 4 * 8 + 32;
@@ -118,8 +123,14 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false) {
         }
         if (tail.empty() || tail.size() > max_block) return {};
         record.lock = decode_qc(*qc);
-        if (record.phase == VotePhase::commit && (!record.height || !record.lock ||
-            record.lock->block != record.tip || record.marks.floor < record.lock->view)) return {};
+        if (record.phase == VotePhase::commit) {
+            if (!record.lock || record.marks.floor < record.lock->view) return {};
+            // A TC can lock the next block before its decision is published.
+            if (!record.height || record.lock->block != record.tip) {
+                auto h = block_header(tail);
+                if (!h || !direct_successor(voter, record, *record.lock, *h)) return {};
+            }
+        }
         if (!record.lock || record.lock->view < record.marks.committed ||
             record.height > record.lock->view ||
             !voter.import_block || (!replay && voter.import_block(tail) != record.lock->block)) return {};
@@ -142,8 +153,7 @@ bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, 
                 VotePhase phase = VotePhase::prepare) {
     if (!voter.import_block || block.empty() || block.size() > max_block) return false;
     auto h = block_header(block);
-    if (!h || h->hash != cert.block || h->view > cert.view ||
-        h->number != record.height + 1 || h->parent != (record.height ? record.tip : voter.genesis) ||
+    if (!h || !direct_successor(voter, record, cert, *h) ||
         (record.lock && (cert.view <= record.lock->view ||
             (record.lock->block == record.tip ? h->view <= record.lock->view
                                                : record.lock->block != cert.block))) ||
@@ -163,16 +173,15 @@ std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint
     if (!guard.acquire()) return {};
     auto record = load(voter);
     if (!record || !record->marks.may_vote(target, target)) return {};
-    // A TC must never publish a decision or install a CommitQC as a PrepareQC.
-    if (phase == VotePhase::commit) {
-        if (!high || !record->height || !record->lock || record->tip != high->block ||
-            record->lock->block != high->block || record->lock->view != high->view ||
+    // Preserve a matching published lock in its original domain.
+    if (phase == VotePhase::commit && high && record->height && record->tip == high->block) {
+        if (!record->lock || record->lock->block != high->block || record->lock->view != high->view ||
             !verify_qc(record->lock_qc, keys, voter.chain_id, voter.genesis, record->phase) ||
             (!block.empty() && !std::ranges::equal(block, record->block))) return {};
     } else if (!std::ranges::equal(qc, record->lock_qc)) {
         if (!high || (record->lock &&
             !verify_qc(record->lock_qc, keys, voter.chain_id, voter.genesis, record->phase)) ||
-            !raise_lock(voter, *record, *high, qc, block)) return {};
+            !raise_lock(voter, *record, *high, qc, block, phase)) return {};
     } else if (!block.empty() && !std::ranges::equal(block, record->block)) return {};
     record->marks.floor = target - 1;
     if (!save(voter, *record)) return {};
