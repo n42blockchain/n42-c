@@ -1360,8 +1360,8 @@ int main(int argc, char** argv) {
                 // AM48 §§1.2–1.3: Proposal, Prepared or NewView raises the lock. Only a future HighQC advances us before quorum.
                 auto final12 = future(VotePhase::commit, h.hash, 12);
                 auto rival12 = future(VotePhase::commit, other.hash, 12);
-                struct LockDelivery { unsigned char current, stream; bool prepared; unsigned char proposal = 0, timeout = 0; };
-                for (auto [current, stream, prepared, carrier, timeout] : {
+                struct LockDelivery { unsigned char current, stream; bool prepared; unsigned char proposal = 0, timeout = 0; bool prior_lock = false; };
+                for (auto [current, stream, prepared, carrier, timeout, prior_lock] : {
                         LockDelivery{10, 85, false}, LockDelivery{11, 87, false},
                         LockDelivery{12, 89, false}, LockDelivery{13, 91, false},
                         LockDelivery{12, 95, true}, LockDelivery{13, 97, true},
@@ -1370,7 +1370,9 @@ int main(int argc, char** argv) {
                         LockDelivery{16, 117, false, 17}, LockDelivery{17, 119, false, 0, 20},
                         LockDelivery{18, 123, false, 0, 20}, LockDelivery{19, 125, false, 0, 20},
                         LockDelivery{19, 129, false, 0, 19}, LockDelivery{19, 133, false, 0, 18},
-                        LockDelivery{12, 137, false, 0, 12}}) {
+                        LockDelivery{12, 137, false, 0, 12},
+                        LockDelivery{17, 141, false, 0, 20, true}, LockDelivery{19, 145, false, 0, 20, true},
+                        LockDelivery{12, 149, false, 0, 12, true}}) {
                     // Drain outgoing requests and timeouts from the preceding case.
                     unsigned char sent[4096];
                     while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
@@ -1378,7 +1380,8 @@ int main(int argc, char** argv) {
                     const bool future_timeout = timeout > current;
                     auto prefix = timeout ? "timeout-share-" : carrier ? "timeout-proposal-" :
                         prepared ? "timeout-prepared-" : "timeout-new-view-";
-                    waiting.directory = dir / (prefix + std::to_string(current) + "-" + std::to_string(timeout));
+                    waiting.directory = dir / (prefix + std::to_string(current) + "-" + std::to_string(timeout) +
+                        (prior_lock ? "-locked" : ""));
                     CHECK(fs::create_directory(waiting.directory) && waiting.initialize({}));
                     auto reopen = [&] { return ProfileVoter(waiting, g); };
                     auto high = prepared || current % 2 == 0 ? future(VotePhase::prepare, h.hash, 12) : final12;
@@ -1402,8 +1405,8 @@ int main(int argc, char** argv) {
                         std::ranges::copy(high, share.begin() + 17);
                         notice = encode_consensus_gossip(share);
                     }
-                    // NewView(10) carries a view 12 QC for the block locked before restart.
-                    bool locked = current < 12;
+                    // NewView and Timeout can carry a view 12 QC for the block locked before restart.
+                    bool locked = current < 12 || prior_lock;
                     if (locked) {
                         secret = secrets[3];
                         CHECK(reopen().handle_consensus(offer, block, 1, h.time, sign));
