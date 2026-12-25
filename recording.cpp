@@ -33,9 +33,11 @@ static Address address(std::string_view text) {
 static Data recorded_tx(std::istringstream& row) {
     std::string hash, type, chain, nonce, tip, fee, gas, to, value, input, access, auth, v, r, s;
     if (!(row >> hash >> type >> chain >> nonce >> tip >> fee >> gas >> to >> value >>
-          input >> access >> auth >> v >> r >> s) || access != "-" || (type != "2" && type != "4"))
+          input >> access >> auth >> v >> r >> s) || access != "-" ||
+        (type != "2" && type != "4") || (type == "2" && auth != "-") || auth.ends_with(','))
         throw std::invalid_argument("unexpected transaction row");
     auto number = [](std::string x) {
+        if (x.empty()) throw std::invalid_argument("missing numeric field");
         if (x == "0") return rlp(0);
         return rlp(unhex((x.size() % 2 ? "0x0" : "0x") + x));
     };
@@ -48,6 +50,8 @@ static Data recorded_tx(std::istringstream& row) {
         Data entries;
         std::istringstream items(auth);
         for (std::string item; std::getline(items, item, ',');) {
+            if (std::ranges::count(item, ':') != 5 || item.ends_with(':'))
+                throw std::invalid_argument("invalid authorization");
             Data entry;
             std::istringstream parts(item);
             unsigned i = 0;

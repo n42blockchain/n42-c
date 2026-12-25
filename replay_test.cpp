@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 
 using namespace n42;
 using namespace n42::codec;
@@ -16,6 +17,23 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
     std::ifstream file(dir / (name + "-genesis.json")), blocks(dir / (name + ".txt"));
     auto genesis = parse_genesis_json(std::string(std::istreambuf_iterator<char>(file), {}));
     if (!genesis) return false;
+    if (name == "contracts") {
+        // Mutations that previously decoded to the same signed bytes.
+        std::string text(std::istreambuf_iterator<char>{blocks}, {});
+        auto rejects = [&](size_t pos, size_t length, std::string_view replacement) {
+            auto changed = text;
+            changed.replace(pos, length, replacement);
+            std::istringstream input(changed);
+            return !verify_recording(*genesis, input, unhex(head));
+        };
+        auto plain = text.find(" - - - 1 ");
+        auto nonce = text.find(":0:1:");
+        auto end = text.find(' ', nonce);
+        if (plain == text.npos || end == text.npos || !rejects(plain + 5, 1, "garbage") ||
+            !rejects(nonce + 1, 1, "") || !rejects(end, 0, ",") || !rejects(end, 0, ":")) return false;
+        blocks.clear();
+        blocks.seekg(0);
+    }
     BlockVisitor visit;
 #ifdef N42_WITH_VM
     ReplayVM vm(*genesis);
