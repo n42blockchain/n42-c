@@ -28,6 +28,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     auto resumed = temp / "resumed";
     auto checkpoints = temp / "checkpoints";
     bool suffix = false;
+    bool read_only = false;
     auto run = [&](int expected, const char* height = nullptr, bool incremental = false) {
         auto pid = fork();
         if (pid == 0) {
@@ -39,7 +40,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
             }
             if (height) {
                 execl(cli, cli, suffix ? "resume-suffix" : "resume-recording", (dir / "requests-genesis.json").c_str(),
-                      recording.c_str(), head.c_str(), prefix.c_str(), height, resumed.c_str(), nullptr);
+                      recording.c_str(), head.c_str(), prefix.c_str(), height, read_only ? nullptr : resumed.c_str(), nullptr);
                 _exit(127);
             }
             execl(cli, cli, "execute-recording", (dir / "requests-genesis.json").c_str(),
@@ -88,7 +89,11 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     fs::remove(resumed);
     ok = ok && run(1, "5");
     suffix = true;
-    ok = ok && run(0, "5") && bytes(resumed) == bytes(path) &&
+    read_only = true;
+    ok = ok && run(0, "5") && !fs::exists(resumed);
+    auto report = bytes(temp / "result");
+    read_only = false;
+    ok = ok && run(0, "5") && bytes(temp / "result") == report && bytes(resumed) == bytes(path) &&
          boost::json::parse(bytes(temp / "result")).as_object().at("transactions").as_int64() == 5;
     head.back() = '7';
     ok = ok && run(1, "5") && bytes(resumed) == bytes(path);
@@ -146,7 +151,13 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     ok = ok && run(1, "auto", true) && !fs::exists(last) && bytes(history) == headers;
     std::ofstream(resumed) << "keep";
     ok = ok && run(1, "auto") && bytes(resumed) == "keep";
+    read_only = true;
+    ok = ok && run(1, "auto");
     fs::rename(temp / "saved", checkpoints / "5.chk");
+    auto before = bytes(checkpoints / "5.chk");
+    ok = ok && run(0, "auto") && bytes(temp / "result") == report && bytes(resumed) == "keep" &&
+         bytes(checkpoints / "5.chk") == before && !fs::exists(last) && bytes(history) == headers;
+    read_only = false;
     ok = ok && run(0, "auto") && bytes(resumed) == bytes(path) && !fs::exists(last) &&
          bytes(history) == headers &&
          boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 5;

@@ -26,9 +26,10 @@ int main(int argc, char** argv) try {
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
     const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
     const bool extend = argc == 7 && command == "checkpoint-suffix";
-    const bool suffix = extend || (argc == 8 && command == "resume-suffix");
+    const bool suffix = extend || ((argc == 7 || argc == 8) && command == "resume-suffix");
     const bool resume = suffix || repair || (argc == 8 && command == "resume-recording");
     const bool incremental = extend || repair || (argc == 6 && command == "checkpoint-recording");
+    const bool export_checkpoint = (execute && argc == 6) || (resume && argc == 8);
     recording |= execute || resume || incremental;
 #endif
     if (!recording && (argc != 3 || command != "genesis")) {
@@ -38,8 +39,8 @@ int main(int argc, char** argv) try {
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
-                     "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT OUTPUT\n"
-                     "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n"
+                     "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT [OUTPUT]\n"
+                     "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH DIRECTORY auto [OUTPUT]\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
 #endif
         return 2;
@@ -134,7 +135,7 @@ int main(int argc, char** argv) try {
             blocks = &snapshot;
         }
         if (execute || resume || incremental) {
-            vm.emplace(*genesis, argc == 6 || resume);
+            vm.emplace(*genesis, export_checkpoint || incremental || resume);
             visit = [&](const auto& h, const auto* child, auto raw, auto paid) {
                 if (vm->journal) {
                     // Each header commits its parent, including genesis. Keep the tip speculative.
@@ -148,7 +149,7 @@ int main(int argc, char** argv) try {
                         vm->state = std::move(saved->tree);
                         vm->journal = std::move(saved->journal);
                     }
-                    if (!child && !incremental) confirmed = vm->accounts;
+                    if (!child && export_checkpoint) confirmed = vm->accounts;
                 }
                 if (!vm->apply(h, child, raw, paid)) return false;
                 if (!incremental || !child) return true;
@@ -184,7 +185,7 @@ int main(int argc, char** argv) try {
                 return 1;
             }
         }
-        if (!incremental && vm && vm->journal &&
+        if (export_checkpoint &&
             !n42::save_checkpoint(argv[argc - 1], *vm->journal, roots, confirmed)) {
             std::cerr << "Cannot save execution checkpoint\n";
             return 1;

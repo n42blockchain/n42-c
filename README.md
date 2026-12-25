@@ -207,7 +207,15 @@ awk '$1 == "block" { ++n } n > 5' "$D/requests.txt" > "$D_OUT/tail.txt"
 ./build/vm/n42-c resume-suffix "$D/requests-genesis.json" "$D_OUT/tail.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" 5 "$D_OUT/height6.chk"
 ```
 
-Directory mode buffers the first H lines of `headers.txt` and the supplied recording together in memory. It rechecks the combined chain against the trusted head and loads `H.chk` against the parent state roots. It ignores later cached headers and exports a single checkpoint without extending the cache. Use a separate output path.
+Directory mode buffers the first H lines of `headers.txt` and the supplied recording together in memory. It rechecks the combined chain against the trusted head and loads `H.chk` against the parent state roots. It ignores later cached headers. To export a single checkpoint, use a separate output path.
+
+For read-only replay, omit the output path from any `resume-suffix` command. With the directory above, run
+
+```sh
+./build/vm/n42-c resume-suffix "$D/requests-genesis.json" "$D_OUT/tail.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" 5
+```
+
+Both explicit heights and `auto` run the same checks and print the same JSON as replay with export. No checkpoint or header file is written. Block 7 still lacks a child header to confirm its execution.
 
 If the cache ends at height 5, the following command produces the same JSON and checkpoint as the explicit height example. It reads the cache without updating it.
 
