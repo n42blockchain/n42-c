@@ -219,6 +219,8 @@ If the directory sync fails after replacing even the first checkpoint, the comma
 
 The VM test also interrupts an `auto` repair after it replaces `4.chk` but fails to sync the directory. Checkpoints 1–3 are valid. Checkpoints 5–6 and the headers remain damaged. Resending the full recording with `auto` resumes at 4 if the new file survives or at 3 if the old damaged file returns. The retries check two and three confirmed blocks respectively. Both restore all seven files byte for byte against clean replay.
 
+If writing `headers.txt` fails before rename, `checkpoint-recording` leaves the old headers in place and prints no JSON. With at least one confirmed block, it suggests retrying from block 1 with `auto` after fixing the storage error. The VM test sets the file size limit one byte below the new header file size. All six checkpoints are valid, but the headers still end at 4. The retry resumes at 6 and restores all seven files byte for byte against clean replay.
+
 If the directory sync fails after replacing `headers.txt`, `checkpoint-recording` exits without printing JSON. When at least one block is confirmed, it suggests resending the full recording from block 1 with `auto` after fixing the storage error. The VM test models both the new headers through 6 and the old headers through 4. In both cases, `auto` verifies `6.chk`, resumes at 6 and republishes the headers. All seven files match clean replay byte for byte. The test does not simulate power loss.
 
 Both forms of `checkpoint-recording` accept `-` for the full recording on standard input. To recover after a failed suffix replay, send all blocks starting at 1 and close the pipe.
