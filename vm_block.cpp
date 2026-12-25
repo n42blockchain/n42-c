@@ -725,7 +725,12 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     Data locked;
     while (votes.size() < quorum) {
         bool new_view = false;
+        uint64_t timeout_view = 0;
         auto packet = next_consensus(peers, local, view, finalized, [&](Bytes bare, bool) {
+            if (view != UINT64_MAX && timeout_with_qc(bare, view + 1)) {
+                timeout_view = boost::endian::load_little_u64(bare.data() + 5);
+                return true;
+            }
             if (bare.size() >= 13 && bare[0] == 6) {
                 new_view = relevant_new_view(bare, view, view, keys.size());
                 return new_view;
@@ -753,11 +758,16 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         if (!packet) return {};
         if (certificate) break;
         if (packet->decisions) return {};
-        if (new_view) {
-            auto next = handle_gossip(packet->packet, [&](const Hash&) {
+        if (new_view || timeout_view) {
+            auto next = handle_gossip(packet->packet, [&](const Hash& hash) {
+                if (timeout_view) {
+                    auto body = local.locked_block(hash);
+                    if (!body.empty()) return body;
+                }
                 return Data(block.begin(), block.end());
             }, view, 0, {});
             if (!next || next->view <= view) return {};
+            if (timeout_view >= next->view && !packet->retain_timeout()) return {};
             return std::move(packet->packet);
         }
         auto vote = decode_consensus_gossip(packet->packet);

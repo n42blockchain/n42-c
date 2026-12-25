@@ -1498,13 +1498,16 @@ int main(int argc, char** argv) {
                 // A future QC alone advances the view, without a TC or a decision.
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
-                // NewView(10) carries a higher QC than the rotation target in either round.
-                for (auto [committing, fail_sync] : {std::pair{false, false}, {true, false}, {true, true}}) {
+                // NewView and individual Timeouts can carry a future HighQC in either round.
+                struct CollectionCarrier { bool committing, fail_sync, timeout; };
+                for (auto [committing, fail_sync, timeout] : {
+                        CollectionCarrier{false, false, false}, {true, false, false}, {true, true, false},
+                        {false, false, true}, {true, false, true}, {true, true, true}}) {
                     unsigned char sent[4096];
                     while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
                     auto receiver = late;
-                    receiver.directory = dir / (fail_sync ? "new-view-sync-failure" :
-                        committing ? "new-view-during-commit" : "new-view-during-vote");
+                    receiver.directory = dir / (std::string(timeout ? "timeout-" : "new-view-") +
+                        (fail_sync ? "sync-failure" : committing ? "during-commit" : "during-vote"));
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
                     secret = secrets[3];
@@ -1516,15 +1519,22 @@ int main(int argc, char** argv) {
                         CHECK(vote && !vote->vote.empty());
                     }
                     auto high = committing ? final12 : future(VotePhase::prepare, h.hash, 12);
-                    auto carried = rotation->tc;
-                    std::ranges::copy(high, carried.end() - high.size());
-                    auto notice = encode_consensus_gossip(announce(1, 10, carried));
+                    Data notice;
+                    if (timeout) {
+                        auto share = decode_consensus_gossip(committing ? right_timeout : retime(right_timeout, 13, 1));
+                        std::ranges::copy(high, share.begin() + 17);
+                        notice = encode_consensus_gossip(share);
+                    } else {
+                        auto carried = rotation->tc;
+                        std::ranges::copy(high, carried.end() - high.size());
+                        notice = encode_consensus_gossip(announce(1, 10, carried));
+                    }
                     auto collect = [&]() {
                         return reopen().collect_peer(other_peer, encode_consensus_gossip(vote->vote),
                                                      committing ? Bytes{} : Bytes(block));
                     };
                     auto forged = decode_consensus_gossip(notice);
-                    forged.back() ^= 1;
+                    forged[forged.size() - (timeout ? 5 : 1)] ^= 1;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(forged)))));
                     CHECK(!collect());
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
@@ -1539,7 +1549,16 @@ int main(int argc, char** argv) {
                     CHECK(!reopen().reserve_timeout(11));
                     CHECK(!reopen().enter_commit(13, rival12, conflict));
                     CHECK(reopen().reserve_timeout(13).value().high_qc == high);
-                    CHECK(reopen().enter_commit(13, final12, block) == 13);
+                    unsigned target = 13;
+                    if (timeout && !committing) {
+                        // The original Timeout(13) still counts without a second publication.
+                        auto share = retime(left_timeout, 13, 0);
+                        CHECK(other_script.send_all(frame(2, 0, publication(topic, share))));
+                        auto rotated = reopen().timeout_peers(partial, 151, 13, sign);
+                        CHECK(rotated && rotated->view == 20 && rotated->tc.size() > 114 && rotated->tc[114] == 0x0b);
+                        target = rotated->view;
+                    }
+                    CHECK(reopen().enter_commit(target, final12, block) == target);
                     CHECK(reopen().recover().value().block == h.hash);
                 }
                 // A future Prepared advances either collector without deciding the block.
