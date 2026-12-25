@@ -272,6 +272,11 @@ std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, u
 
 std::optional<Data> RoundOne::reserve_commit(uint64_t current, Bytes prepare_qc, Bytes block,
                                             std::span<const Data> keys) const {
+    return process_prepare(current, prepare_qc, block, keys, false);
+}
+
+std::optional<Data> RoundOne::process_prepare(uint64_t current, Bytes prepare_qc, Bytes block,
+                                             std::span<const Data> keys, bool allow_adoption) const {
     if (!import_block || block.empty() || block.size() > max_block ||
         std::ranges::find(keys, voter_key) == keys.end()) return {};
     auto cert = verify_qc(prepare_qc, keys, chain_id, genesis, VotePhase::prepare);
@@ -280,7 +285,14 @@ std::optional<Data> RoundOne::reserve_commit(uint64_t current, Bytes prepare_qc,
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};
     auto record = load(*this);
-    if (!record || !record->may_commit(current, *cert) || import_block(block) != cert->block) return {};
+    if (!record) return {};
+    if (!record->may_commit(current, *cert)) {
+        // AM48 §1.2: a current Prepared can raise the lock without authorizing a vote.
+        if (!allow_adoption || !raise_lock(*this, *record, *cert, prepare_qc, block) ||
+            !save(*this, *record)) return {};
+        return Data{};
+    }
+    if (import_block(block) != cert->block) return {};
     record->marks.committed = current;
     record->set_lock(*cert, prepare_qc, block);
     if (!save(*this, *record)) return {};

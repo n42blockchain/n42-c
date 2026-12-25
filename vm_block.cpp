@@ -470,7 +470,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::commit_peers(
     if (bare.size() < 13 || bare.front() != 4 ||
         boost::endian::load_little_u64(bare.data() + 5) != current) return {};
     auto result = handle_consensus(bare, block, current, 0, sign);
-    if (!result) return {};
+    if (!result || result->vote.empty()) return {};
     result->vote = encode_consensus_gossip(result->vote);
     for (PeerSocket& peer : peers)
         if (peer.can_publish() && !peer.publish_vote(result->vote)) return {};
@@ -801,7 +801,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             return ConsensusResult{*next, {}};
         }
         if (!sign) return {};
-        reserved = reserve_commit(current, qc, block);
+        auto voter = local;
+        if (!replay(voter, block)) return {};
+        reserved = voter.process_prepare(current, qc, block, keys, true);
+        if (reserved && reserved->empty()) return ConsensusResult{current, {}};
     }
     if (!reserved) return {};
     // Both votes carry the validated view and hash, signer index, signature and empty TC.

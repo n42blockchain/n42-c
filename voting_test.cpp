@@ -372,7 +372,7 @@ int main(int argc, char** argv) {
             malformed[53 + (justify.empty() ? start.size() : justify.size())] ^= 1;
             CHECK(!receive(malformed, block));
             CHECK(!receive(offer, conflict));
-            CHECK(!receive(prepared, block));
+            CHECK(!receive(prepared, conflict));
             CHECK(!calls);
             // A direct GossipSub peer opens its own stream during our negotiation.
             int pair[2];
@@ -461,8 +461,9 @@ int main(int argc, char** argv) {
                 CHECK(!setsockopt(idle_pair[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
                 CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
                 unsigned id = 3;
-                for (std::string name : {"early-child", "held-child", "timeout-child", "collector-child", "pending-child"}) {
-                    bool held = name != "early-child";
+                for (std::string name : {"prepared-first", "early-child", "held-child", "timeout-child", "collector-child", "pending-child"}) {
+                    bool early_prepare = name == "prepared-first";
+                    bool held = !early_prepare && name != "early-child";
                     bool pending = name == "pending-child", collecting = name == "collector-child";
                     bool timed_out = name == "timeout-child" || collecting;
                     auto receiver = wire;
@@ -478,6 +479,20 @@ int main(int argc, char** argv) {
                             idle_script.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
                             idle_script.send_all(frame(id, 4, response));
                     };
+                    if (early_prepare) {
+                        auto proof = packet(4, parent.hash, prior_qc);
+                        proof[5] = 1;
+                        CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(proof)))));
+                        CHECK(reply(id, first_block));
+                        unsigned signed_votes = 0;
+                        auto adopted = reopen().vote_peer(idle_peer, id, 1, h.time,
+                            [&](Bytes bytes) { ++signed_votes; return sign(bytes); });
+                        CHECK(adopted && adopted->view == 1 && adopted->vote.empty() && !signed_votes);
+                        CHECK(reopen().recover().value().block == genesis);
+                        CHECK(!reopen().handle_consensus(first_offer, first_block, 1, parent.time, sign));
+                        CHECK(!reopen().reserve_commit(1, prior_qc, first_block));
+                        id += 2;
+                    }
                     if (held && !collecting) CHECK(reopen().handle_consensus(first_offer, first_block, 1, parent.time, sign));
                     auto active = reopen();
                     if (pending) {
@@ -488,7 +503,7 @@ int main(int argc, char** argv) {
                         active.pending_commit_view = 1;
                     }
                     if (collecting) active.collecting_commit_view = 1;
-                    auto child = held ? packet(1, h.hash, prior_qc, proposal) : offer;
+                    auto child = held || early_prepare ? packet(1, h.hash, prior_qc, proposal) : offer;
                     CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(child)))));
                     CHECK(reply(id, first_block));
                     auto learned = active.vote_peers(routes, id, 1, h.time, {});
