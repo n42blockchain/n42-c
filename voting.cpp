@@ -180,7 +180,10 @@ std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint
     auto record = load(voter);
     if (!record || !record->marks.may_vote(target, target)) return {};
     // AM48 B+: serialized collectors queue proposals. Keep V while its CommitVote is still possible.
-    if (current_qc && phase == VotePhase::prepare && record->may_commit(current, *high)) return {};
+    if (current_qc && phase == VotePhase::prepare && record->may_commit(current, *high)) {
+        if (!voter.import_block || voter.import_block(block) != high->block) return {};
+        return current;
+    }
     // Preserve a matching published lock or the PrepareQC for this round.
     if (phase == VotePhase::commit && high &&
         ((record->height && record->tip == high->block) ||

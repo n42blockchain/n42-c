@@ -483,7 +483,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         auto cert = verify_high(qc, phase);
         if (!cert) return {};
         auto next = adopt_high(current, *cert, qc, lookup(cert->block), phase, view);
-        if (!next) return {};
+        if (!next || *next == current) return {};
         return ConsensusResult{*next, {}};
     }
     if (bare.size() >= 13 && bare[0] == 6) {
@@ -765,8 +765,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 auto next = adopt_high(current, *cert, proof, block, phase, view);
                 if (!next) return {};
                 // AM48 §1.2: keep the child until Decide publishes its parent.
-                bool child = view == *next && cert->view < view && !use_attachment &&
-                    requested != cert->block;
+                bool held = view > current && cert->view == current && *next == current;
+                bool child = !use_attachment && requested != cert->block && cert->view < view &&
+                    view == (held ? current + 1 : *next);
+                if (held && !child) return {};
                 return ConsensusResult{*next, {}, child ? cert->view : 0};
             }
         }
