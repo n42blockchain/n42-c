@@ -199,7 +199,15 @@ int main(int argc, char** argv) try {
                     ++i;
                 }
             }
-            if (!n42::save_headers(directory / "headers.txt", headers)) {
+            auto publication = n42::save_headers(directory / "headers.txt", headers);
+            if (publication == n42::PublishResult::renamed_unsynced) {
+                std::cerr << "Replaced headers.txt but directory sync failed\n";
+                if (extend)
+                    std::cerr << "If headers.txt ends at height " << result->blocks - 1
+                              << ", retry from block " << result->blocks << " with auto\n";
+                return 1;
+            }
+            if (publication == n42::PublishResult::failed) {
                 std::cerr << "Cannot save checkpoint headers\n";
                 if (extend)
                     std::cerr << "If headers.txt still ends at height " << height

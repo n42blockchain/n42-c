@@ -10,7 +10,8 @@ struct Checkpoint {
     codec::Data journal;
 };
 
-bool save_headers(const std::filesystem::path& path, std::string_view headers);
+enum class PublishResult { failed, renamed_unsynced, synced };
+PublishResult save_headers(const std::filesystem::path& path, std::string_view headers);
 
 // Supply roots from trusted headers, starting with genesis. Use one writer per path.
 bool save_checkpoint(const std::filesystem::path& path, codec::Bytes journal,

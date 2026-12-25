@@ -284,6 +284,26 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     retry_from_four();
     ok = ok && error.find("headers.txt still ends at height 4") != std::string::npos &&
          error.find("block 5") != std::string::npos;
+
+    // Rename succeeded but the directory sync failed. Retry only the unconfirmed tip.
+    std::ofstream(history) << four_headers;
+    fs::remove(fifth);
+    fs::remove(last);
+    feed_pipe(longer_tail, true);
+    auto normal_cli = cli;
+    cli = FAIL_SYNC_CLI;
+    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() &&
+         bytes(history) == verified && bytes(fifth) == before && bytes(last) == bytes(path);
+    cli = normal_cli;
+    close_batch();
+    error = bytes(temp / "error");
+    feed_pipe(tail.substr(tail.find("block ", 1)), true);
+    ok = ok && run(0, "auto", true) && bytes(history) == verified && bytes(last) == bytes(path) &&
+         !fs::exists(checkpoints / "7.chk") &&
+         boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 6;
+    close_batch();
+    ok = ok && error.find("directory sync failed") != std::string::npos &&
+         error.find("height 6") != std::string::npos && error.find("block 7") != std::string::npos;
     from_stdin = false;
     std::ofstream(resumed) << "keep";
     ok = ok && run(1, "auto") && bytes(resumed) == "keep" && bytes(history) == verified;

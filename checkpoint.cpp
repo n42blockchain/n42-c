@@ -19,25 +19,31 @@ static bool write_all(int fd, Bytes bytes) {
     return true;
 }
 
-static bool publish(const fs::path& path, std::string_view text, Bytes journal) {
+static PublishResult publish(const fs::path& path, std::string_view text, Bytes journal) {
     auto temp = path.string() + ".XXXXXX";
     int dir = open(path.has_parent_path() ? path.parent_path().c_str() : ".", O_RDONLY | O_DIRECTORY);
-    if (dir < 0) return false;
+    if (dir < 0) return PublishResult::failed;
     int fd = mkstemp(temp.data());
-    bool ok = false;
+    auto result = PublishResult::failed;
     if (fd >= 0) {
-        ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()}) &&
-             write_all(fd, journal) && fsync(fd) == 0;
+        bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()}) &&
+                  write_all(fd, journal) && fsync(fd) == 0;
         if (close(fd) != 0) ok = false;
         if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
         if (!ok) unlink(temp.c_str());
-        else ok = fsync(dir) == 0;
+        else {
+            int sync_fd = dir;
+#ifdef N42_TEST_FAIL_HEADER_SYNC
+            if (path.filename() == "headers.txt") sync_fd = -1;
+#endif
+            result = fsync(sync_fd) == 0 ? PublishResult::synced : PublishResult::renamed_unsynced;
+        }
     }
     close(dir);
-    return ok;
+    return result;
 }
 
-bool save_headers(const fs::path& path, std::string_view headers) {
+PublishResult save_headers(const fs::path& path, std::string_view headers) {
     return publish(path, headers, {});
 }
 
@@ -46,7 +52,7 @@ bool save_checkpoint(const fs::path& path, Bytes journal, std::span<const Hash> 
     if (roots.empty() || !restore_tree(journal, roots, &accounts)) return false;
     // One compact JSON line, then the binary journal. Publish both with a single rename.
     auto json = boost::json::serialize(write_accounts(accounts)) + '\n';
-    return publish(path, json, journal);
+    return publish(path, json, journal) == PublishResult::synced;
 }
 
 std::optional<Checkpoint> load_checkpoint(const fs::path& path, std::span<const Hash> roots) {
