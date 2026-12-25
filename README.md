@@ -18,7 +18,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-A standalone checkout runs three local tests. For the full suite, add the sibling repositories below and rerun CMake.
+A standalone checkout runs four local tests. For the full suite, add the sibling repositories below and rerun CMake.
 
 ## Check a genesis file
 
@@ -54,7 +54,7 @@ cmake --build build --parallel 4
 ctest --test-dir build -V
 ```
 
-With both fixture sets, CTest runs 21 tests. The checks cover the following cases.
+With both fixture sets, CTest runs 22 tests. The checks cover the following cases.
 
 | Area | Evidence |
 | --- | --- |
@@ -72,6 +72,12 @@ Run `ctest --test-dir build -R replay -V` to check the recorded chains. This tes
 The in-memory account map stores balances, nonces, code and storage. Its change set updates the state tree, including deleted accounts and cleared slots. Reversible batches can be undone in reverse order, including across twig boundaries. Persistent historical reads are pending. Pre-vote checks apply before a validator signs a proposal. Importing a certified block requires separate execution checks.
 
 The header cases exercise separate checks. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. The tests do not establish full block validity.
+
+### Restore the QMDB tree
+
+Append the bytes from `encode_batch` for each final write set, starting with genesis. Each RLP batch holds sorted entries of the form `[key, value]` for a write or `[key]` for a deletion. Keep an empty batch for a block with no writes.
+
+Pass the concatenated bytes and one trusted root per batch to `restore_tree`. It verifies every intermediate root and rejects incomplete batches, duplicate or unordered keys, and trailing data. The account test restores after four batches and continues through all eight reference roots. The caller handles file storage. Restoring this tree alone does not recover contract bytecode or the execution account map.
 
 ## Ethereum header checks
 
@@ -93,7 +99,7 @@ cmake --build build/vm --parallel 4
 ctest --test-dir build/vm --output-on-failure
 ```
 
-With both fixture repositories, the VM build runs 23 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
+With both fixture repositories, the VM build runs 24 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
 

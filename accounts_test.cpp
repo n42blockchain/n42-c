@@ -1,4 +1,5 @@
 #include "accounts.hpp"
+#include "journal.hpp"
 #include "allocation.hpp"
 #include <fstream>
 #include <iostream>
@@ -27,11 +28,22 @@ int main(int argc, char** argv) {
     StateTree tree;
     std::string root;
     int count = 0;
+    Data journal;
+    std::vector<Hash> roots;
     auto verify = [&] {
-        tree.apply(changes(before, *accounts));
+        auto batch = changes(before, *accounts);
+        append(journal, encode_batch(batch));
+        roots.push_back(fixed<32>(root));
+        tree.apply(batch);
         before = *accounts;
         ++count;
-        return tree.root() == fixed<32>(root);
+        if (tree.root() != roots.back()) return false;
+        if (count == 4) {
+            auto restored = restore_tree(journal, roots);
+            if (!restored) return false;
+            tree = std::move(*restored);
+        }
+        return true;
     };
     for (std::string line; std::getline(vectors, line);) {
         std::istringstream row(line);
@@ -58,7 +70,7 @@ int main(int argc, char** argv) {
             if (keccak(account.code) != fixed<32>(code_hash)) return 1;
         }
     }
-    if (!verify() || count != 8) return 1;
+    if (!verify() || count != 8 || !restore_tree(journal, roots)) return 1;
 
     Accounts old;
     old[{}].nonce = 1;
