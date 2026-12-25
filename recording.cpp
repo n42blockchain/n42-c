@@ -3,6 +3,7 @@
 #include "block_zero.hpp"
 #include "execution.hpp"
 #include "recording.hpp"
+#include "peer.hpp"
 #include "seal.hpp"
 #include "trie.hpp"
 #include "transaction.hpp"
@@ -91,10 +92,11 @@ static Header recorded_header(std::istringstream& row) {
     return *h;
 }
 
-std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
+static std::optional<RecordingStats> verify_blocks(const boost::json::object& genesis, std::istream* input,
                                                 Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
                                                 std::istream* history, uint64_t* failed_row,
-                                                std::optional<uint64_t>* unexpected_height) try {
+                                                std::optional<uint64_t>* unexpected_height,
+                                                int range_fd, uint64_t count) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
@@ -129,52 +131,103 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
         return !h.number || (check_rewards(h, block_rewards(h.maker, faucet, reward), paid) &&
                              transaction_root(raw) == h.tx_root && (!visit || visit(h, child, raw, paid)));
     };
-    for (std::string line; std::getline(history && stats.blocks < headers_only ? *history : input, line);) {
+    auto accept_header = [&](Header h) {
+        const auto& parent = chain.back();
+        const bool empty = parent.number && (parent.number <= headers_only
+            ? parent.tx_root == transaction_root({}) : raw.empty());
+        if (unexpected_height && history && stats.blocks < headers_only && h.number != stats.blocks + 1)
+            *unexpected_height = h.number;
+        if ((empty && h.receipts_root != receipts_root({})) ||
+            !links(h, chain.back(), chain.front().time, interval) ||
+            !check_evidence(h, chain.back(), pool) ||
+            !check_committee(h, members, tenure, chain) ||
+            !verify_seal(h, keys.at(*leader(keys.size(), tenure, h.view)))) return false;
+        if (h.qc) {
+            if (!verify_commit_qc(h, keys, chain_id, chain.front().hash))
+                return false;
+            ++stats.certificates;
+        }
+        if (!body_ok(&h)) return false;
+        raw.clear();
+        paid.clear();
+        chain.push_back(std::move(h));
+        ++stats.blocks;
+        return true;
+    };
+    auto accept_tx = [&](Data bytes) {
+        raw.push_back(std::move(bytes));
+        auto tx = decode_transaction(raw.back(), chain_id, chain.back().limit);
+        auto sender = tx ? recover_sender(*tx) : std::nullopt;
+        if (!sender || !check_gas(*tx, *sender, chain.back().fee)) return false;
+        ++stats.transactions;
+        return true;
+    };
+    if (range_fd >= 0) {
+        if (!request_range(range_fd, count)) return {};
+        while (stats.blocks < count) {
+            auto block = read_body(range_fd, chain.front().hash);
+            Bytes encoded = block;
+            auto fields = take(encoded, true).value();
+            if (!encoded.empty()) return {};
+            auto header = take(fields, true).value();
+            auto txs = take(fields, true).value();
+            auto verifiers = take(fields, true).value();
+            auto rewards = take(fields, true).value();
+            if (!fields.empty() || !verifiers.empty() || !accept_header(decode_header(list(header)).value())) return {};
+            while (!txs.empty()) {
+                auto tx = take(txs).value();
+                if (raw.size() >= chain.back().limit / 21000 || !accept_tx(Data(tx.begin(), tx.end()))) return {};
+            }
+            while (!rewards.empty()) {
+                auto entry = take(rewards, true).value();
+                auto recipient = take(entry).value();
+                auto amount = take(entry).value();
+                if (paid.size() >= 2 || !entry.empty() || recipient.size() != 20 || amount.size() > 32 ||
+                    (!amount.empty() && !amount.front())) return {};
+                Reward item{};
+                std::ranges::copy(recipient, item.address.begin());
+                for (auto byte : amount) item.wei = (item.wei << 8) | byte;
+                paid.push_back(item);
+            }
+        }
+        if (!range_finished(range_fd)) return {};
+    }
+    for (std::string line; input && std::getline(history && stats.blocks < headers_only ? *history : *input, line);) {
         if (failed_row && history && stats.blocks < headers_only) *failed_row = stats.blocks + 1;
         std::istringstream row(line);
         std::string tag;
         row >> tag;
         if (tag == "block") {
-            const auto& parent = chain.back();
-            const bool empty = parent.number && (parent.number <= headers_only
-                ? parent.tx_root == transaction_root({}) : raw.empty());
-            auto h = recorded_header(row);
-            if (unexpected_height && history && stats.blocks < headers_only && h.number != stats.blocks + 1)
-                *unexpected_height = h.number;
-            if ((empty && h.receipts_root != receipts_root({})) ||
-                !links(h, chain.back(), chain.front().time, interval) ||
-                !check_evidence(h, chain.back(), pool) ||
-                !check_committee(h, members, tenure, chain) ||
-                !verify_seal(h, keys.at(*leader(keys.size(), tenure, h.view)))) return {};
-            if (h.qc) {
-                if (!verify_commit_qc(h, keys, chain_id, chain.front().hash))
-                    return {};
-                ++stats.certificates;
-            }
-            if (!body_ok(&h)) return {};
-            raw.clear();
-            paid.clear();
-            chain.push_back(std::move(h));
-            ++stats.blocks;
+            if (!accept_header(recorded_header(row))) return {};
         } else if (stats.blocks <= headers_only) return {};
         else if (tag == "reward") {
             std::string recipient, amount;
             if (!(row >> recipient >> amount)) return {};
             paid.push_back({address("0x" + recipient), Fee(integer(amount)) * 1'000'000'000});
         } else if (tag == "tx") {
-            raw.push_back(recorded_tx(row));
-            auto tx = decode_transaction(raw.back(), chain_id, chain.back().limit);
-            auto sender = tx ? recover_sender(*tx) : std::nullopt;
-            if (!sender || !check_gas(*tx, *sender, chain.back().fee)) return {};
-            ++stats.transactions;
+            if (!accept_tx(recorded_tx(row))) return {};
         } else return {};
         if (row >> tag) return {};
         if (failed_row) *failed_row = 0;
     }
-    if (input.bad() || !input.eof() || !stats.blocks ||
+    if ((input && (input->bad() || !input->eof())) || !stats.blocks ||
         !std::ranges::equal(chain.back().hash, expected_head) || !body_ok(nullptr)) return {};
     return stats;
 } catch (const std::exception&) {
     return {};
+}
+
+std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
+                                                Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
+                                                std::istream* history, uint64_t* failed_row,
+                                                std::optional<uint64_t>* unexpected_height) {
+    return verify_blocks(genesis, &input, expected_head, visit, headers_only, history, failed_row,
+                         unexpected_height, -1, 0);
+}
+
+std::optional<RecordingStats> verify_range(const boost::json::object& genesis, int fd, uint64_t count,
+                                           Bytes expected_head, const BlockVisitor& visit) {
+    if (fd < 0 || !visit) return {};
+    return verify_blocks(genesis, nullptr, expected_head, visit, 0, nullptr, nullptr, nullptr, fd, count);
 }
 }

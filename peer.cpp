@@ -114,10 +114,27 @@ uint32_t little(Bytes bytes) {
     return value;
 }
 
+// Both RPC lengths and Snappy block lengths fit in four base-128 digits.
+size_t read_length(auto next, size_t limit) {
+    size_t size = 0;
+    for (unsigned shift = 0; shift < 28; shift += 7) {
+        unsigned char byte;
+        if (!next(byte)) return 0;
+        size |= size_t(byte & 127) << shift;
+        if (size > limit) return 0;
+        if (!(byte & 128)) return shift && !byte ? 0 : size;
+    }
+    return 0;
+}
+
 bool decompress(Bytes in, Data& out, size_t limit) {
-    if (in.empty() || !in[0] || in[0] > limit) return false;
-    size_t size = in[0];
-    in = in.subspan(1);
+    auto size = read_length([&](unsigned char& byte) {
+        if (in.empty()) return false;
+        byte = in.front();
+        in = in.subspan(1);
+        return true;
+    }, limit);
+    if (!size) return false;
     while (!in.empty()) {
         unsigned tag = in[0], kind = tag & 3;
         in = in.subspan(1);
@@ -149,21 +166,24 @@ bool decompress(Bytes in, Data& out, size_t limit) {
 constexpr size_t status_size = 72;
 constexpr unsigned char offsets[] = {8, 0, 0, 0, 40, 0, 0, 0};
 
-Data read_status(int fd) {
-    unsigned char code, prefix[1 + sizeof magic];
-    if (!receive(fd, {&code, 1}) || code || !receive(fd, prefix) || prefix[0] != status_size ||
-        !std::equal(std::begin(magic), std::end(magic), prefix + 1)) return {};
+Data read_chunk(int fd, size_t limit) {
+    auto size = read_length([&](unsigned char& byte) { return receive(fd, {&byte, 1}); }, limit);
+    unsigned char prefix[sizeof magic];
+    if (!size || !receive(fd, prefix) || !std::ranges::equal(magic, prefix)) return {};
+    size_t budget = 65536 + 2 * size;
     Data ssz;
-    while (ssz.size() < status_size) {
+    while (ssz.size() < size) {
         unsigned char header[8];
         if (!receive(fd, header) || header[0] > 1) return {};
         auto length = little(Bytes(header).subspan(1, 3));
-        if (length <= 4 || length > 4 + 32 + status_size * 7 / 6) return {};
+        auto remaining = std::min<size_t>(65536, size - ssz.size());
+        if (length <= 4 || length > 4 + 32 + remaining * 7 / 6 || length + 4 > budget) return {};
+        budget -= length + 4;
         Data body(length - 4), decoded;
         if (!receive(fd, body)) return {};
         if (header[0]) decoded = std::move(body);
-        else if (!decompress(body, decoded, status_size - ssz.size())) return {};
-        if (decoded.size() > status_size - ssz.size() ||
+        else if (!decompress(body, decoded, remaining)) return {};
+        if (decoded.size() > remaining ||
             checksum(decoded) != little(Bytes(header).last(4))) return {};
         append(ssz, decoded);
     }
@@ -179,11 +199,37 @@ std::optional<uint64_t> peer_status(int fd, const codec::Hash& genesis, uint64_t
     for (size_t i = 0; i < genesis.size(); ++i) local[8 + i] = genesis[i ^ 7];
     for (size_t i = 0; i < 8; ++i) local[64 + i] = height >> (8 * i);
     if (!send_all(fd, frame(local)) || shutdown(fd, SHUT_WR)) return {};
-    auto remote = read_status(fd);
+    unsigned char code;
+    if (!receive(fd, {&code, 1}) || code) return {};
+    auto remote = read_chunk(fd, status_size);
     // Require both offsets, the entire genesis hash and zero high limbs of the height.
-    if (remote.empty() || !std::equal(local.begin(), local.begin() + 64, remote.begin())) return {};
+    if (remote.size() != status_size || !std::equal(local.begin(), local.begin() + 64, remote.begin())) return {};
     uint64_t head = 0;
     for (size_t i = 0; i < 8; ++i) head |= uint64_t(remote[64 + i]) << (8 * i);
     return head;
+}
+
+bool request_range(int fd, uint64_t count) {
+    if (!count || count > 1024 || !negotiate(fd, "/rpc/bodies_by_range/1/ssz_snappy")) return false;
+    codec::Data request(52);
+    request[0] = 20;
+    for (size_t i = 0; i < 8; ++i) request[4 + i] = count >> (8 * i);
+    request[12] = 1; // Step
+    request[44] = 1; // Start at height 1, in the last SSZ limb.
+    return send_all(fd, frame(request)) && !shutdown(fd, SHUT_WR);
+}
+
+codec::Data read_body(int fd, const codec::Hash& genesis) {
+    unsigned char code, digest[4];
+    if (!receive(fd, {&code, 1}) || code || !receive(fd, digest) ||
+        !std::equal(std::begin(digest), std::end(digest), genesis.begin())) return {};
+    return read_chunk(fd, 64 << 20);
+}
+
+bool range_finished(int fd) {
+    unsigned char extra;
+    ssize_t n;
+    do n = recv(fd, &extra, 1, 0); while (n < 0 && errno == EINTR);
+    return n == 0;
 }
 }

@@ -4,7 +4,7 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. Block sync, general EVM execution, voting and an RPC server are pending. Keep real keys and funds out of tests.
+**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can import one peer range in memory. Continuous sync, general EVM execution, voting and an RPC server are pending. Keep real keys and funds out of tests.
 
 ## Build
 
@@ -50,7 +50,23 @@ For the contracts genesis and a peer reporting height 42, stdout is
 {"genesisHash":"0xef288c4db1bef6ad5cdc138c95e535dada84df37860c6476a2d2430fb3fb4dc7","peerHeight":42}
 ```
 
-The height is an unverified peer claim. This command does not dial a node, authenticate the transport, open multiplexed streams or import blocks. AM30 requires `/rpc/bodies_by_range/1/ssz_snappy` for committed blocks. Range retrieval and execution before import are pending.
+The height is an unverified peer claim. This command does not dial a node, authenticate the transport, open multiplexed streams or import blocks.
+
+### Import one range with the VM
+
+Run `./build/vm/n42-c peer-sync GENESIS RANGE_FD HEAD_HASH` with a trusted local peer. Supply the status socket on standard input and a second inherited duplex socket (descriptor 3 or higher) as `RANGE_FD`. Bridge both to fresh substreams on the same authenticated connection. The parent handles dialing, authentication and multiplexing.
+
+After the genesis check, the CLI requests committed blocks 1 through N with stride 1 over AM30 `/rpc/bodies_by_range/1/ssz_snappy`. N is the smaller of the reported height and 1024. Supply the independently trusted hash of block N as `HEAD_HASH`. The peer must report at least height 2. Each reply needs a success code, the first four genesis bytes and a checksummed Snappy chunk containing at most 64 MiB of decoded block RLP. A short range, extra data, a wrong hash or a validation failure discards the entire run.
+
+The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. State lasts only until the command exits. The command cannot resume a short reply or fetch another range yet. The VM limitations below apply.
+
+For the seven-block `requests` fixture, stdout is
+
+```json
+{"importedHeight":6,"checkedTransactions":3}
+```
+
+Run `ctest --test-dir build/vm -R '^peer_sync$' -V` for the two-stream Unix socket loopback. It also rejects a wrong trusted hash, a wrong chain prefix, trailing data, truncation and a missing reward. A separate local harness used n42-ra's multistream listener, RPC decoder and Snappy response encoder with the same seven bodies. It reproduced the output above and rejected a missing final reward. A full sibling node connection remains unverified.
 
 ## Verify an offline recording
 
@@ -118,7 +134,7 @@ The six VM suites reload from disk and continue where blocks remain. A separate 
 
 The execution layer checks canonical RLP fields for a caller-selected header format from Frontier through Prague. Tests reconstruct Mainnet, Sepolia and Holesky genesis headers using the supplied state roots. Holesky matches [Geth v1.15.11](https://github.com/ethereum/go-ethereum/blob/v1.15.11/params/config.go#L29). Using the N42-rs payload fixtures, the test rebuilds transaction and withdrawal roots and verifies one Shanghai and five Prague block hashes. It rejects nonempty ommers, nonzero difficulty and nonzero nonces for these formats. Four consecutive Prague links exercise parent hash, height, timestamp, gas bounds and base fee checks. The link check assumes the same fork and does not validate blob fees. The optional `eth_cancun` test checks Gnosis Deneb block 33,081,545. It reconstructs the header from nine transactions, eight withdrawals and the parent beacon root.
 
-For this extra test, place [N42-gov5 at 829708224](https://github.com/n42blockchain/N42-gov5/tree/829708224e328a3f4ac0ae0d38fec8b1089585b5) in `../N42-gov5` and rerun CMake. With all three sibling repositories, CTest runs 28 tests by default and 31 with the VM enabled.
+For this extra test, place [N42-gov5 at 829708224](https://github.com/n42blockchain/N42-gov5/tree/829708224e328a3f4ac0ae0d38fec8b1089585b5) in `../N42-gov5` and rerun CMake. With all three sibling repositories, CTest runs 28 tests by default and 32 with the VM enabled.
 
 The consensus layer encodes and decodes the 112-byte SSZ `BeaconBlockHeader` and the 208-byte `SignedBeaconBlockHeader`. It verifies the decoded signature over the message signing root. Tests reject truncated and oversized headers. Three cases check SSZ roots, proposer domains and signing roots against fastssz and N42-gov5. The verifier accepts a Go blst test signature and rejects a changed slot, wrong fork domain, altered signature and truncated inputs. Callers must supply the trusted proposer key, fork version and genesis validators root from beacon state. The withdrawal list test uses the Ethereum SSZ limit of 16, including a case with eight entries from the Gnosis fixture. It checks Ethereum encoding of those entries. Fork choice and Ethereum block execution are pending.
 
@@ -354,7 +370,7 @@ A separate case restores the old headers through height 4, corrupts `4.chk` and 
 
 ### VM test coverage
 
-With both fixture repositories, the VM build runs 29 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
+With both fixture repositories, the VM build runs 30 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
 

@@ -8,6 +8,7 @@
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
 #include "checkpoint.hpp"
+#include <algorithm>
 #include <charconv>
 #include <sstream>
 #endif
@@ -25,9 +26,11 @@ static std::string hex(std::span<const unsigned char> bytes) {
 
 int main(int argc, char** argv) try {
     const std::string_view command = argc > 1 ? argv[1] : "";
+    bool sync = false;
     bool recording = argc == 5 && command == "verify-recording";
     bool from_stdin = false;
 #ifdef N42_WITH_VM
+    sync = argc == 5 && command == "peer-sync";
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
     const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
     const bool extend = argc == 7 && command == "checkpoint-suffix";
@@ -38,10 +41,11 @@ int main(int argc, char** argv) try {
     from_stdin = (resume || incremental) && std::string_view(argv[3]) == "-";
     recording |= execute || resume || incremental;
 #endif
-    if (!recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
+    if (!sync && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
+        std::cerr << "       n42-c peer-sync GENESIS RANGE_FD HEAD_HASH\n"
+                     "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT [OUTPUT]\n"
@@ -289,12 +293,31 @@ int main(int argc, char** argv) try {
         std::cerr << "Invalid Profile 1 genesis\n";
         return 1;
     }
-    if (command == "peer-status") {
+    if (sync || command == "peer-status") {
         timeval timeout{5, 0};
         for (int option : {SO_RCVTIMEO, SO_SNDTIMEO})
             if (setsockopt(STDIN_FILENO, SOL_SOCKET, option, &timeout, sizeof timeout)) return 1;
         auto head = n42::peer_status(STDIN_FILENO, header->hash, 0);
         if (!head) return 1;
+#ifdef N42_WITH_VM
+        if (sync) {
+            int fd;
+            std::string_view arg(argv[3]);
+            auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), fd);
+            if (ec != std::errc{} || end != arg.data() + arg.size() || fd < 3 || *head < 2) return 1;
+            for (int option : {SO_RCVTIMEO, SO_SNDTIMEO})
+                if (setsockopt(fd, SOL_SOCKET, option, &timeout, sizeof timeout)) return 1;
+            auto target = n42::codec::unhex(argv[4]);
+            n42::ReplayVM vm(*genesis);
+            auto apply = [&](const auto& h, const auto* child, auto raw, auto paid) {
+                return !child || vm.apply(h, child, raw, paid);
+            };
+            if (!n42::verify_range(*genesis, fd, std::min<uint64_t>(*head, 1024), target, apply)) return 1;
+            std::cout << "{\"importedHeight\":" << vm.checked_blocks
+                      << ",\"checkedTransactions\":" << vm.checked_txs << "}\n";
+            return std::cout ? 0 : 1;
+        }
+#endif
         std::cout << "{\"genesisHash\":\"" << hex(header->hash) << "\",\"peerHeight\":" << *head << "}\n";
         return std::cout ? 0 : 1;
     }
