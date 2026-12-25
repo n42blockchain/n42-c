@@ -50,12 +50,14 @@ public:
     struct ConsensusResult {
         uint64_t view;
         codec::Data vote; // Empty for state updates without a vote.
+        uint64_t replay_after{}; // Proposal awaits finality of this parent view.
     };
     std::optional<ConsensusResult> propose_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         codec::Bytes block, uint64_t current, codec::Bytes justify, uint64_t now,
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream = 0) const;
     std::optional<ConsensusResult> vote_peer(PeerSocket& socket, uint32_t lookup_stream,
-        uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;
+        uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign,
+        uint64_t finalized = 0) const;
     // Use a fresh lookup stream ID. Only pass a finalized view after durable confirmation.
     std::optional<ConsensusResult> vote_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint32_t lookup_stream, uint64_t current, uint64_t now,

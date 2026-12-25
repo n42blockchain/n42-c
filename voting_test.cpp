@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
         auto bloom = parent.bloom;
         uint64_t used = 0;
         Hash evidence{};
-        Data justify, prior_qc;
+        Data justify, prior_qc, first_block;
         for (unsigned char view : {1, 2, 3, 9, 10, 11, 13, 14, 15, 17, 18, 19}) {
             auto proposer = view / 10;
             secret = secrets[proposer];
@@ -452,6 +452,44 @@ int main(int argc, char** argv) {
             int idle_pair[2];
             CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, idle_pair));
             PeerSocket idle_peer(idle_pair[0], genesis), idle_script(idle_pair[1]);
+            if (view == 1) first_block = block;
+            if (view == 2) {
+                // The child arrives once, before the parent Decide.
+                CHECK(!setsockopt(idle_pair[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
+                CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
+                auto receiver = wire;
+                receiver.directory = dir / "early-child";
+                CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                auto reopen = [&] { return ProfileVoter(receiver, g); };
+                std::array routes{std::ref(idle_peer)};
+                auto reply = [&](unsigned id, Bytes body) {
+                    Data response{0};
+                    append(response, Bytes(genesis).first(4));
+                    chunk(response, body);
+                    return idle_script.send_all(frame(id, 2, hello)) &&
+                        idle_script.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                        idle_script.send_all(frame(id, 4, response));
+                };
+                CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
+                CHECK(reply(3, first_block));
+                auto learned = reopen().vote_peers(routes, 3, 1, h.time, {});
+                CHECK(learned && learned->view == 2 && learned->vote.empty());
+                CHECK(reopen().recover().value().block == genesis);
+                auto parent_decide = packet(7, parent.hash, justify);
+                parent_decide[5] = 1;
+                CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(parent_decide)))));
+                CHECK(reply(5, first_block));
+                CHECK(reopen().vote_peers(routes, 5, 2, h.time, {}));
+                auto tip = reopen().recover().value();
+                CHECK(tip.block == parent.hash);
+                CHECK(reply(7, block));
+                auto replayed = reopen().vote_peer(idle_peer, 7, 2, h.time, sign, tip.view);
+                CHECK(replayed && !replayed->vote.empty());
+                CHECK(!reopen().handle_consensus(rival_offer, conflict, view, other.time, sign));
+                CHECK(reopen().handle_consensus(prepared, block, view, h.time, sign));
+                CHECK(reopen().handle_consensus(decide, block, view, h.time, {}));
+                CHECK(reopen().recover().value().block == h.hash);
+            }
             if (view == 14) CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
             // An early Timeout must survive the proposal, both vote batches and Decide.
             Data left_timeout, right_timeout, own_timeout, notice, prepare_timeout;

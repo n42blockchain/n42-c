@@ -64,10 +64,14 @@ public:
         bool decisions;
         std::reference_wrapper<PeerSocket> source;
         bool inspected_timeout{};
+        uint64_t replay_after{};
         bool retain_timeout() {
+            inspected_timeout = true;
+            return retain();
+        }
+        bool retain() {
             auto& queue = source.get().deferred;
             if (queue.size() == 32) return false;
-            inspected_timeout = true;
             queue.insert(queue.begin(), *this);
             return true;
         }

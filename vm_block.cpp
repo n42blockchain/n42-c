@@ -394,7 +394,9 @@ static std::optional<PeerSocket::Publication> next_consensus(
             Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
             if (bare.size() >= 13) {
                 auto view = boost::endian::load_little_u64(bare.data() + 5);
-                if (is_vote(bare)) stale = view < current;
+                if (item.replay_after && view >= current &&
+                    (view != current || finalized < item.replay_after)) return false;
+                if (is_vote(bare) || item.replay_after) stale = view < current;
                 else if (bare[0] == 1 || bare[0] == 4 || bare[0] == 7)
                     stale = finalized && view <= finalized;
             }
@@ -405,9 +407,9 @@ static std::optional<PeerSocket::Publication> next_consensus(
 }
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peer(PeerSocket& socket,
-    uint32_t lookup_stream, uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
+    uint32_t lookup_stream, uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign, uint64_t finalized) const {
     auto peer = std::ref(socket);
-    return vote_peers({&peer, 1}, lookup_stream, current, now, sign);
+    return vote_peers({&peer, 1}, lookup_stream, current, now, sign, finalized);
 }
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
@@ -438,6 +440,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if (needs_vote && !routed()) return Data{};
         return block;
     }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
+    if (result && result->replay_after) {
+        message->replay_after = result->replay_after;
+        if (!message->retain()) return {};
+    }
     if (result && !result->vote.empty()) {
         for (PeerSocket& peer : peers)
             if (peer.can_publish() && !peer.publish_vote(result->vote)) return {};
@@ -740,7 +746,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 if (!cert) return {};
             }
             Bytes proof = qc;
-            if (attached && (!cert || attached->view > cert->view)) {
+            bool use_attachment = attached && (!cert || attached->view > cert->view);
+            if (use_attachment) {
                 cert = attached;
                 proof = prepared;
                 phase = VotePhase::prepare;
@@ -757,7 +764,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 if (!load_block(cert->block)) return {};
                 auto next = adopt_high(current, *cert, proof, block, phase, view);
                 if (!next) return {};
-                return ConsensusResult{*next, {}};
+                // AM48 §1.2: keep the child until Decide publishes its parent.
+                bool child = view == *next && cert->view < view && !use_attachment &&
+                    requested != cert->block;
+                return ConsensusResult{*next, {}, child ? cert->view : 0};
             }
         }
         if (!sign || current != view || !load_block(requested)) return {};
