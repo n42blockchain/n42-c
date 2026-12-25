@@ -56,11 +56,13 @@ The height is an unverified peer claim. This command does not dial a node, authe
 
 Run `./build/vm/n42-c peer-sync GENESIS RANGE_FD... HEAD_HASH` with a trusted local peer. Supply the status socket on standard input and one or more inherited duplex sockets (descriptors 3 or higher) as separate arguments. For example, `peer-sync GENESIS 3 4 HEAD_HASH` can make two range requests. The parent must dial and authenticate the peer and bridge each socket to a fresh substream on the same connection.
 
-After the genesis check, the CLI requests committed blocks 1 through N with stride 1 over AM30 `/rpc/bodies_by_range/1/ssz_snappy`. N is the smaller of the reported height and 1024 times the number of range sockets. Supply the independently trusted hash of block N as `HEAD_HASH`. The peer must report at least height 2.
+Alternatively, run `./build/vm/n42-c peer-sync GENESIS yamux HEAD_HASH`. Supply one duplex socket on standard input carrying the plaintext byte stream after the parent has authenticated the peer with Noise and before multiplexer selection. The CLI negotiates `/yamux/1.0.0`, opens stream 1 for status and opens streams 3, 5 and so on for successive requests. It handles one outbound RPC at a time, replenishes the receive window and answers pings. It resets inbound streams, including identify. A reset of the active stream or loss of the connection before its FIN fails the run.
 
-Each request asks for up to 1024 remaining blocks. After a clean EOF following one or more complete bodies, the CLI requests the next missing height on the next socket until it reaches N. Each body needs a success code, the first four genesis bytes and a checksummed Snappy chunk containing at most 64 MiB of decoded block RLP. An empty reply, a truncated body, extra data beyond the requested count, too few streams, a wrong hash or a validation failure discards the entire run.
+After the genesis check, the CLI requests committed blocks 1 through N with stride 1 over AM30 `/rpc/bodies_by_range/1/ssz_snappy`. In yamux mode N is the reported height. With separate sockets N is the smaller of the reported height and 1024 times the number of range sockets. Supply the independently trusted hash of block N as `HEAD_HASH`. The peer must report at least height 2.
 
-The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. State lasts only until the command exits. The command takes one status snapshot and cannot open more streams itself. The VM limitations below apply.
+Each request asks for up to 1024 remaining blocks. After a clean EOF following one or more complete bodies, the CLI requests the next missing height on a fresh stream until it reaches N. Each body needs a success code, the first four genesis bytes and a checksummed Snappy chunk containing at most 64 MiB of decoded block RLP. An empty reply, a truncated body, extra data beyond the requested count, too few streams, a wrong hash or a validation failure discards the entire run.
+
+The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. State lasts only until the command exits. The command takes one status snapshot. It does not dial TCP, implement Noise or track later head changes. The VM limitations below apply.
 
 For the seven-block `requests` fixture, stdout is
 
@@ -68,9 +70,9 @@ For the seven-block `requests` fixture, stdout is
 {"importedHeight":6,"checkedTransactions":3}
 ```
 
-Run `ctest --test-dir build/vm -R '^peer_sync$' -V` for the Unix socket loopback. It checks the same output for a single reply and a split after block 6. It rejects an incomplete range without another socket, a wrong trusted hash, a wrong chain prefix, trailing data, truncation and a missing reward.
+Run `ctest --test-dir build/vm -R '^peer_sync$' -V` for the Unix socket loopback. It checks the same output for a single reply and a split after block 6. The yamux case splits replies across frames, checks a ping response and rejects a reset after the last body. The separate-socket cases reject an incomplete range without another socket, a wrong trusted hash, a wrong chain prefix, trailing data, truncation and a missing reward.
 
-A separate local harness used n42-ra's multistream listener, RPC decoder and Snappy response encoder. It decoded requests for seven blocks starting at height 1 and one starting at height 7 after returning six. The CLI produced the output above and rejected a missing reward in the second reply. This exercised the sibling protocol modules over Unix sockets. A full sibling node connection and a chain longer than 1024 blocks remain unverified.
+A separate local harness used n42-ra's multistream listener, yamux session, RPC decoder and Snappy response encoder on one Unix socket pair. It decoded requests for seven blocks starting at height 1 and one starting at height 7 after returning six. The CLI produced the output above and rejected a missing reward in the second reply. This exercised the sibling protocol modules with recorded bodies. Noise, identify, a full sibling node connection and a chain longer than 1024 blocks remain unverified.
 
 ## Verify an offline recording
 

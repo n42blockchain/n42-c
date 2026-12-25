@@ -1,6 +1,7 @@
 #include "peer.hpp"
 #include <algorithm>
 #include <bit>
+#include <arpa/inet.h>
 #include <boost/crc.hpp>
 #include <cerrno>
 #include <sys/socket.h>
@@ -29,19 +30,93 @@ bool receive(int fd, std::span<unsigned char> bytes) {
     return true;
 }
 
-bool negotiate(int fd, std::string_view protocol) {
+enum : unsigned char { data = 0, update = 1, ping = 2 };
+enum : unsigned char { syn = 1, ack = 2, fin = 4, reset = 8 };
+
+bool send_header(int fd, unsigned char kind, unsigned char flags, uint32_t id, uint32_t value) {
+    uint32_t words[]{htonl((uint32_t(kind) << 16) | flags), htonl(id), htonl(value)};
+    return send_all(fd, {reinterpret_cast<const unsigned char*>(words), sizeof words});
+}
+}
+
+bool PeerStream::write(Bytes bytes, bool finish) {
+    // Negotiation and our single request fit in the initial send window.
+    if (id && !send_header(fd, data, finish ? fin : 0, id, bytes.size())) return false;
+    return send_all(fd, bytes) && (id || !finish || !shutdown(fd, SHUT_WR));
+}
+
+bool PeerStream::next_frame() {
+    constexpr uint32_t window = 256 << 10;
+    if (remaining || ended || failed) return !failed;
+    failed = true;
+    if (consumed >= window / 2) {
+        if (!send_header(fd, update, 0, id, consumed)) return false;
+        consumed = 0;
+    }
+    // Bound control traffic between data frames. Never treat transport EOF as FIN.
+    for (int i = 0; i < 128; ++i) {
+        uint32_t words[3];
+        if (!receive(fd, {reinterpret_cast<unsigned char*>(words), sizeof words})) return false;
+        auto tag = ntohl(words[0]), stream = ntohl(words[1]), value = ntohl(words[2]);
+        auto kind = tag >> 16, flags = tag & 0xffff;
+        if (kind == ping && !stream && flags == syn) {
+            if (!send_header(fd, ping, ack, 0, value)) return false;
+            continue;
+        }
+        if (kind > update || !stream || flags > 15) return false;
+        if (!(stream & 1)) {
+            // Decline unsolicited inbound streams, including identify.
+            if ((flags & syn) && !send_header(fd, update, reset, stream, 0)) return false;
+            if (kind == data) {
+                if (value > window) return false;
+                Data discard(value);
+                if (!receive(fd, discard)) return false;
+            }
+            continue;
+        }
+        if (stream < id && kind == update) continue;
+        if (stream != id || (flags & (syn | reset))) return false;
+        if (kind == data) {
+            if (value > window - consumed) return false;
+            remaining = value;
+            consumed += value;
+        }
+        ended = flags & fin;
+        if (remaining || ended) {
+            failed = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PeerStream::read(std::span<unsigned char> bytes) {
+    if (!id) return receive(fd, bytes);
+    while (!bytes.empty()) {
+        if (!next_frame() || !remaining) return false;
+        auto n = std::min<size_t>(remaining, bytes.size());
+        if (!receive(fd, bytes.first(n))) return false;
+        remaining -= n;
+        bytes = bytes.subspan(n);
+    }
+    return true;
+}
+
+bool PeerStream::negotiate(std::string_view protocol) {
+    if (id && !send_header(fd, update, syn, id, 0)) return false;
     for (auto line : {std::string_view("/multistream/1.0.0"), protocol}) {
         Data message{static_cast<unsigned char>(line.size() + 1)};
         message.insert(message.end(), line.begin(), line.end());
         message.push_back('\n');
         unsigned char length;
-        if (!send_all(fd, message) || !receive(fd, {&length, 1}) || length != message.front()) return false;
+        if (!write(message) || !read({&length, 1}) || length != message.front()) return false;
         Data echo(length);
-        if (!receive(fd, echo) || !std::equal(echo.begin(), echo.end(), message.begin() + 1)) return false;
+        if (!read(echo) || !std::equal(echo.begin(), echo.end(), message.begin() + 1)) return false;
     }
     return true;
 }
 
+namespace {
 uint32_t checksum(Bytes data) {
     boost::crc_optimal<32, 0x1edc6f41, 0xffffffff, 0xffffffff, true, true> crc;
     crc.process_bytes(data.data(), data.size());
@@ -166,21 +241,21 @@ bool decompress(Bytes in, Data& out, size_t limit) {
 constexpr size_t status_size = 72;
 constexpr unsigned char offsets[] = {8, 0, 0, 0, 40, 0, 0, 0};
 
-Data read_chunk(int fd, size_t limit) {
-    auto size = read_length([&](unsigned char& byte) { return receive(fd, {&byte, 1}); }, limit);
+Data read_chunk(PeerStream& stream, size_t limit) {
+    auto size = read_length([&](unsigned char& byte) { return stream.read({&byte, 1}); }, limit);
     unsigned char prefix[sizeof magic];
-    if (!size || !receive(fd, prefix) || !std::ranges::equal(magic, prefix)) return {};
+    if (!size || !stream.read(prefix) || !std::ranges::equal(magic, prefix)) return {};
     size_t budget = 65536 + 2 * size;
     Data ssz;
     while (ssz.size() < size) {
         unsigned char header[8];
-        if (!receive(fd, header) || header[0] > 1) return {};
+        if (!stream.read(header) || header[0] > 1) return {};
         auto length = little(Bytes(header).subspan(1, 3));
         auto remaining = std::min<size_t>(65536, size - ssz.size());
         if (length <= 4 || length > 4 + 32 + remaining * 7 / 6 || length + 4 > budget) return {};
         budget -= length + 4;
         Data body(length - 4), decoded;
-        if (!receive(fd, body)) return {};
+        if (!stream.read(body)) return {};
         if (header[0]) decoded = std::move(body);
         else if (!decompress(body, decoded, remaining)) return {};
         if (decoded.size() > remaining ||
@@ -191,17 +266,20 @@ Data read_chunk(int fd, size_t limit) {
 }
 }
 
-std::optional<uint64_t> peer_status(int fd, const codec::Hash& genesis, uint64_t height) {
-    if (!negotiate(fd, "/rpc/status/1/ssz_snappy")) return {};
+std::optional<uint64_t> peer_status(int fd, const codec::Hash& genesis, uint64_t height, bool yamux) {
+    if (yamux && !PeerStream(fd).negotiate("/yamux/1.0.0")) return {};
+    PeerStream stream(fd, yamux ? 1 : 0);
+    if (!stream.negotiate("/rpc/status/1/ssz_snappy")) return {};
     codec::Data local(status_size);
     std::copy(std::begin(offsets), std::end(offsets), local.begin());
     // SSZ reverses each 8-byte limb independently.
     for (size_t i = 0; i < genesis.size(); ++i) local[8 + i] = genesis[i ^ 7];
     for (size_t i = 0; i < 8; ++i) local[64 + i] = height >> (8 * i);
-    if (!send_all(fd, frame(local)) || shutdown(fd, SHUT_WR)) return {};
+    if (!stream.write(frame(local), true)) return {};
     unsigned char code;
-    if (!receive(fd, {&code, 1}) || code) return {};
-    auto remote = read_chunk(fd, status_size);
+    if (!stream.read({&code, 1}) || code) return {};
+    auto remote = read_chunk(stream, status_size);
+    if (yamux && !stream.finished()) return {};
     // Require both offsets, the entire genesis hash and zero high limbs of the height.
     if (remote.size() != status_size || !std::equal(local.begin(), local.begin() + 64, remote.begin())) return {};
     uint64_t head = 0;
@@ -209,24 +287,25 @@ std::optional<uint64_t> peer_status(int fd, const codec::Hash& genesis, uint64_t
     return head;
 }
 
-bool request_range(int fd, uint64_t start, uint64_t count) {
-    if (!start || !count || count > 1024 || !negotiate(fd, "/rpc/bodies_by_range/1/ssz_snappy")) return false;
+bool PeerStream::request_range(uint64_t start, uint64_t count) {
+    if (!start || !count || count > 1024 || !negotiate("/rpc/bodies_by_range/1/ssz_snappy")) return false;
     codec::Data request(52);
     request[0] = 20;
     for (size_t i = 0; i < 8; ++i) request[4 + i] = count >> (8 * i);
     request[12] = 1; // Step
     for (size_t i = 0; i < 8; ++i) request[44 + i] = start >> (8 * i);
-    return send_all(fd, frame(request)) && !shutdown(fd, SHUT_WR);
+    return write(frame(request), true);
 }
 
-codec::Data read_body(int fd, const codec::Hash& genesis) {
+codec::Data PeerStream::read_body(const codec::Hash& genesis) {
     unsigned char code, digest[4];
-    if (!receive(fd, {&code, 1}) || code || !receive(fd, digest) ||
+    if (!read({&code, 1}) || code || !read(digest) ||
         !std::equal(std::begin(digest), std::end(digest), genesis.begin())) return {};
-    return read_chunk(fd, 64 << 20);
+    return read_chunk(*this, 64 << 20);
 }
 
-bool range_finished(int fd) {
+bool PeerStream::finished() {
+    if (id) return next_frame() && ended && !remaining;
     unsigned char extra;
     ssize_t n;
     do n = recv(fd, &extra, 1, MSG_PEEK); while (n < 0 && errno == EINTR);

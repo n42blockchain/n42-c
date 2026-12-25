@@ -70,6 +70,50 @@ static bool serve(int fd, std::string_view protocol, Bytes reply, bool resumed =
     return send(fd, reply.data(), reply.size(), MSG_NOSIGNAL) == ssize_t(reply.size()) && !shutdown(fd, SHUT_WR);
 }
 
+static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset) {
+    auto expect = [&](Bytes bytes) {
+        Data msg(bytes.size());
+        return recv(fd, msg.data(), msg.size(), MSG_WAITALL) == ssize_t(msg.size()) &&
+               std::equal(msg.begin(), msg.end(), bytes.begin());
+    };
+    auto send_bytes = [&](Bytes bytes) {
+        return send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL) == ssize_t(bytes.size());
+    };
+    auto header = [](unsigned char kind, unsigned char flags, unsigned char id, size_t size) {
+        return Data{0, kind, 0, flags, 0, 0, 0, id, 0, 0,
+                    static_cast<unsigned char>(size >> 8), static_cast<unsigned char>(size)};
+    };
+    auto select = [&](unsigned char id, std::string_view protocol) {
+        for (auto line : {std::string_view("/multistream/1.0.0\n"), protocol}) {
+            Data msg{static_cast<unsigned char>(line.size())};
+            msg.insert(msg.end(), line.begin(), line.end());
+            if (id && !expect(header(0, 0, id, msg.size()))) return false;
+            if (!expect(msg)) return false;
+            if (id == 1 && line == "/multistream/1.0.0\n" && !expect(header(2, 2, 0, 42))) return false;
+            if ((id && !send_bytes(header(0, 0, id, msg.size()))) || !send_bytes(msg)) return false;
+        }
+        return true;
+    };
+    if (!select(0, "/yamux/1.0.0\n")) return false;
+    if (!send_bytes(header(2, 1, 0, 42))) return false;
+    unsigned char id = 1;
+    for (Bytes reply : {status, first, last}) {
+        if (!expect(header(1, 1, id, 0)) || !send_bytes(header(1, 2, id, 0)) ||
+            !select(id, id == 1 ? "/rpc/status/1/ssz_snappy\n" : "/rpc/bodies_by_range/1/ssz_snappy\n")) return false;
+        Data h(12);
+        if (recv(fd, h.data(), h.size(), MSG_WAITALL) != 12 || h != header(0, 4, id, h.back())) return false;
+        Data request(h.back());
+        if (request.size() < 19 || recv(fd, request.data(), request.size(), MSG_WAITALL) != ssize_t(request.size()) ||
+            request[0] != (id == 1 ? 72 : 52)) return false;
+        if (!send_bytes(header(0, 0, id, 3)) || !send_bytes(reply.first(3)) ||
+            !send_bytes(header(0, 0, id, reply.size() - 3)) || !send_bytes(reply.subspan(3))) return false;
+        if (reset && id == 5) return send_bytes(header(1, 8, id, 0));
+        if (!send_bytes(header(1, 4, id, 0))) return false;
+        id += 2;
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) return 1;
     std::string prefix = argv[1], path = prefix + "-genesis.json";
@@ -97,7 +141,7 @@ int main(int argc, char** argv) {
         return true;
     };
     if (!genesis || !verify_recording(*genesis, rows, unhex(head), encode)) return 1;
-    auto run = [&](int expected, size_t split = 0) {
+    auto run = [&](int expected, size_t split = 0, bool mux = false) {
         int a[2], b[2], c[2], out[2];
         if (split && socketpair(AF_UNIX, SOCK_STREAM, 0, c)) return false;
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, a) || socketpair(AF_UNIX, SOCK_STREAM, 0, b) || pipe(out)) return false;
@@ -106,7 +150,9 @@ int main(int argc, char** argv) {
             if (split) close(c[1]);
             close(a[1]); close(b[1]); close(out[0]);
             dup2(a[0], STDIN_FILENO); dup2(out[1], STDOUT_FILENO);
-            if (split)
+            if (mux)
+                execl(argv[2], argv[2], "peer-sync", path.c_str(), "yamux", head, nullptr);
+            else if (split)
                 execl(argv[2], argv[2], "peer-sync", path.c_str(), std::to_string(b[0]).c_str(),
                       std::to_string(c[0]).c_str(), head, nullptr);
             else
@@ -115,7 +161,8 @@ int main(int argc, char** argv) {
         }
         close(a[0]); close(b[0]); close(out[1]);
         if (split) close(c[0]);
-        bool ok = serve(a[1], "/rpc/status/1/ssz_snappy\n", status) &&
+        bool ok = mux ? multiplex(a[1], status, Bytes(answer).first(last), Bytes(answer).subspan(last), expected) :
+                  serve(a[1], "/rpc/status/1/ssz_snappy\n", status) &&
                   serve(b[1], "/rpc/bodies_by_range/1/ssz_snappy\n", Bytes(answer).first(split ? split : answer.size()));
         if (split) {
             ok = ok && serve(c[1], "/rpc/bodies_by_range/1/ssz_snappy\n", Bytes(answer).subspan(split), true);
@@ -130,7 +177,7 @@ int main(int argc, char** argv) {
             WEXITSTATUS(result) == expected && ok && n >= 0 && std::string_view(output, n) ==
             (expected ? "" : "{\"importedHeight\":6,\"checkedTransactions\":3}\n");
     };
-    if (!run(0) || !run(0, last)) return 1;
+    if (!run(0) || !run(0, last) || !run(0, 0, true) || !run(1, 0, true)) return 1;
     auto full = answer;
     answer.resize(last);
     if (!run(1)) return 1;

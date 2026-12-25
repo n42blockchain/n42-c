@@ -45,7 +45,7 @@ int main(int argc, char** argv) try {
     if (!sync && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c peer-sync GENESIS RANGE_FD... HEAD_HASH\n"
+        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux) HEAD_HASH\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
@@ -298,13 +298,14 @@ int main(int argc, char** argv) try {
         timeval timeout{5, 0};
         for (int option : {SO_RCVTIMEO, SO_SNDTIMEO})
             if (setsockopt(STDIN_FILENO, SOL_SOCKET, option, &timeout, sizeof timeout)) return 1;
-        auto head = n42::peer_status(STDIN_FILENO, header->hash, 0);
+        bool yamux = sync && argc == 5 && std::string_view(argv[3]) == "yamux";
+        auto head = n42::peer_status(STDIN_FILENO, header->hash, 0, yamux);
         if (!head) return 1;
 #ifdef N42_WITH_VM
         if (sync) {
             if (*head < 2) return 1;
             std::vector<int> ranges;
-            for (int i = 3; i < argc - 1; ++i) {
+            for (int i = 3; !yamux && i < argc - 1; ++i) {
                 int fd;
                 std::string_view arg(argv[i]);
                 auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), fd);
@@ -314,12 +315,12 @@ int main(int argc, char** argv) try {
                 ranges.push_back(fd);
             }
             auto target = n42::codec::unhex(argv[argc - 1]);
-            auto count = std::min<uint64_t>(*head, 1024 * ranges.size());
+            auto count = yamux ? *head : std::min<uint64_t>(*head, 1024 * ranges.size());
             n42::ReplayVM vm(*genesis);
             auto apply = [&](const auto& h, const auto* child, auto raw, auto paid) {
                 return !child || vm.apply(h, child, raw, paid);
             };
-            if (!n42::verify_range(*genesis, ranges, count, target, apply)) return 1;
+            if (!n42::verify_range(*genesis, ranges, count, target, apply, yamux ? STDIN_FILENO : -1)) return 1;
             std::cout << "{\"importedHeight\":" << vm.checked_blocks
                       << ",\"checkedTransactions\":" << vm.checked_txs << "}\n";
             return std::cout ? 0 : 1;
