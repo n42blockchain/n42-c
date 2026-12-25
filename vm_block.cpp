@@ -419,13 +419,13 @@ std::optional<Data> ProfileVoter::collect_gossip(std::span<const Data> packets, 
     return encode_certificate(*certificate, decisions);
 }
 
-std::optional<Data> ProfileVoter::collect_peer(PeerSocket& socket, Bytes local_vote) const {
+std::optional<Data> ProfileVoter::collect_peer(PeerSocket& socket, Bytes local_vote, Bytes block) const {
     auto peer = std::ref(socket);
-    return collect_peers({&peer, 1}, local_vote);
+    return collect_peers({&peer, 1}, local_vote, block);
 }
 
 std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
-    Bytes local_vote) const {
+    Bytes local_vote, Bytes block) const {
     const auto quorum = quorum_size(keys.size());
     if (peers.empty() || peers.size() > std::max<size_t>(1, keys.size() - 1)) return {};
     auto first = decode_consensus_gossip(local_vote);
@@ -437,14 +437,15 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     std::vector<size_t> positions(keys.size(), quorum);
     positions[index] = 0;
     votes.push_back(std::move(first));
+    const bool preparing = votes.front()[0] == 2;
     std::optional<Data> certificate;
     while (votes.size() < quorum) {
         auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
             auto decoded = decode_consensus_gossip(item.packet);
             Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
-            // A peer may have the phase's QC before we receive the last vote.
-            auto kind = votes.front()[0] == 2 ? 4 : 7;
-            if (bare.size() >= 49 && bare[0] == kind &&
+            // A CommitQC can arrive even before Prepared. Without the body leave it queued.
+            if (bare.size() >= 49 && ((preparing && bare[0] == 4) ||
+                (bare[0] == 7 && (!preparing || !block.empty()))) &&
                 std::ranges::equal(bare.subspan(5, 44), Bytes(votes.front()).subspan(5, 44))) {
                 certificate.emplace(bare.begin(), bare.end());
                 return true;
@@ -484,7 +485,11 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
             : decode_qc(qc);
         if (!cert || cert->view != load_little_u64(bare.data() + 5) ||
             !std::ranges::equal(bare.subspan(17, 32), cert->block)) return {};
-        if (bare.front() == 7 && !decide(qc)) return {};
+        if (bare.front() == 7) {
+            if (preparing) {
+                if (!enter_commit(cert->view, qc, block)) return {};
+            } else if (!decide(qc)) return {};
+        }
     }
     auto result = encode_certificate(*certificate, &decisions);
     if (!result) return {};

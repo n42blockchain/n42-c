@@ -875,8 +875,6 @@ int main(int argc, char** argv) {
                 auto entered = ProfileVoter(a, g).vote_peer(client_peer, stream, 3, h.time, {});
                 CHECK(entered && entered->view == 10 && entered->vote.empty());
             }
-            close(pair[0]);
-            close(pair[1]);
             close(other_pair[0]);
             close(other_pair[1]);
             close(idle_pair[0]);
@@ -907,7 +905,17 @@ int main(int argc, char** argv) {
                 CHECK(!follower().reserve(block, view, view, justify, proposal, h.time));
                 CHECK(!follower().reserve_commit(view, qc, block));
             } else if (view == 15 || view == 17) {
-                if (view == 15) CHECK(follower().reserve(block, view, view, justify, proposal, h.time));
+                Data vote;
+                if (view == 15) {
+                    secret = secrets[3];
+                    auto first = follower().handle_gossip(encode_consensus_gossip(offer), lookup, view, h.time, sign);
+                    secret = secrets[proposer];
+                    CHECK(first && !first->vote.empty());
+                    vote = first->vote;
+                    CHECK(script.send_all(frame(2, 0, publication(decisions, published))));
+                    CHECK(!follower().collect_peer(client_peer, vote, conflict));
+                    CHECK(follower().recover().value().block == parent.hash);
+                }
                 auto current = view == 15 ? 15 : 16;
                 CHECK(!follower().decide(decision));
                 auto damaged = decision;
@@ -919,10 +927,23 @@ int main(int argc, char** argv) {
                 auto wrong = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, view, bad.hash), bad.hash);
                 CHECK(!follower().enter_commit(current, wrong, invalid));
                 CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", view == 15 ? "decision-7" : "round1", 1) == 0);
-                CHECK(!follower().enter_commit(current, decision, block));
+                if (view == 15) {
+                    CHECK(script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(decide)))));
+                    CHECK(!follower().collect_peer(client_peer, vote, block));
+                    unsigned char extra;
+                    CHECK(recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0);
+                } else CHECK(!follower().enter_commit(current, decision, block));
                 CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
                 CHECK(follower().recover().value().block == (view == 15 ? parent.hash : h.hash));
-                CHECK(follower().enter_commit(current, decision, block) == view + 1);
+                if (view == 15) {
+                    // Decide overtakes Prepared and the remaining Votes.
+                    CHECK(script.send_all(frame(2, 0, publication(decisions, published))));
+                    auto result = follower().collect_peer(client_peer, vote, block);
+                    CHECK(result && decode_consensus_gossip(*result) == decide);
+                    CHECK(expect(frame(1, 0, publication(topic, *result))));
+                    CHECK(expect(frame(1, 0, publication(decisions, published))));
+                    CHECK(follower().recover().value().block == h.hash);
+                } else CHECK(follower().enter_commit(current, decision, block) == view + 1);
                 CHECK(follower().recover().value().view == view);
                 CHECK(!follower().reserve_commit(view, qc, block));
                 auto rival = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, view, other.hash), other.hash);
@@ -978,6 +999,8 @@ int main(int argc, char** argv) {
                 auto retry = follower().reserve_timeout(view);
                 CHECK(retry && retry->message == expected && retry->high_qc == qc);
             }
+            close(pair[0]);
+            close(pair[1]);
             prior_qc = qc;
             auto competing = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view + 1, other.hash));
             CHECK(!follower().reserve(conflict, view + 1, view + 1, justify, competing, other.time));
