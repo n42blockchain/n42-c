@@ -150,7 +150,15 @@ The test connects the CLI to a disposable Ed25519 responder over a Unix socket p
 
 A separate Unix socket test with n42-ra protocol modules and recorded bodies also advanced from 6 to 7. It checked reverse status, decoded requests (1, 6) and (7, 1), and produced the same six imports and three checked transactions. A wrong identity pin, missing reward or changed ciphertext failed without success output. Both tests use disposable responders. A separate live TCP run used four local n42-ra members at revision 7df2b7d with disposable keys and transfers on chain 7742. All four finalized the same block at height 9. With the final hash pinned at height 5, n42-c imported through 4 and checked 20 transactions. A fresh process using the same store and a pin at 9 imported through 8 and checked another 21. The last header confirms its parent.
 
-This local experiment used a temporary rustc build of the n42-ra Rust dialect sources with proof annotations removed and adaptations for Rust and macOS. The standard Rattle build and a network with all four sibling clients remain unverified.
+This local experiment used a temporary rustc build of the n42-ra Rust dialect sources with proof annotations removed and adaptations for Rust and macOS. The standard Rattle build remains unverified.
+
+### Local mixed network on macOS
+
+Two disposable Profile 1 networks used four or seven n42-ra validators (`c5eb233`, adapted rustc build). N42-gov5 (`947640b1f`) and n42-26 (`2a01c6a6`) followed the chain. N42-rs (`0d908112b`) ran an observer and its execution client. The Rust builds used nightly with the filetime feature enabled. The n42-26 test copy widened macOS disk counters to u64 and used its pinned Reth patch set.
+
+All RPC nodes agreed on genesis and on the block hash, parent hash, state root, transaction root and receipts root at each height from 1 through 12. The C++ client pinned hashes from gov5, downloaded from rotating n42-ra peers and restarted with the same store at targets 4, 8 and 12. It confirmed execution through height 11 in both runs, checking 49 and 46 transactions respectively. It did not vote on either network.
+
+On the seven-validator full mesh, some loopback peers closed the connection before Noise negotiation. A different peer served the same chain. The seven-validator run above used a ring between validators. The cause of the full-mesh disconnects remains open.
 
 ## Reserve HotStuff-2 votes
 
@@ -527,7 +535,7 @@ Create `.git/n42-run/STOP` to stop after the current segment. Remove it before r
 ## Roadmap
 
 1. Read-only Profile 1 sync and restart demonstrated against local n42-ra members as described above.
-2. Complete HotStuff-2 voting and crash recovery. Local VM voting validates raw proposals and replays both certificates and block bodies from genesis. Persist confirmed execution state for the voter, then integrate highQC adoption, timeouts and network votes. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
+2. Complete HotStuff-2 voting and crash recovery. Local VM voting validates raw proposals and replays both certificates and block bodies from genesis. Persist confirmed execution state for the voter, then integrate highQC adoption, timeouts and network votes. Test C++ as a voting member alongside N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
 3. Benchmark a journal against account snapshots. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
 4. Build Ethereum execution and consensus layers with separate fork rules, state commitments and interoperability tests.
 
