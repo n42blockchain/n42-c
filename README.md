@@ -4,7 +4,7 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. The library can reserve durable Round-1 votes and CommitVotes for an external signer and replay locally committed blocks from disk. Continuous sync, general EVM execution, network voting and an RPC server are pending. Keep real keys and funds out of tests.
+**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. The VM library validates local Profile 1 proposals before releasing vote messages to an external signer. It replays committed blocks and outstanding locks from disk. Continuous sync, general EVM execution, network voting and an RPC server are pending. Keep real keys and funds out of tests.
 
 ## Build
 
@@ -170,6 +170,16 @@ A CommitQC certifies block order. The importer must check the parent's execution
 
 Run `ctest --test-dir build -R '^voting$' -V`. A disposable one-member chain exercises signed conflicts, both vote phases, two decisions, restart, short writes, directory sync failure and missing history. Its importer recognizes two synthetic empty blocks. The VM and sanitizer builds execute both with STOP system contracts, check the first block's results against the committed child and reject a changed state root. These local tests do not simulate power loss or exercise mixed-client voting.
 
+### Vote on local Profile 1 blocks with the VM
+
+After provisioning, construct `ProfileVoter(round_one, genesis)` from `vm_block.hpp` with the parsed genesis object. It checks the chain ID, genesis hash and voter membership and uses the genesis committee in order. It supplies its own importer. Serialize all calls for a signer. Use this interface for both phases, decision and recovery.
+
+Call `reserve(block, current, view, justify, signature, now)` with the complete RLP block, proposal signature and local time in seconds. Pass empty justify bytes only for genesis. Otherwise supply a PrepareQC or CommitQC for the published tip at its decision view. The proposal justify is separate from the optional CommitQC in the header. The voter applies the same header, evidence, transaction and reward checks as peer sync. It executes the candidate and checks deferred parent results before reserving Round-1. Call `reserve_commit(current, prepare_qc, block)` and then `decide(commit_qc)`. The journal still gates both vote messages. On restart, `recover()` returns the published certificate only after replay also validates any outstanding lock.
+
+Each operation reads the local history into memory and replays from genesis. Only a direct successor is supported. An outstanding uncommitted lock permits only the same body. Execution state is temporary and the VM coverage limits below apply. The mobile registry root participates in the header hash but is not independently recomputed.
+
+With the n42-ra fixtures, run `ctest --test-dir build/vm -R '^profile_voting$' -V`. The test replaces the validator keys in the requests genesis, adjusts tenure and disables rewards. One local voter and three-of-four aggregate signatures drive two empty blocks through both phases and decisions. Fresh voter instances check recovery and reject a conflicting proposal, malformed body, invalid justify signature and wrong parent state root. This is a local fixture test. No peer participates in voting.
+
 ## Verify an offline recording
 
 Use a trusted genesis file and the expected final block hash. For the `requests` fixture below, run
@@ -199,7 +209,7 @@ cmake --build build --parallel 4
 ctest --test-dir build -V
 ```
 
-With both fixture sets, CTest runs 29 tests. The checks cover the following cases.
+With both fixture sets, CTest runs 27 tests by default. The checks cover the following cases.
 
 | Area | Evidence |
 | --- | --- |
@@ -236,7 +246,7 @@ The six VM suites reload from disk and continue where blocks remain. A separate 
 
 The execution layer checks canonical RLP fields for a caller-selected header format from Frontier through Prague. Tests reconstruct Mainnet, Sepolia and Holesky genesis headers using the supplied state roots. Holesky matches [Geth v1.15.11](https://github.com/ethereum/go-ethereum/blob/v1.15.11/params/config.go#L29). Using the N42-rs payload fixtures, the test rebuilds transaction and withdrawal roots and verifies one Shanghai and five Prague block hashes. It rejects nonempty ommers, nonzero difficulty and nonzero nonces for these formats. Four consecutive Prague links exercise parent hash, height, timestamp, gas bounds and base fee checks. The link check assumes the same fork and does not validate blob fees. The optional `eth_cancun` test checks Gnosis Deneb block 33,081,545. It reconstructs the header from nine transactions, eight withdrawals and the parent beacon root.
 
-For this extra test, place [N42-gov5 at 829708224](https://github.com/n42blockchain/N42-gov5/tree/829708224e328a3f4ac0ae0d38fec8b1089585b5) in `../N42-gov5` and rerun CMake. With all three sibling repositories, CTest runs 28 tests by default and 32 with the VM enabled.
+For this extra test, place [N42-gov5 at 829708224](https://github.com/n42blockchain/N42-gov5/tree/829708224e328a3f4ac0ae0d38fec8b1089585b5) in `../N42-gov5` and rerun CMake. With all three sibling repositories, CTest runs 29 tests by default and 34 with the VM enabled.
 
 The consensus layer encodes and decodes the 112-byte SSZ `BeaconBlockHeader` and the 208-byte `SignedBeaconBlockHeader`. It verifies the decoded signature over the message signing root. Tests reject truncated and oversized headers. Three cases check SSZ roots, proposer domains and signing roots against fastssz and N42-gov5. The verifier accepts a Go blst test signature and rejects a changed slot, wrong fork domain, altered signature and truncated inputs. Callers must supply the trusted proposer key, fork version and genesis validators root from beacon state. The withdrawal list test uses the Ethereum SSZ limit of 16, including a case with eight entries from the Gnosis fixture. It checks Ethereum encoding of those entries. Fork choice and Ethereum block execution are pending.
 
@@ -472,7 +482,7 @@ A separate case restores the old headers through height 4, corrupts `4.chk` and 
 
 ### VM test coverage
 
-With both fixture repositories, the VM build runs 33 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
+With both fixture repositories, the VM build runs 32 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
 
@@ -517,7 +527,7 @@ Create `.git/n42-run/STOP` to stop after the current segment. Remove it before r
 ## Roadmap
 
 1. Read-only Profile 1 sync and restart demonstrated against local n42-ra members as described above.
-2. Complete HotStuff-2 voting and crash recovery. Local decisions now persist both certificates and replay a consecutive chain. Connect the voter to full proposal import and durable execution state, then integrate highQC adoption, timeouts and network votes. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
+2. Complete HotStuff-2 voting and crash recovery. Local VM voting validates raw proposals and replays both certificates and block bodies from genesis. Persist confirmed execution state for the voter, then integrate highQC adoption, timeouts and network votes. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
 3. Benchmark a journal against account snapshots. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
 4. Build Ethereum execution and consensus layers with separate fork rules, state commitments and interoperability tests.
 

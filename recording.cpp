@@ -97,7 +97,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 std::istream* history, uint64_t* failed_row,
                                                 std::optional<uint64_t>* unexpected_height,
                                                 std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
-                                                std::vector<Data>* headers = nullptr) try {
+                                                std::vector<Data>* headers = nullptr, std::span<const Data> local = {}) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
@@ -163,6 +163,39 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         ++stats.transactions;
         return true;
     };
+    auto accept_body = [&](Bytes encoded) {
+        auto fields = take(encoded, true).value();
+        if (!encoded.empty()) return false;
+        auto header = take(fields, true).value();
+        auto txs = take(fields, true).value();
+        auto verifiers = take(fields, true).value();
+        auto rewards = take(fields, true).value();
+        auto encoded_header = list(header);
+        if (!fields.empty() || !verifiers.empty() || !accept_header(decode_header(encoded_header).value())) return false;
+        if (headers) {
+            // Fetch the old tip again with its body. Its header confirmed the saved VM.
+            if (stats.blocks > headers->size()) headers->push_back(std::move(encoded_header));
+            else if (headers->back() != encoded_header) return false;
+        }
+        while (!txs.empty()) {
+            auto tx = take(txs).value();
+            if (raw.size() >= chain.back().limit / 21000 || !accept_tx(Data(tx.begin(), tx.end()))) return false;
+        }
+        while (!rewards.empty()) {
+            auto entry = take(rewards, true).value();
+            auto recipient = take(entry).value();
+            auto amount = take(entry).value();
+            if (paid.size() >= 2 || !entry.empty() || recipient.size() != 20 || amount.size() > 32 ||
+                (!amount.empty() && !amount.front())) return false;
+            Reward item{};
+            std::ranges::copy(recipient, item.address.begin());
+            for (auto byte : amount) item.wei = (item.wei << 8) | byte;
+            paid.push_back(item);
+        }
+        return true;
+    };
+    for (const auto& block : local)
+        if (!accept_body(block)) return {};
     if (headers && !headers->empty()) {
         if (headers->size() < 2 || headers->size() > count || headers->size() > available) return {};
         headers_only = headers->size() - 1;
@@ -190,35 +223,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             // Only a clean EOF between complete bodies permits continuation.
             if (i && stream.finished()) break;
             auto block = stream.read_body(chain.front().hash);
-            Bytes encoded = block;
-            auto fields = take(encoded, true).value();
-            if (!encoded.empty()) return {};
-            auto header = take(fields, true).value();
-            auto txs = take(fields, true).value();
-            auto verifiers = take(fields, true).value();
-            auto rewards = take(fields, true).value();
-            auto encoded_header = list(header);
-            if (!fields.empty() || !verifiers.empty() || !accept_header(decode_header(encoded_header).value())) return {};
-            if (headers) {
-                // Fetch the old tip again with its body. Its header confirmed the saved VM.
-                if (stats.blocks > headers->size()) headers->push_back(std::move(encoded_header));
-                else if (headers->back() != encoded_header) return {};
-            }
-            while (!txs.empty()) {
-                auto tx = take(txs).value();
-                if (raw.size() >= chain.back().limit / 21000 || !accept_tx(Data(tx.begin(), tx.end()))) return {};
-            }
-            while (!rewards.empty()) {
-                auto entry = take(rewards, true).value();
-                auto recipient = take(entry).value();
-                auto amount = take(entry).value();
-                if (paid.size() >= 2 || !entry.empty() || recipient.size() != 20 || amount.size() > 32 ||
-                    (!amount.empty() && !amount.front())) return {};
-                Reward item{};
-                std::ranges::copy(recipient, item.address.begin());
-                for (auto byte : amount) item.wei = (item.wei << 8) | byte;
-                paid.push_back(item);
-            }
+            if (!accept_body(block)) return {};
         }
         if (!stream.finished()) return {};
     }
@@ -246,6 +251,12 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     return stats;
 } catch (const std::exception&) {
     return {};
+}
+
+bool verify_local_chain(const boost::json::object& genesis, std::span<const Data> blocks,
+                        const Hash& head, const BlockVisitor& visit) {
+    return visit && verify_blocks(genesis, nullptr, head, visit, 0, nullptr, nullptr, nullptr,
+                                  {}, blocks.size(), nullptr, 0, nullptr, blocks).has_value();
 }
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,

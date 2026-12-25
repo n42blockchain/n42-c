@@ -5,6 +5,8 @@
 #include <functional>
 
 namespace n42 {
+std::optional<Header> block_header(codec::Bytes raw);
+
 struct RoundOne {
     std::filesystem::path directory;
     uint64_t chain_id;

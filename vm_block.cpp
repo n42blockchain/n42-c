@@ -1,4 +1,7 @@
 #include "vm_block.hpp"
+#include "block_zero.hpp"
+#include "recording.hpp"
+#include "seal.hpp"
 #include "contract.hpp"
 #include "journal.hpp"
 #include "system_calls.hpp"
@@ -6,6 +9,8 @@
 #include <boost/json.hpp>
 
 namespace n42 {
+using namespace codec;
+
 ReplayVM::ReplayVM(const boost::json::object& genesis, bool record)
   : chain_id(genesis.at("config").at("chainId").to_number<uint64_t>()),
     accounts(read_accounts(genesis.at("alloc").as_object()).value()) {
@@ -56,5 +61,103 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     } else state.apply(writes);
     accounts.swap(staged);
     return result;
+}
+
+
+ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config)
+    : local(std::move(voter)), genesis(config) {
+    auto zero = block_zero(genesis);
+    if (!zero || keccak(*zero) != local.genesis ||
+        genesis.at("config").at("chainId").to_number<uint64_t>() != local.chain_id)
+        throw std::invalid_argument("voter genesis mismatch");
+    const auto& hs = genesis.at("config").at("hotstuff");
+    tenure = hs.at("leaderTenure").to_number<uint64_t>();
+    for (const auto& v : hs.at("validators").as_array()) {
+        Address address;
+        std::ranges::copy(unhex(v.at("address").as_string()), address.begin());
+        members.push_back(address);
+        keys.push_back(unhex(v.at("blsKey").as_string()));
+    }
+    if (std::ranges::find(keys, local.voter_key) == keys.end())
+        throw std::invalid_argument("voter outside committee");
+}
+
+std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate) const {
+    if (candidate.size() > 64 << 20) return {};
+    std::vector<Data> blocks;
+    Hash head = local.genesis;
+    // Collect journal bodies privately. No decision or vote can escape before VM replay.
+    voter.import_block = [&](Bytes raw) -> std::optional<Hash> {
+        auto h = block_header(raw);
+        if (!h) return {};
+        blocks.emplace_back(raw.begin(), raw.end());
+        head = h->hash;
+        return head;
+    };
+    auto tip = voter.recover(keys);
+    voter.import_block = {};
+    if (!tip) return {};
+    const auto saved = blocks.size();
+    if (!candidate.empty()) {
+        auto h = block_header(candidate);
+        if (!h || h->parent != tip->block) return {};
+        if (head == tip->block) {
+            blocks.emplace_back(candidate.begin(), candidate.end());
+            head = h->hash;
+        } else if (!std::ranges::equal(blocks.back(), candidate)) return {};
+    }
+    if (blocks.empty()) return tip;
+    ReplayVM vm(genesis);
+    if (!verify_local_chain(genesis, blocks, head, [&](const Header& h, const Header* child,
+                std::span<const Data> raw, std::span<const Reward> paid) {
+            return vm.apply(h, child, raw, paid);
+        })) return {};
+    // Under the write lock accept only the revalidated lock or the exact new body.
+    Data prior;
+    if (saved && saved < blocks.size()) prior = std::move(blocks[saved - 1]);
+    voter.import_block = [prior = std::move(prior), last = std::move(blocks.back()), head,
+                          parent = tip->block](Bytes raw) -> std::optional<Hash> {
+        if (std::ranges::equal(raw, last)) return head;
+        if (!prior.empty() && std::ranges::equal(raw, prior)) return parent;
+        return {};
+    };
+    return tip;
+}
+
+std::optional<Data> ProfileVoter::reserve(Bytes block, uint64_t current, uint64_t view,
+    Bytes justify, Bytes signature, uint64_t now) const {
+    if (block.empty() || block.size() > 64 << 20) return {};
+    auto h = block_header(block);
+    if (!h) return {};
+    Certificate parent{0, local.genesis, 0};
+    if (!justify.empty()) {
+        auto qc = verify_qc(justify, keys, local.chain_id, local.genesis, VotePhase::prepare);
+        if (!qc) qc = verify_qc(justify, keys, local.chain_id, local.genesis, VotePhase::commit);
+        if (!qc) return {};
+        parent = *qc;
+    }
+    if (!proposal_header_ok(*h, view, parent, members, tenure) || current != view ||
+        !live_time_ok(h->time, now)) return {};
+    auto voter = local;
+    auto tip = replay(voter, block);
+    if (!tip || tip->block != parent.block || tip->view != parent.view) return {};
+    return voter.reserve(*h, current, view, parent, *tip, {}, members, tenure,
+                         keys[*leader(keys.size(), tenure, view)], signature, now);
+}
+
+std::optional<Data> ProfileVoter::reserve_commit(uint64_t current, Bytes prepare, Bytes block) const {
+    auto voter = local;
+    if (block.empty() || !replay(voter, block)) return {};
+    return voter.reserve_commit(current, prepare, block, keys);
+}
+
+bool ProfileVoter::decide(Bytes commit) const {
+    auto voter = local;
+    return replay(voter) && voter.decide(commit, keys);
+}
+
+std::optional<Certificate> ProfileVoter::recover() const {
+    auto voter = local;
+    return replay(voter);
 }
 }

@@ -111,14 +111,6 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false) {
     return record;
 }
 
-std::optional<Header> block_header(Bytes raw) {
-    auto fields = take(raw, true);
-    if (!fields || !raw.empty()) return {};
-    auto header = take(*fields, true);
-    if (!header) return {};
-    return decode_header(list(*header));
-}
-
 std::optional<Certificate> paired(const RoundOne& voter, Bytes prepare, Bytes commit,
                                   std::span<const Data> keys) {
     auto cert = verify_qc(commit, keys, voter.chain_id, voter.genesis, VotePhase::commit);
@@ -131,6 +123,14 @@ std::optional<Certificate> paired(const RoundOne& voter, Bytes prepare, Bytes co
 auto decision_path(const RoundOne& voter, uint64_t height) {
     return voter.directory / ("decision-" + std::to_string(height));
 }
+}
+
+std::optional<Header> block_header(Bytes raw) {
+    auto fields = take(raw, true);
+    if (!fields || !raw.empty()) return {};
+    auto header = take(*fields, true);
+    if (!header) return {};
+    return decode_header(list(*header));
 }
 
 bool RoundOne::initialize(VoteWatermarks marks) const {

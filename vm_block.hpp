@@ -1,5 +1,6 @@
 #pragma once
 #include "transfer.hpp"
+#include "voting.hpp"
 
 namespace n42 {
 struct ReplayVM {
@@ -12,6 +13,26 @@ struct ReplayVM {
     StateTree state;
     std::optional<codec::Data> journal;
     size_t checked_blocks{}, checked_txs{}, tip_txs{};
+};
+
+// Serialized local voting on direct successors of the durable committed tip.
+class ProfileVoter {
+    RoundOne local;
+    boost::json::object genesis;
+    std::vector<Address> members;
+    std::vector<codec::Data> keys;
+    uint64_t tenure;
+
+    std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {}) const;
+
+public:
+    // Throws on invalid trusted genesis or signer configuration.
+    ProfileVoter(RoundOne voter, const boost::json::object& config);
+    std::optional<codec::Data> reserve(codec::Bytes block, uint64_t current, uint64_t view,
+        codec::Bytes justify, codec::Bytes signature, uint64_t now) const;
+    std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare, codec::Bytes block) const;
+    bool decide(codec::Bytes commit) const;
+    std::optional<Certificate> recover() const;
 };
 
 struct BlockResult {

@@ -4,6 +4,10 @@
 #include "execution.hpp"
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "genesis.hpp"
+#include "block_zero.hpp"
+#include <boost/algorithm/hex.hpp>
+#include <boost/json.hpp>
 #endif
 #include <blst.h>
 #include <algorithm>
@@ -19,7 +23,7 @@ using namespace n42::codec;
 namespace fs = std::filesystem;
 #define CHECK(x) do { if (!(x)) { std::cerr << "Failed line " << __LINE__ << '\n'; return 1; } } while (0)
 
-int main() {
+int main(int argc, char** argv) {
     auto dir = fs::temp_directory_path() / ("n42-vote-" + std::to_string(getpid()));
     CHECK(fs::create_directory(dir));
     Hash seed{17};
@@ -39,6 +43,132 @@ int main() {
         return bytes;
     };
 
+#ifdef N42_WITH_VM
+    if (argc == 2) {
+        std::ifstream file(argv[1]);
+        auto g = boost::json::parse(file).as_object();
+        auto& config = g.at("config").as_object();
+        auto& hs = config.at("hotstuff").as_object();
+        hs["leaderTenure"] = 10;
+        hs["devBlockReward"] = "0";
+        auto hex = [](Bytes bytes) {
+            std::string text = "0x";
+            boost::algorithm::hex_lower(bytes.begin(), bytes.end(), std::back_inserter(text));
+            return text;
+        };
+        std::array<blst_scalar, 4> secrets;
+        auto& members = hs.at("validators").as_array();
+        CHECK(members.size() == secrets.size());
+        for (unsigned i = 0; i < secrets.size(); ++i) {
+            seed[0] = 17 + i;
+            blst_keygen(&secrets[i], seed.data(), seed.size(), nullptr, 0);
+            blst_sk_to_pk_in_g1(&pk, &secrets[i]);
+            Data pub(48);
+            blst_p1_compress(pub.data(), &pk);
+            members[i].as_object()["blsKey"] = hex(pub);
+        }
+        g["extraData"] = hex(config_digest(config).value());
+        auto parent = decode_header(block_zero(g).value()).value();
+        auto genesis = parent.hash;
+        ReplayVM vm(g);
+        RoundOne local{dir, vm.chain_id, genesis, key};
+        CHECK(local.initialize({}));
+        auto voter = [&] { return ProfileVoter(local, g); };
+        auto maker = unhex(members[0].at("address").as_string());
+        Hash requests = parent.requests_hash;
+        Hash evidence{};
+        Data justify;
+        for (unsigned char view : {1, 2}) {
+            auto build = [&](unsigned delay, bool wrong_root) {
+                std::array<Data, 24> fields;
+                for (auto i : {0, 1, 3, 4, 5, 13, 16, 19, 20, 23}) fields[i].resize(32);
+                std::ranges::copy(parent.hash, fields[0].begin());
+                fields[2] = maker;
+                std::ranges::copy(vm.state.root(), fields[3].begin());
+                if (wrong_root) fields[3][0] ^= 1;
+                std::ranges::copy(transaction_root({}), fields[4].begin());
+                std::ranges::copy(view == 1 ? parent.receipts_root : receipts_root({}), fields[5].begin());
+                fields[6].resize(256);
+                fields[8] = fields[22] = {view};
+                export_bits(Fee(parent.limit), std::back_inserter(fields[9]), 8);
+                export_bits(Fee(parent.time + delay), std::back_inserter(fields[11]), 8);
+                fields[12] = {'N','4','2','H',view};
+                fields[12].resize(12);
+                append(fields[12], justify);
+                fields[12].resize(fields[12].size() + 96);
+                fields[14].resize(8);
+                export_bits(*next_fee(parent.fee, parent.used, parent.limit), std::back_inserter(fields[15]), 8);
+                std::ranges::copy(rewards_root({}), fields[16].begin());
+                std::ranges::copy(evidence, fields[19].begin());
+                std::ranges::copy(requests, fields[20].begin());
+                std::array<Bytes, 24> spans;
+                std::copy(fields.begin(), fields.end(), spans.begin());
+                std::ranges::copy(sign(seal_hash(spans)), fields[12].end() - 96);
+                Data payload;
+                for (auto& field : fields) append(payload, rlp(field));
+                auto header = list(payload);
+                auto h = decode_header(header).value();
+                append(header, Data{0xc0, 0xc0, 0xc0});
+                return std::pair{h, list(header)};
+            };
+            auto [h, block] = build(8, false);
+            auto reserve = [&](const Header& candidate, Bytes raw) {
+                auto signature = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, candidate.hash));
+                return voter().reserve(raw, view, view, justify, signature, parent.time + 16);
+            };
+            auto [bad, invalid] = build(8, true);
+            CHECK(!reserve(bad, invalid));
+            block.back() = 0x80;
+            CHECK(!reserve(h, block));
+            block.back() = 0xc0;
+            if (view == 2) {
+                justify[48] ^= 1;
+                CHECK(!reserve(h, block));
+                justify[48] ^= 1;
+            }
+            auto prepare = reserve(h, block);
+            CHECK(prepare);
+            auto [other, conflict] = build(16, false);
+            CHECK(!reserve(other, conflict));
+            auto quorum = [&](Bytes message) {
+                blst_p2 aggregate{};
+                for (unsigned i = 0; i < 3; ++i) {
+                    secret = secrets[i];
+                    blst_p2_affine sig;
+                    auto bytes = sign(message);
+                    blst_p2_uncompress(&sig, bytes.data());
+                    blst_p2_add_or_double_affine(&aggregate, &aggregate, &sig);
+                }
+                secret = secrets[0];
+                Data qc(151);
+                qc[0] = view;
+                qc[8] = 32;
+                std::ranges::copy(h.hash, qc.begin() + 12);
+                qc[44] = 96;
+                blst_p2_compress(qc.data() + 48, &aggregate);
+                qc[144] = 3;
+                qc[148] = 4;
+                qc[150] = 7;
+                return qc;
+            };
+            auto commit = voter().reserve_commit(view, quorum(*prepare), block);
+            CHECK(commit && voter().recover().value().block == parent.hash);
+            justify = quorum(*commit);
+            CHECK(voter().decide(justify));
+            CHECK(voter().recover().value().block == h.hash);
+            auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, {}, {});
+            CHECK(result);
+            requests = result->requests;
+            parent = h;
+            CommitteePool pool{{}, 200000, 512, 1000000};
+            pool.seed.fill(1);
+            evidence = evidence_root(parent, pool).value();
+        }
+        fs::remove_all(dir);
+        std::cout << "Verified two Profile 1 decisions with four disposable validators and VM replay\n";
+        return 0;
+    }
+#endif
     RoundOne voter{dir, 7742, Hash{9}, key};
     std::array<Address, 1> validators{Address{1}};
     Header parent{};

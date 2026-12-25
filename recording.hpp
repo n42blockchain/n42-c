@@ -22,6 +22,10 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
                                                 uint64_t* failed_row = nullptr,
                                                 std::optional<uint64_t>* unexpected_height = nullptr);
 
+// Replay complete RLP bodies from genesis with the same checks as peer ranges.
+bool verify_local_chain(const boost::json::object& genesis, std::span<const codec::Data> blocks,
+                        const codec::Hash& head, const BlockVisitor& visit);
+
 class PeerSocket;
 // Stage visitor effects privately until the complete range matches a trusted head.
 // Optional RLP headers include the prior trusted tip. Discard changes on failure.
