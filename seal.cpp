@@ -57,11 +57,12 @@ bool verify_commit_qc(const Header& h, std::span<const codec::Data> keys, uint64
 codec::Data vote_message(VotePhase phase, uint64_t chain_id, const codec::Hash& genesis_hash,
                          uint64_t view, const codec::Hash& block) {
     codec::Data message{'N','4','2','H','2','V','4',static_cast<unsigned char>(phase)};
-    message.resize(phase == VotePhase::timeout ? 56 : phase == VotePhase::prepare ? 88 : 120);
+    const bool no_block = phase == VotePhase::timeout || phase == VotePhase::new_view;
+    message.resize(no_block ? 56 : phase == VotePhase::prepare ? 88 : 120);
     boost::endian::store_little_u64(message.data() + 8, chain_id);
     std::ranges::copy(genesis_hash, message.begin() + 16);
     boost::endian::store_little_u64(message.data() + 48, view);
-    if (phase != VotePhase::timeout) std::ranges::copy(block, message.begin() + 56);
+    if (!no_block) std::ranges::copy(block, message.begin() + 56);
     return message;
 }
 

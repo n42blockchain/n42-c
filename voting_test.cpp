@@ -326,7 +326,7 @@ int main(int argc, char** argv) {
             const bool split = view == 10 || view == 14;
             if (split) CHECK(!connect_peer(other_peer, other_script, other_pair[1]));
             // An early Timeout must survive the proposal, both vote batches and Decide.
-            Data left_timeout, right_timeout, own_timeout;
+            Data left_timeout, right_timeout, own_timeout, notice;
             if (view == 2) {
                 auto message = vote_message(VotePhase::timeout, vm.chain_id, genesis, 3, {});
                 auto timeout = [&](unsigned char sender, const Data& high) {
@@ -686,6 +686,51 @@ int main(int argc, char** argv) {
                     }
                 }
                 CHECK(calls == before + 3);
+
+                // Seat 1 leads view 10. Fail the entry sync after signing Timeout.
+                secret = secrets[1];
+                auto lead = [&](bool fail) {
+                    return ProfileVoter(b, g).timeout_peers(routes, stream, 3, [&](Bytes bytes) {
+                        ++calls;
+                        if (fail) setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1);
+                        return sign(bytes);
+                    });
+                };
+                for (bool fail : {true, false}) {
+                    CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
+                    CHECK(script.send_all(frame(2, 0, publication(topic, own_timeout))));
+                    auto next = lead(fail);
+                    CHECK(!unsetenv("N42_TEST_FAIL_DIR_SYNC"));
+                    CHECK(expect(frame(1, 0, publication(topic, right_timeout))));
+                    if (fail) CHECK(!next && calls == before + 4);
+                    else CHECK(next && next->view == 10 && next->tc == network_tc);
+                }
+                auto announce = [&](unsigned char sender, unsigned char target) {
+                    secret = secrets[sender];
+                    auto domain = vote_message(VotePhase::timeout, vm.chain_id, genesis, target, {});
+                    domain[7] = 5;
+                    Data bare{6, 0, 0, 0, 0, target};
+                    bare.resize(13);
+                    append(bare, Data{14, 1, 0, 0}); // 270-byte TC.
+                    append(bare, network_tc);
+                    append(bare, Data{sender, 0, 0, 0, 96, 0, 0, 0});
+                    append(bare, sign(domain));
+                    bare[1] = bare.size() - 5;
+                    bare[2] = (bare.size() - 5) >> 8;
+                    return bare;
+                };
+                auto announcement = announce(1, 10);
+                notice = encode_consensus_gossip(announcement);
+                CHECK(expect(frame(1, 0, publication(topic, notice))));
+                CHECK(calls == before + 6);
+                auto damaged_tc = announcement, damaged_sig = announcement;
+                damaged_tc[17 + 12] ^= 1;
+                damaged_sig.back() ^= 1;
+                for (auto& bad_notice : {announce(0, 10), announce(1, 11), damaged_tc, damaged_sig})
+                    CHECK(!ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(bad_notice), lookup, 3, h.time, {}));
+                CHECK(script.send_all(frame(2, 0, publication(topic, notice))));
+                auto entered = ProfileVoter(a, g).vote_peer(client_peer, stream, 3, h.time, {});
+                CHECK(entered && entered->view == 10 && entered->vote.empty());
             }
             close(pair[0]);
             close(pair[1]);
@@ -769,7 +814,10 @@ int main(int argc, char** argv) {
                     append(tc, Data{151, 0, 0, 0});
                     append(tc, qc);
                     CHECK(network_tc == tc);
-                    CHECK(follower().enter_timeout(view, tc, block) == 10);
+                    // The lagging member needs the block under the TC's PrepareQC.
+                    CHECK(!follower().handle_gossip(notice, [&](const Hash&) { return conflict; }, view, h.time, {}));
+                    auto caught_up = follower().handle_gossip(notice, lookup, view, h.time, {});
+                    CHECK(caught_up && caught_up->view == 10 && caught_up->vote.empty());
                 } else if (view == 10) {
                     // The old TC still authenticates view 3. Its attached HighQC is independent.
                     std::ranges::copy(decision, tc.end() - decision.size());

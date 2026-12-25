@@ -22,7 +22,7 @@ class ProfileVoter {
     boost::json::object genesis;
     std::vector<Address> members;
     std::vector<codec::Data> keys;
-    uint64_t tenure;
+    uint64_t tenure, epoch_length;
 
     std::optional<codec::Data> encode_certificate(std::span<const codec::Data> votes, codec::Data* decisions) const;
     struct Confirmed;
@@ -34,7 +34,7 @@ public:
     ProfileVoter(RoundOne voter, const boost::json::object& config);
     struct ConsensusResult {
         uint64_t view;
-        codec::Data vote; // Empty after Decide.
+        codec::Data vote; // Empty after Decide or NewView.
     };
     std::optional<ConsensusResult> vote_peer(PeerSocket& socket, uint32_t lookup_stream,
         uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;

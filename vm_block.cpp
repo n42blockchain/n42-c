@@ -76,6 +76,7 @@ ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config)
         throw std::invalid_argument("voter genesis mismatch");
     const auto& hs = genesis.at("config").at("hotstuff");
     tenure = hs.at("leaderTenure").to_number<uint64_t>();
+    epoch_length = hs.at("epochLength").to_number<uint64_t>();
     for (const auto& v : hs.at("validators").as_array()) {
         Address address;
         std::ranges::copy(unhex(v.at("address").as_string()), address.begin());
@@ -185,7 +186,7 @@ static void finish_vote(Data& vote, uint32_t index, Bytes signature) {
     put(index);
     put(signature.size());
     append(vote, signature);
-    put(0);
+    if (vote[0] != 6) put(0); // NewView has no trailing TC field.
     store_little_u32(vote.data() + 1, vote.size() - 5);
 }
 
@@ -210,16 +211,24 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     auto index = std::ranges::find(keys, local.voter_key) - keys.begin();
     auto signature = sign(reserved->message);
     if (!verify_bls_signature(local.voter_key, reserved->message, signature)) return {};
-    Data vote(17);
-    vote[0] = 5;
-    store_little_u64(vote.data() + 5, current);
-    store_little_u32(vote.data() + 13, high.size());
-    append(vote, high);
-    finish_vote(vote, index, signature);
-    auto packet = encode_consensus_gossip(vote);
-    if (packet.empty()) return {};
-    for (PeerSocket& peer : peers)
-        if (peer.can_publish() && !peer.publish_vote(packet)) return {};
+    auto broadcast = [&](unsigned char kind, uint64_t view, Bytes proof, Bytes sig) {
+        Data bare(17);
+        bare[0] = kind;
+        store_little_u64(bare.data() + 5, view);
+        store_little_u32(bare.data() + 13, proof.size());
+        append(bare, proof);
+        finish_vote(bare, index, sig);
+        auto packet = encode_consensus_gossip(bare);
+        if (packet.empty()) return false;
+        bool sent = false;
+        for (PeerSocket& peer : peers) {
+            if (!peer.can_publish()) continue;
+            if (!peer.publish_vote(packet)) return false;
+            sent = true;
+        }
+        return sent;
+    };
+    if (!broadcast(5, current, high, signature)) return {};
 
     // E11 TC: view, joined signatures and bitmap, then the highest verified PrepareQC.
     Data tc(114 + (keys.size() + 7) / 8);
@@ -272,6 +281,13 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     auto block = source ? source->proposal_block(lookup_stream, hash) : Data{};
     auto next = enter_timeout(current, tc, block);
     if (!next) return {};
+    // AM48 names the scheduled view even when the HighQC moved us further.
+    auto scheduled = after_timeout(tenure, epoch_length, current);
+    if (scheduled && leader(keys.size(), tenure, *scheduled) == index) {
+        auto message = vote_message(VotePhase::new_view, local.chain_id, local.genesis, *scheduled, {});
+        auto sig = sign(message);
+        if (!verify_bls_signature(local.voter_key, message, sig) || !broadcast(6, *scheduled, tc, sig)) return {};
+    }
     return TimeoutResult{*next, std::move(tc)};
 }
 
@@ -320,6 +336,33 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         if (bare.size() < prefix.size() || !std::ranges::equal(bare.first(prefix.size()), prefix)) return {};
         auto input = bare.subspan(prefix.size());
         if (!read_field(input, bare) || !input.empty() || bare.empty() || bare[0] != 7) return {};
+    }
+    if (bare.size() >= 13 && bare[0] == 6) {
+        using namespace boost::endian;
+        auto view = load_little_u64(bare.data() + 5);
+        auto input = bare.subspan(13);
+        Bytes tc, signature;
+        if (load_little_u32(bare.data() + 1) != bare.size() - 5 || !view || view == UINT64_MAX ||
+            !read_field(input, tc) || input.size() < 4) return {};
+        auto sender = load_little_u32(input.data());
+        input = input.subspan(4);
+        auto message = vote_message(VotePhase::new_view, local.chain_id, local.genesis, view, {});
+        if (leader(keys.size(), tenure, view) != sender || !read_field(input, signature) ||
+            !input.empty() || !verify_bls_signature(keys[sender], message, signature)) return {};
+        auto timeout = verify_timeout(tc, keys, local.chain_id, local.genesis);
+        if (!timeout || after_timeout(tenure, epoch_length, timeout->view) != view) return {};
+        auto voter = local;
+        auto tip = replay(voter);
+        if (!tip) return {};
+        Data block;
+        if (timeout->high && timeout->high->block != tip->block) {
+            if (!lookup) return {};
+            block = lookup(timeout->high->block);
+            if (block.empty() || !replay(voter, block)) return {};
+        }
+        auto next = voter.enter_timeout(current, tc, keys, tenure, epoch_length, block);
+        if (!next) return {};
+        return ConsensusResult{*next, {}};
     }
     if (!lookup || bare.size() < 49 || (bare[0] != 1 && bare[0] != 4 && bare[0] != 7) ||
         boost::endian::load_little_u32(bare.data() + 1) != bare.size() - 5 ||
@@ -565,8 +608,7 @@ std::optional<uint64_t> ProfileVoter::enter_prepare(uint64_t current, Bytes prep
 std::optional<uint64_t> ProfileVoter::enter_timeout(uint64_t current, Bytes tc, Bytes block) const {
     auto voter = local;
     if (!replay(voter, block)) return {};
-    auto length = genesis.at("config").at("hotstuff").at("epochLength").to_number<uint64_t>();
-    return voter.enter_timeout(current, tc, keys, tenure, length, block);
+    return voter.enter_timeout(current, tc, keys, tenure, epoch_length, block);
 }
 
 bool ProfileVoter::decide(Bytes commit) const {
