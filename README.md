@@ -134,7 +134,21 @@ D=../n42-ra/testdata/recorded
 
 To export a checkpoint, append a destination path after the trusted head hash, for example `"$D_OUT/requests.chk"` with `D_OUT` set to a writable output directory. The JSON output stays the same. The command saves only after the recording, expected head and tip execution pass. A validation failure leaves the destination untouched. A save error returns a nonzero status. The directory sync caveat above applies.
 
-For `requests`, the checkpoint contains genesis and blocks 1–6. The replay test reloads it with the seven state roots from headers 1–7 in order. Block 7 has no child to confirm its results. The file does not store the trusted head hash. Keep the verified headers for recovery. CLI resume is pending.
+For `requests`, the checkpoint contains genesis and blocks 1–6. The replay test reloads it with the seven state roots from headers 1–7 in order. Block 7 has no child to confirm its results. The file does not store the trusted head hash. Keep the verified headers for recovery.
+
+### Resume an offline recording
+
+Use a checkpoint from a previously verified execution of the same chain. Supply its last confirmed block height in decimal (0 for genesis), the full recording from block 1 and the trusted hash of the new tip. For example, given a checkpoint exported from the first six blocks of `requests`, run
+
+```sh
+./build/vm/n42-c resume-recording "$D/requests-genesis.json" "$D/requests.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT/height5.chk" 5 "$D_OUT/height6.chk"
+```
+
+```json
+{"blocks":7,"certificates":6,"transactions":7,"resumedHeight":5,"checkedBlocks":1,"checkedTransactions":1,"unconfirmedTipTransactions":4}
+```
+
+The command verifies the full recording and checks the checkpoint journal and accounts against the parent state roots in headers 1 through height + 1. It skips VM execution through the saved height, so it does not recompute earlier receipts, gas or requests. Only newly executed blocks with a child count toward `checkedBlocks` and `checkedTransactions`. The height must be below the tip. The same export rules apply. The replay test compares the output byte for byte with a full replay.
 
 With both fixture repositories, the VM build runs 28 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 

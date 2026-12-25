@@ -23,9 +23,16 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     if (!fs::create_directory(temp)) return false;
     auto path = temp / "state";
     auto recording = dir / "requests.txt";
-    auto run = [&](int expected) {
+    auto prefix = temp / "prefix";
+    auto resumed = temp / "resumed";
+    auto run = [&](int expected, const char* height = nullptr) {
         auto pid = fork();
         if (pid == 0) {
+            if (height) {
+                execl(cli, cli, "resume-recording", (dir / "requests-genesis.json").c_str(),
+                      recording.c_str(), head.c_str(), prefix.c_str(), height, resumed.c_str(), nullptr);
+                _exit(127);
+            }
             execl(cli, cli, "execute-recording", (dir / "requests-genesis.json").c_str(),
                   recording.c_str(), head.c_str(), path.c_str(), nullptr);
             _exit(127);
@@ -33,7 +40,38 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         int status;
         return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == expected;
     };
-    bool ok = run(0) && load_checkpoint(path, roots).has_value();
+    auto full_head = head;
+    auto short_chain = temp / "short";
+    {
+        std::ifstream input(recording);
+        std::ofstream output(short_chain);
+        unsigned blocks = 0;
+        for (std::string line; std::getline(input, line);) {
+            if (line.starts_with("block ")) {
+                if (++blocks == 7) break;
+                head = "0x" + line.substr(6, 64);
+            }
+            output << line << '\n';
+        }
+    }
+    recording = short_chain;
+    bool ok = run(0);
+    if (ok) fs::rename(path, prefix);
+    recording = dir / "requests.txt";
+    head = full_head;
+    auto bytes = [](const fs::path& file) {
+        std::ifstream input(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    ok = ok && run(0) && load_checkpoint(path, roots).has_value() &&
+         run(1, "2") && run(1, "7") && !fs::exists(resumed) &&
+         run(0, "5") && bytes(resumed) == bytes(path);
+    head.back() = '7';
+    ok = ok && run(1, "5") && bytes(resumed) == bytes(path);
+    head = full_head;
+    fs::remove(resumed);
+    std::ofstream(prefix, std::ios::app) << "bad";
+    ok = ok && run(1, "5") && !fs::exists(resumed);
     fs::remove(path);
     fs::create_directory(path);
     ok = ok && run(1);

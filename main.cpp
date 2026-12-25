@@ -5,6 +5,7 @@
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
 #include "checkpoint.hpp"
+#include <charconv>
 #endif
 #include <boost/algorithm/hex.hpp>
 #include <fstream>
@@ -22,12 +23,14 @@ int main(int argc, char** argv) try {
     bool recording = argc == 5 && command == "verify-recording";
 #ifdef N42_WITH_VM
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
-    recording |= execute;
+    const bool resume = argc == 8 && command == "resume-recording";
+    recording |= execute || resume;
 #endif
     if (!recording && (argc != 3 || command != "genesis")) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n";
+        std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
+                     "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n";
 #endif
         return 2;
     }
@@ -46,12 +49,26 @@ int main(int argc, char** argv) try {
         std::optional<n42::ReplayVM> vm;
         std::vector<n42::codec::Hash> roots;
         n42::Accounts confirmed;
-        if (execute) {
-            vm.emplace(*genesis, argc == 6);
+        uint64_t height{};
+        if (resume) {
+            std::string_view arg(argv[6]);
+            auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), height);
+            if (ec != std::errc{} || end != arg.data() + arg.size()) return 2;
+        }
+        if (execute || resume) {
+            vm.emplace(*genesis, argc == 6 || resume);
             visit = [&](const auto& h, const auto* child, auto raw, auto paid) {
                 if (vm->journal) {
                     // Each header commits its parent, including genesis. Keep the tip speculative.
                     roots.push_back(h.state_root);
+                    if (resume && h.number <= height) return child != nullptr;
+                    if (resume && h.number - 1 == height) {
+                        auto saved = n42::load_checkpoint(argv[5], roots);
+                        if (!saved) return false;
+                        vm->accounts = std::move(saved->accounts);
+                        vm->state = std::move(saved->tree);
+                        vm->journal = std::move(saved->journal);
+                    }
                     if (!child) confirmed = vm->accounts;
                 }
                 return vm->apply(h, child, raw, paid);
@@ -64,7 +81,7 @@ int main(int argc, char** argv) try {
             return 1;
         }
 #ifdef N42_WITH_VM
-        if (vm && vm->journal && !n42::save_checkpoint(argv[5], *vm->journal, roots, confirmed)) {
+        if (vm && vm->journal && !n42::save_checkpoint(argv[argc - 1], *vm->journal, roots, confirmed)) {
             std::cerr << "Cannot save execution checkpoint\n";
             return 1;
         }
@@ -73,6 +90,7 @@ int main(int argc, char** argv) try {
                   << ",\"transactions\":" << result->transactions;
 #ifdef N42_WITH_VM
         if (vm) {
+            if (resume) std::cout << ",\"resumedHeight\":" << height;
             std::cout << ",\"checkedBlocks\":" << vm->checked_blocks << ",\"checkedTransactions\":" << vm->checked_txs
                       << ",\"unconfirmedTipTransactions\":" << vm->tip_txs;
         } else
