@@ -421,20 +421,22 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     const auto original = cache();
     const auto full = bytes(recording);
     std::ofstream(resumed) << "keep";
+    auto reject = [&](std::string_view data, bool finish, const char* height, bool incremental = false) {
+        feed_pipe(data, finish);
+        std::string error = finish ? "Invalid recording, genesis or expected head\n"
+                                   : "Cannot read recording from standard input\n";
+        if (!finish && !incremental) error += "Retry the full recording from block 1\n";
+        ok = ok && run(1, height, incremental) && bytes(temp / "result").empty() &&
+             bytes(temp / "error") == error && cache() == original && bytes(resumed) == "keep";
+        close_batch();
+    };
+    const auto truncated = full.substr(0, full.rfind("reward "));
     for (bool incremental : {true, false}) {
-        auto reject = [&](std::string_view data, bool finish) {
-            feed_pipe(data, finish);
-            ok = ok && run(1, "auto", incremental) && bytes(temp / "result").empty() &&
-                 bytes(temp / "error") == (finish ? "Invalid recording, genesis or expected head\n"
-                                                  : "Cannot read recording from standard input\n") &&
-                 cache() == original && bytes(resumed) == "keep";
-            close_batch();
-        };
-        reject(full, false);
+        reject(full, false, "auto", incremental);
         head.back() = '7';
-        reject(full, true);
+        reject(full, true, "auto", incremental);
         head = full_head;
-        reject(full.substr(0, full.rfind("reward ")), true);
+        reject(truncated, true, "auto", incremental);
     }
     feed_pipe(full, true);
     ok = ok && recover(3) && cache() == original;
@@ -448,11 +450,17 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     read_only = true;
     from_stdin = false;
     ok = ok && run(0, "3") && bytes(temp / "result") == full_report && cache() == original;
-    prefix = checkpoints;
     from_stdin = true;
-    feed_pipe(full, true);
-    ok = ok && run(0, "auto") && bytes(temp / "result") == full_report && cache() == original;
-    close_batch();
+    std::ofstream(resumed) << "keep";
+    for (const char* height : {"3", "auto"}) {
+        prefix = std::string_view(height) == "auto" ? checkpoints : checkpoints / "3.chk";
+        reject(full, false, height);
+        reject(truncated, true, height);
+        feed_pipe(full, true);
+        ok = ok && run(0, height) && bytes(temp / "result") == full_report &&
+             bytes(temp / "error").empty() && cache() == original && bytes(resumed) == "keep";
+        close_batch();
+    }
     head.back() = '7';
     ok = ok && run(1, "auto") && bytes(temp / "result").empty() && cache() == original;
     head = full_head;

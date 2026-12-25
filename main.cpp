@@ -61,6 +61,11 @@ int main(int argc, char** argv) try {
         if (!from_stdin) recording_file.open(argv[3]);
         std::istream* blocks = from_stdin ? &std::cin : &recording_file;
         if (!genesis || !*blocks) return 1;
+        auto read_error = [&] {
+            std::cerr << "Cannot read recording from standard input\n";
+            if (command == "resume-recording") std::cerr << "Retry the full recording from block 1\n";
+            return 1;
+        };
         auto head = n42::codec::unhex(argv[4]);
         std::string failure = "Invalid recording, genesis or expected head\n";
         n42::BlockVisitor visit;
@@ -121,10 +126,7 @@ int main(int argc, char** argv) try {
                 };
             }
             if (!extend) snapshot.str(std::string(std::istreambuf_iterator<char>{*blocks}, {}));
-            if (from_stdin && std::ferror(stdin)) {
-                std::cerr << "Cannot read recording from standard input\n";
-                return 1;
-            }
+            if (from_stdin && std::ferror(stdin)) return read_error();
             if (!n42::verify_recording(*genesis, snapshot, head, visit, headers_only)) {
                 std::cerr << failure;
                 if (extend) std::cerr << "Suffix must start at block " << height + 1 << "\n";
@@ -188,10 +190,7 @@ int main(int argc, char** argv) try {
         }
 #endif
         auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only, cached_headers);
-        if (from_stdin && std::ferror(stdin)) {
-            std::cerr << "Cannot read recording from standard input\n";
-            return 1;
-        }
+        if (from_stdin && std::ferror(stdin)) return read_error();
         if (!result) {
             std::cerr << failure;
             return 1;

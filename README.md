@@ -193,6 +193,8 @@ cat "$D/requests.txt" |
 
 Send the full recording from block 1 and close the pipe. An explicit height streams the input. Automatic recovery buffers it. Neither mode publishes the export until input ends cleanly and verification succeeds.
 
+On a standard input read error, `resume-recording` reports `Retry the full recording from block 1`. A clean close with a missing final reward row fails verification. In either case, rerun the command with the entire recording. The VM test checks both failures without an export path at height 3 and with `auto`. Neither failure prints a success report. A complete retry matches the export report byte for byte. The cache stays unchanged after each attempt.
+
 To continue writing checkpoints in the same directory after an interruption, append `auto` to `checkpoint-recording`. For example, if `5.chk` is valid and `6.chk` is missing, run
 
 ```sh
