@@ -270,13 +270,13 @@ std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, u
     return vote_message(VotePhase::prepare, chain_id, genesis, view, h.hash);
 }
 
-// Candidate only. The proposal path must replay the journal before entering the view.
-Data RoundOne::commit_candidate(uint64_t current) const {
+// Candidate only. Callers must replay the journal before view entry or finalization.
+Data RoundOne::locked_block(uint64_t view, bool require_commit_vote) const {
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};
     auto record = load(*this, true);
-    if (!record || record->marks.committed != current || !record->lock ||
-        record->lock->view != current || record->tip == record->lock->block) return {};
+    if (!record || !record->lock || record->lock->view != view || record->tip == record->lock->block ||
+        (require_commit_vote && record->marks.committed != view)) return {};
     return std::move(record->block);
 }
 

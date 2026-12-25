@@ -360,7 +360,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         });
         if (!item) return {};
         // B+ ends at local timeout. Recheck held proofs against the durable CommitVote body.
-        if (item->held_view == current && block.empty()) block = local.commit_candidate(current);
+        if (item->held_view == current && block.empty()) block = local.locked_block(current, true);
         auto decoded = decode_consensus_gossip(item->packet);
         Bytes bare = item->decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
         auto view = load_little_u64(bare.data() + 5);
@@ -402,6 +402,8 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         if (bare[0] == 1 || bare[0] == 7) {
             // Keep a held child for replay. Decide can advance without a TC.
             if (item->replay_after && !item->retain()) return {};
+            // A matching Decide can finish a learned lock even without a local CommitVote.
+            if (bare[0] == 7 && view == highest && block.empty()) block = local.locked_block(view, false);
             auto jump = handle_consensus(bare, block, current, 0, {}, [&](const Hash& parent) {
                 block = item->source.get().proposal_block(lookup_stream, parent);
                 return block;
@@ -550,7 +552,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         return true;
     }, [&](const PeerSocket::Publication& item) {
         if (!current || pending_commit_view == current || collecting_commit_view == current) return false;
-        parent = local.commit_candidate(current);
+        parent = local.locked_block(current, true);
         return !parent.empty() || item.held_for_collection;
     });
     if (!message || (needs_vote && !routed())) return {};

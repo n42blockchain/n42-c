@@ -472,17 +472,20 @@ int main(int argc, char** argv) {
                         idle_script.send_all(frame(id, 4, response));
                 };
                 // A Decide can arrive after our Timeout without any peer Timeout shares.
-                for (bool wrapped : {false, true}) {
+                for (std::string name : {"timeout-decide", "timeout-e17", "locked-decide", "locked-e17"}) {
+                    bool wrapped = name.ends_with("-e17");
+                    bool locked = name.starts_with("locked-");
                     auto receiver = wire;
-                    receiver.directory = dir / (wrapped ? "timeout-e17" : "timeout-decide");
+                    receiver.directory = dir / name;
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
                     CHECK(reopen().handle_consensus(first_offer, first_block, 1, parent.time, sign));
+                    if (locked) CHECK(reopen().reserve_commit(1, prior_qc, first_block));
                     if (!wrapped) {
                         auto wrong = packet(7, parent.hash, prior_qc);
                         wrong[5] = 1;
                         CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(wrong)))));
-                        CHECK(reply(id, first_block));
+                        if (!locked) CHECK(reply(id, first_block));
                         CHECK(!reopen().timeout_peers(routes, id, 1, sign));
                         CHECK(reopen().recover().value().block == genesis);
                         id += 2;
@@ -491,7 +494,8 @@ int main(int argc, char** argv) {
                     proof[5] = 1;
                     auto payload = wrapped ? old_decision : encode_consensus_gossip(proof);
                     CHECK(idle_script.send_all(frame(2, 0, publication(wrapped ? decisions : topic, payload))));
-                    CHECK(reply(id, first_block));
+                    // The peer no longer serves the block after the CommitVote.
+                    if (!locked) CHECK(reply(id, first_block));
                     unsigned signatures = 0;
                     auto next = reopen().timeout_peers(routes, id, 1, [&](Bytes bytes) {
                         ++signatures;
@@ -1477,9 +1481,11 @@ int main(int argc, char** argv) {
                     if (wrapped) std::ranges::copy(proof, payload.end() - proof.size());
                     CHECK(other_script.send_all(frame(2, 0, publication(wrapped ? decisions : topic,
                         encode_consensus_gossip(payload)))));
-                    CHECK(other_script.send_all(frame(id, 2, hello)));
-                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
-                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    if (lock.empty()) {
+                        CHECK(other_script.send_all(frame(id, 2, hello)));
+                        CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                        CHECK(other_script.send_all(frame(id, 4, answer)));
+                    }
                     secret = secrets[3];
                     unsigned signatures = 0;
                     auto next = reopen().timeout_peers(partial, id, current, [&](Bytes bytes) {
