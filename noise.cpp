@@ -171,7 +171,10 @@ bool PeerSocket::noise(Bytes identity) {
     auto remote = crypt(false, key, 0, transcript, sealed);
     mix(sealed);
     key = derive(chain, agree(ephemeral, remote));
-    if (!authenticated(identity, remote, crypt(false, key, 0, transcript, reply.subspan(80)))) return false;
+    auto payload = crypt(false, key, 0, transcript, reply.subspan(80));
+    if (!authenticated(identity, remote, payload)) return false;
+    // Keep the authenticated protobuf PublicKey for the peer's identify reply.
+    remote_key.assign(payload.begin() + 2, payload.begin() + 2 + payload[1]);
     mix(reply.subspan(80));
 
     // Initiator: s, se, signed identity. All local keys last one connection.

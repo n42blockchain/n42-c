@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <fstream>
 #include <future>
+#include <poll.h>
 #include <iostream>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -34,14 +35,16 @@ static bool exchange(const Hash& genesis, uint64_t height, const Data& request,
             if (!expect(line) || !send_bytes(line)) return false;
             lines = lines.subspan(line.size());
         }
+        if (!expect(request)) return false;
+        pollfd end{fd[1], POLLIN, 0};
         unsigned char extra;
-        if (!expect(request) || recv(fd[1], &extra, 1, 0) != 0) return false;
+        if (poll(&end, 1, 2000) != 1 || recv(fd[1], &extra, 1, MSG_DONTWAIT) != 0) return false;
         return send_bytes(answer) && shutdown(fd[1], SHUT_WR) == 0;
     });
     n42::PeerSocket socket(fd[0]);
     auto result = n42::peer_status(socket, genesis, height);
+    bool ok = peer.get(); // Let the peer finish its write shutdown before closing.
     close(fd[0]);
-    bool ok = peer.get();
     close(fd[1]);
     return ok && result == expected;
 }

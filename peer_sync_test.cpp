@@ -70,7 +70,7 @@ static bool serve(int fd, std::string_view protocol, Bytes reply, bool resumed =
     return send(fd, reply.data(), reply.size(), MSG_NOSIGNAL) == ssize_t(reply.size()) && !shutdown(fd, SHUT_WR);
 }
 
-static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset, bool noise, Bytes wrong_chain) {
+static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset, bool noise, Bytes wrong_chain, bool duplicate_key) {
     auto expect = [&](Bytes bytes) {
         Data msg(bytes.size());
         return recv(fd, msg.data(), msg.size(), MSG_WAITALL) == ssize_t(msg.size()) &&
@@ -125,6 +125,21 @@ static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset,
     if (!send_bytes(header(2, 1, 0, 42))) return false;
     unsigned char id = 1;
     for (Bytes reply : {status, first, last}) {
+        if (id == 3) {
+            if (!expect(header(1, 1, id, 0)) || !send_bytes(header(1, 2, id, 0)) ||
+                !select(id, "/ipfs/id/1.0.0\n") || !expect(header(0, 4, id, 0))) return false;
+            Data info{42, 10, 37, 8, 2, 18, 33};
+            append(info, unhex("0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"));
+            info.insert(info.end(), {50, 1, 'a'});
+            if (duplicate_key) info[40] = 10; // A second key instead of the agent name.
+            if (!send_bytes(header(0, 0, id, 2)) || !send_bytes(Bytes(info).first(2)) ||
+                !send_bytes(header(0, 4, id, info.size() - 2)) || !send_bytes(Bytes(info).subspan(2))) return false;
+            if (duplicate_key) {
+                unsigned char byte;
+                return recv(fd, &byte, 1, 0) == 0;
+            }
+            id += 2;
+        }
         if (!expect(header(1, 1, id, 0)) || !send_bytes(header(1, 2, id, 0)) ||
             !select(id, id == 1 ? "/rpc/status/1/ssz_snappy\n" : "/rpc/bodies_by_range/1/ssz_snappy\n")) return false;
         Data h(12);
@@ -150,7 +165,7 @@ static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset,
         }
         if (!send_bytes(header(0, 0, id, 3)) || !send_bytes(reply.first(3)) ||
             !send_bytes(header(0, 0, id, reply.size() - 3)) || !send_bytes(reply.subspan(3))) return false;
-        if (reset && id == 5) return send_bytes(header(1, 8, id, 0));
+        if (reset && id == 7) return send_bytes(header(1, 8, id, 0));
         if (!send_bytes(header(1, 4, id, 0))) return false;
         id += 2;
     }
@@ -186,7 +201,7 @@ int main(int argc, char** argv) {
         return true;
     };
     if (!genesis || !verify_recording(*genesis, rows, unhex(head), encode)) return 1;
-    auto run = [&](int expected, size_t split = 0, bool mux = false, bool noise = false, Bytes reverse = {}) {
+    auto run = [&](int expected, size_t split = 0, bool mux = false, bool noise = false, Bytes reverse = {}, bool duplicate_key = false) {
         int a[2], b[2], c[2], out[2];
         if (split && socketpair(AF_UNIX, SOCK_STREAM, 0, c)) return false;
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, a) || socketpair(AF_UNIX, SOCK_STREAM, 0, b) || pipe(out)) return false;
@@ -208,7 +223,7 @@ int main(int argc, char** argv) {
         }
         close(a[0]); close(b[0]); close(out[1]);
         if (split) close(c[0]);
-        bool ok = mux ? multiplex(a[1], status, Bytes(answer).first(last), Bytes(answer).subspan(last), expected, noise, reverse) :
+        bool ok = mux ? multiplex(a[1], status, Bytes(answer).first(last), Bytes(answer).subspan(last), expected, noise, reverse, duplicate_key) :
                   serve(a[1], "/rpc/status/1/ssz_snappy\n", status) &&
                   serve(b[1], "/rpc/bodies_by_range/1/ssz_snappy\n", Bytes(answer).first(split ? split : answer.size()));
         if (split) {
@@ -225,6 +240,7 @@ int main(int argc, char** argv) {
             (expected ? "" : "{\"importedHeight\":6,\"checkedTransactions\":3}\n");
     };
     if (!run(1, 0, true, false, wrong_chain) || !run(1, 0, true, true)) return 1;
+    if (!run(1, 0, true, false, {}, true)) return 1;
     if (!run(0) || !run(0, last) || !run(0, 0, true) || !run(1, 0, true)) return 1;
     auto full = answer;
     answer.resize(last);

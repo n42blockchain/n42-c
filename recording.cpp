@@ -162,8 +162,9 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         ++stats.transactions;
         return true;
     };
-    // The status RPC used stream 1. Dialers allocate odd stream IDs.
-    for (uint64_t id = 3; stats.blocks < count; id += 2) {
+    // Status used stream 1. Check identify before opening any range stream.
+    if (yamux && !PeerStream(*yamux, 3).identify()) return {};
+    for (uint64_t id = 5; stats.blocks < count; id += 2) {
         if (id > UINT32_MAX || (!yamux && ranges.empty())) return {};
         PeerSocket direct(yamux ? -1 : ranges.front());
         PeerStream stream(yamux ? *yamux : direct, yamux ? id : 0);

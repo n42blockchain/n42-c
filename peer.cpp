@@ -348,6 +348,36 @@ bool answer_status(PeerStream& reply, Bytes request, Bytes local) {
 }
 }
 
+bool PeerStream::identify() {
+    if (!negotiate("/ipfs/id/1.0.0") || !write({}, true)) return false;
+    auto size = read_length([&](unsigned char& byte) { return read({&byte, 1}); }, 8192);
+    Data message(size);
+    if (!size || !read(message) || !finished()) return false;
+
+    // n42-ra sends one message with length-delimited fields, including a single PublicKey.
+    Bytes rest(message);
+    Bytes key;
+    auto next = [&](unsigned char& byte) {
+        if (rest.empty()) return false;
+        byte = rest.front();
+        rest = rest.subspan(1);
+        return true;
+    };
+    while (!rest.empty()) {
+        auto tag = read_length(next, 0xffff);
+        if (tag < 10 || (tag & 7) != 2 || rest.empty()) return false;
+        bool empty = rest.front() == 0;
+        auto length = read_length(next, size);
+        if ((!length && !empty) || length > rest.size()) return false;
+        if (tag == 10) {
+            if (!key.empty() || !length) return false;
+            key = rest.first(length);
+        }
+        rest = rest.subspan(length);
+    }
+    return !key.empty() && (!socket.encrypted || std::ranges::equal(key, socket.remote_key));
+}
+
 std::optional<uint64_t> peer_status(PeerSocket& socket, const codec::Hash& genesis, uint64_t height, bool yamux) {
     if (yamux && !PeerStream(socket).negotiate("/yamux/1.0.0")) return {};
     PeerStream stream(socket, yamux ? 1 : 0);
