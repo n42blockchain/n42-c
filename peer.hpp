@@ -65,7 +65,7 @@ public:
         std::reference_wrapper<PeerSocket> source;
         bool inspected_timeout{};
         uint64_t replay_after{};
-        bool held_for_commit{};
+        uint64_t held_view{};
         bool held_for_collection{};
         bool retain_timeout() {
             inspected_timeout = true;

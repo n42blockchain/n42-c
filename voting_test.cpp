@@ -512,15 +512,18 @@ int main(int argc, char** argv) {
                 for (std::string name : {"late-prepared", "late-prepared-commit", "prepared-first", "early-child",
                                          "held-child", "timeout-child", "collector-child", "pending-child", "delivered-child",
                                          "closed-collector", "closed-collector-voted",
+                                         "attached-delivered", "attached-timeout", "attached-decide",
                                          "fresh-timeout-child", "fresh-timeout-commit"}) {
                     auto current = name.starts_with("late-prepared") ? 2u : 1u;
                     bool early_prepare = current == 2 || name == "prepared-first";
                     bool held = !early_prepare && name != "early-child";
-                    bool delivered = name == "delivered-child";
+                    bool attached = name.starts_with("attached-");
+                    bool delivered = name == "delivered-child" || name == "attached-delivered";
                     bool closed = name.starts_with("closed-collector");
                     bool voted = name == "closed-collector-voted";
-                    bool pending = delivered || name == "pending-child", collecting = closed || name == "collector-child";
-                    bool timed_out = name == "timeout-child" || name == "collector-child";
+                    bool pending = delivered || name == "pending-child" || name == "attached-decide";
+                    bool collecting = closed || name == "collector-child";
+                    bool timed_out = name == "attached-timeout" || name == "timeout-child" || name == "collector-child";
                     auto receiver = wire;
                     receiver.directory = dir / name;
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
@@ -551,6 +554,7 @@ int main(int argc, char** argv) {
                     if (collecting) active.collecting_commit_view = 1;
                     auto child = (held && name != "fresh-timeout-commit") || (early_prepare && name != "late-prepared-commit")
                         ? packet(1, h.hash, prior_qc, proposal) : offer;
+                    if (attached) child = packet(1, h.hash, start, proposal, prior_qc);
                     if (current == 2) {
                         CHECK(!reopen().adopt_prepare(current, prior_qc, first_block));
                         CHECK(!reopen().handle_consensus(child, conflict, current, h.time, {}));
@@ -560,7 +564,8 @@ int main(int argc, char** argv) {
                     bool fresh = name.starts_with("fresh-timeout");
                     if (!fresh) {
                         auto learned = active.vote_peers(routes, id, current, h.time, {});
-                        CHECK(learned && learned->view == (held ? 1 : 2) && learned->vote.empty() && learned->replay_after == 1);
+                        CHECK(learned && learned->view == (held ? 1 : 2) && learned->vote.empty());
+                        CHECK(learned->held_for_commit == held && learned->replay_after == (attached ? 0 : 1));
                         CHECK(reopen().recover().value().block == genesis);
                         if (timed_out) {
                             id += 2;
@@ -592,16 +597,19 @@ int main(int argc, char** argv) {
                     if (voted || delivered || name == "held-child") {
                         active.pending_commit_view = 0;
                         auto jump = active.vote_peers(routes, id + 2, 1, h.time, {});
-                        CHECK(jump && jump->view == 2 && jump->vote.empty() && jump->replay_after == 1);
+                        CHECK(jump && jump->view == 2 && jump->vote.empty());
+                        CHECK(!jump->held_for_commit && jump->replay_after == (attached ? 0 : 1));
                         CHECK(reopen().recover().value().block == genesis);
                     }
                     auto parent_decide = packet(7, parent.hash, justify);
                     parent_decide[5] = 1;
                     CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(parent_decide)))));
                     CHECK(reply(id + 2, first_block));
-                    CHECK(active.vote_peers(routes, id + 2, name == "pending-child" ? 1 : 2, h.time, {}));
+                    CHECK(active.vote_peers(routes, id + 2, pending && !delivered ? 1 : 2, h.time, {}));
                     auto tip = reopen().recover().value();
                     CHECK(tip.block == parent.hash);
+                    // The attachment proves the parent but Start cannot justify the child.
+                    if (attached) CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
                     CHECK(reply(id + 4, block));
                     auto replayed = reopen().vote_peer(idle_peer, id + 4, 2, h.time, sign, tip.view);
                     CHECK(replayed && !replayed->vote.empty());

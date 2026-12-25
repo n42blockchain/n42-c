@@ -495,8 +495,13 @@ static std::optional<PeerSocket::Publication> next_consensus(
     for (;;) {
         bool stale = false;
         auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
-            if (item.held_for_commit && item.replay_after == current && retry_held && retry_held(item))
-                return true;
+            if (item.held_view && item.held_view == current)
+                return retry_held && retry_held(item);
+            if (item.held_view && !item.replay_after && !item.inspected_timeout) {
+                // Only a child can be replayed after leaving the held view.
+                stale = item.held_view < current;
+                return stale;
+            }
             if (item.inspected_timeout) return false;
             auto decoded = decode_consensus_gossip(item.packet);
             Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
@@ -547,12 +552,11 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         return !parent.empty() || item.held_for_collection;
     });
     if (!message || (needs_vote && !routed())) return {};
-    if (message->held_for_commit && message->replay_after == current) {
+    if (message->held_view && message->held_view == current) {
         if (message->inspected_timeout) {
             // After collection closes, a matching Round-1 vote can still hold B+ until delivery.
             message->held_for_collection = false;
-            message->held_for_commit = parent.empty();
-            if (!message->held_for_commit) message->replay_after = 0;
+            message->held_view = parent.empty() ? current : 0;
             if (!message->retain()) return {};
             return handle_gossip(message->packet, [&](const Hash& hash) {
                 return parent.empty() ? message->source.get().proposal_block(lookup_stream, hash) : parent;
@@ -562,16 +566,15 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         auto result = handle_consensus(decode_consensus_gossip(message->packet), parent, current, now, {},
             [&](const Hash& hash) { return message->source.get().proposal_block(lookup_stream, hash); });
         message->held_for_collection = false;
-        message->held_for_commit = result && result->view == current;
-        if (!message->retain()) return {};
+        message->held_view = result && result->held_for_commit ? current : 0;
+        if ((message->held_view || message->replay_after) && !message->retain()) return {};
         return result;
     }
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         // Only verified Timeout shares may stay queued for their own view.
         if (retain_share) {
-            message->held_for_commit = retry_timeout;
+            message->held_view = retry_timeout ? current : 0;
             message->held_for_collection = retry_timeout && collecting_commit_view == current;
-            message->replay_after = retry_timeout ? current : 0;
             if (!message->retain_timeout()) return Data{};
         }
         auto block = message->source.get().proposal_block(lookup_stream, hash);
@@ -579,10 +582,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if (needs_vote && !routed()) return Data{};
         return block;
     }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
-    if (result && result->replay_after) {
+    if (result && (result->replay_after || result->held_for_commit)) {
         message->replay_after = result->replay_after;
-        message->held_for_commit = result->view == result->replay_after;
-        message->held_for_collection = message->held_for_commit && collecting_commit_view == current;
+        message->held_view = result->held_for_commit ? current : 0;
+        message->held_for_collection = result->held_for_commit && collecting_commit_view == current;
         if (!message->retain()) return {};
     }
     if (result && !result->vote.empty()) {
@@ -911,8 +914,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 // AM48 §1.2: keep the child until Decide publishes its parent.
                 bool held = view > current && cert->view == current && *next == current;
                 bool child = parent && view == (held ? current + 1 : *next);
-                if (held && !child) return {};
-                return ConsensusResult{*next, {}, child ? cert->view : 0};
+                return ConsensusResult{*next, {}, child ? cert->view : 0, held};
             }
         }
         if (!sign || current != view || !load_block(requested)) return {};

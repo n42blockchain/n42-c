@@ -53,6 +53,7 @@ public:
         uint64_t view;
         codec::Data vote; // Empty for state updates without a vote.
         uint64_t replay_after{}; // Proposal awaits finality of this parent view.
+        bool held_for_commit{}; // Recheck the proof when B+ clears, even without a child.
     };
     std::optional<ConsensusResult> propose_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         codec::Bytes block, uint64_t current, codec::Bytes justify, uint64_t now,
