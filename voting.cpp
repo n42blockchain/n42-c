@@ -210,12 +210,22 @@ std::optional<Data> RoundOne::reserve(const Header& h, uint64_t current, uint64_
     const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
     std::span<const Address> validators, uint64_t tenure, Bytes leader_key,
     Bytes proposal_signature, uint64_t now) const {
+    return reserve_round(h, current, view, justify, lock, ancestors, validators, tenure,
+                         leader_key, proposal_signature, now);
+}
+
+std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, uint64_t view,
+    const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
+    std::span<const Address> validators, uint64_t tenure, Bytes leader_key,
+    std::optional<Bytes> proposal_signature, uint64_t now) const {
     if (lock.view > current || !proposal_header_ok(h, view, justify, validators, tenure) ||
         !deferred_lock_ok(h, justify, lock, ancestors) || !live_time_ok(h.time, now) ||
         !verify_seal(h, leader_key)) return {};
 
     auto message = vote_message(VotePhase::proposal, chain_id, genesis, view, h.hash);
-    if (!verify_bls_signature(leader_key, message, proposal_signature)) return {};
+    if (proposal_signature) {
+        if (!verify_bls_signature(leader_key, message, *proposal_signature)) return {};
+    } else if (!std::ranges::equal(leader_key, voter_key)) return {};
 
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};

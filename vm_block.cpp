@@ -186,7 +186,11 @@ static void finish_vote(Data& vote, uint32_t index, Bytes signature) {
     put(index);
     put(signature.size());
     append(vote, signature);
-    if (vote[0] != 6) put(0); // NewView has no trailing TC field.
+    if (vote[0] != 6) put(0); // Empty attached QC for Proposal, TC for votes.
+    if (vote[0] == 1) {
+        put(32);
+        append(vote, Hash{}); // Zero transaction hint.
+    }
     store_little_u32(vote.data() + 1, vote.size() - 5);
 }
 
@@ -552,11 +556,60 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
     return ConsensusResult{view, std::move(vote)};
 }
 
+std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
+    std::span<const std::reference_wrapper<PeerSocket>> peers, Bytes block, uint64_t current,
+    Bytes justify, uint64_t now, const std::function<Data(Bytes)>& sign) const {
+    using namespace boost::endian;
+    auto index = leader(keys.size(), tenure, current);
+    // Hash, justify, signer, signature, empty PrepareQC and zero transaction hint.
+    if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key ||
+        block.empty() || block.size() > 64 << 20 || justify.size() > 8192 - (8 + 36 + 4 + 4 + 100 + 4 + 36) ||
+        !std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
+        !std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return {};
+    auto h = block_header(block);
+    if (!h) return {};
+    // F6: consume the same durable slot for our proposal and our Round-1 vote.
+    auto reserved = reserve_round(*h, block, current, justify, std::nullopt, now);
+    if (!reserved) return {};
+    Data proposal(17);
+    proposal[0] = 1;
+    store_little_u64(proposal.data() + 5, current);
+    store_little_u32(proposal.data() + 13, 32);
+    append(proposal, h->hash);
+    Data vote = proposal;
+    vote[0] = 2;
+    Data start(52);
+    start[8] = 32;
+    if (justify.empty()) justify = start;
+    proposal.resize(53);
+    store_little_u32(proposal.data() + 49, justify.size());
+    append(proposal, justify);
+    auto message = vote_message(VotePhase::proposal, local.chain_id, local.genesis, current, h->hash);
+    auto signature = sign(message);
+    if (!verify_bls_signature(local.voter_key, message, signature)) return {};
+    finish_vote(proposal, *index, signature);
+    auto own = sign(*reserved);
+    if (!verify_bls_signature(local.voter_key, *reserved, own)) return {};
+    finish_vote(vote, *index, own);
+    auto packet = encode_consensus_gossip(proposal);
+    auto reply = encode_consensus_gossip(vote);
+    if (packet.empty() || reply.empty()) return {};
+    for (PeerSocket& peer : peers)
+        if (peer.can_publish() && (!peer.publish_vote(packet) || !peer.publish_vote(reply))) return {};
+    return ConsensusResult{current, std::move(reply)};
+}
+
 std::optional<Data> ProfileVoter::reserve(Bytes block, uint64_t current, uint64_t view,
     Bytes justify, Bytes signature, uint64_t now) const {
     if (block.empty() || block.size() > 64 << 20) return {};
     auto h = block_header(block);
     if (!h) return {};
+    if (current != view) return {};
+    return reserve_round(*h, block, view, justify, signature, now);
+}
+
+std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, uint64_t view,
+    Bytes justify, std::optional<Bytes> signature, uint64_t now) const {
     Certificate parent{0, local.genesis, 0};
     if (!justify.empty()) {
         auto qc = verify_qc(justify, keys, local.chain_id, local.genesis, VotePhase::prepare);
@@ -564,13 +617,13 @@ std::optional<Data> ProfileVoter::reserve(Bytes block, uint64_t current, uint64_
         if (!qc) return {};
         parent = *qc;
     }
-    if (!proposal_header_ok(*h, view, parent, members, tenure) || current != view ||
-        !live_time_ok(h->time, now)) return {};
+    if (!proposal_header_ok(h, view, parent, members, tenure) ||
+        !live_time_ok(h.time, now)) return {};
     auto voter = local;
     auto tip = replay(voter, block);
     if (!tip || tip->block != parent.block || tip->view != parent.view) return {};
-    return voter.reserve(*h, current, view, parent, *tip, {}, members, tenure,
-                         keys[*leader(keys.size(), tenure, view)], signature, now);
+    return voter.reserve_round(h, view, view, parent, *tip, {}, members, tenure,
+                               keys[*leader(keys.size(), tenure, view)], signature, now);
 }
 
 std::optional<Data> ProfileVoter::reserve_commit(uint64_t current, Bytes prepare, Bytes block) const {

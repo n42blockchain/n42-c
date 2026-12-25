@@ -25,6 +25,8 @@ class ProfileVoter {
     uint64_t tenure, epoch_length;
 
     std::optional<codec::Data> encode_certificate(std::span<const codec::Data> votes, codec::Data* decisions) const;
+    std::optional<codec::Data> reserve_round(const Header& h, codec::Bytes block, uint64_t view,
+        codec::Bytes justify, std::optional<codec::Bytes> signature, uint64_t now) const;
     struct Confirmed;
     std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {},
         Confirmed* confirmed = nullptr, bool recovering = false) const;
@@ -36,6 +38,9 @@ public:
         uint64_t view;
         codec::Data vote; // Empty after Decide or NewView.
     };
+    std::optional<ConsensusResult> propose_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
+        codec::Bytes block, uint64_t current, codec::Bytes justify, uint64_t now,
+        const std::function<codec::Data(codec::Bytes)>& sign) const;
     std::optional<ConsensusResult> vote_peer(PeerSocket& socket, uint32_t lookup_stream,
         uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign) const;
     // Use a lookup stream ID fresh on every selected connection.

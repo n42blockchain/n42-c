@@ -348,8 +348,10 @@ int main(int argc, char** argv) {
                 CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
             }
             unsigned char stream = 3;
+            Data leader_rpc;
             auto exchange = [&](Bytes t, Bytes payload, bool rival = false) {
-                auto rpc = publication(t, payload);
+                auto rpc = leader_rpc.empty() ? publication(t, payload) : std::move(leader_rpc);
+                leader_rpc.clear();
                 auto by_hash = line("/rpc/block_by_hash/1/ssz_snappy");
                 Data answer{0};
                 append(answer, Bytes(genesis).first(4));
@@ -414,6 +416,40 @@ int main(int argc, char** argv) {
                     (split && recv(other_pair[1], &extra, 1, MSG_DONTWAIT) >= 0)) std::abort();
                 return result;
             };
+            std::optional<ProfileVoter::ConsensusResult> own;
+            if (view == 1 || view == 10 || view == 15) {
+                secret = secrets[proposer];
+                auto& scheduled = proposer ? b : a;
+                std::array routes{std::ref(client_peer), std::ref(other_peer)};
+                auto selected = std::span(routes).first(split ? 2 : 1);
+                unsigned signed_count = 0;
+                auto propose = [&](RoundOne& member, Bytes body) {
+                    return ProfileVoter(member, g).propose_peers(selected, body, view, justify, other.time,
+                        [&](Bytes bytes) { ++signed_count; return sign(bytes); });
+                };
+                CHECK(!propose(wire, block) && !propose(scheduled, invalid) && !signed_count);
+                if (view == 15) CHECK(!setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1));
+                own = propose(scheduled, block);
+                if (view == 15) {
+                    CHECK(!unsetenv("N42_TEST_FAIL_DIR_SYNC"));
+                    CHECK(!own && !signed_count);
+                } else {
+                    CHECK(own && own->view == view && signed_count == 2);
+                    auto expected = frame(1, 0, publication(topic, encode_consensus_gossip(offer)));
+                    // Forward the actual publication on the scripted inbound stream.
+                    Data sent(expected.size());
+                    CHECK(recv(pair[1], sent.data(), sent.size(), MSG_DONTWAIT) == ssize_t(sent.size()));
+                    CHECK(sent == expected && expect(frame(1, 0, publication(topic, own->vote))));
+                    leader_rpc.assign(sent.begin() + 12, sent.end());
+                    if (split) {
+                        CHECK(received(other_pair[1], expected));
+                        CHECK(received(other_pair[1], frame(1, 0, publication(topic, own->vote))));
+                    }
+                    CHECK(ProfileVoter(scheduled, g).recover().value().block == parent.hash);
+                    CHECK(!propose(scheduled, conflict) && signed_count == 2);
+                }
+                secret = secrets[2];
+            }
             if (view == 15) {
                 CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
                 CHECK(!exchange(topic, encode_consensus_gossip(offer)));
@@ -479,10 +515,11 @@ int main(int argc, char** argv) {
                 std::optional<ProfileVoter::ConsensusResult> early;
                 auto collect = [&](Bytes request, const Data& reply) {
                     secret = secrets[0];
-                    auto left = early ? early : ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
+                    auto left = own && !proposer ? own : early ? early : ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
                     secret = secrets[1];
-                    auto right = ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
+                    auto right = own && proposer ? own : ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
                     secret = secrets[2];
+                    own.reset();
                     if (!left || !right) return Data{};
                     auto leader = voter();
                     std::array votes{reply, left->vote, right->vote};
