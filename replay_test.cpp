@@ -442,15 +442,18 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         close_batch();
     };
     retry_with_full("Cannot open headers.txt\n", "Cannot open headers.txt\n");
+    retry_with_full("Cannot open headers.txt\n", "Cannot open headers.txt\n", true);
     std::ofstream(history) << "";
     const std::string missing = "Missing checkpoint headers\n";
     retry_with_full(missing, missing);
+    retry_with_full(missing, missing, true);
     std::ofstream(history) << headers;
     const std::string invalid = "Invalid recording, genesis or expected head\n";
     retry_with_full(missing, invalid + "Suffix must start at block 6\n");
     std::ofstream(history) << verified.substr(0, headers.size() + 12);
     const std::string bad_sixth = "Cannot verify headers.txt at height 6\n";
     retry_with_full(bad_sixth, bad_sixth);
+    retry_with_full(bad_sixth, bad_sixth, true);
     std::ofstream(history) << damaged_headers << verified.substr(headers.size());
     const std::string bad_first = "Cannot verify headers.txt at height 1\n";
     retry_with_full(bad_first, bad_first);

@@ -89,11 +89,12 @@ int main(int argc, char** argv) try {
         std::istringstream snapshot;
         const std::filesystem::path directory(argc > 5 ? argv[5] : "");
         auto checkpoint = directory;
-        constexpr auto retry_full = "Retry with resume-recording from block 1 using auto\n";
+        const auto retry_full = extend ? "Retry with checkpoint-recording from block 1 using auto\n"
+                                       : "Retry with resume-recording from block 1 using auto\n";
         auto header_error = [&] {
             std::cerr << "Cannot verify headers.txt at height " << failed_row;
             if (unexpected_height) std::cerr << ": found block " << *unexpected_height;
-            std::cerr << '\n' << (extend ? "Retry with checkpoint-recording from block 1 using auto\n" : retry_full);
+            std::cerr << '\n' << retry_full;
             return 1;
         };
         const bool full_history = extend || infer_height;
@@ -102,7 +103,7 @@ int main(int argc, char** argv) try {
             const bool read_only = !extend && !export_checkpoint;
             if (!history && (full_history || height)) {
                 std::cerr << "Cannot open headers.txt\n";
-                if (read_only) std::cerr << retry_full;
+                if (!export_checkpoint) std::cerr << retry_full;
                 return 1;
             }
             std::string combined, line;
@@ -114,7 +115,7 @@ int main(int argc, char** argv) try {
             if (infer_height) height = count;
             if (count != height || (infer_height && !height)) {
                 std::cerr << "Missing checkpoint headers\n";
-                if (read_only) std::cerr << retry_full;
+                if (!export_checkpoint) std::cerr << retry_full;
                 return 1;
             }
             if (full_history && (history.peek() != std::char_traits<char>::eof() || history.bad())) {
