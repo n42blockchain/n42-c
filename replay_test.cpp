@@ -407,6 +407,21 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     if (ok) fs::resize_file(last, 1);
     fs::remove(fifth);
     ok = ok && recover(4, true) && bytes(fifth) == bytes(temp / "prefix");
+    // Recover stale headers and a damaged checkpoint range from full standard input.
+    std::ofstream(history) << four_headers;
+    for (const auto& file : {fourth, fifth, last}) std::ofstream(file) << "bad";
+    from_stdin = true;
+    feed_pipe(bytes(recording).substr(0, 317), false);
+    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() &&
+         bytes(temp / "error") == "Cannot read recording from standard input\n" &&
+         bytes(history) == four_headers && bytes(fourth) == "bad" && bytes(fifth) == "bad" && bytes(last) == "bad";
+    close_batch();
+    ok = ok && recover(3, true) && bytes(history) == verified && bytes(fourth) == source &&
+         bytes(fifth) == before && !fs::exists(checkpoints / "7.chk");
+    fs::remove_all(checkpoints);
+    fs::create_directory(checkpoints);
+    ok = ok && run(0, nullptr, true) && bytes(history) == verified && bytes(last) == bytes(path);
+    from_stdin = false;
     fs::remove_all(checkpoints);
     fs::create_directory(checkpoints);
     fs::copy_file(path, checkpoints / "5.chk");

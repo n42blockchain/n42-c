@@ -185,6 +185,15 @@ To continue writing checkpoints in the same directory after an interruption, app
 
 This prints the same JSON as the height 5 resume example and writes `6.chk`. The command uses the same automatic selection rules and replaces missing or damaged checkpoints only above the selected height, through the last confirmed block. It leaves earlier gaps untouched. If no checkpoint passes, it writes nothing and exits with an error. Omit `auto` to rebuild from genesis. The replay test forces a write failure at height 6 after rebuilding height 5, then retries from height 5 and compares both files with full replay.
 
+Both forms of `checkpoint-recording` accept `-` for the full recording on standard input. To recover after a failed suffix replay, send all blocks starting at 1 and close the pipe.
+
+```sh
+cat "$D/requests.txt" |
+  ./build/vm/n42-c checkpoint-recording "$D/requests-genesis.json" - 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" auto
+```
+
+The command buffers the entire input before verification. A read error leaves the directory unchanged. The VM test starts with headers through 4 and damaged checkpoints 4–6. After a pipe read error, resending the full recording resumes at 3 and reproduces checkpoints 4–6 and `headers.txt` byte for byte. If only checkpoint 4 is damaged and 6 is valid, `auto` resumes at 6 and leaves 4 damaged. Omit `auto` to rebuild every confirmed height.
+
 ### Resume without earlier block bodies
 
 Use `resume-suffix` with a trusted checkpoint and an explicit height H below the tip. Keep only the `block` rows for heights 1 through H, followed by complete rows from H + 1 onward. For example, using the same checkpoint directory, run
