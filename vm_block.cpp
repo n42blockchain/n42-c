@@ -311,17 +311,20 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     Data block;
     for (unsigned count = 1; count < quorum_size(keys.size());) {
         auto item = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& pub) {
-            if (pub.decisions) return false;
             if (pub.replay_after == current) return true;
-            auto bare = decode_consensus_gossip(pub.packet);
-            return bare.size() >= 13 && bare[0] == 5 &&
+            auto decoded = decode_consensus_gossip(pub.packet);
+            Bytes bare = pub.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
+            if (bare.size() < 13) return false;
+            if (bare[0] == 7) return load_little_u64(bare.data() + 5) == current;
+            return bare[0] == 5 &&
                 (load_little_u64(bare.data() + 5) <= current || higher_timeout(bare, current));
         });
         if (!item) return {};
-        auto bare = decode_consensus_gossip(item->packet);
-        if (item->replay_after) {
-            // AM48 B+: recheck the jump after Timeout(V), keeping the child for Decide(V).
-            if (!item->retain()) return {};
+        auto decoded = decode_consensus_gossip(item->packet);
+        Bytes bare = item->decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
+        if (item->replay_after || bare[0] == 7) {
+            // Keep a held child for replay. A current Decide finalizes directly without a TC.
+            if (item->replay_after && !item->retain()) return {};
             auto jump = handle_consensus(bare, block, current, 0, {}, [&](const Hash& parent) {
                 return item->source.get().proposal_block(lookup_stream, parent);
             });

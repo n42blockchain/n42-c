@@ -461,6 +461,53 @@ int main(int argc, char** argv) {
                 CHECK(!setsockopt(idle_pair[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
                 CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
                 unsigned id = 3;
+                std::array routes{std::ref(idle_peer)};
+                auto reply = [&](unsigned id, Bytes body) {
+                    Data response{0};
+                    append(response, Bytes(genesis).first(4));
+                    chunk(response, body);
+                    return idle_script.send_all(frame(id, 2, hello)) &&
+                        idle_script.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                        idle_script.send_all(frame(id, 4, response));
+                };
+                // A Decide can arrive after our Timeout without any peer Timeout shares.
+                for (bool wrapped : {false, true}) {
+                    auto receiver = wire;
+                    receiver.directory = dir / (wrapped ? "timeout-e17" : "timeout-decide");
+                    CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                    auto reopen = [&] { return ProfileVoter(receiver, g); };
+                    CHECK(reopen().handle_consensus(first_offer, first_block, 1, parent.time, sign));
+                    if (!wrapped) {
+                        auto wrong = packet(7, parent.hash, prior_qc);
+                        wrong[5] = 1;
+                        CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(wrong)))));
+                        CHECK(reply(id, first_block));
+                        CHECK(!reopen().timeout_peers(routes, id, 1, sign));
+                        CHECK(reopen().recover().value().block == genesis);
+                        id += 2;
+                    }
+                    auto proof = packet(7, parent.hash, justify);
+                    proof[5] = 1;
+                    auto payload = wrapped ? old_decision : encode_consensus_gossip(proof);
+                    CHECK(idle_script.send_all(frame(2, 0, publication(wrapped ? decisions : topic, payload))));
+                    CHECK(reply(id, first_block));
+                    unsigned signatures = 0;
+                    auto next = reopen().timeout_peers(routes, id, 1, [&](Bytes bytes) {
+                        ++signatures;
+                        return sign(bytes);
+                    });
+                    CHECK(next && next->view == 2 && next->tc.empty() && signatures == 1);
+                    CHECK(reopen().recover().value().block == parent.hash);
+                    CHECK(!reopen().reserve_commit(1, prior_qc, first_block));
+                    auto vote = reopen().handle_consensus(offer, block, view, h.time, sign);
+                    CHECK(vote && !vote->vote.empty());
+                    CHECK(!reopen().handle_consensus(rival_offer, conflict, view, other.time, sign));
+                    auto second = reopen().handle_consensus(prepared, block, view, h.time, sign);
+                    CHECK(second && !second->vote.empty());
+                    CHECK(reopen().handle_consensus(decide, block, view, h.time, {}));
+                    CHECK(reopen().recover().value().block == h.hash);
+                    id += 2;
+                }
                 for (std::string name : {"late-prepared", "late-prepared-commit", "prepared-first", "early-child",
                                          "held-child", "timeout-child", "collector-child", "pending-child", "delivered-child",
                                          "closed-collector", "closed-collector-voted"}) {
@@ -476,15 +523,6 @@ int main(int argc, char** argv) {
                     receiver.directory = dir / name;
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
-                    std::array routes{std::ref(idle_peer)};
-                    auto reply = [&](unsigned id, Bytes body) {
-                        Data response{0};
-                        append(response, Bytes(genesis).first(4));
-                        chunk(response, body);
-                        return idle_script.send_all(frame(id, 2, hello)) &&
-                            idle_script.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
-                            idle_script.send_all(frame(id, 4, response));
-                    };
                     if (early_prepare) {
                         auto proof = packet(4, parent.hash, prior_qc);
                         proof[5] = 1;
