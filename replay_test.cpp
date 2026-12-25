@@ -677,25 +677,26 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
              bytes(temp / "error") == "Replaced headers.txt but directory sync failed\n" + retry_repair;
         close_batch();
         fail_sync = nullptr;
-        if (fresh) {
-            for (bool lost : {false, true}) {
-                if (lost) ok = ok && fs::remove(history);
-                if (ok) fs::resize_file(last, 1);
-                const auto truncated = cache();
-                read_only = true;
-                feed_pipe(full, true);
-                ok = ok && run(0, "auto") && bytes(temp / "result") == height_five_report &&
-                     bytes(temp / "error").empty() && cache() == truncated && !fs::exists(resumed);
-                close_batch();
-                read_only = false;
-                retry_headers(5);
-            }
+        for (bool lost : {false, true}) {
+            auto restore_history = [&] {
+                if (!lost) return;
+                if (fresh) ok = ok && fs::remove(history);
+                else std::ofstream(history) << four_headers;
+                ok = ok && cache() == expected;
+            };
+            restore_history();
+            if (ok) fs::resize_file(last, 1);
+            const auto truncated = cache();
+            read_only = true;
+            feed_pipe(full, true);
+            ok = ok && run(0, "auto") && bytes(temp / "result") == height_five_report &&
+                 bytes(temp / "error").empty() && cache() == truncated && !fs::exists(resumed);
+            close_batch();
+            read_only = false;
+            retry_headers(5);
+            restore_history();
+            retry_headers(6);
         }
-        retry_headers(6);
-        if (fresh) ok = ok && fs::remove(history);
-        else std::ofstream(history) << four_headers;
-        ok = ok && cache() == expected;
-        retry_headers(6);
     }
     from_stdin = false;
     fs::remove_all(checkpoints);
