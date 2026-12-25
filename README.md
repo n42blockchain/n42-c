@@ -54,7 +54,7 @@ cmake --build build --parallel 4
 ctest --test-dir build -V
 ```
 
-With both fixture sets, CTest runs 17 tests. The checks cover the following cases.
+With both fixture sets, CTest runs 18 tests. The checks cover the following cases.
 
 | Area | Evidence |
 | --- | --- |
@@ -69,7 +69,7 @@ With both fixture sets, CTest runs 17 tests. The checks cover the following case
 
 Run `ctest --test-dir build -R replay -V` to check the recorded chains. This test reconstructs headers and signed transactions from RPC rows. It checks links, signatures, fee rules and transaction roots. It uses the recorded post-genesis state roots. Recomputing those roots and nonempty receipts requires EVM execution.
 
-The state tree tracks live slot positions and hashes in memory. It cannot yet retrieve historical account values or roll back a block. Pre-vote checks apply before a validator signs a proposal. Importing a certified block requires separate execution checks.
+The in-memory account map stores balances, nonces, code and storage. Its change set updates the state tree, including deleted accounts and cleared slots. Historical reads and rollback are pending. Pre-vote checks apply before a validator signs a proposal. Importing a certified block requires separate execution checks.
 
 The header cases exercise separate checks. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. The tests do not establish full block validity.
 

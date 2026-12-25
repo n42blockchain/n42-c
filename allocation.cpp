@@ -1,5 +1,6 @@
 #include "allocation.hpp"
-#include <set>
+#include "accounts.hpp"
+#include <algorithm>
 
 namespace n42 {
 using namespace codec;
@@ -27,63 +28,53 @@ Fee quantity(const json::value& value) {
     return Fee(n);
 }
 
-static Data word(std::string_view s) {
+static Hash word(std::string_view s) {
     if (!s.starts_with("0x") || s.size() < 3 || s.size() > 66)
         throw std::invalid_argument("invalid storage word");
-    return unhex("0x" + std::string(66 - s.size(), '0') + std::string(s.substr(2)));
+    Hash result;
+    std::ranges::copy(unhex("0x" + std::string(66 - s.size(), '0') + std::string(s.substr(2))), result.begin());
+    return result;
 }
 
-std::optional<StateTree> allocation_state(const json::object& alloc) try {
-    StateTree::Batch batch;
-    std::set<Data> addresses;
-    auto put = [&](const Data& name, const Data& value) {
-        return batch.emplace(StateTree::key(name), value).second;
-    };
+std::optional<Accounts> read_accounts(const json::object& alloc) try {
+    Accounts accounts;
     for (const auto& [name, item] : alloc) {
-        auto address = unhex(name.starts_with("0x") ? std::string(name) : "0x" + std::string(name));
-        if (address.size() != 20 || !addresses.insert(address).second) return {};
+        auto bytes = unhex(name.starts_with("0x") ? std::string(name) : "0x" + std::string(name));
+        Address address;
+        if (bytes.size() != address.size()) return {};
+        std::ranges::copy(bytes, address.begin());
+        auto [it, inserted] = accounts.try_emplace(address);
+        if (!inserted) return {};
+        auto& account = it->second;
         const auto& a = item.as_object();
         for (const auto& field : a)
             if (field.key() != "balance" && field.key() != "nonce" &&
                 field.key() != "code" && field.key() != "storage") return {};
         auto nonce = a.contains("nonce") ? quantity(a.at("nonce")) : Fee(0);
         if (nonce > UINT64_MAX) return {};
-        Data account{0};
-        if (nonce) account[0] |= 1;
-        while (nonce) {
-            auto low = static_cast<unsigned char>(nonce & 127);
-            nonce >>= 7;
-            account.push_back(low | (nonce ? 128 : 0));
-        }
-        auto balance = a.contains("balance") ? quantity(a.at("balance")) : Fee(0);
-        if (balance) {
-            account[0] |= 2;
-            account.push_back(1 + boost::multiprecision::msb(balance) / 8);
-            export_bits(balance, std::back_inserter(account), 8);
-        }
-        if (a.contains("code")) {
-            auto code = unhex(a.at("code").as_string());
-            if (!code.empty()) {
-                account[0] |= 8;
-                append(account, keccak(code));
-            }
-        }
-        if (account[0] && !put(address, account)) return {};
+        account.nonce = static_cast<uint64_t>(nonce);
+        if (a.contains("balance")) account.balance = quantity(a.at("balance"));
+        if (a.contains("code")) account.code = unhex(a.at("code").as_string());
         if (!a.contains("storage")) continue;
         for (const auto& [slot, v] : a.at("storage").as_object()) {
-            auto key = address;
-            append(key, word(slot));
             auto val = word(v.as_string());
-            if (!account[0] || val == Data(32) || !put(key, val)) return {};
+            if (account.empty() || val == Hash{} || !account.storage.emplace(word(slot), val).second) return {};
         }
     }
-    StateTree state;
-    state.apply(batch);
-    return state;
+    std::erase_if(accounts, [](const auto& item) { return item.second.empty(); });
+    return accounts;
 } catch (const boost::system::system_error&) {
     return {};
 } catch (const std::invalid_argument&) {
     return {};
+}
+
+std::optional<StateTree> allocation_state(const json::object& alloc) {
+    auto accounts = read_accounts(alloc);
+    if (!accounts) return {};
+    StateTree state;
+    state.apply(changes({}, *accounts));
+    return state;
 }
 
 std::optional<Hash> allocation_root(const json::object& alloc) {
