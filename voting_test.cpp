@@ -1247,17 +1247,21 @@ int main(int argc, char** argv) {
                 };
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
-                // Decide(3) can finish Timeout(2) without a single remote timeout share.
-                for (bool wrapped : {false, true}) {
+                // Prepared(3) or Decide(3) can finish Timeout(2) without a single remote timeout share.
+                struct Delivery { const char* name; unsigned char id; bool wrapped, prepare; };
+                for (auto [name, id, wrapped, prepare] : {
+                        Delivery{"future-decide", 71, false, false},
+                        Delivery{"future-e17", 73, true, false},
+                        Delivery{"future-prepared", 75, false, true}}) {
                     RoundOne early = late;
-                    early.directory = dir / (wrapped ? "future-e17" : "future-decide");
+                    early.directory = dir / name;
                     CHECK(fs::create_directory(early.directory) && early.initialize({}));
                     auto reopen = [&] { return ProfileVoter(early, g); };
-                    auto proof = packet(7, h.hash, final_qc);
+                    auto high = prepare ? future(VotePhase::prepare, h.hash) : final_qc;
+                    auto proof = packet(prepare ? 4 : 7, h.hash, high);
                     proof[5] = 3;
                     auto payload = wrapped ? envelope : proof;
                     if (wrapped) std::ranges::copy(proof, payload.end() - proof.size());
-                    unsigned char id = wrapped ? 73 : 71;
                     CHECK(other_script.send_all(frame(2, 0, publication(wrapped ? decisions : topic,
                         encode_consensus_gossip(payload)))));
                     CHECK(other_script.send_all(frame(id, 2, hello)));
@@ -1270,10 +1274,19 @@ int main(int argc, char** argv) {
                         return sign(bytes);
                     });
                     CHECK(next && next->view == 4 && next->tc.empty() && signatures == 1);
-                    CHECK(reopen().recover().value().block == h.hash);
+                    // Drain outgoing timeouts and lookup requests between scripted rounds.
+                    unsigned char sent[4096];
+                    while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
+                    CHECK(reopen().recover().value().block == (prepare ? genesis : h.hash));
                     CHECK(!reopen().reserve_timeout(2));
                     CHECK(!reopen().enter_commit(4, rival_qc, conflict));
-                    CHECK(reopen().reserve_timeout(4).value().high_qc == final_qc);
+                    CHECK(reopen().reserve_timeout(4).value().high_qc == high);
+                    if (prepare) {
+                        auto final = packet(7, h.hash, final_qc);
+                        final[5] = 3;
+                        CHECK(reopen().handle_consensus(final, block, 4, h.time, {}));
+                        CHECK(reopen().recover().value().block == h.hash);
+                    }
                 }
                 for (bool delayed_qc : {false, true}) for (bool commit : {false, true}) {
                     RoundOne early = late;
