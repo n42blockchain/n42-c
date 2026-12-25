@@ -460,10 +460,12 @@ int main(int argc, char** argv) {
                 // The child arrives once, before the parent Decide.
                 CHECK(!setsockopt(idle_pair[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
                 CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
-                for (bool held : {false, true}) {
-                    unsigned id = held ? 9 : 3;
+                unsigned id = 3;
+                for (std::string name : {"early-child", "held-child", "timeout-child"}) {
+                    bool held = name != "early-child";
+                    bool timed_out = name == "timeout-child";
                     auto receiver = wire;
-                    receiver.directory = dir / (held ? "held-child" : "early-child");
+                    receiver.directory = dir / name;
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
                     std::array routes{std::ref(idle_peer)};
@@ -482,7 +484,16 @@ int main(int argc, char** argv) {
                     auto learned = reopen().vote_peers(routes, id, 1, h.time, {});
                     CHECK(learned && learned->view == (held ? 1 : 2) && learned->vote.empty() && learned->replay_after == 1);
                     CHECK(reopen().recover().value().block == genesis);
-                    if (held) {
+                    if (timed_out) {
+                        id += 2;
+                        CHECK(reply(id, first_block));
+                        auto jump = reopen().timeout_peers(routes, id, 1, sign);
+                        CHECK(jump && jump->view == 2 && jump->tc.empty());
+                        CHECK(reopen().recover().value().block == genesis);
+                        auto retry = reopen().reserve_timeout(1);
+                        CHECK(retry && retry->high_qc == prior_qc);
+                        CHECK(!reopen().reserve_commit(1, prior_qc, first_block));
+                    } else if (held) {
                         auto proof = packet(4, parent.hash, prior_qc);
                         proof[5] = 1;
                         auto commit_vote = reopen().handle_consensus(proof, first_block, 1, h.time, sign);
@@ -492,7 +503,7 @@ int main(int argc, char** argv) {
                     parent_decide[5] = 1;
                     CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(parent_decide)))));
                     CHECK(reply(id + 2, first_block));
-                    CHECK(reopen().vote_peers(routes, id + 2, held ? 1 : 2, h.time, {}));
+                    CHECK(reopen().vote_peers(routes, id + 2, held && !timed_out ? 1 : 2, h.time, {}));
                     auto tip = reopen().recover().value();
                     CHECK(tip.block == parent.hash);
                     CHECK(reply(id + 4, block));
@@ -502,6 +513,7 @@ int main(int argc, char** argv) {
                     CHECK(reopen().handle_consensus(prepared, block, view, h.time, sign));
                     CHECK(reopen().handle_consensus(decide, block, view, h.time, {}));
                     CHECK(reopen().recover().value().block == h.hash);
+                    id += 6;
                 }
             }
             if (view == 14) CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
