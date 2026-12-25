@@ -400,6 +400,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     ok = ok && run(1, "5") && !fs::exists(resumed);
     prefix = checkpoints;
     ok = ok && recover(4);
+    const auto height_four_report = bytes(temp / "result");
     fs::remove(resumed);
     head.back() = '7';
     auto damaged = bytes(fifth);
@@ -650,10 +651,9 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 for (const auto& entry : original) std::ofstream(entry.first) << entry.second;
             }
         };
-        auto retry_headers = [&](int height) {
+        auto retry_headers = [&](int height, const auto& report) {
             feed_pipe(full, true);
-            ok = ok && recover(height, true) &&
-                 bytes(temp / "result") == (height == 5 ? height_five_report : height_six_report) &&
+            ok = ok && recover(height, true) && bytes(temp / "result") == report &&
                  bytes(temp / "error").empty() && cache() == clean;
             close_batch();
         };
@@ -667,7 +667,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
              bytes(temp / "result").empty() && cache() == expected &&
              bytes(temp / "error") == "Cannot save checkpoint headers\n" + retry_repair;
         close_batch();
-        retry_headers(6);
+        retry_headers(6, height_six_report);
 
         // After rename, model both outcomes of a failed directory sync.
         reset_cache();
@@ -684,18 +684,23 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 else std::ofstream(history) << four_headers;
                 ok = ok && cache() == expected;
             };
+            auto check_fallback = [&](int height, const auto& report) {
+                restore_history();
+                if (height == 4) std::ofstream(fifth, std::ios::app) << "bad";
+                if (ok) fs::resize_file(last, 1);
+                const auto truncated = cache();
+                read_only = true;
+                feed_pipe(full, true);
+                ok = ok && run(0, "auto") && bytes(temp / "result") == report &&
+                     bytes(temp / "error").empty() && cache() == truncated && !fs::exists(resumed);
+                close_batch();
+                read_only = false;
+                retry_headers(height, report);
+            };
+            check_fallback(5, height_five_report);
+            if (lost && !fresh) check_fallback(4, height_four_report);
             restore_history();
-            if (ok) fs::resize_file(last, 1);
-            const auto truncated = cache();
-            read_only = true;
-            feed_pipe(full, true);
-            ok = ok && run(0, "auto") && bytes(temp / "result") == height_five_report &&
-                 bytes(temp / "error").empty() && cache() == truncated && !fs::exists(resumed);
-            close_batch();
-            read_only = false;
-            retry_headers(5);
-            restore_history();
-            retry_headers(6);
+            retry_headers(6, height_six_report);
         }
     }
     from_stdin = false;
