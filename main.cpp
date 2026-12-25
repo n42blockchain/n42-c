@@ -32,7 +32,7 @@ int main(int argc, char** argv) try {
     const bool resume = suffix || repair || (argc == 8 && command == "resume-recording");
     const bool incremental = extend || repair || (argc == 6 && command == "checkpoint-recording");
     const bool export_checkpoint = (execute && argc == 6) || (resume && argc == 8);
-    from_stdin = argc == 7 && command == "resume-suffix" && std::string_view(argv[3]) == "-";
+    from_stdin = suffix && !extend && std::string_view(argv[3]) == "-";
     recording |= execute || resume || incremental;
 #endif
     if (!recording && (argc != 3 || command != "genesis")) {
@@ -44,7 +44,7 @@ int main(int argc, char** argv) try {
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT [OUTPUT]\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH DIRECTORY auto [OUTPUT]\n"
-                     "       Use - for RECORDING in resume-suffix only when OUTPUT is omitted.\n"
+                     "       Use - for RECORDING in resume-suffix with or without OUTPUT.\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
 #endif
         return 2;

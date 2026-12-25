@@ -217,12 +217,14 @@ For read-only replay, omit the output path from any `resume-suffix` command. Wit
 
 Both explicit heights and `auto` run the same checks and print the same JSON as replay with export. No checkpoint or header file is written. Block 7 still lacks a child header to confirm its execution.
 
-For read-only `resume-suffix`, use `-` as the recording path to read from standard input. This pipe produces the same JSON without creating `tail.txt`.
+For `resume-suffix`, use `-` as the recording path to read from standard input. This read-only example produces the same JSON without creating `tail.txt`.
 
 ```sh
 awk '$1 == "block" { ++n } n > 5' "$D/requests.txt" |
   ./build/vm/n42-c resume-suffix "$D/requests-genesis.json" - 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" 5
 ```
+
+To export the last confirmed state from the pipe, append a separate output path after the height. The command writes one checkpoint after a clean end of input and successful verification. It does not advance the cache. The VM test streams blocks 5–7 from a height 4 checkpoint. A read error leaves an existing output untouched. Resending the whole suffix and closing the pipe produces a height 6 checkpoint identical byte for byte to full replay.
 
 The input format still depends on the checkpoint argument. With a checkpoint file, include the first H header rows. With a directory, send only the tail and use an explicit height or `auto`. A malformed block header can fail as soon as its row arrives, even while the pipe is open. Close the pipe to finish verification. A truncated chain fails the expected head or body checks.
 

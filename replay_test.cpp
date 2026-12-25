@@ -87,10 +87,11 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
          run(1, "2") && run(1, "7") && !fs::exists(resumed) &&
          run(0, "5") && bytes(resumed) == bytes(path);
     std::istringstream input(bytes(recording));
-    std::string headers, tail;
+    std::string headers, tail, block5;
     unsigned number = 0;
     for (std::string line; std::getline(input, line);) {
         if (line.starts_with("block ")) ++number;
+        if (number == 5) block5 += line + '\n';
         if (number > 5) tail += line + '\n';
         else if (line.starts_with("block ")) headers += line + '\n';
     }
@@ -182,10 +183,10 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         }
     };
     // A nonblocking read after the last batch returns EAGAIN until the writer closes.
-    for (bool retry : {false, true}) {
+    auto replay_pipe = [&](std::string_view data, const char* height, bool retry) {
         ok = ok && pipe(batch) == 0 && fcntl(batch[0], F_SETFL, O_NONBLOCK) == 0 &&
              fcntl(batch[1], F_SETFL, O_NONBLOCK) == 0;
-        for (std::string_view data(tail); ok && !data.empty();) {
+        while (ok && !data.empty()) {
             auto chunk = data.substr(0, 317);
             ok = write(batch[1], chunk.data(), chunk.size()) == ssize_t(chunk.size());
             data.remove_prefix(chunk.size());
@@ -194,10 +195,14 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
             close(batch[1]);
             batch[1] = -1;
         }
-        ok = ok && run(retry ? 0 : 1, "auto") && bytes(temp / "result") == (retry ? report : "") &&
+        ok = ok && run(retry ? 0 : 1, height) && (retry || bytes(temp / "result").empty()) &&
              bytes(checkpoints / "5.chk") == before && !fs::exists(last) && bytes(history) == headers;
         close_batch();
-    }
+    };
+    replay_pipe(tail, "auto", false);
+    replay_pipe(tail, "auto", true);
+    ok = ok && bytes(temp / "result") == report;
+
     auto bad = tail.substr(0, tail.find('\n') + 1);
     bad[6] = bad[6] == '0' ? '1' : '0';
     ok = ok && pipe(batch) == 0 && write(batch[1], bad.data(), bad.size()) == ssize_t(bad.size()) &&
@@ -207,8 +212,16 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     ok = ok && run(1, "auto") && bytes(temp / "result").empty() &&
          bytes(checkpoints / "5.chk") == before && !fs::exists(last) && bytes(history) == headers;
     head = full_head;
-    from_stdin = false;
     read_only = false;
+    auto source = bytes(checkpoints / "4.chk");
+    auto longer_tail = block5 + tail;
+    replay_pipe(longer_tail, "4", false);
+    ok = ok && bytes(resumed) == "keep";
+    replay_pipe(longer_tail, "4", true);
+    ok = ok && bytes(checkpoints / "4.chk") == source && bytes(resumed) == bytes(path) &&
+         boost::json::parse(bytes(temp / "result")).as_object().at("checkedBlocks").as_int64() == 2;
+    fs::remove(resumed);
+    from_stdin = false;
     ok = ok && run(0, "auto") && bytes(resumed) == bytes(path) && !fs::exists(last) &&
          bytes(history) == headers &&
          boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 5;
