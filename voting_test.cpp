@@ -79,6 +79,10 @@ int main(int argc, char** argv) {
         auto follower = [&] { return ProfileVoter(late, g); };
         RoundOne wire{dir / "wire", vm.chain_id, genesis, unhex(members[2].at("blsKey").as_string())};
         CHECK(fs::create_directory(wire.directory) && wire.initialize({}));
+        RoundOne a{dir / "a", vm.chain_id, genesis, unhex(members[0].at("blsKey").as_string())};
+        RoundOne b{dir / "b", vm.chain_id, genesis, unhex(members[1].at("blsKey").as_string())};
+        CHECK(fs::create_directory(a.directory) && a.initialize({}));
+        CHECK(fs::create_directory(b.directory) && b.initialize({}));
         Data tc;
         Hash requests = parent.requests_hash;
         Hash evidence{};
@@ -236,6 +240,29 @@ int main(int argc, char** argv) {
             } else if (view != 17) {
                 auto first = receive(offer, block);
                 CHECK(first && first->view == view && first->vote == packet(2, h.hash, {}, sign(*prepare)));
+                auto collect = [&](Bytes request, const Data& reply) {
+                    secret = secrets[0];
+                    auto left = ProfileVoter(a, g).handle_consensus(request, block, view, h.time, sign);
+                    secret = secrets[1];
+                    auto right = ProfileVoter(b, g).handle_consensus(request, block, view, h.time, sign);
+                    secret = secrets[2];
+                    if (!left || !right) return Data{};
+                    auto leader = voter();
+                    std::array votes{reply, left->vote, right->vote};
+                    if (leader.collect_votes(std::span(votes).first(2))) return Data{};
+                    auto invalid = votes;
+                    invalid[2] = reply;
+                    if (leader.collect_votes(invalid)) return Data{};
+                    for (auto offset : {0, 1, 5, 17, 49, 53, 57, 153}) {
+                        invalid = votes;
+                        invalid[2][offset] ^= offset == 49 ? 4 : 1;
+                        if (leader.collect_votes(invalid)) return Data{};
+                    }
+                    return leader.collect_votes(votes).value_or(Data{});
+                };
+                auto collected = collect(offer, first->vote);
+                CHECK(collected == prepared);
+                prepared = std::move(collected);
                 CHECK(!receive(rival_offer, conflict));
                 CHECK(!receive(offer, block));
                 CHECK(calls == 1);
@@ -250,6 +277,9 @@ int main(int argc, char** argv) {
                 } else {
                     auto second = receive(prepared, block);
                     CHECK(second && second->vote == packet(3, h.hash, {}, sign(*commit)));
+                    collected = collect(prepared, second->vote);
+                    CHECK(collected == decide);
+                    decide = std::move(collected);
                 }
                 CHECK(!receive(prepared, block));
                 CHECK(calls == (view == 11 ? 1 : 2));
@@ -261,6 +291,8 @@ int main(int argc, char** argv) {
             malformed[17] ^= 1;
             CHECK(!receive(malformed, block));
             CHECK(ProfileVoter(wire, g).recover().value().block == parent.hash);
+            CHECK(ProfileVoter(a, g).handle_consensus(decide, block, view, h.time, {}));
+            CHECK(ProfileVoter(b, g).handle_consensus(decide, block, view, h.time, {}));
             auto final = receive(decide, block);
             CHECK(final && final->view == view + 1 && final->vote.empty());
             CHECK(ProfileVoter(wire, g).recover().value().block == h.hash);

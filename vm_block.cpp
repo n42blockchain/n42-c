@@ -6,6 +6,7 @@
 #include "journal.hpp"
 #include "system_calls.hpp"
 #include <algorithm>
+#include <blst.h>
 #include <boost/json.hpp>
 #include <boost/endian/conversion.hpp>
 
@@ -132,6 +133,54 @@ static bool read_field(Bytes& input, Bytes& field) {
     field = input.subspan(4, length);
     input = input.subspan(4 + length);
     return true;
+}
+
+std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) const {
+    using namespace boost::endian;
+    if (votes.empty() || votes.size() > keys.size()) return {};
+    // Bare header, view, hash field, signer, signature field and empty TC.
+    constexpr size_t size = 5 + 8 + 36 + 4 + 100 + 4;
+    Bytes first = votes.front();
+    if (first.size() != size || (first[0] != 2 && first[0] != 3) ||
+        load_little_u32(first.data() + 1) != size - 5 || load_little_u32(first.data() + 13) != 32)
+        return {};
+    auto phase = first[0] == 2 ? VotePhase::prepare : VotePhase::commit;
+    auto view = load_little_u64(first.data() + 5);
+    if (!view || view == UINT64_MAX) return {};
+    Hash hash;
+    std::ranges::copy(first.subspan(17, 32), hash.begin());
+    auto message = vote_message(phase, local.chain_id, local.genesis, view, hash);
+
+    // QC starts with the same view and hash field as the votes.
+    Data qc(150 + (keys.size() + 7) / 8);
+    std::ranges::copy(first.subspan(5, 44), qc.begin());
+    store_little_u32(qc.data() + 44, 96);
+    store_little_u32(qc.data() + 144, qc.size() - 148);
+    store_little_u16(qc.data() + 148, keys.size());
+    blst_p2 aggregate{};
+    for (Bytes vote : votes) {
+        if (vote.size() != size || !std::ranges::equal(first.first(49), vote.first(49))) return {};
+        auto index = load_little_u32(vote.data() + 49);
+        auto input = vote.subspan(53);
+        Bytes signature, tc;
+        if (index >= keys.size() || !read_field(input, signature) || !read_field(input, tc) ||
+            !tc.empty() || !input.empty()) return {};
+        auto& bits = qc[150 + index / 8];
+        auto bit = 1u << (index % 8);
+        if ((bits & bit) || !verify_bls_signature(keys[index], message, signature) ||
+            blst_aggregate_in_g2(&aggregate, &aggregate, signature.data()) != BLST_SUCCESS) return {};
+        bits |= bit;
+    }
+    blst_p2_compress(qc.data() + 48, &aggregate);
+    if (!verify_qc(qc, keys, local.chain_id, local.genesis, phase)) return {};
+
+    Data result(first.begin(), first.begin() + 49);
+    result[0] = first[0] == 2 ? 4 : 7;
+    result.resize(53);
+    store_little_u32(result.data() + 49, qc.size());
+    append(result, qc);
+    store_little_u32(result.data() + 1, result.size() - 5);
+    return result;
 }
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Bytes message, Bytes block,
