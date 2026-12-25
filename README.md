@@ -40,6 +40,21 @@ For a reproducible example, run `./build/n42-c genesis ../n42-ra/testdata/record
 
 Compare `genesisHash` with the first block’s parent hash from a trusted client. The command does not choose a trusted network for you.
 
+## Verify an offline recording
+
+Use a trusted genesis file and the expected final block hash. For the `requests` fixture below, run
+
+```sh
+D=../n42-ra/testdata/recorded
+./build/n42-c verify-recording "$D/requests-genesis.json" "$D/requests.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96
+```
+
+```json
+{"blocks":7,"certificates":6,"transactions":7,"executionChecked":false}
+```
+
+The command accepts the recorded Profile 1 text format with type 2 and 4 transactions and empty access lists. It checks header links, seals, committee evidence, commit certificates, rewards and transaction commitments. A wrong tip, missing body data or malformed row produces a nonzero exit status. The CLI does not execute transactions. Use the optional VM tests to recompute execution results for the reference chains.
+
 ## Cross-client tests
 
 From the repository root, run these commands with unused sibling paths. Existing checkouts at the same revisions also work.
@@ -54,7 +69,7 @@ cmake --build build --parallel 4
 ctest --test-dir build -V
 ```
 
-With both fixture sets, CTest runs 23 tests. The checks cover the following cases.
+With both fixture sets, CTest runs 25 tests. The checks cover the following cases.
 
 | Area | Evidence |
 | --- | --- |
@@ -88,7 +103,7 @@ The six VM suites reload from disk and continue where blocks remain. A separate 
 
 The execution layer checks canonical RLP fields for a caller-selected header format from Frontier through Prague. Tests reconstruct Mainnet, Sepolia and Holesky genesis headers using the supplied state roots. Holesky matches [Geth v1.15.11](https://github.com/ethereum/go-ethereum/blob/v1.15.11/params/config.go#L29). Using the N42-rs payload fixtures, the test rebuilds transaction and withdrawal roots and verifies one Shanghai and five Prague block hashes. It rejects nonempty ommers, nonzero difficulty and nonzero nonces for these formats. The optional `eth_cancun` test checks Gnosis Deneb block 33,081,545. It reconstructs the header from nine transactions, eight withdrawals and the parent beacon root.
 
-For this extra test, place [N42-gov5 at 829708224](https://github.com/n42blockchain/N42-gov5/tree/829708224e328a3f4ac0ae0d38fec8b1089585b5) in `../N42-gov5` and rerun CMake. With all three sibling repositories, CTest runs 24 tests by default and 26 with the VM enabled.
+For this extra test, place [N42-gov5 at 829708224](https://github.com/n42blockchain/N42-gov5/tree/829708224e328a3f4ac0ae0d38fec8b1089585b5) in `../N42-gov5` and rerun CMake. With all three sibling repositories, CTest runs 26 tests by default and 28 with the VM enabled.
 
 The consensus layer encodes and decodes the 112-byte SSZ `BeaconBlockHeader` and the 208-byte `SignedBeaconBlockHeader`. It verifies the decoded signature over the message signing root. Tests reject truncated and oversized headers. Three cases check SSZ roots, proposer domains and signing roots against fastssz and N42-gov5. The verifier accepts a Go blst test signature and rejects a changed slot, wrong fork domain, altered signature and truncated inputs. Callers must supply the trusted proposer key, fork version and genesis validators root from beacon state. Fork choice and Ethereum block execution are pending.
 
@@ -106,7 +121,7 @@ cmake --build build/vm --parallel 4
 ctest --test-dir build/vm --output-on-failure
 ```
 
-With both fixture repositories, the VM build runs 25 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
+With both fixture repositories, the VM build runs 27 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
 

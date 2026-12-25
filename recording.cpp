@@ -1,0 +1,165 @@
+#include "gas.hpp"
+#include "allocation.hpp"
+#include "block_zero.hpp"
+#include "execution.hpp"
+#include "recording.hpp"
+#include "seal.hpp"
+#include "trie.hpp"
+#include "transaction.hpp"
+#include <algorithm>
+#include <charconv>
+#include <sstream>
+
+namespace n42 {
+using namespace codec;
+
+static uint64_t integer(std::string_view text) {
+    uint64_t value;
+    auto end = text.data() + text.size();
+    auto result = std::from_chars(text.data(), end, value, 16);
+    if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("invalid hex integer");
+    return value;
+}
+
+static Address address(std::string_view text) {
+    auto bytes = unhex(text);
+    Address out;
+    if (bytes.size() != out.size()) throw std::invalid_argument("address length");
+    std::ranges::copy(bytes, out.begin());
+    return out;
+}
+
+// Both recordings contain only types 2 and 4, with empty access lists.
+static Data recorded_tx(std::istringstream& row) {
+    std::string hash, type, chain, nonce, tip, fee, gas, to, value, input, access, auth, v, r, s;
+    if (!(row >> hash >> type >> chain >> nonce >> tip >> fee >> gas >> to >> value >>
+          input >> access >> auth >> v >> r >> s) || access != "-" || (type != "2" && type != "4"))
+        throw std::invalid_argument("unexpected transaction row");
+    auto number = [](std::string x) {
+        if (x == "0") return rlp(0);
+        return rlp(unhex((x.size() % 2 ? "0x0" : "0x") + x));
+    };
+    auto bytes = [](const std::string& x) { return rlp(x == "-" ? Data{} : unhex("0x" + x)); };
+    Data fields;
+    for (auto& x : {chain, nonce, tip, fee, gas}) append(fields, number(x));
+    append(fields, bytes(to)); append(fields, number(value)); append(fields, bytes(input));
+    append(fields, list({}));
+    if (type == "4") {
+        Data entries;
+        std::istringstream items(auth);
+        for (std::string item; std::getline(items, item, ',');) {
+            Data entry;
+            std::istringstream parts(item);
+            unsigned i = 0;
+            for (std::string x; std::getline(parts, x, ':');)
+                append(entry, i++ == 1 ? bytes(x) : number(x));
+            append(entries, list(entry));
+        }
+        append(fields, list(entries));
+    }
+    for (auto& x : {v, r, s}) append(fields, number(x));
+    Data raw{static_cast<unsigned char>(type.front() - '0')};
+    append(raw, list(fields));
+    if (!std::ranges::equal(keccak(raw), unhex("0x" + hash)))
+        throw std::invalid_argument("transaction hash mismatch");
+    return raw;
+}
+
+// The recorded RPC rows omit fields fixed by Profile 1.
+static Header recorded_header(std::istringstream& row, bool empty_parent) {
+    std::string hash, parent, maker, state, txs, receipts, bloom, number, limit, used, time,
+                extra, fee, rewards, evidence, requests, registry;
+    if (!(row >> hash >> parent >> maker >> state >> txs >> receipts >> bloom >> number >>
+          limit >> used >> time >> extra >> fee >> rewards >> evidence >> requests >> registry))
+        throw std::invalid_argument("short block row");
+    Data fields;
+    auto field = [&](const auto& value) { append(fields, rlp(value)); };
+    auto bytes = [&](const std::string& s) { field(unhex("0x" + s)); };
+    auto numeric = [&](const std::string& s) { field(integer(s)); };
+    bytes(parent); field(Hash{}); bytes(maker); bytes(state);
+    bytes(txs); bytes(receipts); bytes(bloom); field(0);
+    numeric(number); numeric(limit); numeric(used); numeric(time); bytes(extra);
+    field(Hash{}); field(Data(8)); numeric(fee); bytes(rewards); field(0); field(0);
+    bytes(evidence); bytes(requests); field(0); numeric(number); bytes(registry);
+    if (empty_parent && !std::ranges::equal(receipts_root({}), unhex("0x" + receipts)))
+        throw std::invalid_argument("wrong deferred empty receipt root");
+    auto h = decode_header(list(fields));
+    if (!h || !std::ranges::equal(h->hash, unhex("0x" + hash)))
+        throw std::invalid_argument("block hash mismatch at " + number);
+    return *h;
+}
+
+std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
+                                                Bytes expected_head, const BlockVisitor& visit) try {
+    if (expected_head.size() != 32) return {};
+    auto zero = block_zero(genesis);
+    if (!zero) return {};
+    std::vector<Header> chain{decode_header(*zero).value()};
+    RecordingStats stats;
+    const auto& config = genesis.at("config");
+    const auto& hs = config.at("hotstuff");
+    const auto& params = hs.at("committeePool");
+    CommitteePool pool{{}, params.at("poolSize").to_number<uint64_t>(),
+                       params.at("committeeSize").to_number<uint64_t>(), params.at("rampBlocks").to_number<uint64_t>()};
+    auto seed = unhex(params.at("seedHex").as_string());
+    if (seed.size() != pool.seed.size()) return {};
+    std::ranges::copy(seed, pool.seed.begin());
+    auto tenure = hs.at("leaderTenure").to_number<uint64_t>();
+    auto interval = hs.at("blockIntervalMs").to_number<uint64_t>();
+    auto faucet = address(hs.at("devFaucetAddress").as_string());
+    auto reward = quantity(hs.at("devBlockReward"));
+    std::vector<Address> members;
+    std::vector<Data> keys;
+    for (auto& v : hs.at("validators").as_array()) {
+        members.push_back(address(v.at("address").as_string()));
+        keys.push_back(unhex(v.at("blsKey").as_string()));
+    }
+    const auto chain_id = config.at("chainId").to_number<uint64_t>();
+    std::vector<Reward> paid;
+    std::vector<Data> raw;
+    auto body_ok = [&](const Header* child) {
+        const auto& h = chain.back();
+        return !h.number || (check_rewards(h, block_rewards(h.maker, faucet, reward), paid) &&
+                             transaction_root(raw) == h.tx_root && (!visit || visit(h, child, raw, paid)));
+    };
+    for (std::string line; std::getline(input, line);) {
+        std::istringstream row(line);
+        std::string tag;
+        row >> tag;
+        if (tag == "block") {
+            auto h = recorded_header(row, chain.back().number && raw.empty());
+            if (!links(h, chain.back(), chain.front().time, interval) ||
+                !check_evidence(h, chain.back(), pool) ||
+                !check_committee(h, members, tenure, chain) ||
+                !verify_seal(h, keys.at(*leader(keys.size(), tenure, h.view)))) return {};
+            if (h.qc) {
+                if (!verify_commit_qc(h, keys, chain_id, chain.front().hash))
+                    return {};
+                ++stats.certificates;
+            }
+            if (!body_ok(&h)) return {};
+            raw.clear();
+            paid.clear();
+            chain.push_back(std::move(h));
+            ++stats.blocks;
+        } else if (!stats.blocks) return {};
+        else if (tag == "reward") {
+            std::string recipient, amount;
+            if (!(row >> recipient >> amount)) return {};
+            paid.push_back({address("0x" + recipient), Fee(integer(amount)) * 1'000'000'000});
+        } else if (tag == "tx") {
+            raw.push_back(recorded_tx(row));
+            auto tx = decode_transaction(raw.back(), chain_id, chain.back().limit);
+            auto sender = tx ? recover_sender(*tx) : std::nullopt;
+            if (!sender || !check_gas(*tx, *sender, chain.back().fee)) return {};
+            ++stats.transactions;
+        } else return {};
+        if (row >> tag) return {};
+    }
+    if (input.bad() || !input.eof() || !stats.blocks ||
+        !std::ranges::equal(chain.back().hash, expected_head) || !body_ok(nullptr)) return {};
+    return stats;
+} catch (const std::exception&) {
+    return {};
+}
+}

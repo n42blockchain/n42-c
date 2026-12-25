@@ -22,7 +22,7 @@ add_library(blst STATIC ${blst_SOURCE_DIR}/src/server.c ${blst_SOURCE_DIR}/build
 target_include_directories(blst PUBLIC ${blst_SOURCE_DIR}/bindings)
 
 add_library(profile1 profile1.cpp beacon.cpp eth_header.cpp header.cpp codec.cpp genesis.cpp allocation.cpp accounts.cpp state.cpp journal.cpp checkpoint.cpp
-                     block_zero.cpp json_input.cpp execution.cpp seal.cpp transaction.cpp trie.cpp gas.cpp inclusion.cpp transfer.cpp)
+                     block_zero.cpp json_input.cpp recording.cpp execution.cpp seal.cpp transaction.cpp trie.cpp gas.cpp inclusion.cpp transfer.cpp)
 target_compile_features(profile1 PUBLIC cxx_std_20)
 target_link_libraries(profile1 PUBLIC Boost::json PRIVATE OpenSSL::Crypto BLAKE3::blake3 blst secp256k1)
 add_executable(n42-c main.cpp)
@@ -70,6 +70,14 @@ if(EXISTS "${vectors}/profile-headers.txt")
   protocol_test(gas gas "${vectors}/includability.json")
   protocol_test(inclusion inclusion "${vectors}/includability.json")
   protocol_test(replay replay "${vectors}/recorded")
+  set(recording "${vectors}/recorded/requests")
+  add_test(NAME recording_cli COMMAND n42-c verify-recording "${recording}-genesis.json" "${recording}.txt"
+    0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96)
+  set_tests_properties(recording_cli PROPERTIES PASS_REGULAR_EXPRESSION
+    "blocks.:7,.certificates.:6,.transactions.:7,.executionChecked.:false")
+  add_test(NAME wrong_head COMMAND n42-c verify-recording "${recording}-genesis.json" "${recording}.txt"
+    0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a97)
+  set_tests_properties(wrong_head PROPERTIES WILL_FAIL TRUE)
   if(TARGET n42_evmone)
     add_library(vm_fixtures OBJECT contract.cpp system_calls.cpp delegation.cpp vm_block.cpp)
     target_link_libraries(vm_fixtures PRIVATE Boost::json OpenSSL::Crypto PUBLIC n42_evmone)

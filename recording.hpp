@@ -1,0 +1,17 @@
+#pragma once
+#include "execution.hpp"
+#include <boost/json/object.hpp>
+#include <functional>
+#include <istream>
+
+namespace n42 {
+struct RecordingStats {
+    size_t blocks{}, certificates{}, transactions{};
+};
+
+// A10 commits each block's execution in the next header. The tip has no child.
+using BlockVisitor = std::function<bool(const Header&, const Header*, std::span<const codec::Data>,
+                                        std::span<const Reward>)>;
+std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
+                                                codec::Bytes expected_head, const BlockVisitor& visit = {});
+}
