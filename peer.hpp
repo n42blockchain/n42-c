@@ -63,6 +63,14 @@ public:
         codec::Data packet;
         bool decisions;
         std::reference_wrapper<PeerSocket> source;
+        bool inspected_timeout{};
+        bool retain_timeout() {
+            auto& queue = source.get().deferred;
+            if (queue.size() == 32) return false;
+            inspected_timeout = true;
+            queue.insert(queue.begin(), *this);
+            return true;
+        }
     };
 private:
     std::vector<Publication> deferred;

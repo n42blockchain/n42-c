@@ -238,6 +238,24 @@ std::optional<Certificate> ProfileVoter::verify_high(Bytes qc, VotePhase& phase)
     return verify_qc(qc, keys, local.chain_id, local.genesis, phase);
 }
 
+// Route only higher Timeouts whose HighQC can advance this view. Verify both signatures later.
+static bool higher_timeout(Bytes bare, uint64_t current) {
+    using namespace boost::endian;
+    return bare.size() >= 25 && bare[0] == 5 && load_little_u64(bare.data() + 5) > current &&
+        load_little_u64(bare.data() + 17) >= current;
+}
+
+static bool read_timeout(Bytes bare, uint32_t& sender, Bytes& qc, Bytes& sig) {
+    using namespace boost::endian;
+    auto input = bare.subspan(13);
+    if (load_little_u32(bare.data() + 1) != bare.size() - 5 ||
+        !read_field(input, qc) || input.size() < 4) return false;
+    sender = load_little_u32(input.data());
+    input = input.subspan(4);
+    Bytes attached;
+    return read_field(input, sig) && read_field(input, attached) && input.empty() && attached.empty();
+}
+
 std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t lookup_stream,
     uint64_t current, const std::function<Data(Bytes)>& sign) const {
@@ -295,20 +313,16 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         auto item = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& pub) {
             if (pub.decisions) return false;
             auto bare = decode_consensus_gossip(pub.packet);
-            return bare.size() >= 13 && bare[0] == 5 && load_little_u64(bare.data() + 5) <= current;
+            return bare.size() >= 13 && bare[0] == 5 &&
+                (load_little_u64(bare.data() + 5) <= current || higher_timeout(bare, current));
         });
         if (!item) return {};
         auto bare = decode_consensus_gossip(item->packet);
         auto view = load_little_u64(bare.data() + 5);
         if (!view) return {};
-        auto input = Bytes(bare).subspan(13);
-        Bytes qc, sig, attached;
-        if (load_little_u32(bare.data() + 1) != bare.size() - 5 ||
-            !read_field(input, qc) || input.size() < 4) return {};
-        auto sender = load_little_u32(input.data());
-        input = input.subspan(4);
-        if (sender >= keys.size() || !read_field(input, sig) || !read_field(input, attached) ||
-            !input.empty() || !attached.empty()) return {};
+        Bytes qc, sig;
+        uint32_t sender;
+        if (!read_timeout(bare, sender, qc, sig) || sender >= keys.size()) return {};
         if (view == current) {
             auto& bits = tc[114 + sender / 8];
             auto bit = 1u << (sender % 8);
@@ -318,7 +332,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             bits |= bit;
             ++count;
         } else {
-            // AM48 §1.2: a late Timeout carries an independent QC, never a current TC share.
+            // AM48 §1.2: an out-of-view Timeout carries an independent QC, never a current TC share.
             auto message = vote_message(VotePhase::timeout, local.chain_id, local.genesis, view, {});
             if (!verify_bls_signature(keys[sender], message, sig)) return {};
         }
@@ -326,6 +340,14 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         VotePhase phase;
         auto cert = verify_high(qc, phase);
         if (!cert) return {};
+        if (view > current) {
+            // The local timeout ended the B+ hold. Keep this share for its own TC.
+            if (!item->retain_timeout()) return {};
+            if (block.empty()) block = item->source.get().proposal_block(lookup_stream, cert->block);
+            auto next = adopt_high(current, *cert, qc, block, phase, view);
+            if (!next) return {};
+            return TimeoutResult{*next, {}};
+        }
         if (cert->view > highest) {
             highest = cert->view;
             high.assign(qc.begin(), qc.end());
@@ -367,6 +389,7 @@ static std::optional<PeerSocket::Publication> next_consensus(
     for (;;) {
         bool stale = false;
         auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
+            if (item.inspected_timeout) return false;
             auto decoded = decode_consensus_gossip(item.packet);
             Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
             if (bare.size() >= 13) {
@@ -394,15 +417,22 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     auto routed = [&] {
         return std::ranges::any_of(peers, [](PeerSocket& peer) { return peer.can_publish(); });
     };
-    bool needs_vote = false;
+    bool needs_vote = false, timeout = false;
     auto message = next_consensus(peers, local, current, finalized, [&](Bytes bare, bool decisions) {
         if (decisions) return true;
-        if (is_vote(bare) || (!bare.empty() && bare[0] == 5)) return false;
+        if (higher_timeout(bare, current)) {
+            timeout = true;
+            return true;
+        }
+        if (!bare.empty() && bare[0] == 5) return false;
+        if (is_vote(bare)) return false;
         needs_vote = !bare.empty() && (bare.front() == 1 || bare.front() == 4);
         return true;
     });
     if (!message || (needs_vote && !routed())) return {};
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
+        // Only verified Timeout shares may stay queued for their own view.
+        if (timeout && !message->retain_timeout()) return Data{};
         auto block = message->source.get().proposal_block(lookup_stream, hash);
         // A PRUNE can arrive during lookup. Do not consume a vote without a route.
         if (needs_vote && !routed()) return Data{};
@@ -436,6 +466,20 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
     const std::function<Data(Bytes)>& sign, Topic topic) const {
     auto decoded = decode_consensus_gossip(packet);
     Bytes bare = topic == Topic::decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
+    if (higher_timeout(bare, current)) {
+        auto view = boost::endian::load_little_u64(bare.data() + 5);
+        Bytes qc, sig;
+        uint32_t sender;
+        if (!lookup || !read_timeout(bare, sender, qc, sig) || sender >= keys.size()) return {};
+        auto message = vote_message(VotePhase::timeout, local.chain_id, local.genesis, view, {});
+        if (!verify_bls_signature(keys[sender], message, sig)) return {};
+        VotePhase phase;
+        auto cert = verify_high(qc, phase);
+        if (!cert) return {};
+        auto next = adopt_high(current, *cert, qc, lookup(cert->block), phase, view);
+        if (!next) return {};
+        return ConsensusResult{*next, {}};
+    }
     if (bare.size() >= 13 && bare[0] == 6) {
         using namespace boost::endian;
         auto view = load_little_u64(bare.data() + 5);

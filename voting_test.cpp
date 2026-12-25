@@ -469,7 +469,7 @@ int main(int argc, char** argv) {
                 right_timeout = timeout(1, view == 2 ? qc : decision);
                 own_timeout = view == 19 ? timeout(3, decision) : timeout(2, qc);
                 secret = secrets[2];
-                CHECK(script.send_all(frame(2, 0, publication(topic, view == 1 ? right_timeout : left_timeout))));
+                if (view != 1) CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
             }
             const bool pushing = view == 1 || view == 10 || view == 17;
             unsigned char first_stream = pushing ? 5 : 3, stream = first_stream;
@@ -951,6 +951,7 @@ int main(int argc, char** argv) {
                 RoundOne lagging = late;
                 lagging.directory = dir / "lagging";
                 CHECK(fs::create_directory(lagging.directory) && lagging.initialize({}));
+                CHECK(script.send_all(frame(2, 0, publication(topic, right_timeout))));
                 Data answer{0};
                 append(answer, Bytes(genesis).first(4));
                 chunk(answer, block);
@@ -984,6 +985,51 @@ int main(int argc, char** argv) {
                     CHECK(!ProfileVoter(interrupted, g).enter_commit(2, decision, conflict));
                     CHECK(ProfileVoter(interrupted, g).enter_commit(2, decision, block) == 2);
                     CHECK(ProfileVoter(interrupted, g).recover().value().block == h.hash);
+                }
+                // A higher Timeout carries QC(1), but its signature belongs to TC(2).
+                for (bool commit : {false, true}) {
+                    RoundOne receiver = late;
+                    receiver.directory = dir / (commit ? "higher-commit" : "higher-prepare");
+                    CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                    auto reopen = [&] { return ProfileVoter(receiver, g); };
+                    secret = secrets[proposer];
+                    auto sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, 1, h.hash));
+                    CHECK(reopen().reserve(block, 1, 1, {}, sig, h.time));
+                    secret = secrets[3];
+                    unsigned char id = commit ? 65 : 61;
+                    auto& carrier = commit ? right_timeout : prepare_timeout;
+                    auto forged = decode_consensus_gossip(carrier);
+                    forged[commit ? 17 + 48 : forged.size() - 108] ^= 1; // Damage the QC or change the sender.
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(forged)))));
+                    CHECK(!reopen().vote_peer(other_peer, id, 1, h.time, {}));
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, carrier))));
+                    auto supply = [&](unsigned char stream_id) {
+                        return other_script.send_all(frame(stream_id, 2, hello)) &&
+                            other_script.send_all(frame(stream_id, 0, by_hash)) &&
+                            other_script.send_all(frame(stream_id, 4, answer));
+                    };
+                    CHECK(supply(id));
+                    unsigned signatures = 0;
+                    auto count_sign = [&](Bytes bytes) { ++signatures; return sign(bytes); };
+                    auto result = reopen().vote_peer(other_peer, id, 1, h.time, count_sign);
+                    CHECK(!signatures);
+                    if (commit) {
+                        CHECK(result && result->view == 2 && result->vote.empty());
+                    } else {
+                        CHECK(!result && reopen().recover().value().block == genesis);
+                        CHECK(supply(id + 2));
+                        auto jump = reopen().timeout_peers(partial, id + 2, 1, count_sign);
+                        CHECK(jump && jump->view == 2 && jump->tc.empty() && signatures == 1);
+                    }
+                    CHECK(reopen().recover().value().block == genesis);
+                    CHECK(!reopen().reserve_commit(1, qc, block));
+                    CHECK(!reopen().enter_commit(2, decision, conflict));
+                    CHECK(reopen().reserve_timeout(2).value().high_qc == (commit ? decision : qc));
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, left_timeout))));
+                    auto rotation = reopen().timeout_peers(partial, id + 4, 2, sign);
+                    CHECK(rotation && rotation->view == 10 && !rotation->tc.empty());
+                    CHECK(reopen().enter_commit(10, decision, block) == 10);
+                    CHECK(reopen().recover().value().block == h.hash);
                 }
                 // A late Timeout can raise the lock but cannot contribute to the current TC.
                 auto delayed = [&](Bytes packet) {
