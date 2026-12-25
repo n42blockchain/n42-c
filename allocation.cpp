@@ -1,7 +1,4 @@
 #include "allocation.hpp"
-#include <bit>
-#include <blake3.h>
-#include <map>
 #include <set>
 
 namespace n42 {
@@ -30,60 +27,17 @@ Fee quantity(const json::value& value) {
     return Fee(n);
 }
 
-static Hash digest(std::span<const unsigned char> bytes) {
-    blake3_hasher h;
-    blake3_hasher_init(&h);
-    blake3_hasher_update(&h, bytes.data(), bytes.size());
-    Hash result;
-    blake3_hasher_finalize(&h, result.data(), result.size());
-    return result;
-}
-
-static Hash pair_hash(const Hash& left, const Hash& right) {
-    std::array<unsigned char, 64> bytes;
-    std::ranges::copy(left, bytes.begin());
-    std::ranges::copy(right, bytes.begin() + 32);
-    return digest(bytes);
-}
-
-static Hash reduce(std::span<Hash> nodes) {
-    for (size_t n = nodes.size(); n > 1; n /= 2)
-        for (size_t i = 0; i < n; i += 2) nodes[i / 2] = pair_hash(nodes[i], nodes[i + 1]);
-    return nodes.front();
-}
-
-// Genesis inserts each key once, sorted by its BLAKE3 digest.
-static Hash state_root(const std::map<Hash, Hash>& leaves) {
-    std::vector<Hash> roots;
-    auto it = leaves.begin();
-    while (it != leaves.end()) {
-        std::array<Hash, 2048> twig{};
-        std::array<unsigned char, 257> live{3};
-        for (size_t i = 0; i < twig.size() && it != leaves.end(); ++i, ++it) {
-            twig[i] = it->second;
-            live[1 + i / 8] |= 1 << (i % 8);
-        }
-        roots.push_back(pair_hash(reduce(twig), digest(live)));
-    }
-    roots.resize(std::bit_ceil(roots.size()));
-    return reduce(roots);
-}
-
 static Data word(std::string_view s) {
     if (!s.starts_with("0x") || s.size() < 3 || s.size() > 66)
         throw std::invalid_argument("invalid storage word");
     return unhex("0x" + std::string(66 - s.size(), '0') + std::string(s.substr(2)));
 }
 
-std::optional<Hash> allocation_root(const json::object& alloc) try {
-    std::map<Hash, Hash> leaves;
+std::optional<StateTree> allocation_state(const json::object& alloc) try {
+    StateTree::Batch batch;
     std::set<Data> addresses;
     auto put = [&](const Data& name, const Data& value) {
-        auto key = digest(name);
-        Data bytes{1};
-        append(bytes, key);
-        append(bytes, value);
-        return leaves.emplace(key, digest(bytes)).second;
+        return batch.emplace(StateTree::key(name), value).second;
     };
     for (const auto& [name, item] : alloc) {
         auto address = unhex(name.starts_with("0x") ? std::string(name) : "0x" + std::string(name));
@@ -123,10 +77,18 @@ std::optional<Hash> allocation_root(const json::object& alloc) try {
             if (!account[0] || val == Data(32) || !put(key, val)) return {};
         }
     }
-    return state_root(leaves);
+    StateTree state;
+    state.apply(batch);
+    return state;
 } catch (const boost::system::system_error&) {
     return {};
 } catch (const std::invalid_argument&) {
     return {};
+}
+
+std::optional<Hash> allocation_root(const json::object& alloc) {
+    auto state = allocation_state(alloc);
+    if (!state) return {};
+    return state->root();
 }
 }

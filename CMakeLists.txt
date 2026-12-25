@@ -14,7 +14,7 @@ FetchContent_MakeAvailable(blake3 blst)
 add_library(blst STATIC ${blst_SOURCE_DIR}/src/server.c ${blst_SOURCE_DIR}/build/assembly.S)
 target_include_directories(blst PUBLIC ${blst_SOURCE_DIR}/bindings)
 
-add_library(profile1 profile1.cpp header.cpp codec.cpp genesis.cpp allocation.cpp
+add_library(profile1 profile1.cpp header.cpp codec.cpp genesis.cpp allocation.cpp state.cpp
                      block_zero.cpp json_input.cpp execution.cpp seal.cpp)
 target_compile_features(profile1 PUBLIC cxx_std_20)
 target_link_libraries(profile1 PUBLIC Boost::json PRIVATE OpenSSL::Crypto BLAKE3::blake3 blst)
@@ -43,6 +43,7 @@ if(EXISTS "${vectors}/profile-headers.txt")
   protocol_test(shared_headers header "${vectors}/profile-headers.txt")
   protocol_test(config_digest genesis "${vectors}/genesis")
   protocol_test(allocation allocation "${vectors}")
+  protocol_test(state state "${vectors}")
   protocol_test(block_zero block_zero "${vectors}")
   protocol_test(json_input json_input "${vectors}/genesis")
   protocol_test(signatures seal "${vectors}/profile-headers.txt")
