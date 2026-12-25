@@ -1479,13 +1479,15 @@ int main(int argc, char** argv) {
                     bool wrapped, prepare;
                     Bytes justify = {};
                     unsigned char carrier = 0, current = 2;
+                    bool prior_lock = false;
                 };
-                for (auto [name, id, wrapped, prepare, justify, carrier, current] : {
+                for (auto [name, id, wrapped, prepare, justify, carrier, current, prior_lock] : {
                         Delivery{"late-decide", 101, false, false, {}, 0, 5},
                         Delivery{"late-e17", 103, true, false, {}, 0, 5},
                         Delivery{"future-decide", 71, false, false},
                         Delivery{"future-e17", 73, true, false},
                         Delivery{"future-prepared", 75, false, true},
+                        Delivery{"locked-future-prepared", 105, false, true, {}, 0, 2, true},
                         Delivery{"future-attached-start", 77, false, true, start, 4},
                         Delivery{"future-attached-old", 79, false, true, qc, 4},
                         Delivery{"current-future-justify", 81, false, true, {}, 2},
@@ -1496,6 +1498,7 @@ int main(int argc, char** argv) {
                     auto reopen = [&] { return ProfileVoter(early, g); };
                     const bool late_decision = current > 3;
                     auto lock = late_decision && wrapped ? future(VotePhase::prepare, h.hash) : Data{};
+                    if (prior_lock) lock = qc;
                     if (!lock.empty()) CHECK(reopen().adopt_prepare(current, lock, block));
                     auto high = prepare ? future(VotePhase::prepare, h.hash) : final_qc;
                     auto proof = packet(prepare ? 4 : 7, h.hash, high);
@@ -1531,7 +1534,7 @@ int main(int argc, char** argv) {
                     CHECK(!reopen().reserve_timeout(late_decision ? current - 1 : current));
                     CHECK(!reopen().enter_commit(target, rival_qc, conflict));
                     CHECK(reopen().reserve_timeout(target).value().high_qc ==
-                        (lock.empty() ? high : lock));
+                        (late_decision && wrapped ? lock : high));
                     if (prepare) {
                         auto final = packet(7, h.hash, final_qc);
                         final[5] = 3;
@@ -1679,7 +1682,7 @@ int main(int argc, char** argv) {
                     CHECK(reopen().recover().value().block == h.hash);
                 }
                 // AM48 §1.2: Prepared outside the voting view carries an independent lock.
-                for (unsigned current : {2, 4}) {
+                for (unsigned current : {1, 2, 4}) {
                     RoundOne receiver = late;
                     receiver.directory = dir / ("prepared-" + std::to_string(current));
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
@@ -1687,17 +1690,20 @@ int main(int argc, char** argv) {
                     auto proof = packet(4, h.hash, high);
                     proof[5] = 3;
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
+                    if (current == 1) CHECK(reopen().adopt_prepare(current, qc, block));
                     auto wrong = packet(4, h.hash, final_qc);
                     wrong[5] = 3;
                     CHECK(!reopen().handle_consensus(wrong, block, current, h.time, {}));
                     CHECK(!reopen().handle_consensus(proof, conflict, current, h.time, {}));
                     auto gossip = encode_consensus_gossip(proof);
                     CHECK(!reopen().commit_peers(partial, gossip, block, current, sign));
-                    unsigned char id = 25 + current;
+                    unsigned char id = current == 1 ? 107 : 25 + current;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, gossip))));
-                    CHECK(other_script.send_all(frame(id, 2, hello)));
-                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
-                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    if (current != 1) {
+                        CHECK(other_script.send_all(frame(id, 2, hello)));
+                        CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                        CHECK(other_script.send_all(frame(id, 4, answer)));
+                    }
                     unsigned signatures = 0;
                     auto result = reopen().vote_peer(other_peer, id, current, h.time,
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });

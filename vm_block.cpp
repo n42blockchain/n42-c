@@ -391,6 +391,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 !read_field(input, proposed) || !read_field(input, qc) || !input.empty()) return {};
             auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare);
             if (!cert || cert->view != view || !std::ranges::equal(proposed, cert->block)) return {};
+            if (block.empty() && highest > finalized) block = local.locked_block(cert->block);
             if (block.empty()) block = item->source.get().proposal_block(lookup_stream, cert->block);
             auto next = adopt_high(current, *cert, qc, block, VotePhase::prepare);
             if (!next) return {};
@@ -951,6 +952,11 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         auto cert = learn ? verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare)
                           : decode_qc(qc);
         if (!cert || cert->view != view || !std::ranges::equal(hash, cert->block)) return {};
+        // A newer PrepareQC can certify the same block across views.
+        if (learn && block.empty()) {
+            fetched = local.locked_block(requested);
+            block = fetched;
+        }
         if (!load_block(requested)) return {};
         if (kind == 7 || learn) {
             auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare)

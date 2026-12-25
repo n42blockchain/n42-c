@@ -271,6 +271,14 @@ std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, u
 }
 
 // Candidate only. Callers must replay the journal before view entry or finalization.
+Data RoundOne::locked_block(const Hash& hash) const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return {};
+    auto record = load(*this, true);
+    if (!record || !record->lock || record->lock->block != hash || record->tip == hash) return {};
+    return std::move(record->block);
+}
+
 Data RoundOne::locked_block(uint64_t view, bool require_commit_vote) const {
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};
