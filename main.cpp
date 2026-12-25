@@ -25,9 +25,10 @@ int main(int argc, char** argv) try {
 #ifdef N42_WITH_VM
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
     const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
-    const bool suffix = argc == 8 && command == "resume-suffix";
+    const bool extend = argc == 7 && command == "checkpoint-suffix";
+    const bool suffix = extend || (argc == 8 && command == "resume-suffix");
     const bool resume = suffix || repair || (argc == 8 && command == "resume-recording");
-    const bool incremental = repair || (argc == 6 && command == "checkpoint-recording");
+    const bool incremental = extend || repair || (argc == 6 && command == "checkpoint-recording");
     recording |= execute || resume || incremental;
 #endif
     if (!recording && (argc != 3 || command != "genesis")) {
@@ -35,6 +36,7 @@ int main(int argc, char** argv) try {
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
+                     "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT OUTPUT\n"
                      "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT OUTPUT\n"
                      "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto OUTPUT\n";
@@ -70,9 +72,11 @@ int main(int argc, char** argv) try {
             if (suffix) headers_only = height;
         }
         std::istringstream snapshot;
-        std::filesystem::path checkpoint(argc > 5 ? argv[5] : "");
-        if (suffix && std::filesystem::is_directory(checkpoint)) {
+        const std::filesystem::path directory(argc > 5 ? argv[5] : "");
+        auto checkpoint = directory;
+        if (extend || (suffix && std::filesystem::is_directory(directory))) {
             std::ifstream history(checkpoint / "headers.txt");
+            if (extend && !history) return 1;
             std::string combined, line;
             for (uint64_t i = 0; i < height; ++i) {
                 if (!std::getline(history, line)) {
@@ -80,6 +84,10 @@ int main(int argc, char** argv) try {
                     return 1;
                 }
                 combined += line + '\n';
+            }
+            if (extend && (history.peek() != std::char_traits<char>::eof() || history.bad())) {
+                std::cerr << "Checkpoint history must end at the supplied height\n";
+                return 1;
             }
             combined.append(std::istreambuf_iterator<char>{recording_file}, {});
             snapshot.str(std::move(combined));
@@ -94,8 +102,8 @@ int main(int argc, char** argv) try {
                     return true;
                 };
             }
-            snapshot.str(std::string(std::istreambuf_iterator<char>{recording_file}, {}));
-            if (!n42::verify_recording(*genesis, snapshot, head, visit)) {
+            if (!extend) snapshot.str(std::string(std::istreambuf_iterator<char>{recording_file}, {}));
+            if (!n42::verify_recording(*genesis, snapshot, head, visit, headers_only)) {
                 std::cerr << failure;
                 return 1;
             }
@@ -103,7 +111,7 @@ int main(int argc, char** argv) try {
                 // Header H + 1 confirms height H. Never load the speculative tip.
                 while (roots.size() > 1) {
                     height = roots.size() - 1;
-                    auto path = checkpoint / (std::to_string(height) + ".chk");
+                    auto path = directory / (std::to_string(height) + ".chk");
                     if (std::filesystem::is_regular_file(std::filesystem::symlink_status(path)))
                         saved = n42::load_checkpoint(path, roots);
                     if (saved) break;
@@ -139,7 +147,7 @@ int main(int argc, char** argv) try {
                 if (!vm->apply(h, child, raw, paid)) return false;
                 if (!incremental || !child) return true;
                 roots.push_back(child->state_root);
-                auto path = checkpoint / (std::to_string(h.number) + ".chk");
+                auto path = directory / (std::to_string(h.number) + ".chk");
                 if (n42::save_checkpoint(path, *vm->journal, roots, vm->accounts)) return true;
                 failure = "Cannot save execution checkpoint\n";
                 return false;
@@ -165,7 +173,7 @@ int main(int argc, char** argv) try {
                     ++i;
                 }
             }
-            if (!n42::save_headers(checkpoint / "headers.txt", headers)) {
+            if (!n42::save_headers(directory / "headers.txt", headers)) {
                 std::cerr << "Cannot save checkpoint headers\n";
                 return 1;
             }

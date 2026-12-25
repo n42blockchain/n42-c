@@ -209,6 +209,16 @@ awk '$1 == "block" { ++n } n > 5' "$D/requests.txt" > "$D_OUT/tail.txt"
 
 Directory mode buffers the first H lines of `headers.txt` and the supplied recording together in memory. It rechecks the combined chain against the trusted head and loads `H.chk` against the parent state roots. It ignores later cached headers and exports a single checkpoint without extending the cache. Use a separate output path.
 
+### Extend a checkpoint directory from a suffix
+
+Use `checkpoint-suffix` with a single writer when `headers.txt` ends exactly at height H and `H.chk` is valid. Include the previous unconfirmed tip as the first complete block (H + 1). For a directory confirmed through height 5, use the tail above.
+
+```sh
+./build/vm/n42-c checkpoint-suffix "$D/requests-genesis.json" "$D_OUT/tail.txt" 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" 5
+```
+
+The command prints the same JSON as `resume-suffix`. It rejects a longer history to prevent truncation. It verifies the buffered chain and trusted head before writing, saves each newly confirmed execution checkpoint and replaces `headers.txt` only after successful replay. Here it adds `6.chk` and header 6. A directory already confirmed through 6 will reject this example. If a write fails, check the last height in `headers.txt`. If it still ends at H, retry the same suffix. The retry replaces any newer checkpoints in the replayed range.
+
 ### VM test coverage
 
 With both fixture repositories, the VM build runs 28 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.

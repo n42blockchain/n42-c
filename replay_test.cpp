@@ -33,7 +33,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         if (pid == 0) {
             if (height && !std::freopen((temp / "result").c_str(), "w", stdout)) _exit(127);
             if (incremental) {
-                execl(cli, cli, "checkpoint-recording", (dir / "requests-genesis.json").c_str(),
+                execl(cli, cli, suffix ? "checkpoint-suffix" : "checkpoint-recording", (dir / "requests-genesis.json").c_str(),
                       recording.c_str(), head.c_str(), checkpoints.c_str(), height, nullptr);
                 _exit(127);
             }
@@ -123,6 +123,18 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     std::ofstream(recording) << tail;
     suffix = true;
     ok = ok && bytes(history) == verified && run(0, "5") && bytes(resumed) == bytes(path);
+    ok = ok && run(1, "5", true) && bytes(history) == verified;
+    fs::remove(last);
+    std::ofstream(history) << headers;
+    head.back() = '7';
+    ok = ok && run(1, "5", true) && !fs::exists(last) && bytes(history) == headers;
+    head = full_head;
+    fs::create_directory(last);
+    ok = ok && run(1, "5", true) && bytes(history) == headers;
+    fs::remove(last);
+    ok = ok && run(0, "5", true) && bytes(last) == bytes(path) && bytes(history) == verified &&
+         !fs::exists(checkpoints / "7.chk") &&
+         boost::json::parse(bytes(temp / "result")).as_object().at("checkedBlocks").as_int64() == 1;
     std::ofstream(resumed) << "keep";
     std::ofstream(history) << headers.substr(headers.find('\n') + 1);
     ok = ok && run(1, "5") && bytes(resumed) == "keep";
