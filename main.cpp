@@ -62,7 +62,7 @@ int main(int argc, char** argv) try {
         std::istream* blocks = from_stdin ? &std::cin : &recording_file;
         if (!genesis || !*blocks) return 1;
         auto head = n42::codec::unhex(argv[4]);
-        const char* failure = "Invalid recording, genesis or expected head\n";
+        std::string failure = "Invalid recording, genesis or expected head\n";
         n42::BlockVisitor visit;
         uint64_t headers_only{};
         std::istream* cached_headers = nullptr;
@@ -170,7 +170,8 @@ int main(int argc, char** argv) try {
                 roots.push_back(child->state_root);
                 auto path = directory / (std::to_string(h.number) + ".chk");
                 if (n42::save_checkpoint(path, *vm->journal, roots, vm->accounts)) return true;
-                failure = "Cannot save execution checkpoint\n";
+                failure = "Cannot save execution checkpoint at height " + std::to_string(h.number) + "\n";
+                if (extend) failure += "Retry the entire suffix from block " + std::to_string(height + 1) + "\n";
                 return false;
             };
         }

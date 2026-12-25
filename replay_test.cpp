@@ -36,6 +36,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         auto pid = fork();
         if (pid == 0) {
             if (height && !std::freopen((temp / "result").c_str(), "w", stdout)) _exit(127);
+            if (incremental && from_stdin && !std::freopen((temp / "error").c_str(), "w", stderr)) _exit(127);
             if (from_stdin) {
                 if (batch[0] >= 0) {
                     close(batch[1]);
@@ -185,7 +186,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         }
     };
     // A nonblocking read after the last batch returns EAGAIN until the writer closes.
-    auto replay_pipe = [&](std::string_view data, const char* height, bool retry, bool extend = false) {
+    auto feed_pipe = [&](std::string_view data, bool finish) {
         ok = ok && pipe(batch) == 0 && fcntl(batch[0], F_SETFL, O_NONBLOCK) == 0 &&
              fcntl(batch[1], F_SETFL, O_NONBLOCK) == 0;
         while (ok && !data.empty()) {
@@ -193,10 +194,13 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
             ok = write(batch[1], chunk.data(), chunk.size()) == ssize_t(chunk.size());
             data.remove_prefix(chunk.size());
         }
-        if (retry && ok) {
+        if (finish && ok) {
             close(batch[1]);
             batch[1] = -1;
         }
+    };
+    auto replay_pipe = [&](std::string_view data, const char* height, bool retry, bool extend = false) {
+        feed_pipe(data, retry);
         ok = ok && run(retry ? 0 : 1, height, extend) && (retry || bytes(temp / "result").empty()) &&
              bytes(checkpoints / "5.chk") == before;
         if (!extend || !retry) ok = ok && !fs::exists(last) && bytes(history) == headers;
@@ -235,8 +239,29 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     from_stdin = true;
     replay_pipe(tail, "5", false, true);
     replay_pipe(tail, "auto", true, true);
-    from_stdin = false;
     ok = ok && bytes(temp / "result") == report && bytes(last) == bytes(path) && bytes(history) == verified;
+
+    // Fail the second save after a clean EOF. Only the header cache sets the retry height.
+    auto fifth = checkpoints / "5.chk";
+    auto four_headers = headers.substr(0, headers.rfind("block "));
+    std::ofstream(history) << four_headers;
+    fs::remove(fifth);
+    fs::remove(last);
+    fs::create_directory(last);
+    feed_pipe(longer_tail, true);
+    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() &&
+         bytes(history) == four_headers && bytes(checkpoints / "4.chk") == source && bytes(fifth) == before;
+    close_batch();
+    auto error = bytes(temp / "error");
+    fs::remove(last);
+    std::ofstream(fifth) << "damaged";
+    feed_pipe(longer_tail, true);
+    ok = ok && run(0, "auto", true) && bytes(history) == verified && bytes(checkpoints / "4.chk") == source &&
+         bytes(fifth) == before && bytes(last) == bytes(path) && !fs::exists(checkpoints / "7.chk") &&
+         boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 4;
+    close_batch();
+    ok = ok && error.find("height 6") != std::string::npos && error.find("block 5") != std::string::npos;
+    from_stdin = false;
     std::ofstream(resumed) << "keep";
     ok = ok && run(1, "auto") && bytes(resumed) == "keep" && bytes(history) == verified;
     std::ofstream(history) << headers.substr(headers.find('\n') + 1);
@@ -269,7 +294,6 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     ok = ok && recover(4);
     fs::remove(resumed);
     head.back() = '7';
-    auto fifth = checkpoints / "5.chk";
     auto damaged = bytes(fifth);
     ok = ok && run(1, "auto") && !fs::exists(resumed) &&
          run(1, "auto", true) && bytes(fifth) == damaged && fs::file_size(last) == 1;
