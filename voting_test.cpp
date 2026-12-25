@@ -1488,6 +1488,7 @@ int main(int argc, char** argv) {
                         Delivery{"future-e17", 73, true, false},
                         Delivery{"future-prepared", 75, false, true},
                         Delivery{"locked-future-prepared", 105, false, true, {}, 0, 2, true},
+                        Delivery{"locked-future-attached", 109, false, true, qc, 4, 2, true},
                         Delivery{"future-attached-start", 77, false, true, start, 4},
                         Delivery{"future-attached-old", 79, false, true, qc, 4},
                         Delivery{"current-future-justify", 81, false, true, {}, 2},
@@ -1610,6 +1611,7 @@ int main(int argc, char** argv) {
                 for (auto [current, commit, locked, id, vote] : {
                     Carrier{4, false, false, 63}, Carrier{4, true, false, 65},
                     Carrier{5, false, false, 31}, Carrier{5, true, false, 33},
+                    Carrier{2, false, true, 111}, Carrier{2, true, true, 113},
                     Carrier{2, false, false, 35}, Carrier{2, true, false, 37},
                     Carrier{3, true, true, 39}, Carrier{3, true, false, 41},
                     Carrier{3, false, false, 43, awaiting_commit}, Carrier{3, false, true, 45, awaiting_commit},
@@ -1628,6 +1630,7 @@ int main(int argc, char** argv) {
                     forged[53 + high.size() + 8] ^= 1;
                     CHECK(!reopen().handle_consensus(forged, block, current, h.time, {}));
                     CHECK(!reopen().handle_consensus(offer, conflict, current, h.time, {}));
+                    if (current == 2 && locked) CHECK(reopen().adopt_prepare(current, qc, block));
                     if (current == 3) {
                         if (vote != no_vote) {
                             const auto& chosen = vote == voted_other ? other : h;
@@ -1662,7 +1665,7 @@ int main(int argc, char** argv) {
                     }
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
                     // The failed directory sync above left the new lock visible on retry.
-                    if (current != 3) {
+                    if (current != 3 && !locked) {
                         CHECK(other_script.send_all(frame(id, 2, hello)));
                         CHECK(other_script.send_all(frame(id, 0, by_hash)));
                         CHECK(other_script.send_all(frame(id, 4, answer)));

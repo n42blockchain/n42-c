@@ -929,7 +929,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             if (cert) {
                 // A restarted voter may already hold the certified body even if the peer dropped it.
                 if (block.empty()) {
-                    fetched = local.locked_block(cert->view, false);
+                    fetched = local.locked_block(cert->block);
                     block = fetched;
                 }
                 if (!load_block(cert->block)) return {};
