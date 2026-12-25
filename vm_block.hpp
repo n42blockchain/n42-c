@@ -31,6 +31,7 @@ public:
     std::optional<codec::Data> reserve(codec::Bytes block, uint64_t current, uint64_t view,
         codec::Bytes justify, codec::Bytes signature, uint64_t now) const;
     std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare, codec::Bytes block) const;
+    std::optional<uint64_t> enter_prepare(uint64_t current, codec::Bytes prepare, codec::Bytes block) const;
     std::optional<uint64_t> enter_timeout(uint64_t current, codec::Bytes tc, codec::Bytes block = {}) const;
     bool adopt_prepare(uint64_t current, codec::Bytes prepare, codec::Bytes block) const;
     std::optional<TimeoutVote> reserve_timeout(uint64_t current) const;

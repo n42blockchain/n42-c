@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
         Hash requests = parent.requests_hash;
         Hash evidence{};
         Data justify, prior_qc;
-        for (unsigned char view : {1, 2, 3, 9, 10, 11}) {
+        for (unsigned char view : {1, 2, 3, 9, 10, 11, 13, 14}) {
             auto proposer = view / 10;
             secret = secrets[proposer];
             auto maker = unhex(members[proposer].at("address").as_string());
@@ -183,51 +183,76 @@ int main(int argc, char** argv) {
             auto commit = voter().reserve_commit(view, qc, block);
             CHECK(commit && voter().recover().value().block == parent.hash);
             auto decision = quorum(*commit);
-            // The fourth validator misses the quorum, times out, then learns the lock.
             auto proposal = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, h.hash));
-            if (view == 2) CHECK(follower().reserve(block, view, view, justify, proposal, h.time));
-            CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
-            CHECK(!follower().reserve_timeout(view));
-            CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
-            CHECK(!follower().reserve(block, view, view, justify, proposal, h.time));
-            CHECK(!follower().reserve_commit(view, qc, block));
-            auto timeout = follower().reserve_timeout(view);
-            auto expected = *prepare;
-            expected.resize(56);
-            expected[7] = 4;
-            CHECK(timeout && timeout->message == expected && timeout->high_qc == prior_qc);
-            CHECK(!follower().adopt_prepare(view - 1, qc, block));
-            CHECK(!follower().adopt_prepare(view, decision, block));
-            CHECK(!follower().adopt_prepare(view, qc, conflict));
-            if (view == 2) {
-                auto timeout3 = voter().reserve_timeout(3);
-                CHECK(timeout3 && timeout3->high_qc == qc);
-                auto aggregate = quorum(timeout3->message);
-                tc.resize(8);
-                tc[0] = 3;
-                append(tc, Bytes(aggregate).subspan(44));
-                append(tc, Data{151, 0, 0, 0});
-                append(tc, qc);
-                CHECK(follower().enter_timeout(view, tc, block) == 10);
-            } else if (view == 10) {
-                // The old TC still authenticates view 3. Its attached HighQC is independent.
-                std::ranges::copy(decision, tc.end() - decision.size());
-                CHECK(!follower().enter_timeout(view, tc, block));
+            if (view == 11) {
+                // A stale TC can still relay a future PrepareQC.
                 std::ranges::copy(qc, tc.end() - qc.size());
-                CHECK(!follower().enter_timeout(view, tc));
-                CHECK(!follower().enter_timeout(view, tc, conflict));
-                auto unchanged = follower().reserve_timeout(view);
-                CHECK(unchanged && unchanged->high_qc == prior_qc);
                 CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
-                CHECK(!follower().enter_timeout(view, tc, block));
+                CHECK(!follower().enter_timeout(10, tc, block));
                 CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
-                CHECK(follower().enter_timeout(view, tc, block) == 11);
-                CHECK(!follower().enter_timeout(11, tc, block));
-            } else CHECK(follower().adopt_prepare(view, qc, block));
+                CHECK(follower().enter_timeout(10, tc, block) == 12);
+            } else if (view == 13) {
+                auto damaged = qc;
+                damaged[48] ^= 1;
+                CHECK(!follower().enter_prepare(12, damaged, block));
+                CHECK(!follower().enter_prepare(12, decision, block));
+                CHECK(!follower().enter_prepare(12, qc, {}));
+                CHECK(!follower().enter_prepare(12, qc, conflict));
+                CHECK(!follower().enter_prepare(13, qc, block));
+                CHECK(!follower().decide(decision));
+                CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
+                CHECK(!follower().enter_prepare(12, qc, block));
+                CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+                CHECK(follower().recover().value().block == parent.hash);
+                CHECK(follower().enter_prepare(12, qc, block) == 14);
+                CHECK(!follower().enter_prepare(14, qc, block));
+                CHECK(!follower().reserve(block, view, view, justify, proposal, h.time));
+                CHECK(!follower().reserve_commit(view, qc, block));
+            } else if (view == 14) {
+                CHECK(follower().reserve(block, view, view, justify, proposal, h.time) == prepare);
+                CHECK(follower().reserve_commit(view, qc, block) == commit);
+            } else {
+                if (view == 2) CHECK(follower().reserve(block, view, view, justify, proposal, h.time));
+                CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
+                CHECK(!follower().reserve_timeout(view));
+                CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+                CHECK(!follower().reserve(block, view, view, justify, proposal, h.time));
+                CHECK(!follower().reserve_commit(view, qc, block));
+                auto timeout = follower().reserve_timeout(view);
+                auto expected = *prepare;
+                expected.resize(56);
+                expected[7] = 4;
+                CHECK(timeout && timeout->message == expected && timeout->high_qc == prior_qc);
+                CHECK(!follower().adopt_prepare(view - 1, qc, block));
+                CHECK(!follower().adopt_prepare(view, decision, block));
+                CHECK(!follower().adopt_prepare(view, qc, conflict));
+                if (view == 2) {
+                    auto timeout3 = voter().reserve_timeout(3);
+                    CHECK(timeout3 && timeout3->high_qc == qc);
+                    auto aggregate = quorum(timeout3->message);
+                    tc.resize(8);
+                    tc[0] = 3;
+                    append(tc, Bytes(aggregate).subspan(44));
+                    append(tc, Data{151, 0, 0, 0});
+                    append(tc, qc);
+                    CHECK(follower().enter_timeout(view, tc, block) == 10);
+                } else if (view == 10) {
+                    // The old TC still authenticates view 3. Its attached HighQC is independent.
+                    std::ranges::copy(decision, tc.end() - decision.size());
+                    CHECK(!follower().enter_timeout(view, tc, block));
+                    std::ranges::copy(qc, tc.end() - qc.size());
+                    CHECK(!follower().enter_timeout(view, tc));
+                    CHECK(!follower().enter_timeout(view, tc, conflict));
+                    auto unchanged = follower().reserve_timeout(view);
+                    CHECK(unchanged && unchanged->high_qc == prior_qc);
+                    CHECK(!follower().enter_timeout(view, tc, block));
+                    CHECK(follower().adopt_prepare(view, qc, block));
+                } else CHECK(follower().adopt_prepare(view, qc, block));
+                auto retry = follower().reserve_timeout(view);
+                CHECK(retry && retry->message == expected && retry->high_qc == qc);
+            }
             prior_qc = qc;
             CHECK(follower().recover().value().block == parent.hash);
-            auto retry = follower().reserve_timeout(view);
-            CHECK(retry && retry->message == expected && retry->high_qc == qc);
             auto competing = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view + 1, other.hash));
             CHECK(!follower().reserve(conflict, view + 1, view + 1, justify, competing, other.time));
             CHECK(follower().decide(decision));
@@ -244,7 +269,7 @@ int main(int argc, char** argv) {
             evidence = evidence_root(parent, pool).value();
         }
         fs::remove_all(dir);
-        std::cout << "Verified four Profile 1 decisions with four disposable validators and VM replay\n";
+        std::cout << "Verified six Profile 1 decisions with four disposable validators and VM replay\n";
         return 0;
     }
 #endif

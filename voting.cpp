@@ -141,6 +141,26 @@ bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, 
     return true;
 }
 
+std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint64_t target,
+    const std::optional<Certificate>& high, Bytes prepare, Bytes block, std::span<const Data> keys) {
+    // AM48 1.2–1.3: a stale TC is only a QC source. A current-view lock cannot force entry.
+    if (!current || (target <= current && (!high || high->view <= current)) ||
+        std::ranges::find(keys, voter.voter_key) == keys.end()) return {};
+    if (high) target = std::max(target, high->view + 1);
+    DirectoryLock guard(voter.directory);
+    if (!guard.acquire()) return {};
+    auto record = load(voter);
+    if (!record || !record->marks.may_vote(target, target)) return {};
+    if (!std::ranges::equal(prepare, record->prepare)) {
+        if (!high || (record->lock &&
+            !verify_qc(record->prepare, keys, voter.chain_id, voter.genesis, VotePhase::prepare)) ||
+            !raise_lock(voter, *record, *high, prepare, block)) return {};
+    } else if (!block.empty() && !std::ranges::equal(block, record->block)) return {};
+    record->marks.floor = target - 1;
+    if (!save(voter, *record)) return {};
+    return target;
+}
+
 auto decision_path(const RoundOne& voter, uint64_t height) {
     return voter.directory / ("decision-" + std::to_string(height));
 }
@@ -233,28 +253,21 @@ std::optional<TimeoutVote> RoundOne::reserve_timeout(uint64_t current, std::span
                        std::move(record->prepare)};
 }
 
+std::optional<uint64_t> RoundOne::enter_prepare(uint64_t current, Bytes prepare_qc, Bytes block,
+    std::span<const Data> keys) const {
+    if (block.empty()) return {};
+    auto high = verify_qc(prepare_qc, keys, chain_id, genesis, VotePhase::prepare);
+    return enter_view(*this, current, 0, high, prepare_qc, block, keys);
+}
+
 std::optional<uint64_t> RoundOne::enter_timeout(uint64_t current, Bytes tc,
     std::span<const Data> keys, uint64_t tenure, uint64_t epoch_length, Bytes block) const {
-    DirectoryLock guard(directory);
-    if (!current || !tenure || !epoch_length || std::ranges::find(keys, voter_key) == keys.end() ||
-        !guard.acquire()) return {};
-    auto record = load(*this);
+    if (!tenure || !epoch_length) return {};
     auto timeout = verify_timeout(tc, keys, chain_id, genesis);
-    if (!record || !timeout) return {};
+    if (!timeout) return {};
     auto next = after_timeout(tenure, epoch_length, timeout->view);
     if (!next) return {};
-    // AM48 1.3: a relayed HighQC can be newer than the timeout itself.
-    if (timeout->high) *next = std::max(*next, timeout->high->view + 1);
-    auto& marks = record->marks;
-    if (*next <= current || !marks.may_vote(*next, *next)) return {};
-    if (timeout->prepare != record->prepare) {
-        if (!timeout->high || (record->lock &&
-            !verify_qc(record->prepare, keys, chain_id, genesis, VotePhase::prepare)) ||
-            !raise_lock(*this, *record, *timeout->high, timeout->prepare, block)) return {};
-    } else if (!block.empty() && !std::ranges::equal(block, record->block)) return {};
-    marks.floor = *next - 1;
-    if (!save(*this, *record)) return {};
-    return next;
+    return enter_view(*this, current, *next, timeout->high, timeout->prepare, block, keys);
 }
 
 bool RoundOne::verify_decide(Bytes commit_qc, std::span<const Data> keys) const {

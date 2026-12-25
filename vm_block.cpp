@@ -162,6 +162,12 @@ std::optional<TimeoutVote> ProfileVoter::reserve_timeout(uint64_t current) const
     return voter.reserve_timeout(current, keys);
 }
 
+std::optional<uint64_t> ProfileVoter::enter_prepare(uint64_t current, Bytes prepare, Bytes block) const {
+    auto voter = local;
+    if (block.empty() || !replay(voter, block)) return {};
+    return voter.enter_prepare(current, prepare, block, keys);
+}
+
 std::optional<uint64_t> ProfileVoter::enter_timeout(uint64_t current, Bytes tc, Bytes block) const {
     auto voter = local;
     if (!replay(voter, block)) return {};
