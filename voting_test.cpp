@@ -4,6 +4,7 @@
 #include "execution.hpp"
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "checkpoint.hpp"
 #include "peer.hpp"
 #include "peer_test_chunk.hpp"
 #include <sys/socket.h>
@@ -88,6 +89,8 @@ int main(int argc, char** argv) {
         CHECK(fs::create_directory(a.directory) && a.initialize({}));
         CHECK(fs::create_directory(b.directory) && b.initialize({}));
         Data tc;
+        std::vector<Hash> roots;
+        auto confirmed = wire.directory / "confirmed.chk";
         Hash requests = parent.requests_hash;
         Hash evidence{};
         Data justify, prior_qc;
@@ -618,12 +621,18 @@ int main(int argc, char** argv) {
             malformed[83 + 53 + 48] ^= 1;
             CHECK(!deliver(encode_consensus_gossip(malformed), block));
             CHECK(ProfileVoter(wire, g).recover().value().block == parent.hash);
+            // A prepared child cannot confirm its parent's execution.
+            if (roots.empty()) CHECK(!fs::exists(confirmed));
+            else CHECK(load_checkpoint(confirmed, roots));
             auto final = view == 2 ? exchange({}, {}) : exchange(decisions, published);
             close(pair[0]);
             close(pair[1]);
             close(other_pair[0]);
             close(other_pair[1]);
             CHECK(final && final->view == view + 1 && final->vote.empty());
+            roots.push_back(h.state_root);
+            auto saved = load_checkpoint(confirmed, roots);
+            CHECK(saved && write_accounts(saved->accounts) == write_accounts(vm.accounts));
             CHECK(receive(decide, block));
             CHECK(ProfileVoter(a, g).handle_gossip(published, lookup, view + 1, h.time, {},
                 ProfileVoter::Topic::decisions));
@@ -730,8 +739,14 @@ int main(int argc, char** argv) {
             }
             CHECK(follower().recover().value().block == h.hash);
             justify = decision;
-            CHECK(voter().decide(justify));
+            if (view == 2) {
+                CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "confirmed.chk", 1) == 0);
+                CHECK(!voter().decide(justify));
+                CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+                CHECK(fs::remove(dir / "confirmed.chk"));
+            } else CHECK(voter().decide(justify));
             CHECK(voter().recover().value().block == h.hash);
+            CHECK(load_checkpoint(dir / "confirmed.chk", roots));
             auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, {}, {});
             CHECK(result);
             requests = result->requests;

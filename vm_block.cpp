@@ -1,5 +1,6 @@
 #include "vm_block.hpp"
 #include "block_zero.hpp"
+#include "checkpoint.hpp"
 #include "peer.hpp"
 #include "recording.hpp"
 #include "seal.hpp"
@@ -85,7 +86,18 @@ ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config)
         throw std::invalid_argument("voter outside committee");
 }
 
-std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate) const {
+struct ProfileVoter::Confirmed {
+    Accounts accounts;
+    Data journal;
+    std::vector<Hash> roots;
+
+    bool save(const RoundOne& voter) const {
+        return save_checkpoint(voter.directory / "confirmed.chk", journal, roots, accounts);
+    }
+};
+
+std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate,
+    Confirmed* confirmed, bool recovering) const {
     if (candidate.size() > 64 << 20) return {};
     std::vector<Data> blocks;
     Hash head = local.genesis;
@@ -110,9 +122,20 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
         } else if (!std::ranges::equal(blocks.back(), candidate)) return {};
     }
     if (blocks.empty()) return tip;
-    ReplayVM vm(genesis);
+    // Recovery may also replay an uncommitted lock above the published tip.
+    const auto target = recovering ? tip->block : head;
+    ReplayVM vm(genesis, confirmed && target != local.genesis);
     if (!verify_local_chain(genesis, blocks, head, [&](const Header& h, const Header* child,
                 std::span<const Data> raw, std::span<const Reward> paid) {
+            if (vm.journal) {
+                confirmed->roots.push_back(h.state_root);
+                if (h.hash == target) {
+                    // This header certifies only the state before its own execution.
+                    confirmed->accounts = vm.accounts;
+                    confirmed->journal = std::move(*vm.journal);
+                    vm.journal.reset();
+                }
+            }
             return vm.apply(h, child, raw, paid);
         })) return {};
     // Under the write lock accept only the revalidated lock or the exact new body.
@@ -435,8 +458,11 @@ std::optional<TimeoutVote> ProfileVoter::reserve_timeout(uint64_t current) const
 
 std::optional<uint64_t> ProfileVoter::enter_commit(uint64_t current, Bytes commit, Bytes block) const {
     auto voter = local;
-    if (block.empty() || !replay(voter, block)) return {};
-    return voter.enter_commit(current, commit, block, keys);
+    Confirmed confirmed;
+    if (block.empty() || !replay(voter, block, &confirmed)) return {};
+    auto next = voter.enter_commit(current, commit, block, keys);
+    if (!next || !confirmed.save(voter)) return {};
+    return next;
 }
 
 std::optional<uint64_t> ProfileVoter::enter_prepare(uint64_t current, Bytes prepare, Bytes block) const {
@@ -454,11 +480,15 @@ std::optional<uint64_t> ProfileVoter::enter_timeout(uint64_t current, Bytes tc, 
 
 bool ProfileVoter::decide(Bytes commit) const {
     auto voter = local;
-    return replay(voter) && voter.decide(commit, keys);
+    Confirmed confirmed;
+    return replay(voter, {}, &confirmed) && voter.decide(commit, keys) && confirmed.save(voter);
 }
 
 std::optional<Certificate> ProfileVoter::recover() const {
     auto voter = local;
-    return replay(voter);
+    Confirmed confirmed;
+    auto tip = replay(voter, {}, &confirmed, true);
+    if (!tip || (tip->view && !confirmed.save(voter))) return {};
+    return tip;
 }
 }

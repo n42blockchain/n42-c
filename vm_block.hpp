@@ -25,7 +25,9 @@ class ProfileVoter {
     uint64_t tenure;
 
     std::optional<codec::Data> encode_certificate(std::span<const codec::Data> votes, codec::Data* decisions) const;
-    std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {}) const;
+    struct Confirmed;
+    std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {},
+        Confirmed* confirmed = nullptr, bool recovering = false) const;
 
 public:
     // Throws on invalid trusted genesis or signer configuration.
