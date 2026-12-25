@@ -377,15 +377,15 @@ For each size, insert sequential 64-bit little-endian values starting at zero, u
 
 `python3 tools/continue.py` starts a continuous development loop **with automatic commits and pushes to n42blockchain/n42-c main**. Use it only in a clean, dedicated checkout with authorized GitHub access, Codex CLI login and Python 3.9+. Configure the default, VM Release and ASan/UBSan builds in `build`, `build/vm` and `build/san` first. The VM builds use the same evmone inputs. For the sanitizer build, set `CMAKE_CXX_FLAGS` to `-fsanitize=address,undefined -fno-sanitize-recover=all`.
 
-Each segment runs Codex in workspace-write mode. The runner checks the reported file list, builds and tests all three configurations, commits and verifies the pushed SHA. It starts the next segment immediately. One process holds the checkout lock. A failed check, unexpected edit, blocked task or completed roadmap stops the loop. Review the worktree before resuming.
+Each segment runs Codex in workspace-write mode. The runner requires a production C++ change, checks the reported file list, builds and tests all three configurations, commits and verifies the pushed SHA. It starts the next segment immediately. One process holds the checkout lock. A failed check, unexpected edit, blocked task or completed roadmap stops the loop. Review the worktree before resuming.
 
 Create `.git/n42-run/STOP` to stop after the current segment. Remove it before restarting. The latest handoff and published history are local to `.git/n42-run/last.json` and `.git/n42-run/history.jsonl`. Each segment consumes Codex usage.
 
 ## Roadmap
 
-1. Replace account snapshots with a journal and extend contract and precompile coverage. Verify each change against recorded execution results.
-2. Add read-only sync, HotStuff-2 voting and crash recovery. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra.
-3. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
+1. Sync read-only from a Profile 1 peer. Check chain identity, fetch block bodies by range and verify execution before import. Demonstrate sync against a local sibling client.
+2. Add durable HotStuff-2 voting and crash recovery. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra. Extend contract and precompile coverage against recorded results.
+3. Benchmark a journal against account snapshots. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
 4. Build Ethereum execution and consensus layers with separate fork rules, state commitments and interoperability tests.
 
 ## License

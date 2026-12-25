@@ -12,10 +12,14 @@ import time
 RUN = Path(".git/n42-run")
 BUILDS = ("build", "build/vm", "build/san")
 PROMPT = """Work only on n42-c. Read AGENTS.md, README.md, the latest commits and the previous
-handoff. Implement ONE small independently testable step toward a working C++ N42 Profile 1
-node, then Ethereum EL and CL. Prefer missing integration over new isolated helpers. Prioritize
-verified replay and recovery, read-only sync, durable HotStuff-2 voting, mixed-client tests and
-measured performance. Use independent parallel agents for disjoint work when useful. Follow
+handoff. Implement ONE tested production step on the first unmet milestone in README.
+Start with Profile 1 read-only peer sync. Implement /rpc/status/1/ssz_snappy against
+../n42-ra/testdata/status.txt, check chain identity, then request bodies_by_range per AM30,
+verify and import blocks through the existing execution path. Connect to a local sibling
+client over the real protocol. Report fixture, loopback and mixed-client results separately.
+Advance to the next missing integration as soon as each works. Skip checkpoint variants,
+diagnostic polish and isolated tests unless required by a reproduced integration failure.
+Use independent parallel agents for disjoint work when useful. Follow
 the pinned standards, test first and update the English README with changes and limits.
 The sibling clients are read-only. Never deploy, use real keys, copy third-party code, edit
 automation or change Git state. Do not commit or push. The runner verifies and publishes.
@@ -48,7 +52,7 @@ def segment():
     require(not git("status", "--porcelain"), "Worktree already has changes")
     print(time.strftime("%F %T"), "starting", head, flush=True)
     last = RUN / "last.json"
-    context = last.read_text() if last.exists() else ""
+    context = json.loads(last.read_text())["summary"] if last.exists() else ""
     result = RUN / "result.json"
     result.unlink(missing_ok=True)
     run("codex", "exec", "--ephemeral", "--subagents", "--sandbox", "workspace-write",
@@ -59,6 +63,8 @@ def segment():
     if report["status"] != "ready":
         return False
     files = set(report["files"])
+    require(any(f.endswith((".cpp", ".hpp")) and not f.endswith(("_test.cpp", "_test.hpp"))
+                for f in files), "Expected production C++ changes")
     title = report["title"]
     require(re.fullmatch(r"[A-Za-z][ -~]*", title), "Expected an English subject")
     changed = set(git("ls-files", "-mo", "--exclude-standard").splitlines())
