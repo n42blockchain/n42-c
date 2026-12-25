@@ -1,5 +1,5 @@
 #pragma once
-#include "transfer.hpp"
+#include "contract.hpp"
 #include "vm_storage.hpp"
 #include <evmone/evmone.h>
 #include <set>
@@ -155,10 +155,8 @@ struct NestedHost : StorageHost {
     evmc::Result run(const evmc_message& msg, codec::Bytes code) {
         const auto to = std::bit_cast<Address>(msg.recipient);
         if (precompile(to)) {
-            // Empty input only: ECRECOVER and MODEXP both return no bytes.
-            if (msg.input_size || (to.back() != 1 && to.back() != 5)) return fail();
-            const auto cost = to.back() == 1 ? 3000 : 500;
-            if (msg.gas < cost) return fail();
+            const auto cost = precompile_cost(to, msg.input_size);
+            if (!cost || msg.gas < cost) return fail();
             return evmc::Result{EVMC_SUCCESS, msg.gas - cost};
         }
         if (!supported(code)) return fail();

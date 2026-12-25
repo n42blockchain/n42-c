@@ -83,6 +83,13 @@ int main(int argc, char** argv) {
             tx = unhex("0x" + raw);
             std::getline(vectors, line);
         }
+        while (std::getline(vectors, line) && line != "genesis edges") {}
+        CHECK(std::getline(vectors, line) && line.starts_with("block 1-precompile-recipients "));
+        for (int i = 0; i < 2; ++i) CHECK(std::getline(vectors, line));
+        CHECK(vectors >> tag >> raw && tag == "raw");
+        auto recover_call = unhex("0x" + raw);
+        // Match the balance after the fixture's first nested call to ECRECOVER.
+        g.at("alloc").as_object()["0x0000000000000000000000000000000000000001"] = {{"balance", "0x3"}};
         std::ifstream logs(fixtures / "genesis/logs.json");
         constexpr auto contract = "0x000000000000000000000000000000000000c002";
         g.at("alloc").as_object()[contract] = boost::json::parse(logs).at("alloc").at(contract);
@@ -129,7 +136,7 @@ int main(int argc, char** argv) {
             }
             std::vector<Data> txs;
             if (view == 1) txs = {transactions[0]};
-            if (view == 2) txs = {transactions[1], transactions[2]};
+            if (view == 2) txs = {transactions[1], recover_call};
             if (view == 10) txs = {transactions[3], transactions[4]};
             auto build = [&](unsigned delay, bool wrong_root) {
                 std::array<Data, 24> fields;
@@ -235,8 +242,13 @@ int main(int argc, char** argv) {
             CHECK(builder.build_block(view, justify, h.time, txs, sign) == block);
             // Retry the same pool after each decision. A nonce gap waits for the next pass.
             std::array pending{Data{0xff}, transactions[1], transactions[0], transactions[0],
-                               transactions[3], transactions[4], transactions[2]};
+                               transactions[3], transactions[4], recover_call, transactions[2]};
             using Batch = ProfileVoter::Batch;
+            if (view == 2) {
+                txs.back() = transactions[2];
+                CHECK(builder.build_block(view, justify, h.time, pending, sign, Batch::transfer_pool) == build(8, false).second);
+                txs.back() = recover_call;
+            }
             if (view == 10) {
                 auto empty = builder.build_empty_block(view, justify, h.time, sign);
                 CHECK(empty && builder.build_block(view, justify, h.time, pending, sign, Batch::transfer_pool) == empty);
@@ -1115,6 +1127,12 @@ int main(int argc, char** argv) {
                 for (const auto& receipt : result->receipts) CHECK(receipt.success);
                 CHECK(vm.accounts.at(to).balance == amount);
                 if (view == 1) CHECK(result->used == 183600);
+                if (view == 2) {
+                    Address target{};
+                    target.back() = 1;
+                    CHECK(vm.accounts.at(target).balance == 8);
+                    CHECK(result->receipts[1].cumulative_gas - result->receipts[0].cumulative_gas == 443502 - 419502);
+                }
             }
             if (view == 10) {
                 Address target{};
