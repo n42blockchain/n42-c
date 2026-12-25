@@ -69,7 +69,7 @@ With both fixture sets, CTest runs 19 tests. The checks cover the following case
 
 Run `ctest --test-dir build -R replay -V` to check the recorded chains. This test reconstructs headers and signed transactions from RPC rows. It checks links, signatures, fee rules and transaction roots. The default build reads post-genesis state roots from the recordings. Enable the VM tests below to recompute them.
 
-The in-memory account map stores balances, nonces, code and storage. Its change set updates the state tree, including deleted accounts and cleared slots. Historical reads and rollback are pending. Pre-vote checks apply before a validator signs a proposal. Importing a certified block requires separate execution checks.
+The in-memory account map stores balances, nonces, code and storage. Its change set updates the state tree, including deleted accounts and cleared slots. Reversible batches can be undone in reverse order, including across twig boundaries. Persistent historical reads are pending. Pre-vote checks apply before a validator signs a proposal. Importing a certified block requires separate execution checks.
 
 The header cases exercise separate checks. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. The tests do not establish full block validity.
 

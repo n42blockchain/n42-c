@@ -26,8 +26,39 @@ static Hash key(uint64_t n) {
     return h;
 }
 
+static bool reversible_batches() {
+    StateTree tree;
+    StateTree::Batch start, crossing, last;
+    for (size_t i = 0; i < 2047; ++i) start[key(i)] = little(i);
+    for (size_t i = 2047; i < 4100; ++i) crossing[key(i)] = little(i);
+    crossing[key(3)] = little(5);
+    crossing[key(4)] = std::nullopt;
+    last[key(4)] = little(6);
+    last[key(7)] = std::nullopt;
+    last[key(4099)] = little(10);
+
+    auto a = tree.apply_reversible(start);
+    const auto first = tree.root();
+    auto b = tree.apply_reversible(crossing);
+    const auto second = tree.root();
+    auto c = tree.apply_reversible(last);
+    const auto final = tree.root();
+    if (tree.rollback(std::move(b)) || tree.root() != final) return false;
+    if (!tree.rollback(std::move(c)) || tree.root() != second || tree.live() != 4099) return false;
+    if (!tree.rollback(std::move(b)) || tree.root() != first || tree.slots() != 2047) return false;
+    auto removed = tree.apply_reversible({{key(5), std::nullopt}, {key(4000), std::nullopt}});
+    if (tree.live() != 2046 || !tree.rollback(std::move(removed)) || tree.root() != first) return false;
+    if (!tree.rollback(std::move(a)) || tree.live() || tree.slots() || tree.root() != Hash{}) return false;
+    tree.apply(start);
+    auto full = tree.apply_reversible({{key(2047), little(2047)}});
+    if (tree.slots() != 2048 || !tree.rollback(std::move(full)) || tree.root() != first) return false;
+    auto stale = tree.apply_reversible(crossing);
+    tree.apply(last);
+    return !tree.rollback(std::move(stale)) && tree.root() == final;
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2) return 1;
+    if (argc != 2 || !reversible_batches()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;

@@ -40,10 +40,31 @@ Hash StateTree::key(std::span<const unsigned char> name) {
 }
 
 void StateTree::apply(const Batch& batch) {
+    version.reset();
+    write(batch, nullptr);
+}
+
+StateTree::Undo StateTree::apply_reversible(const Batch& batch) {
+    Undo undo;
+    undo.before = version;
+    undo.after = version = std::make_shared<Version>();
+    undo.slots = next;
+    undo.previous.reserve(batch.size());
+    write(batch, &undo);
+    return undo;
+}
+
+void StateTree::clear_bit(size_t slot) {
+    const size_t i = slot % capacity;
+    twigs[slot / capacity].bitmap[1 + i / 8] &= ~(1 << (i % 8));
+}
+
+void StateTree::write(const Batch& batch, Undo* undo) {
     for (const auto& [key, value] : batch) {
-        if (auto old = active.find(key); old != active.end()) {
-            const size_t i = old->second % capacity;
-            twigs[old->second / capacity].bitmap[1 + i / 8] &= ~(1 << (i % 8));
+        auto old = active.find(key);
+        if (undo) undo->previous.emplace_back(key, old == active.end() ? undo->slots : old->second);
+        if (old != active.end()) {
+            clear_bit(old->second);
             active.erase(old);
         }
         if (!value) continue;
@@ -57,10 +78,34 @@ void StateTree::apply(const Batch& batch) {
         pending.push_back(digest(leaf));
         // Filled twigs never change their leaves, only their live bits.
         if (pending.size() == capacity) {
+            // Reduction overwrites the pre-existing prefix only when its twig fills.
+            if (undo && next - capacity < undo->slots)
+                undo->tail.assign(pending.begin(), pending.begin() + undo->slots % capacity);
             twigs.back().leaves_root = reduce(pending);
             pending.clear();
         }
     }
+}
+
+bool StateTree::rollback(Undo&& undo) {
+    if (!version || version != undo.after) return false;
+    for (const auto& [key, slot] : undo.previous) {
+        if (auto it = active.find(key); it != active.end()) {
+            clear_bit(it->second);
+            active.erase(it);
+        }
+        if (slot == undo.slots) continue; // Absent before the batch.
+        active.emplace(key, slot);
+        const size_t i = slot % capacity;
+        twigs[slot / capacity].bitmap[1 + i / 8] |= 1 << (i % 8);
+    }
+    next = undo.slots;
+    twigs.resize((next + capacity - 1) / capacity);
+    if (!undo.tail.empty()) pending = std::move(undo.tail);
+    else pending.resize(next % capacity);
+    version = std::move(undo.before);
+    undo = {};
+    return true;
 }
 
 Hash StateTree::root() const {
