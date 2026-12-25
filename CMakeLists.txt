@@ -21,7 +21,7 @@ FetchContent_MakeAvailable(blake3 blst secp256k1)
 add_library(blst STATIC ${blst_SOURCE_DIR}/src/server.c ${blst_SOURCE_DIR}/build/assembly.S)
 target_include_directories(blst PUBLIC ${blst_SOURCE_DIR}/bindings)
 
-add_library(profile1 profile1.cpp beacon.cpp eth_header.cpp header.cpp codec.cpp genesis.cpp allocation.cpp accounts.cpp state.cpp journal.cpp checkpoint.cpp
+add_library(profile1 peer.cpp profile1.cpp beacon.cpp eth_header.cpp header.cpp codec.cpp genesis.cpp allocation.cpp accounts.cpp state.cpp journal.cpp checkpoint.cpp
                      block_zero.cpp json_input.cpp recording.cpp execution.cpp seal.cpp transaction.cpp trie.cpp gas.cpp inclusion.cpp transfer.cpp)
 target_compile_features(profile1 PUBLIC cxx_std_20)
 target_link_libraries(profile1 PUBLIC Boost::json PRIVATE OpenSSL::Crypto BLAKE3::blake3 blst secp256k1)
@@ -65,6 +65,8 @@ endif()
 set(vectors "${CMAKE_CURRENT_SOURCE_DIR}/../n42-ra/testdata")
 set(roots "${CMAKE_CURRENT_SOURCE_DIR}/../N42-rs/crates/n42/h2-consensus/testdata/profile1/gov5/V2/roots.json")
 if(EXISTS "${vectors}/profile-headers.txt")
+  protocol_test(peer peer "${vectors}/status.txt")
+  set_tests_properties(peer PROPERTIES TIMEOUT 15)
   protocol_test(shared_views profile "${vectors}/profile-views.txt")
   protocol_test(shared_headers header "${vectors}/profile-headers.txt" "${vectors}/evidence.txt")
   protocol_test(config_digest genesis "${vectors}/genesis")

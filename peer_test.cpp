@@ -1,0 +1,87 @@
+#include "peer.hpp"
+#include <algorithm>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <sys/socket.h>
+#include <unistd.h>
+
+using namespace n42::codec;
+
+static bool exchange(const Hash& genesis, uint64_t height, const Data& request,
+                     const Data& answer, std::optional<uint64_t> expected) {
+    int fd[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return false;
+    timeval timeout{2, 0};
+    for (int socket : fd) setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    Data negotiation;
+    for (std::string_view line : {"/multistream/1.0.0\n", "/rpc/status/1/ssz_snappy\n"}) {
+        negotiation.push_back(line.size());
+        negotiation.insert(negotiation.end(), line.begin(), line.end());
+    }
+    auto peer = std::async(std::launch::async, [&] {
+        auto expect = [&](Bytes bytes) {
+            Data received(bytes.size());
+            return recv(fd[1], received.data(), received.size(), MSG_WAITALL) == ssize_t(bytes.size()) &&
+                   std::equal(bytes.begin(), bytes.end(), received.begin());
+        };
+        auto send_bytes = [&](Bytes bytes) {
+            return send(fd[1], bytes.data(), bytes.size(), MSG_NOSIGNAL) == ssize_t(bytes.size());
+        };
+        Bytes lines = negotiation;
+        while (!lines.empty()) {
+            auto line = lines.first(lines.front() + 1);
+            if (!expect(line) || !send_bytes(line)) return false;
+            lines = lines.subspan(line.size());
+        }
+        unsigned char extra;
+        if (!expect(request) || recv(fd[1], &extra, 1, 0) != 0) return false;
+        return send_bytes(answer) && shutdown(fd[1], SHUT_WR) == 0;
+    });
+    auto result = n42::peer_status(fd[0], genesis, height);
+    close(fd[0]);
+    bool ok = peer.get();
+    close(fd[1]);
+    return ok && result == expected;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 1;
+    std::ifstream input(argv[1]);
+    std::string line, hash, ssz, request, answer;
+    std::getline(input, line);
+    uint64_t height;
+    int count = 0;
+    Data other_chain, at_zero;
+    while (input >> hash >> height >> ssz >> request >> answer) {
+        Hash genesis;
+        auto bytes = unhex("0x" + hash);
+        if (bytes.size() != genesis.size()) return 1;
+        std::copy(bytes.begin(), bytes.end(), genesis.begin());
+        auto query = unhex("0x" + request), reply = unhex("0x" + answer);
+        if (!exchange(genesis, height, query, reply, height)) {
+            std::cerr << "Status mismatch at row " << count + 1 << '\n';
+            return 1;
+        }
+        if (count == 0) other_chain = reply;
+        if (count == 1) at_zero = query;
+        if (count == 2 && (!exchange(genesis, 0, at_zero, reply, 1) ||
+                           !exchange(genesis, 0, at_zero, other_chain, {}))) return 1;
+        auto raw = unhex("0x" + ssz);
+        if (raw.size() != 72 || reply.size() < 20) return 1;
+        Data uncompressed(reply.begin(), reply.begin() + 20);
+        uncompressed[12] = 1;
+        uncompressed[13] = 76;
+        append(uncompressed, raw);
+        if (!exchange(genesis, height, query, uncompressed, height)) return 1;
+        if (!exchange(genesis, height, query, {3}, {})) return 1;
+        auto damaged = reply;
+        damaged.at(16) ^= 1;
+        if (!exchange(genesis, height, query, damaged, {})) return 1;
+        reply.pop_back();
+        if (!exchange(genesis, height, query, reply, {})) return 1;
+        ++count;
+    }
+    std::cout << count << " status exchanges\n";
+    return count != 5;
+}

@@ -2,6 +2,9 @@
 #include "header.hpp"
 #include "json_input.hpp"
 #include "recording.hpp"
+#include "peer.hpp"
+#include <sys/socket.h>
+#include <unistd.h>
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
 #include "checkpoint.hpp"
@@ -35,8 +38,8 @@ int main(int argc, char** argv) try {
     from_stdin = (resume || incremental) && std::string_view(argv[3]) == "-";
     recording |= execute || resume || incremental;
 #endif
-    if (!recording && (argc != 3 || command != "genesis")) {
-        std::cerr << "Usage: n42-c genesis FILE\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
+    if (!recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
+        std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
@@ -285,6 +288,15 @@ int main(int argc, char** argv) try {
     if (!header) {
         std::cerr << "Invalid Profile 1 genesis\n";
         return 1;
+    }
+    if (command == "peer-status") {
+        timeval timeout{5, 0};
+        for (int option : {SO_RCVTIMEO, SO_SNDTIMEO})
+            if (setsockopt(STDIN_FILENO, SOL_SOCKET, option, &timeout, sizeof timeout)) return 1;
+        auto head = n42::peer_status(STDIN_FILENO, header->hash, 0);
+        if (!head) return 1;
+        std::cout << "{\"genesisHash\":\"" << hex(header->hash) << "\",\"peerHeight\":" << *head << "}\n";
+        return std::cout ? 0 : 1;
     }
     std::cout << "{\"genesisHash\":\"" << hex(header->hash)
               << "\",\"stateRoot\":\"" << hex(header->state_root)
