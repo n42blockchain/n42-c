@@ -1,6 +1,5 @@
 #include "allocation.hpp"
-#include "contract.hpp"
-#include "system_calls.hpp"
+#include "vm_block.hpp"
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -17,10 +16,8 @@ static std::array<unsigned char, N> fixed(const std::string& text) {
     return result;
 }
 
-int main(int argc, char** argv) {
-    if (argc != 2) return 1;
-    std::string dir(argv[1]);
-    std::ifstream genesis(dir + "/genesis/state.json"), blocks(dir + "/execute-blocks.txt");
+static bool replay(const std::string& dir, const std::string& network, unsigned count, unsigned txs) {
+    std::ifstream genesis(dir + "/genesis/" + network + ".json"), blocks(dir + "/execute-blocks.txt");
     auto json = boost::json::parse(genesis);
     const auto& config = json.at("config");
     const auto& hs = config.at("hotstuff");
@@ -30,43 +27,71 @@ int main(int argc, char** argv) {
     StateTree state;
     state.apply(changes({}, accounts));
     std::string line;
-    if (!std::getline(blocks, line) || line != "genesis state") return 1;
+    while (std::getline(blocks, line) && line != "genesis " + network) {}
     unsigned executed = 0;
-    for (unsigned i = 1; i <= 7; ++i) {
-        if (!std::getline(blocks, line)) return 1;
+    for (unsigned i = 1; i <= count; ++i) {
+        if (!std::getline(blocks, line)) return false;
         std::istringstream row(line);
         Header h{};
-        std::string tag, name, parent, maker, evidence, random, expected;
+        std::string tag, name, parent, maker, evidence, random, root, receipts, gas, requests;
         if (!(row >> tag >> name >> h.number >> h.time >> parent >> maker >> h.limit >> h.fee
-                  >> evidence >> random >> expected) || tag != "block" || h.number != i) return 1;
+                  >> evidence >> random >> root >> receipts >> gas >> requests) ||
+            tag != "block" || h.number != i) return false;
         h.parent = fixed<32>(parent);
         h.maker = fixed<20>(maker);
-        auto root = fixed<32>(evidence);
-        auto before = accounts;
-        if (!run_system_calls(accounts, h, chain, root, true)) return 1;
-        TransferGas gas;
+        h.evidence_root = fixed<32>(evidence);
+        std::vector<Data> raw;
+        std::vector<std::pair<std::string, std::string>> expected;
         while (blocks.peek() == 'r') {
             std::getline(blocks, line);
             std::istringstream tx(line);
-            std::string hex;
-            if (!(tx >> tag >> hex) || tag != "raw") return 1;
-            auto raw = unhex("0x" + hex);
-            auto receipt = execute_transfer(accounts, gas, h, chain, raw);
-            if (receipt ? !receipt->success : !execute_contract(accounts, gas, h, chain, raw)) {
-                std::cerr << "Unsupported transaction in " << name << '\n';
-                return 1;
+            std::string hex, status, paid;
+            if (!(tx >> tag >> hex >> status >> paid) || tag != "raw") return false;
+            raw.push_back(unhex("0x" + hex));
+            expected.emplace_back(status, paid);
+        }
+        auto rewards = block_rewards(h.maker, faucet, quantity(hs.at("devBlockReward")));
+        if (network == "state" && i == 2) {
+            auto invalid = raw;
+            invalid.emplace_back();
+            auto old = accounts;
+            auto hash = state.root();
+            if (execute_block(accounts, state, h, chain, invalid, rewards) || hash != state.root() ||
+                !changes(old, accounts).empty()) return false;
+        }
+        auto result = execute_block(accounts, state, h, chain, raw, rewards);
+        if (!result || result->receipts.size() != raw.size()) {
+            std::cerr << "Cannot execute " << name << '\n';
+            return false;
+        }
+        size_t index = 0;
+        executed += raw.size();
+        for (const auto& receipt : result->receipts) {
+            const auto& [ok, paid] = expected.at(index++);
+            if ((ok != "-" && std::to_string(receipt.success) != ok) ||
+                (paid != "-" && std::to_string(receipt.cumulative_gas) != paid)) {
+                std::cerr << name << " receipt " << index << " gas " << receipt.cumulative_gas
+                          << " expected " << paid << '\n';
+                return false;
             }
-            ++executed;
         }
-        if (!run_system_calls(accounts, h, chain, root, false)) return 1;
-        for (auto& reward : block_rewards(h.maker, faucet, quantity(hs.at("devBlockReward"))))
-            credit(accounts[reward.address], reward.wei);
-        state.apply(changes(before, accounts));
-        if (state.root() != fixed<32>(expected)) {
-            std::cerr << "State mismatch in " << name << ", paid gas " << gas.paid << '\n';
-            return 1;
+        if (state.root() != fixed<32>(root) ||
+            (receipts != "-" && receipts_root(result->receipts) != fixed<32>(receipts)) ||
+            (gas != "-" && std::to_string(result->used) != gas) ||
+            (requests != "-" && result->requests != fixed<32>(requests))) {
+            std::cerr << "Mismatch in " << name << " state " << (state.root() == fixed<32>(root))
+                      << " gas " << result->used << " receipts " << (receipts == "-" ||
+                          receipts_root(result->receipts) == fixed<32>(receipts)) << '\n';
+            return false;
         }
-        std::cout << name << " state root matched\n";
     }
-    return executed != 10;
+    std::cout << network << ": " << count << " blocks, " << executed << " transactions\n";
+    return executed == txs;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 1;
+    return !replay(argv[1], "state", 7, 10) ||
+           !replay(argv[1], "logs", 8, 16) || !replay(argv[1], "edges", 5, 13) ||
+           !replay(argv[1], "requests", 8, 6) || !replay(argv[1], "plain", 1, 14);
 }

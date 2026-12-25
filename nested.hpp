@@ -1,0 +1,160 @@
+#pragma once
+#include "transfer.hpp"
+#include "vm_storage.hpp"
+#include <evmone/evmone.h>
+#include <set>
+
+namespace n42 {
+// Offline fixture host. All balances, logs and writes stay local until execution succeeds.
+struct NestedHost : StorageHost {
+    using StorageHost::StorageHost;
+    evmc::VM vm{evmc_create_evmone()};
+    Accounts world;
+    std::set<Address> warm, created, destroyed;
+    std::vector<Log> logs;
+    bool unsupported{};
+
+    bool account_exists(const evmc::address& a) const noexcept override {
+        auto it = world.find(std::bit_cast<Address>(a));
+        return it != world.end() && !it->second.empty();
+    }
+
+    evmc::bytes32 get_code_hash(const evmc::address& a) const noexcept override {
+        if (!account_exists(a)) return {};
+        return std::bit_cast<evmc::bytes32>(codec::keccak(world.at(std::bit_cast<Address>(a)).code));
+    }
+
+    uint64_t get_nonce(const evmc::address& a) const noexcept override {
+        auto it = world.find(std::bit_cast<Address>(a));
+        return it == world.end() ? 0 : it->second.nonce;
+    }
+
+    evmc::uint256be get_balance(const evmc::address& a) const noexcept override {
+        evmc::uint256be out{};
+        auto it = world.find(std::bit_cast<Address>(a));
+        if (it != world.end() && it->second.balance) {
+            const auto& value = it->second.balance;
+            export_bits(value, out.bytes + 31 - boost::multiprecision::msb(value) / 8, 8);
+        }
+        return out;
+    }
+
+    evmc_access_status access_account(const evmc::address& a) noexcept override {
+        auto addr = std::bit_cast<Address>(a);
+        return precompile(addr) || !warm.insert(addr).second ? EVMC_ACCESS_WARM : EVMC_ACCESS_COLD;
+    }
+
+    void emit_log(const evmc::address& addr, const uint8_t* data, size_t size,
+                  const evmc::bytes32 topics[], size_t count) noexcept override {
+        Log log{std::bit_cast<Address>(addr), {}, {}};
+        if (size) log.data.assign(data, data + size);
+        for (size_t i = 0; i < count; ++i) log.topics.push_back(std::bit_cast<codec::Hash>(topics[i]));
+        logs.push_back(std::move(log));
+    }
+
+    void move_value(const Address& from, const Address& to, Fee value) {
+        if (!value || from == to) return;
+        world[from].balance -= value;
+        credit(world[to], value);
+        logs.push_back(transfer_log(from, to, value));
+    }
+
+    bool selfdestruct(const evmc::address& addr, const evmc::address& heir) noexcept override {
+        auto from = std::bit_cast<Address>(addr);
+        move_value(from, std::bit_cast<Address>(heir), world[from].balance);
+        return created.contains(from) && destroyed.insert(from).second;
+    }
+
+    // Scan the entire program, including instructions reachable only by a jump.
+    static bool supported(codec::Bytes code, bool child) {
+        for (size_t pc = 0; pc < code.size(); ++pc) {
+            auto op = code[pc];
+            if (op >= 0x60 && op <= 0x7f) pc += op - 0x5f;
+            else if (op <= 0x20 || op == 0x30 || op == 0x31 || (op >= 0x33 && op <= 0x39) ||
+                     (op >= 0x3d && op <= 0x3f) || op == 0xf4 || op == 0xfa ||
+                     (op >= 0x50 && op <= 0x5b) || (op >= 0x5f && op <= 0xa4) ||
+                     op == 0xf0 || op == 0xf1 || op == 0xf3 || op == 0xf5 || op == 0xfd || op == 0xff) {
+                if (child && (op == 0x54 || op == 0x55)) return false;
+            } else return false;
+        }
+        return true;
+    }
+
+    evmc::Result fail() {
+        unsupported = true;
+        return evmc::Result{EVMC_FAILURE};
+    }
+
+    evmc::Result call(const evmc_message& msg) noexcept override try {
+        if (msg.depth > 8 || msg.state_gas) return fail();
+        // STATICCALL and DELEGATECALL to an ordinary address with no code.
+        if (msg.kind == EVMC_DELEGATECALL || (msg.flags & EVMC_STATIC)) {
+            auto addr = std::bit_cast<Address>(msg.code_address);
+            if (precompile(addr) || (world.contains(addr) && !world.at(addr).code.empty())) return fail();
+            return evmc::Result{EVMC_SUCCESS, msg.gas};
+        }
+        if (msg.flags) return fail();
+        const auto from = std::bit_cast<Address>(msg.sender);
+        const auto to = std::bit_cast<Address>(msg.recipient);
+        const bool create = msg.kind == EVMC_CREATE || msg.kind == EVMC_CREATE2;
+        if (create) {
+            if (world.contains(to)) return fail();
+            ++world[from].nonce;
+        } else if (msg.kind != EVMC_CALL) return fail();
+        // A reverted child keeps its caller's nonce increment and destination warmth.
+        auto previous = world;
+        auto accessed = warm, fresh = created, dead = destroyed;
+        const auto log_count = logs.size();
+        if (create) {
+            world[to].nonce = 1;
+            created.insert(to);
+        }
+        Fee value;
+        import_bits(value, msg.value.bytes, msg.value.bytes + 32);
+        move_value(from, to, value);
+        auto frame = msg;
+        if (create) {
+            frame.input_data = nullptr;
+            frame.input_size = 0;
+        }
+        codec::Data code;
+        if (!create) code = world[to].code;
+        else if (msg.input_size) code.assign(msg.input_data, msg.input_data + msg.input_size);
+        auto result = run(frame, code);
+        if (result.status_code != EVMC_SUCCESS) {
+            world = std::move(previous);
+            warm = std::move(accessed);
+            created = std::move(fresh);
+            destroyed = std::move(dead);
+            logs.resize(log_count);
+        }
+        return result;
+    } catch (const std::exception&) {
+        return fail();
+    }
+
+    evmc::Result run(const evmc_message& msg, codec::Bytes code) {
+        const auto to = std::bit_cast<Address>(msg.recipient);
+        if (precompile(to)) {
+            // Empty input only: ECRECOVER and MODEXP both return no bytes.
+            if (msg.input_size || (to.back() != 1 && to.back() != 5)) return fail();
+            const auto cost = to.back() == 1 ? 3000 : 500;
+            if (msg.gas < cost) return fail();
+            return evmc::Result{EVMC_SUCCESS, msg.gas - cost};
+        }
+        if (!supported(code, msg.depth > 0)) return fail();
+        auto result = vm.execute(*this, EVMC_AMSTERDAM, msg, code.data(), code.size());
+        if (result.status_code == EVMC_REVERT) return result;
+        if (result.status_code != EVMC_SUCCESS) return fail();
+        if (msg.kind == EVMC_CALL) return result;
+        if (result.output_size > 65536 || (result.output_size && result.output_data[0] == 0xef)) return fail();
+        const int64_t deposit = result.output_size * 1530;
+        const int64_t cost = deposit + 6 * ((result.output_size + 31) / 32);
+        if (result.gas_left < cost) return fail();
+        result.gas_left -= cost;
+        result.state_gas.spilled += deposit;
+        if (result.output_size) world[to].code.assign(result.output_data, result.output_data + result.output_size);
+        return evmc::Result{EVMC_SUCCESS, result.gas_left, result.gas_refund, result.state_gas};
+    }
+};
+}

@@ -4,6 +4,7 @@
 
 namespace n42 {
 bool precompile(const Address& to);
+Log transfer_log(const Address& from, const Address& to, const Fee& value);
 void credit(Account& account, Fee amount);
 struct TransferGas {
     uint64_t paid{}, regular{}, state{};

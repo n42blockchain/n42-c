@@ -9,7 +9,7 @@ bool precompile(const Address& to) {
     return (1 <= n && n <= 0x11) || n == 0x100;
 }
 
-static Log transfer_log(const Address& from, const Address& to, const Fee& value) {
+Log transfer_log(const Address& from, const Address& to, const Fee& value) {
     static constexpr unsigned char event[] = "Transfer(address,address,uint256)";
     static const auto topic = codec::keccak(codec::Bytes(event, sizeof(event) - 1));
     Log log{{}, {topic, {}, {}}, codec::Data(32)};

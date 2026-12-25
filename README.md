@@ -87,11 +87,11 @@ cmake --build build/vm --parallel 4
 ctest --test-dir build/vm --output-on-failure
 ```
 
-With both fixture repositories, the VM build runs 21 tests. The V3 test executes seven blocks from genesis and checks every state root, including contract creation, storage writes and deletions.
+With both fixture repositories, the VM build runs 21 tests. The five execution suites (`state`, `logs`, `edges`, `requests`, `plain`) cover 29 blocks and 59 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
-The replay test executes 165 transactions in 45 parent blocks across two recorded chains. Profile 1 carries execution results in the next header. The test compares the computed QMDB root, receipt root, log bloom, gas used and empty requests hash with that header. Each recording ends without a child for its last block, so nine transactions in the two final blocks are decoded and checked without executing them.
+The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
 
-This path uses an isolated EVMC test host. It supports straight-line storage and log programs, the delegation patterns in these recordings and system contracts with empty request queues. Nested calls, arbitrary contract execution and nonempty request queues remain outside its scope.
+The isolated EVMC test host supports selected nested calls, creation, rollback, transfer logs and nonempty withdrawal and consolidation queues. It copies account maps, limits nesting to eight levels and rejects child storage access. Precompile support covers only empty inputs to ECRECOVER and MODEXP. This host is for offline verification.
 
 The VM test runs SLOTNUM and SSTORE with EVMC ABI 19. It checks the returned slot, storage write and separate regular and state gas charges.
 
@@ -103,7 +103,7 @@ For each size, insert sequential 64-bit little-endian values starting at zero, u
 
 ## Roadmap
 
-1. Extend the execution host to handle nested calls, rollback and nonempty request queues. Verify each change against recorded execution results.
+1. Replace account snapshots with a journal and extend contract and precompile coverage. Verify each change against recorded execution results.
 2. Add read-only sync, HotStuff-2 voting and crash recovery. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra.
 3. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
 4. Build Ethereum execution and consensus layers with separate fork rules, state commitments and interoperability tests.

@@ -7,8 +7,7 @@
 #include "trie.hpp"
 #include "transaction.hpp"
 #ifdef N42_WITH_VM
-#include "contract.hpp"
-#include "system_calls.hpp"
+#include "vm_block.hpp"
 #endif
 #include <algorithm>
 #include <filesystem>
@@ -131,38 +130,25 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
 #ifdef N42_WITH_VM
             // A10 puts the results of each block in its child.
             const auto chain_id = config.at("chainId").to_number<uint64_t>();
-            TransferGas gas;
-            std::vector<Receipt> receipts;
             if (parent.number) {
-                auto before = accounts;
-                if (!run_system_calls(accounts, parent, chain_id, parent.evidence_root, true)) return false;
-                for (const auto& bytes : raw) {
-                    auto receipt = execute_transfer(accounts, gas, parent, chain_id, bytes);
-                    if (!receipt) receipt = execute_contract(accounts, gas, parent, chain_id, bytes);
-                    if (!receipt) {
-                        std::cerr << name << " unsupported transaction in block " << parent.number << '\n';
-                        return false;
-                    }
-                    ++executed_txs;
-                    receipts.push_back(std::move(*receipt));
+                auto rewards = block_rewards(parent.maker, faucet, reward);
+                if (parent.number == 5) {
+                    // Corrupt only the deferred root. The valid retry must start from the same state.
+                    auto wrong = h;
+                    wrong.state_root[0] ^= 1;
+                    auto original = accounts;
+                    auto root = state.root();
+                    if (execute_block(accounts, state, parent, chain_id, raw, rewards, &wrong) ||
+                        state.root() != root || !changes(original, accounts).empty()) return false;
                 }
-                if (!run_system_calls(accounts, parent, chain_id, parent.evidence_root, false)) return false;
-                for (const auto& r : block_rewards(parent.maker, faucet, reward))
-                    credit(accounts[r.address], r.wei);
-                state.apply(changes(before, accounts));
+                if (!execute_block(accounts, state, parent, chain_id, raw, rewards, &h)) {
+                    std::cerr << name << " execution mismatch after " << parent.number << '\n';
+                    return false;
+                }
+                executed_txs += raw.size();
                 ++executed;
-            }
-            const auto root = parent.number ? receipts_root(receipts) : parent.receipts_root;
-            if (h.used != std::max(gas.regular, gas.state) || h.state_root != state.root() ||
-                h.receipts_root != root || h.bloom != logs_bloom(receipts) ||
-                h.requests_hash != chain.front().requests_hash) {
-                std::cerr << name << " deferred mismatch after " << parent.number
-                          << " gas " << h.used << "/" << std::max(gas.regular, gas.state)
-                          << " state " << (h.state_root == state.root())
-                          << " receipts " << (h.receipts_root == root)
-                          << " bloom " << (h.bloom == logs_bloom(receipts)) << '\n';
-                return false;
-            }
+            } else if (h.used || h.state_root != state.root() || h.receipts_root != parent.receipts_root ||
+                       h.bloom != parent.bloom || h.requests_hash != parent.requests_hash) return false;
 #endif
             raw.clear();
             if (!links(h, chain.back(), chain.front().time, interval) ||
@@ -187,13 +173,17 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
             ++transactions;
         } else return false;
     }
+    if (!body_ok() || chain.size() != count + 1 || transactions != txs) return false;
 #ifdef N42_WITH_VM
+    auto tip = execute_block(accounts, state, chain.back(), config.at("chainId").to_number<uint64_t>(), raw, paid);
+    if (!tip || tip->receipts.size() != raw.size()) return false;
+    std::cout << name << ": " << raw.size() << " tip transactions without child commitments\n";
     if (executed != count - 1 || executed_txs + raw.size() != txs) return false;
     std::cout << name << ": " << executed << " parent blocks executed, " << executed_txs << " transactions\n";
 #endif
     std::cout << name << ": " << chain.size() - 1 << " headers, " << certificates << " QCs, "
               << transactions << " transaction hashes\n";
-    return body_ok() && chain.size() == count + 1 && transactions == txs;
+    return true;
 }
 
 int main(int argc, char** argv) try {
