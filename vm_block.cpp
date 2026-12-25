@@ -344,7 +344,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 return read_field(tail, high_qc) && high_qc.size() >= 8 &&
                     load_little_u64(high_qc.data()) > highest;
             }
-            if (bare[0] == 4) return load_little_u64(bare.data() + 5) > current;
+            if (bare[0] == 4) return load_little_u64(bare.data() + 5) > highest;
             if (bare[0] == 7) return load_little_u64(bare.data() + 5) >= current;
             return bare[0] == 5 &&
                 (load_little_u64(bare.data() + 5) <= current || higher_timeout(bare, current));
@@ -371,8 +371,25 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             high.assign(high_qc.begin(), high_qc.end());
             continue;
         }
-        if (bare[0] == 1 || bare[0] == 4 || bare[0] == 7) {
-            // Keep a held child for replay. Prepared and Decide can advance without a TC.
+        if (bare[0] == 4) {
+            // AM48 §1.2: after our Timeout, learn Prepared without signing or counting a share.
+            auto input = bare.subspan(13);
+            Bytes proposed, qc;
+            if (view == UINT64_MAX || bare.size() > 5 + 8192 ||
+                load_little_u32(bare.data() + 1) != bare.size() - 5 ||
+                !read_field(input, proposed) || !read_field(input, qc) || !input.empty()) return {};
+            auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare);
+            if (!cert || cert->view != view || !std::ranges::equal(proposed, cert->block)) return {};
+            if (block.empty()) block = item->source.get().proposal_block(lookup_stream, cert->block);
+            auto next = adopt_high(current, *cert, qc, block, VotePhase::prepare);
+            if (!next) return {};
+            if (*next > current) return TimeoutResult{*next, {}};
+            highest = view;
+            high.assign(qc.begin(), qc.end());
+            continue;
+        }
+        if (bare[0] == 1 || bare[0] == 7) {
+            // Keep a held child for replay. Decide can advance without a TC.
             if (item->replay_after && !item->retain()) return {};
             auto jump = handle_consensus(bare, block, current, 0, {}, [&](const Hash& parent) {
                 return item->source.get().proposal_block(lookup_stream, parent);

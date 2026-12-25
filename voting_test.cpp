@@ -1273,25 +1273,34 @@ int main(int argc, char** argv) {
                     proof[0] = at;
                     return proof;
                 };
-                // AM48 §1.3: NewView(10) raises the lock. Only a future HighQC advances us before quorum.
+                // AM48 §§1.2–1.3: Prepared or NewView raises the lock. Only a future HighQC advances us before quorum.
                 auto final12 = future(VotePhase::commit, h.hash, 12);
                 auto rival12 = future(VotePhase::commit, other.hash, 12);
-                for (unsigned char current : {10, 11, 12, 13}) {
+                struct LockDelivery { unsigned char current, stream; bool prepared; };
+                for (auto [current, stream, prepared] : {
+                        LockDelivery{10, 85, false}, LockDelivery{11, 87, false},
+                        LockDelivery{12, 89, false}, LockDelivery{13, 91, false},
+                        LockDelivery{12, 95, true}, LockDelivery{13, 97, true}}) {
                     RoundOne waiting = late;
-                    waiting.directory = dir / ("timeout-new-view-" + std::to_string(current));
+                    waiting.directory = dir / ((prepared ? "timeout-prepared-" : "timeout-new-view-") +
+                        std::to_string(current));
                     CHECK(fs::create_directory(waiting.directory) && waiting.initialize({}));
                     auto reopen = [&] { return ProfileVoter(waiting, g); };
-                    auto high = current % 2 == 0 ? future(VotePhase::prepare, h.hash, 12) : final12;
+                    auto high = prepared || current % 2 == 0 ? future(VotePhase::prepare, h.hash, 12) : final12;
                     auto carried = rotation->tc;
                     std::ranges::copy(high, carried.end() - high.size());
-                    auto notice = encode_consensus_gossip(announce(1, 10, carried));
-                    unsigned char id = 85 + 2 * (current - 10);
+                    auto message = prepared ? packet(4, h.hash, high) : announce(1, 10, carried);
+                    if (prepared) message[5] = 12;
+                    auto notice = encode_consensus_gossip(message);
+                    unsigned char id = stream;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));
                     CHECK(other_script.send_all(frame(id, 4, answer)));
                     if (current == 13) {
-                        // Interrupt collection before quorum. Recovery must already see the CommitQC.
+                        // The QC and one remote share cannot complete the TC.
+                        auto valid = retime(right_timeout, current, 1);
+                        CHECK(other_script.send_all(frame(2, 0, publication(topic, valid))));
                         auto invalid = decode_consensus_gossip(retime(left_timeout, current, 0));
                         invalid[invalid.size() - 5] ^= 1;
                         CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(invalid)))));
