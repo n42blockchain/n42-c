@@ -30,3 +30,10 @@ ctest --test-dir build -V
 先优化可重复测量的瓶颈。首个基线是固定区块集的单线程导入，随后测七节点持续出块。
 固定硬件、编译参数、创世、交易集与状态快照，分开测转账、合约和热点冲突。预热后每组跑五次，记录中位有效 TPS、导入和最终性 p95/p99、峰值 RSS、磁盘写入量。
 每次只改一个热点。优先减少复制、分配和重复计算。并行执行须与串行结果逐块一致。任何根差异、丢块或恢复失败均阻止合入。当前无 TPS 实测值。
+
+## License
+
+Licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
+
+External dependencies and test vectors retain their own licenses. Tests read the vectors from sibling repositories.
+See [n42-ra test data](https://github.com/n42blockchain/n42-ra/blob/b1a8a2cc936167fcdeef7a660ca918a8b1fb3b21/testdata/README.md) and [N42-rs gov5 vectors](https://github.com/n42blockchain/N42-rs/blob/b94ac8de89053a770f710f728dd00b3ca14a4467/crates/n42/h2-consensus/testdata/profile1/gov5/README.md).
