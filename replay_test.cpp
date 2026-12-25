@@ -20,6 +20,8 @@
 using namespace n42;
 using namespace n42::codec;
 
+constexpr auto contracts_head = "0xc97b14849f0dca9b63ac411531ca65ce66d620a233c766dfd5ce1d67b516499a";
+
 #ifdef N42_WITH_VM
 static bool export_requests(const char* cli, const std::filesystem::path& dir, std::string head,
                             const std::vector<Hash>& roots) {
@@ -27,6 +29,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     auto temp = fs::temp_directory_path() / ("n42-export-" + std::to_string(getpid()));
     if (!fs::create_directory(temp)) return false;
     auto path = temp / "state";
+    auto genesis = dir / "requests-genesis.json";
     auto recording = dir / "requests.txt";
     auto prefix = temp / "prefix";
     auto resumed = temp / "resumed";
@@ -56,17 +59,17 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 } else if (!std::freopen(recording.c_str(), "r", stdin)) _exit(127);
             }
             if (incremental) {
-                execl(fail_sync ? FAIL_SYNC_CLI : cli, cli, suffix ? "checkpoint-suffix" : "checkpoint-recording", (dir / "requests-genesis.json").c_str(),
+                execl(fail_sync ? FAIL_SYNC_CLI : cli, cli, suffix ? "checkpoint-suffix" : "checkpoint-recording", genesis.c_str(),
                       from_stdin ? "-" : recording.c_str(), head.c_str(), checkpoints.c_str(), height, nullptr);
                 _exit(127);
             }
             if (height) {
-                execl(cli, cli, suffix ? "resume-suffix" : "resume-recording", (dir / "requests-genesis.json").c_str(),
+                execl(cli, cli, suffix ? "resume-suffix" : "resume-recording", genesis.c_str(),
                       from_stdin ? "-" : recording.c_str(), head.c_str(), prefix.c_str(), height,
                       read_only ? nullptr : resumed.c_str(), nullptr);
                 _exit(127);
             }
-            execl(cli, cli, "execute-recording", (dir / "requests-genesis.json").c_str(),
+            execl(cli, cli, "execute-recording", genesis.c_str(),
                   recording.c_str(), head.c_str(), path.c_str(), nullptr);
             _exit(127);
         }
@@ -467,21 +470,39 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     // Heights 4–6 are already damaged. Restore only height 3 for the retry.
     for (const char* name : {"1.chk", "2.chk", "3.chk"}) std::ofstream(checkpoints / name) << "bad";
     auto damaged_cache = cache();
-    feed_pipe(full, true);
-    ok = ok && run(1, "auto") && bytes(temp / "result").empty() &&
-         bytes(temp / "error") == "No valid confirmed execution checkpoint\n"
-                                  "Restore a verified checkpoint and retry the full recording from block 1\n" &&
-         cache() == damaged_cache && bytes(resumed) == "keep";
-    close_batch();
     const auto third = checkpoints / "3.chk";
+    auto check_read_only = [&](const char* height, const auto& expected_cache, std::string_view error) {
+        prefix = std::string_view(height) == "auto" ? checkpoints : third;
+        feed_pipe(full, true);
+        ok = ok && run(error.empty() ? 0 : 1, height) &&
+             bytes(temp / "result") == (error.empty() ? full_report : "") &&
+             bytes(temp / "error") == error && cache() == expected_cache && bytes(resumed) == "keep";
+        close_batch();
+    };
+    const auto no_checkpoint = "No valid confirmed execution checkpoint\n"
+                               "Restore a verified checkpoint and retry the full recording from block 1\n";
+    check_read_only("auto", damaged_cache, no_checkpoint);
+    // A valid checkpoint at the same height can belong to another chain.
+    genesis = dir / "contracts-genesis.json";
+    recording = dir / "contracts.txt";
+    head = contracts_head;
+    checkpoints = temp / "contracts";
+    fs::create_directory(checkpoints);
+    ok = ok && run(0, nullptr, true);
+    if (ok) fs::copy_file(checkpoints / "3.chk", third, fs::copy_options::overwrite_existing);
+    checkpoints = temp / "checkpoints";
+    genesis = dir / "requests-genesis.json";
+    recording = dir / "requests.txt";
+    head = full_head;
+    const auto foreign = cache();
+    check_read_only("auto", foreign, no_checkpoint);
+    check_read_only("3", foreign, "Cannot verify execution checkpoint at height 3\n");
     if (ok) {
         damaged_cache.at(third) = original.at(third);
         std::ofstream(third) << original.at(third);
     }
-    feed_pipe(full, true);
-    ok = ok && run(0, "auto") && bytes(temp / "result") == full_report &&
-         bytes(temp / "error").empty() && cache() == damaged_cache && bytes(resumed) == "keep";
-    close_batch();
+    check_read_only("3", damaged_cache, "");
+    check_read_only("auto", damaged_cache, "");
     read_only = false;
     ok = ok && recover(3, true) && bytes(history) == verified && bytes(fourth) == source &&
          bytes(fifth) == before && !fs::exists(checkpoints / "7.chk");
@@ -569,6 +590,6 @@ static bool replay(const char* cli, const std::filesystem::path& dir, std::strin
 
 int main(int argc, char** argv) {
     return argc != 3 ||
-        !replay(argv[2], argv[1], "contracts", 40, 167, "0xc97b14849f0dca9b63ac411531ca65ce66d620a233c766dfd5ce1d67b516499a") ||
+        !replay(argv[2], argv[1], "contracts", 40, 167, contracts_head) ||
         !replay(argv[2], argv[1], "requests", 7, 7, "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96");
 }

@@ -165,7 +165,7 @@ int main(int argc, char** argv) try {
                     if (resume && h.number - 1 == height) {
                         if (!automatic) saved = n42::load_checkpoint(checkpoint, roots);
                         if (!saved) {
-                            if (infer_height)
+                            if (infer_height || (!suffix && !export_checkpoint))
                                 failure = "Cannot verify execution checkpoint at height " + std::to_string(height) + "\n";
                             return false;
                         }

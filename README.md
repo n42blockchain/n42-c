@@ -185,6 +185,8 @@ For read-only replay, omit the output path after the height or `auto`. With the 
 
 If no checkpoint passes for any confirmed height, read-only `auto` exits with an error and prints no JSON. Restore a verified checkpoint from the same chain and resend the full recording from block 1. The VM test damages all six checkpoints, restores only `3.chk` and retries through a pipe. The report matches explicit height 3 with export. Neither attempt changes the cache.
 
+At an explicit height, read-only `resume-recording` reports `Cannot verify execution checkpoint at height 3` if it cannot load or validate the height 3 checkpoint. The VM test substitutes a valid `contracts` checkpoint at that height while the other five files remain damaged. Both explicit height 3 and `auto` reject it for `requests` and succeed after restoring the original file. The check uses the recorded state roots. It cannot distinguish chains with identical root histories.
+
 Read-only replay still requires the full recording and trusted head. It leaves damaged checkpoints untouched. Both forms of `resume-recording` accept `-` for standard input. To export the last confirmed checkpoint without updating the source directory, use a separate output path.
 
 ```sh
