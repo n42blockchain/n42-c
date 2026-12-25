@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <bit>
 #include <boost/endian/conversion.hpp>
-#include <openssl/evp.h>
+#include "seal.hpp"
 
 namespace n42 {
 using Bytes = std::span<const unsigned char>;
@@ -92,12 +92,12 @@ std::optional<Header> decode_header(Bytes encoded) {
     h.number = number(fields[8]);
     h.extra.assign(fields[12].begin(), fields[12].end());
     if (h.number && !parse_extra(h)) return {};
+    if (h.number) h.seal_hash = seal_hash(fields);
     h.limit = number(fields[9]);
     h.used = number(fields[10]);
     h.time = number(fields[11]);
     for (auto b : fields[15]) h.fee = (h.fee << 8) | b;
-    if (!EVP_Q_digest(nullptr, "KECCAK-256", nullptr, encoded.data(), encoded.size(),
-                      h.hash.data(), nullptr)) return {};
+    h.hash = codec::keccak(encoded);
     return h;
 }
 

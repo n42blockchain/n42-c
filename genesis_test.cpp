@@ -24,6 +24,9 @@ int main(int argc, char** argv) {
         ++count;
     }
     if (count != 3) return 1;
+    auto bad = read(dir / "genesis-mxa1.json");
+    bad.at("config").at("hotstuff").at("validators").at(0).at("blsKey") = "0xc0" + std::string(94, '0');
+    if (n42::config_digest(bad.at("config").as_object())) return 1;
     for (auto name : {
         "bound-blob_schedule_extra_key", "bound-case_variant_key", "bound-case_variant_key_alongside",
         "bound-int_double_zero", "bound-int_upper_hex_prefix", "bound-missing_blob_schedule",

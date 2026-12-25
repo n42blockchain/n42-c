@@ -1,3 +1,4 @@
+#include "seal.hpp"
 #include "genesis.hpp"
 #include <boost/json.hpp>
 #include <boost/multiprecision/cpp_int.hpp>
@@ -23,7 +24,8 @@ std::optional<codec::Hash> config_digest(const object& c) try {
         const auto& text = obj.at(key).as_string();
         if (text.size() != 2 + 2 * size) throw std::invalid_argument(key);
         auto raw = codec::unhex({text.data(), text.size()});
-        if (size != 32 && std::ranges::all_of(raw, [](auto b){ return b == 0; }))
+        if (size == 48 && !valid_bls_key(raw)) throw std::invalid_argument(key);
+        if (size == 20 && std::ranges::all_of(raw, [](auto b){ return b == 0; }))
             throw std::invalid_argument(key);
         data.insert(data.end(), raw.begin(), raw.end());
         return raw;

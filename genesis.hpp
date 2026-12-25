@@ -4,6 +4,6 @@
 #include <optional>
 
 namespace n42 {
-// AM39 preimage from parsed config. Raw duplicate keys and BLS points need separate checks.
+// AM39 preimage from parsed config. Use parse_genesis_json first to reject duplicate keys.
 std::optional<codec::Hash> config_digest(const boost::json::object& config);
 }
