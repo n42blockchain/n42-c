@@ -33,6 +33,8 @@ namespace {
 enum : unsigned char { data = 0, update = 1, ping = 2 };
 enum : unsigned char { syn = 1, ack = 2, fin = 4, reset = 8 };
 
+bool answer_status(PeerStream& reply, Bytes request, Bytes local);
+
 bool send_header(PeerSocket& socket, unsigned char kind, unsigned char flags, uint32_t id, uint32_t value) {
     uint32_t words[]{htonl((uint32_t(kind) << 16) | flags), htonl(id), htonl(value)};
     return socket.send_all({reinterpret_cast<const unsigned char*>(words), sizeof words});
@@ -45,41 +47,53 @@ bool PeerStream::write(Bytes bytes, bool finish) {
     return socket.send_all(bytes) && (id || !finish || !shutdown(socket.fd, SHUT_WR));
 }
 
-bool PeerSocket::identify(uint32_t stream, unsigned flags, Bytes bytes) {
+bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
+    auto slot = std::ranges::find(inbound, stream, &Inbound::id);
     if (flags & reset) {
-        if (stream == inbound) inbound = 0;
+        if (slot != std::end(inbound)) *slot = {};
         return true;
     }
     if (flags & syn) {
-        if (stream == inbound) return false;
-        if (inbound) return send_header(*this, update, reset, stream, 0);
-        inbound = stream;
-        matched = 0;
+        if (slot != std::end(inbound)) return false;
+        slot = std::ranges::find(inbound, 0u, &Inbound::id);
+        if (slot == std::end(inbound)) return send_header(*this, update, reset, stream, 0);
+        slot->id = stream;
         if (!send_header(*this, update, ack, stream, 0)) return false;
     }
-    if (stream != inbound) return true;
-    // Match one inbound negotiation across frames, without buffering peer data.
+    if (slot == std::end(inbound)) return true;
+    auto reject = [&] {
+        *slot = {};
+        return send_header(*this, update, reset, stream, 0);
+    };
     constexpr std::string_view hello = "\x13/multistream/1.0.0\n";
-    constexpr std::string_view select = "\x0f/ipfs/id/1.0.0\n";
+    constexpr std::string_view identify = "\x0f/ipfs/id/1.0.0\n";
+    constexpr std::string_view status = "\x19/rpc/status/1/ssz_snappy\n";
     PeerStream reply(*this, stream);
-    for (auto byte : bytes) {
+    auto& matched = slot->matched;
+    while (!bytes.empty()) {
+        if (matched == hello.size()) slot->status = bytes.front() == status.front();
         bool first = matched < hello.size();
-        auto line = first ? hello : select;
+        auto line = first ? hello : (slot->status ? status : identify);
         auto pos = first ? matched : matched - hello.size();
-        if (pos >= line.size() || byte != line[pos]) {
-            inbound = 0;
-            return send_header(*this, update, reset, stream, 0);
-        }
+        if (pos == line.size()) break;
+        if (bytes.front() != line[pos]) return reject();
+        bytes = bytes.subspan(1);
         ++matched;
         if (pos + 1 == line.size() && !reply.write({reinterpret_cast<const unsigned char*>(line.data()), line.size()}))
             return false;
     }
-    if (matched != hello.size() + select.size()) {
+    if (matched != hello.size() + (slot->status ? status : identify).size())
+        return !(flags & fin) || reject();
+    if (slot->status) {
+        if (slot->request.size() + bytes.size() > 1024) return reject();
+        append(slot->request, bytes);
         if (!(flags & fin)) return true;
-        inbound = 0;
-        return send_header(*this, update, reset, stream, 0);
+        bool ok = answer_status(reply, slot->request, local_status);
+        *slot = {};
+        return ok;
     }
-    inbound = 0;
+    if (!bytes.empty()) return reject();
+    *slot = {};
     Data info{0};
     append(info, identity_field);
     auto field = [&](unsigned char tag, std::string_view text) {
@@ -87,7 +101,8 @@ bool PeerSocket::identify(uint32_t stream, unsigned flags, Bytes bytes) {
         info.push_back(text.size());
         info.insert(info.end(), text.begin(), text.end());
     };
-    field(26, "/ipfs/id/1.0.0"); // We do not serve status or block requests.
+    field(26, "/ipfs/id/1.0.0");
+    field(26, "/rpc/status/1/ssz_snappy");
     field(42, "/n42/1.0.0");
     field(50, "n42-c");
     info.front() = info.size() - 1;
@@ -116,7 +131,7 @@ bool PeerStream::next_frame() {
         if (!(stream & 1)) {
             if (kind == data && value > window) return false;
             Data payload(kind == data ? value : 0);
-            if (!socket.receive(payload) || !socket.identify(stream, flags, payload)) return false;
+            if (!socket.receive(payload) || !socket.respond(stream, flags, payload)) return false;
             continue;
         }
         if (stream < id && kind == update) continue;
@@ -286,7 +301,7 @@ bool decompress(Bytes in, Data& out, size_t limit) {
 constexpr size_t status_size = 72;
 constexpr unsigned char offsets[] = {8, 0, 0, 0, 40, 0, 0, 0};
 
-Data read_chunk(PeerStream& stream, size_t limit) {
+Data read_chunk(auto& stream, size_t limit) {
     auto size = read_length([&](unsigned char& byte) { return stream.read({&byte, 1}); }, limit);
     unsigned char prefix[sizeof magic];
     if (!size || !stream.read(prefix) || !std::ranges::equal(magic, prefix)) return {};
@@ -309,24 +324,45 @@ Data read_chunk(PeerStream& stream, size_t limit) {
     }
     return ssz;
 }
+
+bool same_chain(Bytes remote, Bytes local) {
+    // Both offsets, the entire genesis hash and zero high limbs of the height.
+    return remote.size() == status_size && local.size() == status_size &&
+           std::ranges::equal(remote.first(64), local.first(64));
+}
+
+bool answer_status(PeerStream& reply, Bytes request, Bytes local) {
+    struct Reader {
+        Bytes remaining;
+        bool read(std::span<unsigned char> out) {
+            if (remaining.size() < out.size()) return false;
+            std::ranges::copy(remaining.first(out.size()), out.begin());
+            remaining = remaining.subspan(out.size());
+            return true;
+        }
+    } input{request};
+    if (!same_chain(read_chunk(input, status_size), local) || !input.remaining.empty()) return false;
+    Data response{0};
+    append(response, frame(local));
+    return reply.write(response, true);
+}
 }
 
 std::optional<uint64_t> peer_status(PeerSocket& socket, const codec::Hash& genesis, uint64_t height, bool yamux) {
     if (yamux && !PeerStream(socket).negotiate("/yamux/1.0.0")) return {};
     PeerStream stream(socket, yamux ? 1 : 0);
-    if (!stream.negotiate("/rpc/status/1/ssz_snappy")) return {};
-    codec::Data local(status_size);
+    auto& local = socket.local_status;
+    local.assign(status_size, 0);
     std::copy(std::begin(offsets), std::end(offsets), local.begin());
     // SSZ reverses each 8-byte limb independently.
     for (size_t i = 0; i < genesis.size(); ++i) local[8 + i] = genesis[i ^ 7];
     for (size_t i = 0; i < 8; ++i) local[64 + i] = height >> (8 * i);
-    if (!stream.write(frame(local), true)) return {};
+    if (!stream.negotiate("/rpc/status/1/ssz_snappy") || !stream.write(frame(local), true)) return {};
     unsigned char code;
     if (!stream.read({&code, 1}) || code) return {};
     auto remote = read_chunk(stream, status_size);
     if (yamux && !stream.finished()) return {};
-    // Require both offsets, the entire genesis hash and zero high limbs of the height.
-    if (remote.size() != status_size || !std::equal(local.begin(), local.begin() + 64, remote.begin())) return {};
+    if (!same_chain(remote, local)) return {};
     uint64_t head = 0;
     for (size_t i = 0; i < 8; ++i) head |= uint64_t(remote[64 + i]) << (8 * i);
     return head;

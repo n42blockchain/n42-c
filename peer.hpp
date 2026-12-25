@@ -15,9 +15,15 @@ class PeerSocket {
     bool send_packet(codec::Bytes bytes);
     codec::Data read_packet();
     codec::Data identity_field;
-    uint32_t inbound{};
-    size_t matched{};
-    bool identify(uint32_t stream, unsigned flags, codec::Bytes bytes);
+    codec::Data local_status;
+    struct Inbound {
+        uint32_t id{};
+        size_t matched{};
+        bool status{};
+        codec::Data request;
+    } inbound[2]; // The peer can open identify and status together.
+    friend std::optional<uint64_t> peer_status(PeerSocket&, const codec::Hash&, uint64_t, bool);
+    bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes);
     friend class PeerStream;
 public:
     explicit PeerSocket(int socket) : fd(socket) {}

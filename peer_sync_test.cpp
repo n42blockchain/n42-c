@@ -70,7 +70,7 @@ static bool serve(int fd, std::string_view protocol, Bytes reply, bool resumed =
     return send(fd, reply.data(), reply.size(), MSG_NOSIGNAL) == ssize_t(reply.size()) && !shutdown(fd, SHUT_WR);
 }
 
-static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset, bool noise) {
+static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset, bool noise, Bytes wrong_chain) {
     auto expect = [&](Bytes bytes) {
         Data msg(bytes.size());
         return recv(fd, msg.data(), msg.size(), MSG_WAITALL) == ssize_t(msg.size()) &&
@@ -102,10 +102,11 @@ static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset,
                 };
                 if (!send_bytes(header(1, 1, 2, 0)) || !expect(header(1, 2, 2, 0)) ||
                     !send_part("\x13/multi") || !send_bytes(header(1, 1, 4, 0)) ||
-                    !expect(header(1, 8, 4, 0)) || !send_part("stream/1.0.0\n\x0f/ipfs/") ||
+                    !expect(header(1, 2, 4, 0)) || !send_bytes(header(1, 1, 6, 0)) ||
+                    !expect(header(1, 8, 6, 0)) || !send_part("stream/1.0.0\n\x0f/ipfs/") ||
                     !reply("\x13/multistream/1.0.0\n") || !send_part("id/1.0.0\n") ||
                     !reply("\x0f/ipfs/id/1.0.0\n") ||
-                    !reply("\x23\x1a\x0e/ipfs/id/1.0.0\x2a\x0a/n42/1.0.0\x32\x05n42-c", true) ||
+                    !reply("\x3d\x1a\x0e/ipfs/id/1.0.0\x1a\x18/rpc/status/1/ssz_snappy\x2a\x0a/n42/1.0.0\x32\x05n42-c", true) ||
                     !send_bytes(header(1, 4, 2, 0))) return false;
             }
             if ((id && !send_bytes(header(0, 0, id, msg.size()))) || !send_bytes(msg)) return false;
@@ -131,6 +132,22 @@ static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset,
         Data request(h.back());
         if (request.size() < 19 || recv(fd, request.data(), request.size(), MSG_WAITALL) != ssize_t(request.size()) ||
             request[0] != (id == 1 ? 72 : 52)) return false;
+        if (id == 1) {
+            for (std::string_view line : {"\x13/multistream/1.0.0\n", "\x19/rpc/status/1/ssz_snappy\n"}) {
+                Data msg(line.begin(), line.end());
+                auto h4 = header(0, 0, 4, msg.size());
+                if (!send_bytes(h4) || !send_bytes(msg) || !expect(h4) || !expect(msg)) return false;
+            }
+            if (!wrong_chain.empty()) {
+                unsigned char byte;
+                return send_bytes(header(0, 4, 4, wrong_chain.size())) && send_bytes(wrong_chain) &&
+                       recv(fd, &byte, 1, 0) == 0;
+            }
+            // The reverse request reports height 7. Our uncommitted import still advertises zero.
+            if (!send_bytes(header(0, 0, 4, 5)) || !send_bytes(status.subspan(1, 5)) ||
+                !send_bytes(header(0, 4, 4, status.size() - 6)) || !send_bytes(status.subspan(6)) ||
+                !expect(header(0, 4, 4, 1 + request.size())) || !expect(Data{0}) || !expect(request)) return false;
+        }
         if (!send_bytes(header(0, 0, id, 3)) || !send_bytes(reply.first(3)) ||
             !send_bytes(header(0, 0, id, reply.size() - 3)) || !send_bytes(reply.subspan(3))) return false;
         if (reset && id == 5) return send_bytes(header(1, 8, id, 0));
@@ -149,7 +166,7 @@ int main(int argc, char** argv) {
     Data status{0}, answer;
     Hash chain;
     size_t last{};
-    Data invalid;
+    Data invalid, wrong_chain;
     auto encode = [&](const Header& h, const Header*, auto raw, auto paid) {
         if (h.number == 1) {
             chain = h.parent;
@@ -157,6 +174,8 @@ int main(int argc, char** argv) {
             ssz[0] = 8; ssz[4] = 40; ssz[64] = 7;
             for (size_t i = 0; i < 32; ++i) ssz[8 + i] = chain[i ^ 7];
             chunk(status, ssz);
+            ssz[39] ^= 1; // Keep the four-byte prefix and recompute the checksum.
+            chunk(wrong_chain, ssz);
         }
         if (!h.number || paid.empty()) return false;
         last = answer.size();
@@ -167,7 +186,7 @@ int main(int argc, char** argv) {
         return true;
     };
     if (!genesis || !verify_recording(*genesis, rows, unhex(head), encode)) return 1;
-    auto run = [&](int expected, size_t split = 0, bool mux = false, bool noise = false) {
+    auto run = [&](int expected, size_t split = 0, bool mux = false, bool noise = false, Bytes reverse = {}) {
         int a[2], b[2], c[2], out[2];
         if (split && socketpair(AF_UNIX, SOCK_STREAM, 0, c)) return false;
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, a) || socketpair(AF_UNIX, SOCK_STREAM, 0, b) || pipe(out)) return false;
@@ -189,7 +208,7 @@ int main(int argc, char** argv) {
         }
         close(a[0]); close(b[0]); close(out[1]);
         if (split) close(c[0]);
-        bool ok = mux ? multiplex(a[1], status, Bytes(answer).first(last), Bytes(answer).subspan(last), expected, noise) :
+        bool ok = mux ? multiplex(a[1], status, Bytes(answer).first(last), Bytes(answer).subspan(last), expected, noise, reverse) :
                   serve(a[1], "/rpc/status/1/ssz_snappy\n", status) &&
                   serve(b[1], "/rpc/bodies_by_range/1/ssz_snappy\n", Bytes(answer).first(split ? split : answer.size()));
         if (split) {
@@ -205,7 +224,7 @@ int main(int argc, char** argv) {
             WEXITSTATUS(result) == expected && ok && n >= 0 && std::string_view(output, n) ==
             (expected ? "" : "{\"importedHeight\":6,\"checkedTransactions\":3}\n");
     };
-    if (!run(1, 0, true, true)) return 1;
+    if (!run(1, 0, true, false, wrong_chain) || !run(1, 0, true, true)) return 1;
     if (!run(0) || !run(0, last) || !run(0, 0, true) || !run(1, 0, true)) return 1;
     auto full = answer;
     answer.resize(last);
