@@ -1,5 +1,6 @@
 #pragma once
 #include "codec.hpp"
+#include <functional>
 
 namespace n42 {
 // E16 hotstuff_consensus payloads. Empty means invalid.
@@ -43,7 +44,12 @@ public:
         codec::Data packet;
         bool decisions;
     };
-    std::optional<Publication> next_publication(const codec::Hash& genesis);
+private:
+    std::vector<Publication> deferred;
+    std::optional<Publication> read_publication();
+public:
+    std::optional<Publication> next_publication(const codec::Hash& genesis,
+        const std::function<bool(const Publication&)>& accept = {});
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash);
     bool publish_vote(codec::Bytes packet, bool decision = false);
     PeerSocket(const PeerSocket&) = delete;

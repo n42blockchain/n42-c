@@ -326,7 +326,7 @@ int main(int argc, char** argv) {
                     append(frames, frame(4, 4, Bytes(request).subspan(split)));
                     if (!script.send_all(frames)) std::abort();
                 }
-                if (!rival && (!script.send_all(frame(2, 0, Bytes(rpc).first(1))) ||
+                if (!payload.empty() && (!script.send_all(frame(2, 0, Bytes(rpc).first(1))) ||
                     !script.send_all(frame(2, 0, Bytes(rpc).subspan(1))))) std::abort();
                 if (!hit && (!script.send_all(frame(id, 2, hello)) || !script.send_all(frame(id, 0, by_hash)))) std::abort();
                 // Queue a conflicting proposal, interleaved with the lookup on a miss.
@@ -409,10 +409,10 @@ int main(int argc, char** argv) {
                 CHECK(!calls);
                 auto first = exchange(topic, compressed);
                 CHECK(first && first->view == view && decode_consensus_gossip(first->vote) == packet(2, h.hash, {}, sign(*prepare)));
-                CHECK(!exchange({}, {}, true));
+                std::optional<ProfileVoter::ConsensusResult> early;
                 auto collect = [&](Bytes request, const Data& reply) {
                     secret = secrets[0];
-                    auto left = ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
+                    auto left = early ? early : ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
                     secret = secrets[1];
                     auto right = ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
                     secret = secrets[2];
@@ -447,7 +447,15 @@ int main(int argc, char** argv) {
                             collector.collect_peer(client_peer, reply) ||
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
-                    if (!send(topic, left->vote) || !send(topic, right->vote)) return Data{};
+                    if (!early && !send(topic, left->vote)) return Data{};
+                    if (view == 2 && request.front() == 1) {
+                        secret = secrets[0];
+                        early = ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(prepared), lookup, view, h.time, sign);
+                        secret = secrets[2];
+                        if (!early || !send(topic, early->vote)) return Data{};
+                    }
+                    if (view == 2 && request.front() == 4 && !send(decisions, published)) return Data{};
+                    if (!send(topic, right->vote)) return Data{};
                     auto result = collector.collect_peer(client_peer, reply);
                     if (!result || result != expected || !expect(frame(1, 0, publication(topic, *result))) ||
                         (!published.empty() && !expect(frame(1, 0, publication(decisions, published)))))
@@ -456,6 +464,7 @@ int main(int argc, char** argv) {
                 };
                 auto collected = collect(offer, first->vote);
                 CHECK(collected == prepared && published.empty());
+                CHECK(!exchange({}, {}, true));
                 prepared = std::move(collected);
                 CHECK(!receive(offer, block));
                 CHECK(calls == 1);
@@ -516,7 +525,7 @@ int main(int argc, char** argv) {
             malformed[83 + 53 + 48] ^= 1;
             CHECK(!deliver(encode_consensus_gossip(malformed), block));
             CHECK(ProfileVoter(wire, g).recover().value().block == parent.hash);
-            auto final = exchange(decisions, published);
+            auto final = view == 2 ? exchange({}, {}) : exchange(decisions, published);
             close(pair[0]);
             close(pair[1]);
             CHECK(final && final->view == view + 1 && final->vote.empty());

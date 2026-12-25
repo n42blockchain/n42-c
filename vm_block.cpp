@@ -146,9 +146,18 @@ static Data decision_prefix(const RoundOne& local) {
     return prefix;
 }
 
+// Bare header, view, hash field, signer, signature field and empty TC.
+static constexpr size_t vote_size = 5 + 8 + 36 + 4 + 100 + 4;
+
+static bool is_vote(Bytes bare) {
+    return bare.size() == vote_size && (bare[0] == 2 || bare[0] == 3);
+}
+
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peer(PeerSocket& socket,
     uint32_t lookup_stream, uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign) const {
-    auto message = socket.next_publication(local.genesis);
+    auto message = socket.next_publication(local.genesis, [](const PeerSocket::Publication& packet) {
+        return packet.decisions || !is_vote(decode_consensus_gossip(packet.packet));
+    });
     if (!message || !(lookup_stream & 1)) return {};
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         return socket.proposal_block(lookup_stream, hash);
@@ -178,9 +187,6 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
     return result;
 }
 
-// Bare header, view, hash field, signer, signature field and empty TC.
-static constexpr size_t vote_size = 5 + 8 + 36 + 4 + 100 + 4;
-
 std::optional<Data> ProfileVoter::collect_gossip(std::span<const Data> packets, Data* decisions) const {
     if (decisions) decisions->clear();
     if (packets.size() > keys.size()) return {};
@@ -195,14 +201,24 @@ std::optional<Data> ProfileVoter::collect_gossip(std::span<const Data> packets, 
 
 std::optional<Data> ProfileVoter::collect_peer(PeerSocket& socket, Bytes local_vote) const {
     auto first = decode_consensus_gossip(local_vote);
-    if (first.size() != vote_size || (first[0] != 2 && first[0] != 3)) return {};
+    if (!is_vote(first)) return {};
     auto index = boost::endian::load_little_u32(first.data() + 49);
     if (index >= keys.size() || keys[index] != local.voter_key) return {};
 
     std::vector<Data> votes;
     votes.push_back(std::move(first));
     while (votes.size() < quorum_size(keys.size())) {
-        auto packet = socket.next_publication(local.genesis);
+        auto packet = socket.next_publication(local.genesis, [&](const PeerSocket::Publication& item) {
+            auto bare = decode_consensus_gossip(item.packet);
+            if (item.decisions) {
+                auto prefix = decision_prefix(local);
+                return bare.size() < prefix.size() || !std::ranges::equal(Bytes(bare).first(prefix.size()), prefix);
+            }
+            if (is_vote(bare))
+                return std::ranges::equal(Bytes(bare).first(49), Bytes(votes.front()).first(49));
+            // Leave Proposal, Prepared and Decide for vote_peer. Fail on unsupported input.
+            return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 7);
+        });
         if (!packet || packet->decisions) return {};
         auto vote = decode_consensus_gossip(packet->packet);
         if (vote.size() != vote_size) return {};
@@ -234,7 +250,7 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) con
     using namespace boost::endian;
     if (votes.empty() || votes.size() > keys.size()) return {};
     Bytes first = votes.front();
-    if (first.size() != vote_size || (first[0] != 2 && first[0] != 3) ||
+    if (!is_vote(first) ||
         load_little_u32(first.data() + 1) != vote_size - 5 || load_little_u32(first.data() + 13) != 32)
         return {};
     auto phase = first[0] == 2 ? VotePhase::prepare : VotePhase::commit;

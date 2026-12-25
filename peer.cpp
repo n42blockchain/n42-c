@@ -529,8 +529,24 @@ bool PeerSocket::publish_vote(Bytes packet, bool decision) {
     return send_gossip(rpc);
 }
 
-std::optional<PeerSocket::Publication> PeerSocket::next_publication(const Hash& genesis) {
+std::optional<PeerSocket::Publication> PeerSocket::next_publication(const Hash& genesis,
+    const std::function<bool(const Publication&)>& accept) {
     if (!gossip_out || gossip_genesis != genesis) return {};
+    for (auto it = deferred.begin(); it != deferred.end(); ++it) {
+        if (accept && !accept(*it)) continue;
+        auto packet = std::move(*it);
+        deferred.erase(it);
+        return packet;
+    }
+    for (;;) {
+        auto packet = read_publication();
+        if (!packet || !accept || accept(*packet)) return packet;
+        if (deferred.size() == 32) return {};
+        deferred.push_back(std::move(*packet));
+    }
+}
+
+std::optional<PeerSocket::Publication> PeerSocket::read_publication() {
     // The remote writes on a separate stream, including during our block requests.
     auto fill = [&](size_t end) {
         while (incoming.size() < end)
