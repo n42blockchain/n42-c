@@ -129,6 +129,12 @@ The isolated EVMC test host supports selected nested calls, creation, rollback, 
 
 The VM test runs SLOTNUM and SSTORE with EVMC ABI 19. It checks the returned slot, storage write and separate regular and state gas charges.
 
+### Empty destination call benchmark
+
+Ordinary nested calls to accounts without code skip the full account snapshot. Sending zero value to an absent destination leaves it absent. Precompiles, delegated calls and creation use their existing paths.
+
+On Apple Silicon with Clang `-O3`, median host call time fell from 26.40 to 0.051 µs for zero value and from 26.77 to 0.308 µs for one wei. The harness seeded 1,000 accounts with nonce 1 and gave the caller 10,000 wei. It called the same initially absent destination 5,000 times with zero value, then 5,000 times with one wei. Five runs alternated with [the prior host](https://github.com/n42blockchain/n42-c/blob/7d7c09e/nested.hpp). This measures direct EVMC host calls only.
+
 ## State benchmarks
 
 The open QMDB twig keeps one completed subtree per occupied level. Across 8,192 successive inserts and 222 temporary update and deletion batches, all 8,414 roots matched [the prior version](https://github.com/n42blockchain/n42-c/blob/ba64c94/state.cpp). Each rollback also restored its previous root.

@@ -1,6 +1,7 @@
 #include "allocation.hpp"
 #include "vm_block.hpp"
 #include "checkpoint.hpp"
+#include "nested.hpp"
 #include <unistd.h>
 #include <fstream>
 #include <iostream>
@@ -113,8 +114,29 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
     return executed == txs;
 }
 
+static bool empty_call() {
+    Address from{1}, to{2};
+    NestedHost host({}, 1, from, {});
+    host.world[from].balance = 10;
+    evmc_message msg{};
+    msg.depth = 1;
+    msg.gas = 5000;
+    msg.sender = host.recipient;
+    msg.recipient = msg.code_address = std::bit_cast<evmc::address>(to);
+    auto empty = host.call(msg);
+    if (empty.status_code != EVMC_SUCCESS || empty.gas_left != msg.gas ||
+        host.world.contains(to) || !host.logs.empty()) return false;
+    msg.value.bytes[31] = 3;
+    auto paid = host.call(msg);
+    if (paid.status_code != EVMC_SUCCESS || paid.gas_left != msg.gas ||
+        host.world.at(from).balance != 7 || host.world.at(to).balance != 3 || host.logs.size() != 1) return false;
+    msg.value = {};
+    msg.recipient = msg.code_address = evmc::address{1};
+    return host.call(msg).gas_left == msg.gas - 3000;
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2) return 1;
+    if (argc != 2 || !empty_call()) return 1;
     return !replay(argv[1], "state", 7, 10) ||
            !replay(argv[1], "logs", 8, 16) || !replay(argv[1], "edges", 5, 13) ||
            !replay(argv[1], "requests", 8, 6) || !replay(argv[1], "plain", 1, 14) ||

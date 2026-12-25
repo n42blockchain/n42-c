@@ -104,11 +104,21 @@ struct NestedHost : StorageHost {
         if (msg.flags & ~EVMC_DELEGATED) return fail();
         const auto from = std::bit_cast<Address>(msg.sender);
         const auto to = std::bit_cast<Address>(msg.recipient);
+        Fee value;
+        import_bits(value, msg.value.bytes, msg.value.bytes + 32);
         const bool create = msg.kind == EVMC_CREATE || msg.kind == EVMC_CREATE2;
         if (create) {
             if (world.contains(to)) return fail();
             ++world[from].nonce;
         } else if (msg.kind != EVMC_CALL) return fail();
+        // No child code can revert this transfer. A zero-value call creates no account.
+        else if (!msg.flags && std::bit_cast<Address>(msg.code_address) == to && !precompile(to)) {
+            auto it = world.find(to);
+            if (it == world.end() || it->second.code.empty()) {
+                move_value(from, to, value);
+                return evmc::Result{EVMC_SUCCESS, msg.gas};
+            }
+        }
         // A reverted child keeps its caller's nonce increment and destination warmth.
         auto previous = world;
         auto saved_storage = accounts;
@@ -118,8 +128,6 @@ struct NestedHost : StorageHost {
             world[to].nonce = 1;
             created.insert(to);
         }
-        Fee value;
-        import_bits(value, msg.value.bytes, msg.value.bytes + 32);
         move_value(from, to, value);
         auto frame = msg;
         if (create) {
