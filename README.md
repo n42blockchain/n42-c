@@ -28,6 +28,8 @@ A standalone checkout runs six local tests. For the full suite, add the sibling 
 
 The command reads Profile 1 JSON with an AM39 configuration digest in `extraData`. It checks the configuration, reconstructs the QMDB state from `alloc`, encodes the 24 header fields in RLP and hashes the result. It prints one JSON object on success and exits with a nonzero status on failure.
 
+The shared `genesis-mxa1-am39.json` fixture must hash to `0xc9fbc5b65a59f60c2f814fd6c2fda63bdef50db70149a9658f2da863bbe3ab01`. Its 677 RLP bytes matched N42-gov5 at `947640b1f` on macOS. Element 22 is an empty string, element 23 equals the block number and element 24 is the 32-byte `mobileRegistryRoot`. The decoder retains this root and includes it in both hashes for signed headers. It does not verify registry contents.
+
 For a reproducible example, run `./build/n42-c genesis ../n42-ra/testdata/recorded/contracts-genesis.json` with the fixture revision below.
 
 ```json

@@ -83,6 +83,11 @@ int main(int argc, char** argv) {
             boost::algorithm::hex_lower(h->hash, std::back_inserter(actual));
             if (actual != hash) return 1;
             if (h->number == 1) {
+                auto changed = bytes;
+                changed.back() ^= 1; // Last byte of mobileRegistryRoot (element 24).
+                auto other = decode_header(changed);
+                if (!other || other->mobile_registry_root.back() != 1 ||
+                    other->hash == h->hash || other->seal_hash == h->seal_hash) return 1;
                 auto wrong = *h;
                 wrong.parent[0] ^= 1;
                 if (links(wrong, chain.front(), chain.front().time, 8000)) return 1;

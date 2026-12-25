@@ -1,5 +1,6 @@
 #include "block_zero.hpp"
 #include "json_input.hpp"
+#include <algorithm>
 #include <boost/algorithm/hex.hpp>
 #include <boost/json.hpp>
 #include <filesystem>
@@ -27,7 +28,9 @@ int main(int argc, char** argv) {
         }
     }
     auto valid = read(dir / "genesis/accepted/genesis-mxa1-am39.json");
-    if (!n42::block_zero(valid)) return 1;
+    auto zero = n42::block_zero(valid);
+    if (!zero || !std::ranges::equal(n42::codec::keccak(*zero), n42::codec::unhex(
+        "0xc9fbc5b65a59f60c2f814fd6c2fda63bdef50db70149a9658f2da863bbe3ab01"))) return 1;
     for (auto name : {"nonce", "difficulty", "gasLimit", "coinbase", "mixHash", "extraData", "unknown"}) {
         auto wrong = valid;
         wrong[name] = "0x1";

@@ -82,6 +82,7 @@ std::optional<Header> decode_header(Bytes encoded) {
     std::ranges::copy(fields[6], h.bloom.begin());
     std::ranges::copy(fields[19], h.evidence_root.begin());
     std::ranges::copy(fields[20], h.requests_hash.begin());
+    std::ranges::copy(fields[23], h.mobile_registry_root.begin());
     std::ranges::copy(fields[16], h.rewards_root.begin());
     h.number = number(fields[8]);
     h.extra.assign(fields[12].begin(), fields[12].end());
