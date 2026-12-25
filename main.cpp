@@ -201,9 +201,14 @@ int main(int argc, char** argv) try {
             };
         }
 #endif
-        auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only, cached_headers);
+        uint64_t failed_row{};
+        auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only, cached_headers, &failed_row);
         if (from_stdin && std::ferror(stdin)) return read_error();
         if (!result) {
+#ifdef N42_WITH_VM
+            if (failed_row && !export_checkpoint)
+                failure = "Cannot verify headers.txt at height " + std::to_string(failed_row) + "\n" + retry_full;
+#endif
             std::cerr << failure;
             return 1;
         }

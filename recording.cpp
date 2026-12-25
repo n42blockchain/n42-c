@@ -95,7 +95,8 @@ static Header recorded_header(std::istringstream& row, bool empty_parent) {
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
                                                 Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
-                                                std::istream* history) try {
+                                                std::istream* history, uint64_t* failed_row) try {
+    if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
     auto zero = block_zero(genesis);
     if (!zero) return {};
@@ -129,6 +130,7 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
                              transaction_root(raw) == h.tx_root && (!visit || visit(h, child, raw, paid)));
     };
     for (std::string line; std::getline(history && stats.blocks < headers_only ? *history : input, line);) {
+        if (failed_row && history && stats.blocks < headers_only) *failed_row = stats.blocks + 1;
         std::istringstream row(line);
         std::string tag;
         row >> tag;
@@ -164,6 +166,7 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
             ++stats.transactions;
         } else return {};
         if (row >> tag) return {};
+        if (failed_row) *failed_row = 0;
     }
     if (input.bad() || !input.eof() || !stats.blocks ||
         !std::ranges::equal(chain.back().hash, expected_head) || !body_ok(nullptr)) return {};

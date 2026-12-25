@@ -447,7 +447,11 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     const std::string invalid = "Invalid recording, genesis or expected head\n";
     retry_with_full(missing, invalid + "Suffix must start at block 6\n");
     std::ofstream(history) << verified.substr(0, headers.size() + 12);
-    retry_with_full(invalid, invalid + "Suffix must start at block 7\n");
+    const std::string bad_sixth = "Cannot verify headers.txt at height 6\n";
+    retry_with_full(bad_sixth, bad_sixth);
+    std::ofstream(history) << damaged_headers << verified.substr(headers.size());
+    const std::string bad_first = "Cannot verify headers.txt at height 1\n";
+    retry_with_full(bad_first, bad_first);
     read_only = false;
     // Recover stale headers and a damaged checkpoint range from full standard input.
     std::ofstream(history) << four_headers;
