@@ -169,7 +169,7 @@ bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, 
 
 std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint64_t target,
     const std::optional<Certificate>& high, Bytes qc, Bytes block, std::span<const Data> keys,
-    VotePhase phase = VotePhase::prepare) {
+    VotePhase phase = VotePhase::prepare, bool commit_work = false) {
     // AM48 1.2–1.3: only a higher-view carrier can advance on QC(current), never a stale TC.
     bool current_qc = !target && high && high->view == current;
     if (!current || (!current_qc && target <= current && (!high || high->view <= current)) ||
@@ -179,8 +179,9 @@ std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint
     if (!guard.acquire()) return {};
     auto record = load(voter);
     if (!record || !record->marks.may_vote(target, target)) return {};
-    // AM48 B+: serialized collectors queue proposals. Keep V while its CommitVote is still possible.
-    if (current_qc && phase == VotePhase::prepare && record->may_commit(current, *high)) {
+    // AM48 B+: delivery or collection can outlast the durable CommitVote reservation.
+    if (current_qc && phase == VotePhase::prepare && current > record->marks.timed_out &&
+        current > record->marks.floor && (commit_work || record->may_commit(current, *high))) {
         if (!voter.import_block || voter.import_block(block) != high->block) return {};
         return current;
     }
@@ -354,8 +355,8 @@ std::optional<uint64_t> RoundOne::enter_prepare(uint64_t current, Bytes prepare_
 }
 
 std::optional<uint64_t> RoundOne::enter_verified(uint64_t current, const Certificate& cert, Bytes qc,
-    Bytes block, VotePhase phase, std::span<const Data> keys) const {
-    return enter_view(*this, current, 0, cert, qc, block, keys, phase);
+    Bytes block, VotePhase phase, std::span<const Data> keys, bool commit_work) const {
+    return enter_view(*this, current, 0, cert, qc, block, keys, phase, commit_work);
 }
 
 std::optional<uint64_t> RoundOne::enter_timeout(uint64_t current, Bytes tc,

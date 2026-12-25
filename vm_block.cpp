@@ -698,7 +698,8 @@ std::optional<uint64_t> ProfileVoter::adopt_high(uint64_t current, const Certifi
     auto voter = local;
     if (!current || current == UINT64_MAX || block.empty() || !replay(voter, block)) return {};
     if (cert.view > current || (cert.view == current && carrier > current))
-        return voter.enter_verified(current, cert, qc, block, phase, keys);
+        return voter.enter_verified(current, cert, qc, block, phase, keys,
+            pending_commit_view == current || collecting_commit_view == current);
     if (!voter.adopt_verified(cert, qc, block, phase)) return {};
     return current;
 }

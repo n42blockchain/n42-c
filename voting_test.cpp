@@ -461,9 +461,10 @@ int main(int argc, char** argv) {
                 CHECK(!setsockopt(idle_pair[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
                 CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
                 unsigned id = 3;
-                for (std::string name : {"early-child", "held-child", "timeout-child"}) {
+                for (std::string name : {"early-child", "held-child", "timeout-child", "collector-child", "pending-child"}) {
                     bool held = name != "early-child";
-                    bool timed_out = name == "timeout-child";
+                    bool pending = name == "pending-child", collecting = name == "collector-child";
+                    bool timed_out = name == "timeout-child" || collecting;
                     auto receiver = wire;
                     receiver.directory = dir / name;
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
@@ -477,23 +478,32 @@ int main(int argc, char** argv) {
                             idle_script.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
                             idle_script.send_all(frame(id, 4, response));
                     };
-                    if (held) CHECK(reopen().handle_consensus(first_offer, first_block, 1, parent.time, sign));
+                    if (held && !collecting) CHECK(reopen().handle_consensus(first_offer, first_block, 1, parent.time, sign));
+                    auto active = reopen();
+                    if (pending) {
+                        auto proof = packet(4, parent.hash, prior_qc);
+                        proof[5] = 1;
+                        auto outgoing = active.handle_consensus(proof, first_block, 1, h.time, sign);
+                        CHECK(outgoing && !outgoing->vote.empty());
+                        active.pending_commit_view = 1;
+                    }
+                    if (collecting) active.collecting_commit_view = 1;
                     auto child = held ? packet(1, h.hash, prior_qc, proposal) : offer;
                     CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(child)))));
                     CHECK(reply(id, first_block));
-                    auto learned = reopen().vote_peers(routes, id, 1, h.time, {});
+                    auto learned = active.vote_peers(routes, id, 1, h.time, {});
                     CHECK(learned && learned->view == (held ? 1 : 2) && learned->vote.empty() && learned->replay_after == 1);
                     CHECK(reopen().recover().value().block == genesis);
                     if (timed_out) {
                         id += 2;
                         CHECK(reply(id, first_block));
-                        auto jump = reopen().timeout_peers(routes, id, 1, sign);
+                        auto jump = active.timeout_peers(routes, id, 1, sign);
                         CHECK(jump && jump->view == 2 && jump->tc.empty());
                         CHECK(reopen().recover().value().block == genesis);
                         auto retry = reopen().reserve_timeout(1);
                         CHECK(retry && retry->high_qc == prior_qc);
                         CHECK(!reopen().reserve_commit(1, prior_qc, first_block));
-                    } else if (held) {
+                    } else if (held && !pending) {
                         auto proof = packet(4, parent.hash, prior_qc);
                         proof[5] = 1;
                         auto commit_vote = reopen().handle_consensus(proof, first_block, 1, h.time, sign);
@@ -503,7 +513,7 @@ int main(int argc, char** argv) {
                     parent_decide[5] = 1;
                     CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(parent_decide)))));
                     CHECK(reply(id + 2, first_block));
-                    CHECK(reopen().vote_peers(routes, id + 2, held && !timed_out ? 1 : 2, h.time, {}));
+                    CHECK(active.vote_peers(routes, id + 2, held && !timed_out ? 1 : 2, h.time, {}));
                     auto tip = reopen().recover().value();
                     CHECK(tip.block == parent.hash);
                     CHECK(reply(id + 4, block));
