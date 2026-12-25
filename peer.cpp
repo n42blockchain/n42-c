@@ -45,6 +45,55 @@ bool PeerStream::write(Bytes bytes, bool finish) {
     return socket.send_all(bytes) && (id || !finish || !shutdown(socket.fd, SHUT_WR));
 }
 
+bool PeerSocket::identify(uint32_t stream, unsigned flags, Bytes bytes) {
+    if (flags & reset) {
+        if (stream == inbound) inbound = 0;
+        return true;
+    }
+    if (flags & syn) {
+        if (stream == inbound) return false;
+        if (inbound) return send_header(*this, update, reset, stream, 0);
+        inbound = stream;
+        matched = 0;
+        if (!send_header(*this, update, ack, stream, 0)) return false;
+    }
+    if (stream != inbound) return true;
+    // Match one inbound negotiation across frames, without buffering peer data.
+    constexpr std::string_view hello = "\x13/multistream/1.0.0\n";
+    constexpr std::string_view select = "\x0f/ipfs/id/1.0.0\n";
+    PeerStream reply(*this, stream);
+    for (auto byte : bytes) {
+        bool first = matched < hello.size();
+        auto line = first ? hello : select;
+        auto pos = first ? matched : matched - hello.size();
+        if (pos >= line.size() || byte != line[pos]) {
+            inbound = 0;
+            return send_header(*this, update, reset, stream, 0);
+        }
+        ++matched;
+        if (pos + 1 == line.size() && !reply.write({reinterpret_cast<const unsigned char*>(line.data()), line.size()}))
+            return false;
+    }
+    if (matched != hello.size() + select.size()) {
+        if (!(flags & fin)) return true;
+        inbound = 0;
+        return send_header(*this, update, reset, stream, 0);
+    }
+    inbound = 0;
+    Data info{0};
+    append(info, identity_field);
+    auto field = [&](unsigned char tag, std::string_view text) {
+        info.push_back(tag);
+        info.push_back(text.size());
+        info.insert(info.end(), text.begin(), text.end());
+    };
+    field(26, "/ipfs/id/1.0.0"); // We do not serve status or block requests.
+    field(42, "/n42/1.0.0");
+    field(50, "n42-c");
+    info.front() = info.size() - 1;
+    return reply.write(info, true);
+}
+
 bool PeerStream::next_frame() {
     constexpr uint32_t window = 256 << 10;
     if (remaining || ended || failed) return !failed;
@@ -65,13 +114,9 @@ bool PeerStream::next_frame() {
         }
         if (kind > update || !stream || flags > 15) return false;
         if (!(stream & 1)) {
-            // Decline unsolicited inbound streams, including identify.
-            if ((flags & syn) && !send_header(socket, update, reset, stream, 0)) return false;
-            if (kind == data) {
-                if (value > window) return false;
-                Data discard(value);
-                if (!socket.receive(discard)) return false;
-            }
+            if (kind == data && value > window) return false;
+            Data payload(kind == data ? value : 0);
+            if (!socket.receive(payload) || !socket.identify(stream, flags, payload)) return false;
             continue;
         }
         if (stream < id && kind == update) continue;

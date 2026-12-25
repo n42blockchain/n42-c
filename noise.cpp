@@ -110,10 +110,11 @@ bool authenticated(Bytes pin, Bytes remote, Bytes payload) {
            secp256k1_ecdsa_verify(ctx, &sig, digest(message).data(), &key);
 }
 
-Data introduction(Bytes local) {
+Data introduction(Bytes local, Data& identity_field) {
     Key identity(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"), EVP_PKEY_free);
     Data payload{10, 36, 8, 1, 18, 32};
     append(payload, public_key(identity));
+    identity_field = payload; // Identify uses the same protobuf public key field.
     payload.insert(payload.end(), {18, 64});
     auto message = proof(local);
     Context ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
@@ -179,7 +180,7 @@ bool PeerSocket::noise(Bytes identity) {
     auto response = crypt(true, key, 1, transcript, pub);
     mix(response);
     key = derive(chain, agree(local, peer_e));
-    append(response, crypt(true, key, 0, transcript, introduction(pub)));
+    append(response, crypt(true, key, 0, transcript, introduction(pub, identity_field)));
     if (!send_packet(response)) return false;
     receiving = derive(chain, {});
     sending = chain;

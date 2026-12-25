@@ -14,6 +14,10 @@ class PeerSocket {
     bool read_raw(std::span<unsigned char> bytes);
     bool send_packet(codec::Bytes bytes);
     codec::Data read_packet();
+    codec::Data identity_field;
+    uint32_t inbound{};
+    size_t matched{};
+    bool identify(uint32_t stream, unsigned flags, codec::Bytes bytes);
     friend class PeerStream;
 public:
     explicit PeerSocket(int socket) : fd(socket) {}

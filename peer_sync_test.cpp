@@ -90,6 +90,24 @@ static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset,
             if (id && !expect(header(0, 0, id, msg.size()))) return false;
             if (!expect(msg)) return false;
             if (id == 1 && line == "/multistream/1.0.0\n" && !expect(header(2, 2, 0, 42))) return false;
+            if (id == 1 && line == "/multistream/1.0.0\n") {
+                // An inbound identify request overlaps the outbound status negotiation.
+                auto send_part = [&](std::string_view part) {
+                    return send_bytes(header(0, 0, 2, part.size())) &&
+                           send_bytes(Data(part.begin(), part.end()));
+                };
+                auto reply = [&](std::string_view part, bool finish = false) {
+                    return expect(header(0, finish ? 4 : 0, 2, part.size())) &&
+                           expect(Data(part.begin(), part.end()));
+                };
+                if (!send_bytes(header(1, 1, 2, 0)) || !expect(header(1, 2, 2, 0)) ||
+                    !send_part("\x13/multi") || !send_bytes(header(1, 1, 4, 0)) ||
+                    !expect(header(1, 8, 4, 0)) || !send_part("stream/1.0.0\n\x0f/ipfs/") ||
+                    !reply("\x13/multistream/1.0.0\n") || !send_part("id/1.0.0\n") ||
+                    !reply("\x0f/ipfs/id/1.0.0\n") ||
+                    !reply("\x23\x1a\x0e/ipfs/id/1.0.0\x2a\x0a/n42/1.0.0\x32\x05n42-c", true) ||
+                    !send_bytes(header(1, 4, 2, 0))) return false;
+            }
             if ((id && !send_bytes(header(0, 0, id, msg.size()))) || !send_bytes(msg)) return false;
         }
         return true;
