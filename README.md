@@ -72,7 +72,7 @@ Run `ctest --test-dir build -R replay -V` to check the recorded chains. This tes
 
 The in-memory account map stores balances, nonces, code and storage. Its change set updates the state tree, including deleted accounts and cleared slots. Reversible batches can be undone in reverse order, including across twig boundaries. Persistent historical reads are pending. Pre-vote checks apply before a validator signs a proposal. Importing a certified block requires separate execution checks.
 
-The first linked block must carry the genesis state root, gas used, receipt root, bloom and requests hash, with a zero evidence root. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. The tests do not establish full block validity.
+The first linked block must carry the genesis state root, gas used, receipt root, bloom and requests hash, with a zero evidence root. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. For live proposals, `proposal_header_ok` checks that the parent matches the supplied justify certificate, the header view is after the justify view and at most the proposal view, and the same leader owns both views. The caller must verify the proposal and justify signatures separately. This check does not implement vote locks or establish full block validity.
 
 ### Restore the QMDB tree
 

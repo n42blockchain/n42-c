@@ -1,6 +1,7 @@
 #include "header.hpp"
 #include <algorithm>
 #include <boost/algorithm/hex.hpp>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <vector>
@@ -40,6 +41,36 @@ int main(int argc, char** argv) {
                                 "94a62e128fb8499d75ed367f8c92e18dbd8f3fa4"}) {
         boost::algorithm::unhex(address, validators.emplace_back().begin());
     }
+    // AM38: a leader may re-propose its own earlier block, including after a full rotation.
+    Header proposed{};
+    Certificate justify{2, proposed.parent, 4};
+    auto matches = [&](uint64_t view, uint64_t proposal, uint64_t tenure) {
+        proposed.view = view;
+        proposed.maker = validators.at(*leader(validators.size(), tenure, view));
+        return proposal_header_ok(proposed, proposal, justify, validators, tenure);
+    };
+    if (!matches(5, 5, 1) || !matches(4, 5, 2) || !matches(5, 9, 1) ||
+        matches(4, 5, 1) || matches(3, 5, 2) || matches(2, 5, 1) ||
+        matches(1, 5, 1) || matches(6, 5, 1) || matches(3, UINT64_MAX, 1)) return 1;
+    justify.block[0] ^= 1;
+    if (matches(5, 5, 1)) return 1;
+    justify.block = proposed.parent;
+    proposed.maker = validators.at(2);
+    if (proposal_header_ok(proposed, 5, justify, validators, 1) ||
+        proposal_header_ok(proposed, 5, justify, {}, 1)) return 1;
+
+    std::ifstream views(std::filesystem::path(argv[1]).parent_path() / "profile-views.txt");
+    unsigned checks = 0;
+    for (std::string kind, rest; views >> kind; std::getline(views, rest)) {
+        if (kind != "justify") continue;
+        uint64_t view;
+        bool allowed;
+        if (!(views >> view >> justify.view >> std::boolalpha >> allowed) ||
+            matches(view, view, 1) != allowed) return 1;
+        ++checks;
+    }
+    if (checks != 8) return 1;
+
     std::vector<Header> chain;
     unsigned rejected = 0;
     for (std::string rule, name, hash, seal, hex; file >> rule >> name >> hash >> seal >> hex;) {

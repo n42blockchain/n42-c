@@ -35,5 +35,8 @@ std::optional<Header> decode_header(std::span<const unsigned char> encoded);
 // Supply already linked ancestors, oldest first. Does not verify signatures.
 bool check_committee(const Header& h, std::span<const Address> validators, uint64_t tenure,
                      std::span<const Header> ancestors);
+// AM38 proposal binding only. The verified proposal justify is distinct from h.qc.
+bool proposal_header_ok(const Header& h, uint64_t proposal_view, const Certificate& justify,
+                        std::span<const Address> validators, uint64_t tenure);
 bool links(const Header& child, const Header& parent, uint64_t genesis_time, uint64_t interval_ms);
 }

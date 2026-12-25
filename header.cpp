@@ -159,6 +159,15 @@ bool check_evidence(const Header& child, const Header& parent, const CommitteePo
     return root == child.evidence_root;
 }
 
+bool proposal_header_ok(const Header& h, uint64_t proposal_view, const Certificate& justify,
+                        std::span<const Address> validators, uint64_t tenure) {
+    if (!tenure || proposal_view == UINT64_MAX || h.parent != justify.block ||
+        justify.view >= h.view || h.view > proposal_view) return false;
+    const auto proposer = leader(validators.size(), tenure, proposal_view);
+    return proposer && h.maker == validators[*proposer] &&
+           proposer == leader(validators.size(), tenure, h.view);
+}
+
 bool links(const Header& child, const Header& parent, uint64_t genesis_time, uint64_t interval_ms) {
     if (!interval_ms || child.parent != parent.hash || parent.number == UINT64_MAX ||
         child.view <= parent.view || child.number != parent.number + 1 || child.limit != parent.limit ||
