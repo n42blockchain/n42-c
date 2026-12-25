@@ -623,6 +623,23 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     feed_pipe(full, true);
     ok = ok && recover(3, true) && bytes(temp / "result") == full_report && cache() == clean;
     close_batch();
+    // Interrupt the auto retry after replacing 4.chk, then model either rename outcome.
+    for (const auto& entry : partial) std::ofstream(entry.first) << entry.second;
+    auto replaced = partial;
+    replaced.at(fourth) = clean.at(fourth);
+    fail_sync = "4.chk";
+    feed_pipe(full, true);
+    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() && cache() == replaced &&
+         bytes(temp / "error") == "Replaced execution checkpoint at height 4 but directory sync failed\n" + retry_repair;
+    close_batch();
+    fail_sync = nullptr;
+    for (int height : {4, 3}) {
+        if (height == 3)
+            for (const auto& entry : partial) std::ofstream(entry.first) << entry.second;
+        feed_pipe(full, true);
+        ok = ok && recover(height, true) && bytes(temp / "error").empty() && cache() == clean;
+        close_batch();
+    }
     from_stdin = false;
     fs::remove_all(checkpoints);
     fs::create_directory(checkpoints);

@@ -217,6 +217,8 @@ If a checkpoint write fails after height 1, the command suggests retrying with `
 
 If the directory sync fails after replacing even the first checkpoint, the command exits with an error and suggests the same `auto` retry. The VM test forces this failure during a genesis rebuild with all seven files damaged. With the new `1.chk` visible, replay resumes at 1. With the old file restored, `auto` leaves the cache unchanged and directs the caller to rebuild without `auto`. Both recovery paths reproduce all seven files byte for byte. The test models both rename outcomes without simulating a crash.
 
+The VM test also interrupts an `auto` repair after it replaces `4.chk` but fails to sync the directory. Checkpoints 1–3 are valid. Checkpoints 5–6 and the headers remain damaged. Resending the full recording with `auto` resumes at 4 if the new file survives or at 3 if the old damaged file returns. The retries check two and three confirmed blocks respectively. Both restore all seven files byte for byte against clean replay.
+
 Both forms of `checkpoint-recording` accept `-` for the full recording on standard input. To recover after a failed suffix replay, send all blocks starting at 1 and close the pipe.
 
 ```sh
