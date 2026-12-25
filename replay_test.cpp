@@ -640,40 +640,46 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         ok = ok && recover(height, true) && bytes(temp / "error").empty() && cache() == clean;
         close_batch();
     }
-    // A short header write preserves the previous history, including its absence.
     for (bool fresh : {false, true}) {
+        auto reset_cache = [&] {
+            if (fresh) {
+                fs::remove_all(checkpoints);
+                fs::create_directory(checkpoints);
+            } else {
+                for (const auto& entry : original) std::ofstream(entry.first) << entry.second;
+            }
+        };
+        auto retry_headers = [&] {
+            feed_pipe(full, true);
+            ok = ok && recover(6, true) && bytes(temp / "result") == height_six_report &&
+                 bytes(temp / "error").empty() && cache() == clean;
+            close_batch();
+        };
+        // A short header write preserves the previous history, including its absence.
+        reset_cache();
         auto expected = clean;
-        if (fresh) {
-            fs::remove_all(checkpoints);
-            fs::create_directory(checkpoints);
-            expected.erase(history);
-        } else {
-            for (const auto& entry : original) std::ofstream(entry.first) << entry.second;
-            expected.at(history) = four_headers;
-        }
+        if (fresh) expected.erase(history);
+        else expected.at(history) = four_headers;
         feed_pipe(full, true);
         ok = ok && run(1, fresh ? nullptr : "auto", true, verified.size() - 1) &&
              bytes(temp / "result").empty() && cache() == expected &&
              bytes(temp / "error") == "Cannot save checkpoint headers\n" + retry_repair;
         close_batch();
+        retry_headers();
+
+        // After rename, model both outcomes of a failed directory sync.
+        reset_cache();
+        fail_sync = "headers.txt";
         feed_pipe(full, true);
-        ok = ok && recover(6, true) && bytes(temp / "result") == height_six_report &&
-             bytes(temp / "error").empty() && cache() == clean;
+        ok = ok && run(1, fresh ? nullptr : "auto", true) && bytes(temp / "result").empty() && cache() == clean &&
+             bytes(temp / "error") == "Replaced headers.txt but directory sync failed\n" + retry_repair;
         close_batch();
-    }
-    // Both header histories share the same six synced checkpoints after repair.
-    for (const auto& entry : original) std::ofstream(entry.first) << entry.second;
-    fail_sync = "headers.txt";
-    feed_pipe(full, true);
-    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() && cache() == clean &&
-         bytes(temp / "error") == "Replaced headers.txt but directory sync failed\n" + retry_repair;
-    close_batch();
-    fail_sync = nullptr;
-    for (bool restore_old : {false, true}) {
-        if (restore_old) std::ofstream(history) << four_headers;
-        feed_pipe(full, true);
-        ok = ok && recover(6, true) && bytes(temp / "error").empty() && cache() == clean;
-        close_batch();
+        fail_sync = nullptr;
+        retry_headers();
+        if (fresh) ok = ok && fs::remove(history);
+        else std::ofstream(history) << four_headers;
+        ok = ok && cache() == expected;
+        retry_headers();
     }
     from_stdin = false;
     fs::remove_all(checkpoints);
