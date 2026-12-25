@@ -14,8 +14,12 @@ enum class PublishResult { failed, renamed_unsynced, synced };
 PublishResult save_headers(const std::filesystem::path& path, std::string_view headers);
 
 // Supply roots from trusted headers, starting with genesis. Use one writer per path.
-bool save_checkpoint(const std::filesystem::path& path, codec::Bytes journal,
-                     std::span<const codec::Hash> roots, const Accounts& accounts);
+PublishResult publish_checkpoint(const std::filesystem::path& path, codec::Bytes journal,
+                                 std::span<const codec::Hash> roots, const Accounts& accounts);
+inline bool save_checkpoint(const std::filesystem::path& path, codec::Bytes journal,
+                            std::span<const codec::Hash> roots, const Accounts& accounts) {
+    return publish_checkpoint(path, journal, roots, accounts) == PublishResult::synced;
+}
 std::optional<Checkpoint> load_checkpoint(const std::filesystem::path& path,
                                           std::span<const codec::Hash> roots);
 }

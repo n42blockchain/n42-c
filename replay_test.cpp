@@ -33,10 +33,12 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     bool suffix = false;
     bool read_only = false;
     bool from_stdin = false;
+    const char* fail_sync = nullptr;
     int batch[2] = {-1, -1};
     auto run = [&](int expected, const char* height = nullptr, bool incremental = false, rlim_t max_size = 0) {
         auto pid = fork();
         if (pid == 0) {
+            if (fail_sync && setenv("N42_TEST_FAIL_DIR_SYNC", fail_sync, 1)) _exit(127);
             if (max_size) {
                 signal(SIGXFSZ, SIG_IGN);
                 rlimit limit{max_size, max_size};
@@ -53,7 +55,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 } else if (!std::freopen(recording.c_str(), "r", stdin)) _exit(127);
             }
             if (incremental) {
-                execl(cli, cli, suffix ? "checkpoint-suffix" : "checkpoint-recording", (dir / "requests-genesis.json").c_str(),
+                execl(fail_sync ? FAIL_SYNC_CLI : cli, cli, suffix ? "checkpoint-suffix" : "checkpoint-recording", (dir / "requests-genesis.json").c_str(),
                       from_stdin ? "-" : recording.c_str(), head.c_str(), checkpoints.c_str(), height, nullptr);
                 _exit(127);
             }
@@ -272,6 +274,22 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     retry_from_four();
     ok = ok && error.find("height 6") != std::string::npos && error.find("block 5") != std::string::npos;
 
+    // The renamed checkpoint is visible, but headers still select height 4.
+    std::ofstream(history) << four_headers;
+    fs::remove(fifth);
+    fs::remove(last);
+    feed_pipe(longer_tail, true);
+    fail_sync = "6.chk";
+    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() &&
+         bytes(history) == four_headers && bytes(fifth) == before && bytes(last) == bytes(path);
+    fail_sync = nullptr;
+    close_batch();
+    error = bytes(temp / "error");
+    std::ofstream(last) << "damaged";
+    retry_from_four();
+    ok = ok && error.find("Replaced execution checkpoint at height 6 but directory sync failed") != std::string::npos &&
+         error.find("block 5") != std::string::npos;
+
     // Both checkpoints fit, but the new header file is one byte over the limit.
     std::ofstream(history) << four_headers;
     fs::remove(fifth);
@@ -290,11 +308,10 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     fs::remove(fifth);
     fs::remove(last);
     feed_pipe(longer_tail, true);
-    auto normal_cli = cli;
-    cli = FAIL_SYNC_CLI;
+    fail_sync = "headers.txt";
     ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() &&
          bytes(history) == verified && bytes(fifth) == before && bytes(last) == bytes(path);
-    cli = normal_cli;
+    fail_sync = nullptr;
     close_batch();
     error = bytes(temp / "error");
     feed_pipe(tail.substr(tail.find("block ", 1)), true);

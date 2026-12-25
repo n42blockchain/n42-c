@@ -169,8 +169,13 @@ int main(int argc, char** argv) try {
                 if (!incremental || !child) return true;
                 roots.push_back(child->state_root);
                 auto path = directory / (std::to_string(h.number) + ".chk");
-                if (n42::save_checkpoint(path, *vm->journal, roots, vm->accounts)) return true;
-                failure = "Cannot save execution checkpoint at height " + std::to_string(h.number) + "\n";
+                auto publication = n42::publish_checkpoint(path, *vm->journal, roots, vm->accounts);
+                if (publication == n42::PublishResult::synced) return true;
+                if (publication == n42::PublishResult::renamed_unsynced)
+                    failure = "Replaced execution checkpoint at height " + std::to_string(h.number) +
+                              " but directory sync failed\n";
+                else
+                    failure = "Cannot save execution checkpoint at height " + std::to_string(h.number) + "\n";
                 if (extend) failure += "Retry the entire suffix from block " + std::to_string(height + 1) + "\n";
                 return false;
             };

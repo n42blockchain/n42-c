@@ -1,6 +1,7 @@
 #include "checkpoint.hpp"
 #include "json_input.hpp"
 #include <boost/json/serialize.hpp>
+#include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
 #include <unistd.h>
@@ -33,8 +34,8 @@ static PublishResult publish(const fs::path& path, std::string_view text, Bytes 
         if (!ok) unlink(temp.c_str());
         else {
             int sync_fd = dir;
-#ifdef N42_TEST_FAIL_HEADER_SYNC
-            if (path.filename() == "headers.txt") sync_fd = -1;
+#ifdef N42_TEST_FAIL_DIR_SYNC
+            if (auto name = std::getenv("N42_TEST_FAIL_DIR_SYNC"); name && path.filename() == name) sync_fd = -1;
 #endif
             result = fsync(sync_fd) == 0 ? PublishResult::synced : PublishResult::renamed_unsynced;
         }
@@ -47,12 +48,12 @@ PublishResult save_headers(const fs::path& path, std::string_view headers) {
     return publish(path, headers, {});
 }
 
-bool save_checkpoint(const fs::path& path, Bytes journal, std::span<const Hash> roots,
-                     const Accounts& accounts) {
-    if (roots.empty() || !restore_tree(journal, roots, &accounts)) return false;
+PublishResult publish_checkpoint(const fs::path& path, Bytes journal, std::span<const Hash> roots,
+                                 const Accounts& accounts) {
+    if (roots.empty() || !restore_tree(journal, roots, &accounts)) return PublishResult::failed;
     // One compact JSON line, then the binary journal. Publish both with a single rename.
     auto json = boost::json::serialize(write_accounts(accounts)) + '\n';
-    return publish(path, json, journal) == PublishResult::synced;
+    return publish(path, json, journal);
 }
 
 std::optional<Checkpoint> load_checkpoint(const fs::path& path, std::span<const Hash> roots) {
