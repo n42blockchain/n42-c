@@ -284,19 +284,30 @@ int main(int argc, char** argv) {
                 append(msg, field(34, t));
                 return field(0, field(18, msg));
             };
-            auto expect = [&](Bytes expected) {
+            auto received = [](int fd, Bytes expected) {
                 Data got(expected.size());
-                return recv(pair[1], got.data(), got.size(), MSG_DONTWAIT) == ssize_t(got.size()) &&
+                return recv(fd, got.data(), got.size(), MSG_DONTWAIT) == ssize_t(got.size()) &&
                        std::ranges::equal(got, expected);
             };
             auto hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
-            CHECK(script.send_all(frame(2, 1, hello)) && script.send_all(frame(2, 0, mesh)));
-            CHECK(script.send_all(frame(2, 0, field(0, subscriptions))));
-            CHECK(script.send_all(frame(1, 2, hello)) && script.send_all(frame(1, 0, mesh)));
-            CHECK(client_peer.subscribe(1));
-            CHECK(expect(frame(1, 1, {}, 1)) && expect(frame(1, 0, hello)) && expect(frame(2, 2, {}, 1)));
-            CHECK(expect(frame(2, 0, hello)) && expect(frame(2, 0, mesh)) && expect(frame(1, 0, mesh)));
-            CHECK(expect(frame(1, 0, field(0, subscriptions))));
+            auto connect_peer = [&](PeerSocket& client, PeerSocket& remote, int fd) {
+                CHECK(remote.send_all(frame(2, 1, hello)) && remote.send_all(frame(2, 0, mesh)));
+                CHECK(remote.send_all(frame(2, 0, field(0, subscriptions))));
+                CHECK(remote.send_all(frame(1, 2, hello)) && remote.send_all(frame(1, 0, mesh)));
+                CHECK(client.subscribe(1));
+                CHECK(received(fd, frame(1, 1, {}, 1)) && received(fd, frame(1, 0, hello)) && received(fd, frame(2, 2, {}, 1)));
+                CHECK(received(fd, frame(2, 0, hello)) && received(fd, frame(2, 0, mesh)) && received(fd, frame(1, 0, mesh)));
+                CHECK(received(fd, frame(1, 0, field(0, subscriptions))));
+                return 0;
+            };
+            CHECK(!connect_peer(client_peer, script, pair[1]));
+            auto expect = [&](Bytes expected) { return received(pair[1], expected); };
+            int other_pair[2];
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, other_pair));
+            CHECK(!setsockopt(other_pair[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
+            PeerSocket other_peer(other_pair[0], genesis), other_script(other_pair[1]);
+            const bool split = view == 10;
+            if (split) CHECK(!connect_peer(other_peer, other_script, other_pair[1]));
             unsigned char stream = 3;
             auto exchange = [&](Bytes t, Bytes payload, bool rival = false) {
                 auto rpc = publication(t, payload);
@@ -447,6 +458,15 @@ int main(int argc, char** argv) {
                             collector.collect_peer(client_peer, reply) ||
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
+                    std::array peers{std::ref(client_peer), std::ref(other_peer)};
+                    if (split) {
+                        unsigned char extra;
+                        if (!send(topic, left->vote) ||
+                            !other_script.send_all(frame(2, 0, publication(topic, left->vote))) ||
+                            collector.collect_peers(peers, reply) ||
+                            recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0 ||
+                            recv(other_pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
+                    }
                     if (!early && !send(topic, left->vote)) return Data{};
                     if (view == 2 && request.front() == 1) {
                         secret = secrets[0];
@@ -455,11 +475,16 @@ int main(int argc, char** argv) {
                         if (!early || !send(topic, early->vote)) return Data{};
                     }
                     if (view == 2 && request.front() == 4 && !send(decisions, published)) return Data{};
-                    if (!send(topic, right->vote)) return Data{};
-                    auto result = collector.collect_peer(client_peer, reply);
-                    if (!result || result != expected || !expect(frame(1, 0, publication(topic, *result))) ||
-                        (!published.empty() && !expect(frame(1, 0, publication(decisions, published)))))
-                        return Data{};
+                    if (split) {
+                        if (!other_script.send_all(frame(2, 0, publication(topic, right->vote)))) return Data{};
+                    } else if (!send(topic, right->vote)) return Data{};
+                    auto result = split ? collector.collect_peers(peers, reply) : collector.collect_peer(client_peer, reply);
+                    auto certificate = [&](int fd) {
+                        return received(fd, frame(1, 0, publication(topic, *result))) &&
+                            (published.empty() || received(fd, frame(1, 0, publication(decisions, published))));
+                    };
+                    if (!result || result != expected || !certificate(pair[1]) ||
+                        (split && !certificate(other_pair[1]))) return Data{};
                     return decode_consensus_gossip(*result);
                 };
                 auto collected = collect(offer, first->vote);
@@ -528,6 +553,8 @@ int main(int argc, char** argv) {
             auto final = view == 2 ? exchange({}, {}) : exchange(decisions, published);
             close(pair[0]);
             close(pair[1]);
+            close(other_pair[0]);
+            close(other_pair[1]);
             CHECK(final && final->view == view + 1 && final->vote.empty());
             CHECK(receive(decide, block));
             CHECK(ProfileVoter(a, g).handle_gossip(published, lookup, view + 1, h.time, {},

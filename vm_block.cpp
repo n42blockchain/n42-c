@@ -200,6 +200,14 @@ std::optional<Data> ProfileVoter::collect_gossip(std::span<const Data> packets, 
 }
 
 std::optional<Data> ProfileVoter::collect_peer(PeerSocket& socket, Bytes local_vote) const {
+    auto peer = std::ref(socket);
+    return collect_peers({&peer, 1}, local_vote);
+}
+
+std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
+    Bytes local_vote) const {
+    const auto quorum = quorum_size(keys.size());
+    if (peers.empty() || peers.size() > std::max(1u, quorum - 1)) return {};
     auto first = decode_consensus_gossip(local_vote);
     if (!is_vote(first)) return {};
     auto index = boost::endian::load_little_u32(first.data() + 49);
@@ -207,7 +215,8 @@ std::optional<Data> ProfileVoter::collect_peer(PeerSocket& socket, Bytes local_v
 
     std::vector<Data> votes;
     votes.push_back(std::move(first));
-    while (votes.size() < quorum_size(keys.size())) {
+    while (votes.size() < quorum) {
+        auto& socket = peers[(votes.size() - 1) % peers.size()].get();
         auto packet = socket.next_publication(local.genesis, [&](const PeerSocket::Publication& item) {
             auto bare = decode_consensus_gossip(item.packet);
             if (item.decisions) {
@@ -226,8 +235,11 @@ std::optional<Data> ProfileVoter::collect_peer(PeerSocket& socket, Bytes local_v
     }
     Data decisions;
     auto result = encode_certificate(votes, &decisions);
-    if (!result || !socket.publish_vote(*result) ||
-        (!decisions.empty() && !socket.publish_vote(decisions, true))) return {};
+    if (!result) return {};
+    for (PeerSocket& socket : peers) {
+        if (!socket.publish_vote(*result) ||
+            (!decisions.empty() && !socket.publish_vote(decisions, true))) return {};
+    }
     return result;
 }
 
