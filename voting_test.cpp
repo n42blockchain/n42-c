@@ -601,6 +601,7 @@ int main(int argc, char** argv) {
                         if (leader.collect_gossip(invalid)) return Data{};
                     }
                     auto expected = leader.collect_gossip(votes, &published);
+                    if (!expected) return Data{};
                     auto send = [&](Bytes channel, Bytes vote) {
                         return script.send_all(frame(2, 0, publication(channel, vote)));
                     };
@@ -615,9 +616,16 @@ int main(int argc, char** argv) {
                             collector.collect_peer(client_peer, reply) ||
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
-                    if (view == 1 && request.front() == 4) {
-                        if (!send(topic, left->vote) || !send(topic, right->vote) ||
-                            setenv("N42_TEST_FAIL_DIR_SYNC", "decision-1", 1)) return Data{};
+                    if ((view == 1 || view == 2) && request.front() == 4) {
+                        if (view == 1) {
+                            if (!send(topic, left->vote) || !send(topic, right->vote)) return Data{};
+                        } else {
+                            auto bad = decode_consensus_gossip(published);
+                            bad[83 + 53 + 48] ^= 1; // Damage the CommitQC signature inside E17.
+                            if (!send(decisions, encode_consensus_gossip(bad)) ||
+                                collector.collect_peer(client_peer, reply) || !send(decisions, published)) return Data{};
+                        }
+                        if (setenv("N42_TEST_FAIL_DIR_SYNC", view == 1 ? "decision-1" : "decision-2", 1)) return Data{};
                         auto failed = collector.collect_peer(client_peer, reply);
                         unsigned char extra;
                         if (unsetenv("N42_TEST_FAIL_DIR_SYNC") || failed ||
@@ -656,9 +664,11 @@ int main(int argc, char** argv) {
                         secret = secrets[2];
                         if (!early || !send(topic, early->vote)) return Data{};
                     }
-                    if (view == 2 && request.front() == 4 && !send(decisions, published)) return Data{};
                     pid_t responder = 0;
-                    if (view == 14 && request.front() == 1) {
+                    if ((view == 2 || view == 18) && request.front() == 4) {
+                        // A peer finalized first. The last CommitVote never arrives.
+                        if (view == 2 ? !send(decisions, published) : !send(topic, *expected)) return Data{};
+                    } else if (view == 14 && request.front() == 1) {
                         // Withhold the last vote until the collector repairs the idle route.
                         auto prune = field(10, topic);
                         append(prune, Data{24, 1});
@@ -771,7 +781,7 @@ int main(int argc, char** argv) {
             malformed[83 + 53 + 48] ^= 1;
             CHECK(!deliver(encode_consensus_gossip(malformed), block));
             CHECK(ProfileVoter(wire, g).recover().value().block == expected_tip);
-            auto final = view == 2 ? exchange({}, {}) : exchange(decisions, published);
+            auto final = exchange(decisions, published);
             CHECK(final && final->view == view + 1 && final->vote.empty());
             roots.push_back(h.state_root);
             auto saved = load_checkpoint(confirmed, roots);

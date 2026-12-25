@@ -189,6 +189,15 @@ static Data decision_prefix(const RoundOne& local) {
     return prefix;
 }
 
+static Bytes unwrap_decision(Bytes packet, const RoundOne& local) {
+    auto prefix = decision_prefix(local);
+    if (packet.size() < prefix.size() || !std::ranges::equal(packet.first(prefix.size()), prefix)) return {};
+    auto input = packet.subspan(prefix.size());
+    Bytes bare;
+    if (!read_field(input, bare) || !input.empty() || bare.empty() || bare[0] != 7) return {};
+    return bare;
+}
+
 // Bare header, view, hash field, signer, signature field and empty TC.
 static constexpr size_t min_vote_size = 5 + 8 + 36 + 4 + 100 + 4;
 
@@ -358,13 +367,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
     const std::function<Data(const Hash&)>& lookup, uint64_t current, uint64_t now,
     const std::function<Data(Bytes)>& sign, Topic topic) const {
     auto decoded = decode_consensus_gossip(packet);
-    Bytes bare = decoded;
-    if (topic == Topic::decisions) {
-        auto prefix = decision_prefix(local);
-        if (bare.size() < prefix.size() || !std::ranges::equal(bare.first(prefix.size()), prefix)) return {};
-        auto input = bare.subspan(prefix.size());
-        if (!read_field(input, bare) || !input.empty() || bare.empty() || bare[0] != 7) return {};
-    }
+    Bytes bare = topic == Topic::decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
     if (bare.size() >= 13 && bare[0] == 6) {
         using namespace boost::endian;
         auto view = load_little_u64(bare.data() + 5);
@@ -434,19 +437,25 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     std::vector<size_t> positions(keys.size(), quorum);
     positions[index] = 0;
     votes.push_back(std::move(first));
+    std::optional<Data> certificate;
     while (votes.size() < quorum) {
         auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
-            auto bare = decode_consensus_gossip(item.packet);
-            if (item.decisions) {
-                auto prefix = decision_prefix(local);
-                return bare.size() < prefix.size() || !std::ranges::equal(Bytes(bare).first(prefix.size()), prefix);
+            auto decoded = decode_consensus_gossip(item.packet);
+            Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
+            // A peer may have the CommitQC before we receive the last CommitVote.
+            if (votes.front()[0] == 3 && bare.size() >= 49 && bare[0] == 7 &&
+                std::ranges::equal(bare.subspan(5, 44), Bytes(votes.front()).subspan(5, 44))) {
+                certificate.emplace(bare.begin(), bare.end());
+                return true;
             }
             if (is_vote(bare))
                 return same_round(bare, votes.front());
-            // Leave Proposal, Prepared and Decide for vote_peer. Fail on unsupported input.
+            // Leave proposals and other certificates for vote_peer. Fail on unsupported input.
             return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 5 && bare[0] != 7);
         });
-        if (!packet || packet->decisions) return {};
+        if (!packet) return {};
+        if (certificate) break;
+        if (packet->decisions) return {};
         auto vote = decode_consensus_gossip(packet->packet);
         if (!is_vote(vote)) return {};
         auto sender = boost::endian::load_little_u32(vote.data() + 49);
@@ -459,10 +468,19 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         votes.push_back(std::move(vote));
     }
     Data decisions;
-    auto certificate = collect_votes(votes);
+    if (!certificate) certificate = collect_votes(votes);
     if (!certificate) return {};
-    // The locally encoded E16 Decide ends with the CommitQC after its length field.
-    if (certificate->front() == 7 && !decide(Bytes(*certificate).subspan(53))) return {};
+    if (certificate->front() == 7) {
+        using namespace boost::endian;
+        Bytes bare = *certificate, qc;
+        auto input = bare.subspan(49);
+        if (bare.size() > 5 + 8192 || load_little_u32(bare.data() + 1) != bare.size() - 5 ||
+            load_little_u32(bare.data() + 13) != 32 ||
+            !read_field(input, qc) || !input.empty()) return {};
+        auto cert = decode_qc(qc);
+        if (!cert || cert->view != load_little_u64(bare.data() + 5) ||
+            !std::ranges::equal(bare.subspan(17, 32), cert->block) || !decide(qc)) return {};
+    }
     auto result = encode_certificate(*certificate, &decisions);
     if (!result) return {};
     bool sent = false;
