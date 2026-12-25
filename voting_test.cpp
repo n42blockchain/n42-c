@@ -1289,7 +1289,11 @@ int main(int argc, char** argv) {
                         LockDelivery{12, 89, false}, LockDelivery{13, 91, false},
                         LockDelivery{12, 95, true}, LockDelivery{13, 97, true},
                         LockDelivery{12, 105, false, 12}, LockDelivery{13, 107, false, 12},
-                        LockDelivery{14, 111, false, 14}}) {
+                        LockDelivery{14, 111, false, 14}, LockDelivery{15, 113, false, 16},
+                        LockDelivery{16, 117, false, 17}}) {
+                    // Drain outgoing requests and timeouts from the preceding case.
+                    unsigned char sent[4096];
+                    while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
                     RoundOne waiting = late;
                     auto prefix = carrier ? "timeout-proposal-" : prepared ? "timeout-prepared-" : "timeout-new-view-";
                     waiting.directory = dir / (prefix + std::to_string(current));
@@ -1303,8 +1307,9 @@ int main(int argc, char** argv) {
                     if (carrier) {
                         secret = secrets[1];
                         auto sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, carrier, other.hash));
-                        message = current == 12 ? packet(1, other.hash, qc, sig, high, carrier)
-                                                : packet(1, other.hash, high, sig, {}, carrier);
+                        message = current == 12 || current == 16
+                            ? packet(1, other.hash, qc, sig, high, carrier)
+                            : packet(1, other.hash, high, sig, {}, carrier);
                         secret = secrets[3];
                     }
                     auto notice = encode_consensus_gossip(message);
@@ -1313,7 +1318,7 @@ int main(int argc, char** argv) {
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));
                     CHECK(other_script.send_all(frame(id, 4, answer)));
-                    if (current == 13) {
+                    if (current == 13 || current == 15) {
                         // The QC and one remote share cannot complete the TC.
                         auto valid = retime(right_timeout, current, 1);
                         CHECK(other_script.send_all(frame(2, 0, publication(topic, valid))));

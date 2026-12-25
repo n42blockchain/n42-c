@@ -331,7 +331,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 input = input.subspan(4); // Proposer index.
                 if (!read_field(input, signature) || !read_field(input, prepared)) return false;
                 auto proof = proof_view(prepared) > proof_view(justify) ? prepared : justify;
-                if (higher) return proof_view(proof) >= current;
+                if (higher && proof_view(proof) >= current) return true;
                 if (proof_view(proof) <= highest) return false;
                 proposal_qc.assign(proof.begin(), proof.end());
                 return true;
