@@ -34,14 +34,16 @@ Data identity(const RoundOne& voter) {
 struct Record {
     VoteWatermarks marks;
     Hash voted_block{};
-    Data prepare{}, block{};
+    Data lock_qc{}, block{};
+    VotePhase phase{VotePhase::prepare};
     std::optional<Certificate> lock{};
     uint64_t height{};
     Hash tip{};
 
-    void set_lock(Certificate cert, Bytes qc, Bytes raw) {
+    void set_lock(Certificate cert, Bytes qc, Bytes raw, VotePhase domain = VotePhase::prepare) {
+        phase = domain;
         lock = cert;
-        prepare.assign(qc.begin(), qc.end());
+        lock_qc.assign(qc.begin(), qc.end());
         block.assign(raw.begin(), raw.end());
     }
 };
@@ -58,7 +60,9 @@ bool save(const RoundOne& voter, const Record& record) {
     }
     append(bytes, record.voted_block);
     if (record.lock) {
-        append(bytes, rlp(record.prepare));
+        // An empty PrepareQC slot marks a commit-domain lock. Legacy locks start with a QC.
+        if (record.phase == VotePhase::commit) bytes.push_back(0x80);
+        append(bytes, rlp(record.lock_qc));
         if (record.height) {
             Data head(8);
             store_little_u64(head.data(), record.height);
@@ -99,6 +103,10 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false) {
     // A learned PrepareQC can be newer than our last CommitVote.
     if (!tail.empty()) {
         auto qc = take(tail);
+        if (qc && qc->empty()) {
+            record.phase = VotePhase::commit;
+            qc = take(tail);
+        }
         if (!qc || tail.empty()) return {};
         // Legacy entries start directly with the block RLP list.
         if (tail.front() < 0xc0) {
@@ -110,10 +118,12 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false) {
         }
         if (tail.empty() || tail.size() > max_block) return {};
         record.lock = decode_qc(*qc);
+        if (record.phase == VotePhase::commit && (!record.height || !record.lock ||
+            record.lock->block != record.tip || record.marks.floor < record.lock->view)) return {};
         if (!record.lock || record.lock->view < record.marks.committed ||
             record.height > record.lock->view ||
             !voter.import_block || (!replay && voter.import_block(tail) != record.lock->block)) return {};
-        append(record.prepare, *qc);
+        append(record.lock_qc, *qc);
         append(record.block, tail);
     } else if (record.marks.committed) return {};
     return record;
@@ -128,7 +138,8 @@ std::optional<Certificate> paired(const RoundOne& voter, Bytes prepare, Bytes co
     return cert;
 }
 
-bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, Bytes prepare_qc, Bytes block) {
+bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, Bytes qc, Bytes block,
+                VotePhase phase = VotePhase::prepare) {
     if (!voter.import_block || block.empty() || block.size() > max_block) return false;
     auto h = block_header(block);
     if (!h || h->hash != cert.block || h->view > cert.view ||
@@ -137,7 +148,7 @@ bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, 
             (record.lock->block == record.tip ? h->view <= record.lock->view
                                                : record.lock->block != cert.block))) ||
         voter.import_block(block) != cert.block) return false;
-    record.set_lock(cert, prepare_qc, block);
+    record.set_lock(cert, qc, block, phase);
     return true;
 }
 
@@ -151,9 +162,9 @@ std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint
     if (!guard.acquire()) return {};
     auto record = load(voter);
     if (!record || !record->marks.may_vote(target, target)) return {};
-    if (!std::ranges::equal(prepare, record->prepare)) {
+    if (!std::ranges::equal(prepare, record->lock_qc)) {
         if (!high || (record->lock &&
-            !verify_qc(record->prepare, keys, voter.chain_id, voter.genesis, VotePhase::prepare)) ||
+            !verify_qc(record->lock_qc, keys, voter.chain_id, voter.genesis, record->phase)) ||
             !raise_lock(voter, *record, *high, prepare, block)) return {};
     } else if (!block.empty() && !std::ranges::equal(block, record->block)) return {};
     record->marks.floor = target - 1;
@@ -163,6 +174,21 @@ std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint
 
 auto decision_path(const RoundOne& voter, uint64_t height) {
     return voter.directory / ("decision-" + std::to_string(height));
+}
+
+bool publish(const RoundOne& voter, Record& record, const Header& h, Bytes commit_qc) {
+    bool retry = h.number == record.height && h.hash == record.tip;
+    if (!retry && (h.number != record.height + 1 ||
+        h.parent != (record.height ? record.tip : voter.genesis))) return false;
+    Data bytes = rlp(record.phase == VotePhase::prepare ? Bytes(record.lock_qc) : Bytes{});
+    append(bytes, rlp(commit_qc));
+    append(bytes, record.block);
+    append(bytes, keccak(bytes));
+    if (save_headers(decision_path(voter, h.number),
+        {reinterpret_cast<const char*>(bytes.data()), bytes.size()}) != PublishResult::synced) return false;
+    record.height = h.number;
+    record.tip = h.hash;
+    return save(voter, record);
 }
 }
 
@@ -246,11 +272,37 @@ std::optional<TimeoutVote> RoundOne::reserve_timeout(uint64_t current, std::span
     auto record = load(*this);
     if (!record || current < record->marks.voted || current < record->marks.timed_out ||
         (record->lock && (current < record->lock->view ||
-            !verify_qc(record->prepare, keys, chain_id, genesis, VotePhase::prepare)))) return {};
+            !verify_qc(record->lock_qc, keys, chain_id, genesis, record->phase)))) return {};
     record->marks.timed_out = current;
     if (!save(*this, *record)) return {};
     return TimeoutVote{vote_message(VotePhase::timeout, chain_id, genesis, current, {}),
-                       std::move(record->prepare)};
+                       std::move(record->lock_qc)};
+}
+
+std::optional<uint64_t> RoundOne::enter_commit(uint64_t current, Bytes commit, Bytes block,
+    std::span<const Data> keys) const {
+    if (!current || current == UINT64_MAX || !import_block || block.empty() || block.size() > max_block ||
+        std::ranges::find(keys, voter_key) == keys.end()) return {};
+    auto cert = verify_qc(commit, keys, chain_id, genesis, VotePhase::commit);
+    auto h = block_header(block);
+    if (!cert || !h || !h->number || h->hash != cert->block || h->view > cert->view) return {};
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return {};
+    auto record = load(*this);
+    if (!record || (record->lock &&
+        !verify_qc(record->lock_qc, keys, chain_id, genesis, record->phase))) return {};
+    auto target = std::max(current, cert->view + 1);
+    // A late decision may arrive after voting or timing out in the current view.
+    if (target == UINT64_MAX || target <= record->marks.floor ||
+        target < record->marks.voted || target < record->marks.timed_out) return {};
+
+    // Retry a published decision or finish a matching PrepareQC without losing it.
+    if (record->lock && record->lock->view == cert->view) {
+        if (record->lock->block != cert->block || !std::ranges::equal(record->block, block)) return {};
+    } else if (!raise_lock(*this, *record, *cert, commit, block, VotePhase::commit)) return {};
+    record->marks.floor = target - 1;
+    if (!publish(*this, *record, *h, commit)) return {};
+    return target;
 }
 
 std::optional<uint64_t> RoundOne::enter_prepare(uint64_t current, Bytes prepare_qc, Bytes block,
@@ -274,29 +326,17 @@ bool RoundOne::verify_decide(Bytes commit_qc, std::span<const Data> keys) const 
     DirectoryLock guard(directory);
     if (!guard.acquire()) return false;
     auto record = load(*this);
-    return record && record->lock && paired(*this, record->prepare, commit_qc, keys);
+    return record && record->lock && paired(*this, record->lock_qc, commit_qc, keys);
 }
 
 bool RoundOne::decide(Bytes commit_qc, std::span<const Data> keys) const {
     DirectoryLock guard(directory);
     if (!guard.acquire()) return false;
     auto record = load(*this);
-    if (!record || !record->lock || !paired(*this, record->prepare, commit_qc, keys)) return false;
+    if (!record || !record->lock || !paired(*this, record->lock_qc, commit_qc, keys)) return false;
     auto h = block_header(record->block);
     if (!h || h->hash != record->lock->block || !h->number) return false;
-    bool retry = h->number == record->height && h->hash == record->tip;
-    if (!retry && (h->number != record->height + 1 ||
-        h->parent != (record->height ? record->tip : genesis))) return false;
-
-    Data bytes = rlp(record->prepare);
-    append(bytes, rlp(commit_qc));
-    append(bytes, record->block);
-    append(bytes, keccak(bytes));
-    if (save_headers(decision_path(*this, h->number),
-        {reinterpret_cast<const char*>(bytes.data()), bytes.size()}) != PublishResult::synced) return false;
-    record->height = h->number;
-    record->tip = h->hash;
-    return save(*this, *record);
+    return publish(*this, *record, *h, commit_qc);
 }
 
 std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {
@@ -312,15 +352,16 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {
         auto prepare = take(raw);
         auto commit = take(raw);
         if (!prepare || !commit || raw.size() > max_block) return {};
-        auto cert = paired(*this, *prepare, *commit, keys);
+        auto cert = prepare->empty() ? verify_qc(*commit, keys, chain_id, genesis, VotePhase::commit)
+                                     : paired(*this, *prepare, *commit, keys);
         auto h = block_header(raw);
         if (!cert || !h || h->number != n || h->hash != cert->block || h->parent != tip.block ||
-            cert->view <= tip.view || cert->view > record->lock->view ||
+            h->view > cert->view || cert->view <= tip.view || cert->view > record->lock->view ||
             import_block(raw) != cert->block) return {};
         tip = *cert;
     }
     if (record->height && tip.block != record->tip) return {};
-    if (record->lock && (!verify_qc(record->prepare, keys, chain_id, genesis, VotePhase::prepare) ||
+    if (record->lock && (!verify_qc(record->lock_qc, keys, chain_id, genesis, record->phase) ||
         (record->lock->block != tip.block && import_block(record->block) != record->lock->block))) return {};
     return tip;
 }

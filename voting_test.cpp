@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
         Hash requests = parent.requests_hash;
         Hash evidence{};
         Data justify, prior_qc;
-        for (unsigned char view : {1, 2, 3, 9, 10, 11, 13, 14}) {
+        for (unsigned char view : {1, 2, 3, 9, 10, 11, 13, 14, 15, 17, 18}) {
             auto proposer = view / 10;
             secret = secrets[proposer];
             auto maker = unhex(members[proposer].at("address").as_string());
@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
             CHECK(prepare);
             auto [other, conflict] = build(16, false);
             CHECK(!reserve(other, conflict));
-            auto quorum = [&](Bytes message) {
+            auto quorum = [&](Bytes message, const Hash& hash) {
                 blst_p2 aggregate{};
                 for (unsigned i = 0; i < 3; ++i) {
                     secret = secrets[i];
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
                 Data qc(151);
                 qc[0] = view;
                 qc[8] = 32;
-                std::ranges::copy(h.hash, qc.begin() + 12);
+                std::ranges::copy(hash, qc.begin() + 12);
                 qc[44] = 96;
                 blst_p2_compress(qc.data() + 48, &aggregate);
                 qc[144] = 3;
@@ -179,10 +179,10 @@ int main(int argc, char** argv) {
                 qc[150] = 7;
                 return qc;
             };
-            auto qc = quorum(*prepare);
+            auto qc = quorum(*prepare, h.hash);
             auto commit = voter().reserve_commit(view, qc, block);
             CHECK(commit && voter().recover().value().block == parent.hash);
-            auto decision = quorum(*commit);
+            auto decision = quorum(*commit, h.hash);
             auto proposal = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, h.hash));
             if (view == 11) {
                 // A stale TC can still relay a future PrepareQC.
@@ -208,7 +208,32 @@ int main(int argc, char** argv) {
                 CHECK(!follower().enter_prepare(14, qc, block));
                 CHECK(!follower().reserve(block, view, view, justify, proposal, h.time));
                 CHECK(!follower().reserve_commit(view, qc, block));
-            } else if (view == 14) {
+            } else if (view == 15 || view == 17) {
+                if (view == 15) CHECK(follower().reserve(block, view, view, justify, proposal, h.time));
+                auto current = view == 15 ? 15 : 16;
+                CHECK(!follower().decide(decision));
+                auto damaged = decision;
+                damaged[48] ^= 1;
+                CHECK(!follower().enter_commit(current, damaged, block));
+                CHECK(!follower().enter_commit(current, qc, block));
+                CHECK(!follower().enter_commit(current, decision, conflict));
+                CHECK(!follower().enter_commit(current, decision, {}));
+                auto wrong = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, view, bad.hash), bad.hash);
+                CHECK(!follower().enter_commit(current, wrong, invalid));
+                CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", view == 15 ? "decision-7" : "round1", 1) == 0);
+                CHECK(!follower().enter_commit(current, decision, block));
+                CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+                CHECK(follower().recover().value().block == (view == 15 ? parent.hash : h.hash));
+                CHECK(follower().enter_commit(current, decision, block) == view + 1);
+                CHECK(follower().recover().value().view == view);
+                CHECK(!follower().reserve_commit(view, qc, block));
+                auto rival = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, view, other.hash), other.hash);
+                CHECK(!follower().enter_commit(current, rival, conflict));
+                if (view == 15) {
+                    CHECK(follower().reserve_timeout(16).value().high_qc == decision);
+                    CHECK(follower().enter_commit(16, decision, block) == 16);
+                }
+            } else if (view == 14 || view == 18) {
                 CHECK(follower().reserve(block, view, view, justify, proposal, h.time) == prepare);
                 CHECK(follower().reserve_commit(view, qc, block) == commit);
             } else {
@@ -229,7 +254,7 @@ int main(int argc, char** argv) {
                 if (view == 2) {
                     auto timeout3 = voter().reserve_timeout(3);
                     CHECK(timeout3 && timeout3->high_qc == qc);
-                    auto aggregate = quorum(timeout3->message);
+                    auto aggregate = quorum(timeout3->message, h.hash);
                     tc.resize(8);
                     tc[0] = 3;
                     append(tc, Bytes(aggregate).subspan(44));
@@ -252,10 +277,12 @@ int main(int argc, char** argv) {
                 CHECK(retry && retry->message == expected && retry->high_qc == qc);
             }
             prior_qc = qc;
-            CHECK(follower().recover().value().block == parent.hash);
             auto competing = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view + 1, other.hash));
             CHECK(!follower().reserve(conflict, view + 1, view + 1, justify, competing, other.time));
-            CHECK(follower().decide(decision));
+            if (view != 15 && view != 17) {
+                CHECK(follower().recover().value().block == parent.hash);
+                CHECK(follower().decide(decision));
+            }
             CHECK(follower().recover().value().block == h.hash);
             justify = decision;
             CHECK(voter().decide(justify));
@@ -269,7 +296,7 @@ int main(int argc, char** argv) {
             evidence = evidence_root(parent, pool).value();
         }
         fs::remove_all(dir);
-        std::cout << "Verified six Profile 1 decisions with four disposable validators and VM replay\n";
+        std::cout << "Verified nine Profile 1 decisions with four disposable validators and VM replay\n";
         return 0;
     }
 #endif

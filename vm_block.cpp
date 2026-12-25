@@ -98,7 +98,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     voter.import_block = {};
     if (!tip) return {};
     const auto saved = blocks.size();
-    if (!candidate.empty()) {
+    if (!candidate.empty() && !(saved && head == tip->block && std::ranges::equal(blocks.back(), candidate))) {
         auto h = block_header(candidate);
         if (!h || h->parent != tip->block) return {};
         if (head == tip->block) {
@@ -160,6 +160,12 @@ std::optional<TimeoutVote> ProfileVoter::reserve_timeout(uint64_t current) const
     auto voter = local;
     if (!replay(voter)) return {};
     return voter.reserve_timeout(current, keys);
+}
+
+std::optional<uint64_t> ProfileVoter::enter_commit(uint64_t current, Bytes commit, Bytes block) const {
+    auto voter = local;
+    if (block.empty() || !replay(voter, block)) return {};
+    return voter.enter_commit(current, commit, block, keys);
 }
 
 std::optional<uint64_t> ProfileVoter::enter_prepare(uint64_t current, Bytes prepare, Bytes block) const {
