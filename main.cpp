@@ -160,7 +160,11 @@ int main(int argc, char** argv) try {
                     if (resume && h.number <= height) return child != nullptr;
                     if (resume && h.number - 1 == height) {
                         if (!automatic) saved = n42::load_checkpoint(checkpoint, roots);
-                        if (!saved) return false;
+                        if (!saved) {
+                            if (infer_height)
+                                failure = "Cannot verify execution checkpoint at height " + std::to_string(height) + "\n";
+                            return false;
+                        }
                         vm->accounts = std::move(saved->accounts);
                         vm->state = std::move(saved->tree);
                         vm->journal = std::move(saved->journal);
