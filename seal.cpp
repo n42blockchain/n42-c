@@ -78,23 +78,29 @@ static bool verify_joined(Bytes joined_bytes, std::span<const codec::Data> keys,
     return verify(joined, message, joined_bytes.subspan(4, 96));
 }
 
-std::optional<uint64_t> verify_timeout(Bytes tc, std::span<const codec::Data> keys,
-    uint64_t chain_id, const codec::Hash& genesis_hash, Bytes expected_high) {
+std::optional<VerifiedTimeout> verify_timeout(Bytes tc, std::span<const codec::Data> keys,
+    uint64_t chain_id, const codec::Hash& genesis_hash) {
     using namespace boost::endian;
     const size_t end = 114 + (keys.size() + 7) / 8;
     if (tc.size() < end + 4 || load_little_u32(tc.data() + end) != tc.size() - end - 4) return {};
     auto high = tc.subspan(end + 4);
-    if (expected_high.empty()) {
+    std::optional<Certificate> cert;
+    if (high.size() == 52) {
         codec::Data start(52);
         start[8] = 32;
         if (!std::ranges::equal(high, start)) return {};
-    } else if (!std::ranges::equal(high, expected_high)) return {};
+        high = {};
+    } else {
+        // The timeout signature covers only the view within this chain.
+        cert = verify_qc(high, keys, chain_id, genesis_hash, VotePhase::prepare);
+        if (!cert) return {};
+    }
     auto view = load_little_u64(tc.data());
     auto joined = tc.subspan(8, end - 8);
     if (!view || view == UINT64_MAX || quorum_members(joined) != keys.size()) return {};
     auto message = vote_message(VotePhase::timeout, chain_id, genesis_hash, view, {});
     if (!verify_joined(joined, keys, message)) return {};
-    return view;
+    return VerifiedTimeout{view, {high.begin(), high.end()}, cert};
 }
 
 std::optional<Certificate> verify_qc(Bytes qc, std::span<const codec::Data> keys,

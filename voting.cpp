@@ -128,6 +128,19 @@ std::optional<Certificate> paired(const RoundOne& voter, Bytes prepare, Bytes co
     return cert;
 }
 
+bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, Bytes prepare_qc, Bytes block) {
+    if (!voter.import_block || block.empty() || block.size() > max_block) return false;
+    auto h = block_header(block);
+    if (!h || h->hash != cert.block || h->view > cert.view ||
+        h->number != record.height + 1 || h->parent != (record.height ? record.tip : voter.genesis) ||
+        (record.lock && (cert.view <= record.lock->view ||
+            (record.lock->block == record.tip ? h->view <= record.lock->view
+                                               : record.lock->block != cert.block))) ||
+        voter.import_block(block) != cert.block) return false;
+    record.set_lock(cert, prepare_qc, block);
+    return true;
+}
+
 auto decision_path(const RoundOne& voter, uint64_t height) {
     return voter.directory / ("decision-" + std::to_string(height));
 }
@@ -195,22 +208,14 @@ std::optional<Data> RoundOne::reserve_commit(uint64_t current, Bytes prepare_qc,
 
 bool RoundOne::adopt_prepare(uint64_t current, Bytes prepare_qc, Bytes block,
                              std::span<const Data> keys) const {
-    if (!import_block || block.empty() || block.size() > max_block ||
-        std::ranges::find(keys, voter_key) == keys.end()) return false;
+    if (std::ranges::find(keys, voter_key) == keys.end()) return false;
     auto cert = verify_qc(prepare_qc, keys, chain_id, genesis, VotePhase::prepare);
     if (!cert || cert->view > current) return false;
 
     DirectoryLock guard(directory);
     if (!guard.acquire()) return false;
     auto record = load(*this);
-    auto h = block_header(block);
-    if (!record || !h || h->hash != cert->block || h->view > cert->view ||
-        h->number != record->height + 1 || h->parent != (record->height ? record->tip : genesis) ||
-        (record->lock && (cert->view <= record->lock->view ||
-            (record->lock->block == record->tip ? h->view <= record->lock->view
-                                                 : record->lock->block != cert->block))) ||
-        import_block(block) != cert->block) return false;
-    record->set_lock(*cert, prepare_qc, block);
+    if (!record || !raise_lock(*this, *record, *cert, prepare_qc, block)) return false;
     return save(*this, *record);
 }
 
@@ -229,19 +234,24 @@ std::optional<TimeoutVote> RoundOne::reserve_timeout(uint64_t current, std::span
 }
 
 std::optional<uint64_t> RoundOne::enter_timeout(uint64_t current, Bytes tc,
-    std::span<const Data> keys, uint64_t tenure, uint64_t epoch_length) const {
+    std::span<const Data> keys, uint64_t tenure, uint64_t epoch_length, Bytes block) const {
     DirectoryLock guard(directory);
     if (!current || !tenure || !epoch_length || std::ranges::find(keys, voter_key) == keys.end() ||
         !guard.acquire()) return {};
     auto record = load(*this);
-    if (!record || (record->lock && (record->lock->view > current ||
-        !verify_qc(record->prepare, keys, chain_id, genesis, VotePhase::prepare)))) return {};
-    auto view = verify_timeout(tc, keys, chain_id, genesis, record->prepare);
-    if (!view) return {};
-    // HighQC is already locked at or below current, so rotation wins even on a tie.
-    auto next = after_timeout(tenure, epoch_length, *view);
+    auto timeout = verify_timeout(tc, keys, chain_id, genesis);
+    if (!record || !timeout) return {};
+    auto next = after_timeout(tenure, epoch_length, timeout->view);
+    if (!next) return {};
+    // AM48 1.3: a relayed HighQC can be newer than the timeout itself.
+    if (timeout->high) *next = std::max(*next, timeout->high->view + 1);
     auto& marks = record->marks;
-    if (!next || *next <= current || !marks.may_vote(*next, *next)) return {};
+    if (*next <= current || !marks.may_vote(*next, *next)) return {};
+    if (timeout->prepare != record->prepare) {
+        if (!timeout->high || (record->lock &&
+            !verify_qc(record->prepare, keys, chain_id, genesis, VotePhase::prepare)) ||
+            !raise_lock(*this, *record, *timeout->high, timeout->prepare, block)) return {};
+    } else if (!block.empty() && !std::ranges::equal(block, record->block)) return {};
     marks.floor = *next - 1;
     if (!save(*this, *record)) return {};
     return next;

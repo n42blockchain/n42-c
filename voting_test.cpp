@@ -81,7 +81,7 @@ int main(int argc, char** argv) {
         Hash requests = parent.requests_hash;
         Hash evidence{};
         Data justify, prior_qc;
-        for (unsigned char view : {1, 2, 3, 9, 10}) {
+        for (unsigned char view : {1, 2, 3, 9, 10, 11}) {
             auto proposer = view / 10;
             secret = secrets[proposer];
             auto maker = unhex(members[proposer].at("address").as_string());
@@ -144,11 +144,13 @@ int main(int argc, char** argv) {
                 CHECK(!voter().enter_timeout(view, tc));
                 CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
                 CHECK(voter().enter_timeout(view, tc) == 10);
-                CHECK(follower().enter_timeout(view, tc) == 10);
+                CHECK(!follower().enter_timeout(10, tc));
                 CHECK(!reserve(h, block));
                 continue;
             }
             if (view == 9) {
+                auto signature = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, h.hash));
+                CHECK(!follower().reserve(block, view, view, justify, signature, h.time));
                 CHECK(!reserve(h, block));
                 continue;
             }
@@ -197,7 +199,31 @@ int main(int argc, char** argv) {
             CHECK(!follower().adopt_prepare(view - 1, qc, block));
             CHECK(!follower().adopt_prepare(view, decision, block));
             CHECK(!follower().adopt_prepare(view, qc, conflict));
-            CHECK(follower().adopt_prepare(view, qc, block));
+            if (view == 2) {
+                auto timeout3 = voter().reserve_timeout(3);
+                CHECK(timeout3 && timeout3->high_qc == qc);
+                auto aggregate = quorum(timeout3->message);
+                tc.resize(8);
+                tc[0] = 3;
+                append(tc, Bytes(aggregate).subspan(44));
+                append(tc, Data{151, 0, 0, 0});
+                append(tc, qc);
+                CHECK(follower().enter_timeout(view, tc, block) == 10);
+            } else if (view == 10) {
+                // The old TC still authenticates view 3. Its attached HighQC is independent.
+                std::ranges::copy(decision, tc.end() - decision.size());
+                CHECK(!follower().enter_timeout(view, tc, block));
+                std::ranges::copy(qc, tc.end() - qc.size());
+                CHECK(!follower().enter_timeout(view, tc));
+                CHECK(!follower().enter_timeout(view, tc, conflict));
+                auto unchanged = follower().reserve_timeout(view);
+                CHECK(unchanged && unchanged->high_qc == prior_qc);
+                CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
+                CHECK(!follower().enter_timeout(view, tc, block));
+                CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+                CHECK(follower().enter_timeout(view, tc, block) == 11);
+                CHECK(!follower().enter_timeout(11, tc, block));
+            } else CHECK(follower().adopt_prepare(view, qc, block));
             prior_qc = qc;
             CHECK(follower().recover().value().block == parent.hash);
             auto retry = follower().reserve_timeout(view);
@@ -209,16 +235,6 @@ int main(int argc, char** argv) {
             justify = decision;
             CHECK(voter().decide(justify));
             CHECK(voter().recover().value().block == h.hash);
-            if (view == 2) {
-                auto timeout3 = voter().reserve_timeout(3);
-                CHECK(timeout3 && timeout3->high_qc == qc);
-                auto aggregate = quorum(timeout3->message);
-                tc.resize(8);
-                tc[0] = 3;
-                append(tc, Bytes(aggregate).subspan(44));
-                append(tc, Data{151, 0, 0, 0});
-                append(tc, qc);
-            }
             auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, {}, {});
             CHECK(result);
             requests = result->requests;
@@ -228,7 +244,7 @@ int main(int argc, char** argv) {
             evidence = evidence_root(parent, pool).value();
         }
         fs::remove_all(dir);
-        std::cout << "Verified three Profile 1 decisions with four disposable validators and VM replay\n";
+        std::cout << "Verified four Profile 1 decisions with four disposable validators and VM replay\n";
         return 0;
     }
 #endif

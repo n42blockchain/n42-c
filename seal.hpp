@@ -11,9 +11,13 @@ enum class VotePhase { proposal = 1, prepare = 2, commit = 3, timeout = 4 };
 codec::Data vote_message(VotePhase phase, uint64_t chain_id, const codec::Hash& genesis_hash,
                          uint64_t view, const codec::Hash& block);
 // Supply trusted keys in genesis order.
-// Require the independently verified local PrepareQC, or empty for Start.
-std::optional<uint64_t> verify_timeout(codec::Bytes tc, std::span<const codec::Data> keys,
-    uint64_t chain_id, const codec::Hash& genesis_hash, codec::Bytes expected_high);
+struct VerifiedTimeout {
+    uint64_t view;
+    codec::Data prepare; // Empty for Start.
+    std::optional<Certificate> high;
+};
+std::optional<VerifiedTimeout> verify_timeout(codec::Bytes tc, std::span<const codec::Data> keys,
+    uint64_t chain_id, const codec::Hash& genesis_hash);
 std::optional<Certificate> verify_qc(codec::Bytes qc, std::span<const codec::Data> keys,
     uint64_t chain_id, const codec::Hash& genesis_hash, VotePhase phase);
 // Requires a decoded header and trusted committee keys in genesis order.
