@@ -77,7 +77,7 @@ The header cases exercise separate checks. An application must supply trusted co
 
 The execution layer checks canonical RLP fields for a caller-selected header format from Frontier through Prague. Tests reconstruct Mainnet, Sepolia and Holesky genesis headers using the supplied state roots. Holesky matches [Geth v1.15.11](https://github.com/ethereum/go-ethereum/blob/v1.15.11/params/config.go#L29). Later fork extensions use synthetic fields.
 
-The consensus layer computes the SSZ root of a `BeaconBlockHeader`. Three cases use independent fastssz v1.0.0 reference roots. These checks do not verify signatures, select a fork or execute an Ethereum block.
+The consensus layer encodes and decodes a 112-byte SSZ `BeaconBlockHeader` and computes its tree root. Tests reject truncated and oversized headers. Three cases use independent fastssz v1.0.0 reference roots. These checks do not verify signatures, select a fork or execute an Ethereum block.
 
 ## Optional Amsterdam VM tests
 
