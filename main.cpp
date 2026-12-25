@@ -46,7 +46,7 @@ int main(int argc, char** argv) try {
     if (!sync && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) HEAD_HASH\n"
+        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) [HEIGHT:]HEAD_HASH\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
@@ -338,8 +338,17 @@ int main(int argc, char** argv) try {
                     if (setsockopt(fd, SOL_SOCKET, option, &timeout, sizeof timeout)) return 1;
                 ranges.push_back(fd);
             }
-            auto target = n42::codec::unhex(argv[argc - 1]);
             auto count = yamux ? *head : std::min<uint64_t>(*head, 1024 * ranges.size());
+            std::string_view target_arg = argv[argc - 1];
+            if (auto colon = target_arg.find(':'); colon != std::string_view::npos) {
+                uint64_t height{};
+                auto end = target_arg.data() + colon;
+                auto [ptr, ec] = std::from_chars(target_arg.data(), end, height);
+                if (ec != std::errc{} || ptr != end || height < 2 || height > count) return 1;
+                count = height;
+                target_arg.remove_prefix(colon + 1);
+            }
+            auto target = n42::codec::unhex(target_arg);
             n42::ReplayVM vm(*genesis);
             auto apply = [&](const auto& h, const auto* child, auto raw, auto paid) {
                 return !child || vm.apply(h, child, raw, paid);

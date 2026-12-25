@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
     auto genesis = parse_genesis_json(std::string(std::istreambuf_iterator<char>{file}, {}));
     auto head = "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96";
     if (!dial(argv[2], path.c_str(), head)) return 1;
-    Data status{0}, answer;
+    Data status{0}, ahead{0}, answer;
     Hash chain;
     size_t last{};
     Data invalid, wrong_chain;
@@ -245,6 +245,8 @@ int main(int argc, char** argv) {
             ssz[0] = 8; ssz[4] = 40; ssz[64] = 7;
             for (size_t i = 0; i < 32; ++i) ssz[8 + i] = chain[i ^ 7];
             chunk(status, ssz);
+            ssz[64] = 8;
+            chunk(ahead, ssz);
             ssz[39] ^= 1; // Keep the four-byte prefix and recompute the checksum.
             chunk(wrong_chain, ssz);
         }
@@ -298,11 +300,18 @@ int main(int argc, char** argv) {
     if (!run(1, 0, true, false, wrong_chain) || !run(1, 0, true, true)) return 1;
     if (!run(1, 0, true, false, {}, true)) return 1;
     if (!run(0) || !run(0, last) || !run(0, 0, true) || !run(1, 0, true)) return 1;
+    // The peer advanced after we pinned block 7. Both transports must stop at 7.
+    std::swap(status, ahead);
+    auto pinned = std::string("7:") + head;
+    auto trusted = head;
+    head = pinned.c_str();
+    if (!run(0, last) || !run(0, 0, true)) return 1;
+    head = trusted;
+    std::swap(status, ahead);
     auto full = answer;
     answer.resize(last);
     if (!run(1)) return 1;
     answer = std::move(full);
-    auto trusted = head;
     head = "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a97";
     if (!run(1)) return 1;
     head = trusted;
