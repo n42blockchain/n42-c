@@ -1163,17 +1163,22 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(interrupted, g).recover().value().block == h.hash);
                 }
                 // A higher Timeout carries QC(1), but its signature belongs to TC(2).
-                for (std::string_view mode : {"higher-prepare", "higher-commit", "higher-delivered"}) {
+                for (std::string_view mode : {"higher-prepare", "higher-commit", "higher-delivered",
+                                              "higher-closed", "higher-closed-voted"}) {
                     bool commit = mode == "higher-commit";
+                    bool collecting = mode.starts_with("higher-closed");
+                    bool voted = mode != "higher-closed";
                     RoundOne receiver = late;
                     receiver.directory = dir / mode;
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
                     secret = secrets[proposer];
                     auto sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, 1, h.hash));
-                    CHECK(reopen().reserve(block, 1, 1, {}, sig, h.time));
+                    if (voted) CHECK(reopen().reserve(block, 1, 1, {}, sig, h.time));
                     secret = secrets[3];
-                    unsigned char id = mode == "higher-delivered" ? 111 : commit ? 65 : 61;
+                    unsigned char id = commit ? 65 : 61;
+                    if (mode == "higher-delivered") id = 111;
+                    if (collecting) id = voted ? 123 : 117;
                     auto& carrier = commit ? right_timeout : prepare_timeout;
                     auto forged = decode_consensus_gossip(carrier);
                     forged[commit ? 17 + 48 : forged.size() - 108] ^= 1; // Damage the QC or change the sender.
@@ -1188,9 +1193,20 @@ int main(int argc, char** argv) {
                     CHECK(supply(id));
                     unsigned signatures = 0;
                     auto count_sign = [&](Bytes bytes) { ++signatures; return sign(bytes); };
-                    auto result = reopen().vote_peer(other_peer, id, 1, h.time, count_sign);
+                    auto active = reopen();
+                    if (collecting) active.collecting_commit_view = 1;
+                    auto result = active.vote_peer(other_peer, id, 1, h.time, count_sign);
                     CHECK(!signatures);
-                    if (mode == "higher-delivered") {
+                    if (collecting) {
+                        CHECK(!result && reopen().recover().value().block == genesis);
+                        CHECK(supply(id + 2));
+                        auto jump = reopen().vote_peer(other_peer, id + 2, 1, h.time, count_sign);
+                        CHECK(!signatures);
+                        if (voted) CHECK(!jump);
+                        else CHECK(jump && jump->view == 2 && jump->vote.empty());
+                        id += 2;
+                    }
+                    if (mode == "higher-delivered" || (collecting && voted)) {
                         CHECK(!result && reopen().recover().value().block == genesis);
                         CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(prepared)))));
                         CHECK(supply(id + 2));
@@ -1204,7 +1220,7 @@ int main(int argc, char** argv) {
                         CHECK(jump && jump->view == 2 && jump->vote.empty() && signatures == 1);
                     } else if (commit) {
                         CHECK(result && result->view == 2 && result->vote.empty());
-                    } else {
+                    } else if (!collecting) {
                         CHECK(!result && reopen().recover().value().block == genesis);
                         CHECK(supply(id + 2));
                         auto jump = reopen().timeout_peers(partial, id + 2, 1, count_sign);

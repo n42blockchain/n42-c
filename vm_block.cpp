@@ -549,11 +549,14 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     if (!message || (needs_vote && !routed())) return {};
     if (message->held_for_commit && message->replay_after == current) {
         if (message->inspected_timeout) {
-            // Recheck B+ against the saved CommitVote body. Keep the share for its own TC.
-            message->held_for_commit = false;
-            message->replay_after = 0;
+            // After collection closes, a matching Round-1 vote can still hold B+ until delivery.
+            message->held_for_collection = false;
+            message->held_for_commit = parent.empty();
+            if (!message->held_for_commit) message->replay_after = 0;
             if (!message->retain()) return {};
-            return handle_gossip(message->packet, [&](const Hash&) { return parent; }, current, now, {});
+            return handle_gossip(message->packet, [&](const Hash& hash) {
+                return parent.empty() ? message->source.get().proposal_block(lookup_stream, hash) : parent;
+            }, current, now, {});
         }
         // An external collector can close without a local CommitVote or saved body.
         auto result = handle_consensus(decode_consensus_gossip(message->packet), parent, current, now, {},
@@ -567,6 +570,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         // Only verified Timeout shares may stay queued for their own view.
         if (retain_share) {
             message->held_for_commit = retry_timeout;
+            message->held_for_collection = retry_timeout && collecting_commit_view == current;
             message->replay_after = retry_timeout ? current : 0;
             if (!message->retain_timeout()) return Data{};
         }
