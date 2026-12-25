@@ -231,8 +231,9 @@ int main(int argc, char** argv) {
         PeerSocket first(3), second(4);
         NoiseIdentity sender;
         auto key = sender.public_key();
+        auto id = sender.peer_id();
         if (!first.noise(unhex(argv[2]), sender) || !second.noise(unhex(argv[3]), sender)) return 1;
-        return fwrite(key.data(), 1, key.size(), stdout) == key.size() ? 0 : 1;
+        return fwrite(key.data(), 1, key.size(), stdout) == key.size() && fputs(id.c_str(), stdout) >= 0 ? 0 : 1;
     }
     if (argc != 3) return 1;
     std::string prefix = argv[1], path = prefix + "-genesis.json";

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <string>
 #include <openssl/evp.h>
 
 namespace n42 {
@@ -17,6 +18,7 @@ class NoiseIdentity {
 public:
     NoiseIdentity();
     codec::Hash public_key() const;
+    std::string peer_id() const;
 };
 
 // One borrowed connection. Keep transport counters and unread plaintext across streams.

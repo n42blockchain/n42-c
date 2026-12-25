@@ -126,7 +126,7 @@ func checkIdentity(dir string) {
 	}
 	raw, err := first.RemotePublicKey().Raw()
 	check(err)
-	if !bytes.Equal(raw, out.Bytes()) {
+	if !bytes.Equal(append(raw, first.RemotePeer().String()...), out.Bytes()) {
 		panic("sender differs from advertised identity")
 	}
 	fmt.Println("both Noise responders authenticated the advertised sender")

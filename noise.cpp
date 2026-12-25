@@ -1,6 +1,7 @@
 #include "peer.hpp"
 #include <algorithm>
 #include <memory>
+#include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
@@ -117,9 +118,14 @@ bool authenticated(Bytes pin, Bytes remote, Bytes payload) {
            secp256k1_ecdsa_verify(ctx, &sig, digest(message).data(), &key);
 }
 
+Data identity_bytes(unsigned char tag, const Key& identity) {
+    Data bytes{tag, 36, 8, 1, 18, 32};
+    append(bytes, public_key(identity));
+    return bytes;
+}
+
 Data introduction(Bytes local, Data& identity_field, const Key& identity) {
-    Data payload{10, 36, 8, 1, 18, 32};
-    append(payload, public_key(identity));
+    auto payload = identity_bytes(10, identity);
     identity_field = payload; // Identify uses the same protobuf public key field.
     payload.insert(payload.end(), {18, 64});
     auto message = proof(local);
@@ -140,6 +146,22 @@ NoiseIdentity::NoiseIdentity()
 
 Hash NoiseIdentity::public_key() const {
     return n42::public_key(key);
+}
+
+std::string NoiseIdentity::peer_id() const {
+    // The identity multihash wraps the same Ed25519 message as Noise.
+    auto bytes = identity_bytes(0, key);
+    std::unique_ptr<BIGNUM, decltype(&BN_free)> value(BN_bin2bn(bytes.data(), bytes.size(), nullptr), BN_free);
+    require(bool(value));
+    constexpr std::string_view alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    std::string digits;
+    while (!BN_is_zero(value.get())) {
+        auto digit = BN_div_word(value.get(), 58);
+        require(digit < alphabet.size());
+        digits += alphabet[digit];
+    }
+    digits += '1'; // The single leading zero byte.
+    return {digits.rbegin(), digits.rend()};
 }
 
 bool PeerSocket::send_packet(Bytes bytes) {
