@@ -177,6 +177,16 @@ To select the highest valid checkpoint from the directory created by `checkpoint
 
 Automatic recovery buffers the full recording in memory and verifies the trusted head before checking files. It tries regular files named `HEIGHT.chk` from the last confirmed height down to 1, skipping missing files, symlinks and invalid snapshots. If none pass, it exits with an error and leaves the output untouched. It replays the buffered recording from the selected state and does not repair skipped files. The test truncates `6.chk`, then corrupts `5.chk`. Recovery from heights 5 and 4 produces the same checkpoint bytes as full execution.
 
+Both forms of `resume-recording` accept `-` for standard input. To export the last confirmed checkpoint without updating the source directory, use a separate output path.
+
+```sh
+EXPORT_DIR=$(mktemp -d)
+cat "$D/requests.txt" |
+  ./build/vm/n42-c resume-recording "$D/requests-genesis.json" - 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" auto "$EXPORT_DIR/recovered.chk"
+```
+
+Send the full recording from block 1 and close the pipe. An explicit height streams the input. Automatic recovery buffers it. Neither mode publishes the export until input ends cleanly and verification succeeds.
+
 To continue writing checkpoints in the same directory after an interruption, append `auto` to `checkpoint-recording`. For example, if `5.chk` is valid and `6.chk` is missing, run
 
 ```sh
@@ -192,7 +202,7 @@ cat "$D/requests.txt" |
   ./build/vm/n42-c checkpoint-recording "$D/requests-genesis.json" - 0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 "$D_OUT" auto
 ```
 
-The command buffers the entire input before verification. A read error leaves the directory unchanged. The VM test starts with headers through 4 and damaged checkpoints 4–6. After a pipe read error, resending the full recording resumes at 3 and reproduces checkpoints 4–6 and `headers.txt` byte for byte. If only checkpoint 4 is damaged and 6 is valid, `auto` resumes at 6 and leaves 4 damaged. Omit `auto` to rebuild every confirmed height.
+The command buffers the entire input before verification. A read error leaves the directory unchanged. The VM test starts with headers through 4 and damaged checkpoints 4–6. With `auto`, both `checkpoint-recording` and `resume-recording` reject a pipe read error, a wrong expected head and a missing final reward row. The test compares every cache file and the existing export byte for byte after each rejection. On retry, `resume-recording` with `auto` or explicit height 3 exports the same checkpoint as full replay without changing the cache. Retrying `checkpoint-recording` with `auto` rebuilds checkpoints 4–6 and `headers.txt` byte for byte. If only checkpoint 4 is damaged and 6 is valid, `auto` resumes at 6 and leaves 4 damaged. Omit `auto` to rebuild every confirmed height.
 
 ### Resume without earlier block bodies
 

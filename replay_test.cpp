@@ -6,6 +6,7 @@
 #include <csignal>
 #include <cstdio>
 #include <fcntl.h>
+#include <map>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -411,11 +412,39 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     std::ofstream(history) << four_headers;
     for (const auto& file : {fourth, fifth, last}) std::ofstream(file) << "bad";
     from_stdin = true;
-    feed_pipe(bytes(recording).substr(0, 317), false);
-    ok = ok && run(1, "auto", true) && bytes(temp / "result").empty() &&
-         bytes(temp / "error") == "Cannot read recording from standard input\n" &&
-         bytes(history) == four_headers && bytes(fourth) == "bad" && bytes(fifth) == "bad" && bytes(last) == "bad";
+    auto cache = [&] {
+        std::map<fs::path, std::string> files;
+        for (const auto& entry : fs::directory_iterator(checkpoints))
+            files.emplace(entry.path(), bytes(entry.path()));
+        return files;
+    };
+    const auto original = cache();
+    const auto full = bytes(recording);
+    std::ofstream(resumed) << "keep";
+    for (bool incremental : {true, false}) {
+        auto reject = [&](std::string_view data, bool finish) {
+            feed_pipe(data, finish);
+            ok = ok && run(1, "auto", incremental) && bytes(temp / "result").empty() &&
+                 bytes(temp / "error") == (finish ? "Invalid recording, genesis or expected head\n"
+                                                  : "Cannot read recording from standard input\n") &&
+                 cache() == original && bytes(resumed) == "keep";
+            close_batch();
+        };
+        reject(full, false);
+        head.back() = '7';
+        reject(full, true);
+        head = full_head;
+        reject(full.substr(0, full.rfind("reward ")), true);
+    }
+    feed_pipe(full, true);
+    ok = ok && recover(3) && cache() == original;
     close_batch();
+    prefix = checkpoints / "3.chk";
+    fs::remove(resumed);
+    feed_pipe(full, true);
+    ok = ok && run(0, "3") && bytes(resumed) == bytes(path) && cache() == original;
+    close_batch();
+    prefix = checkpoints;
     ok = ok && recover(3, true) && bytes(history) == verified && bytes(fourth) == source &&
          bytes(fifth) == before && !fs::exists(checkpoints / "7.chk");
     fs::remove_all(checkpoints);
