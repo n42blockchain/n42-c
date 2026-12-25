@@ -724,9 +724,16 @@ int main(int argc, char** argv) {
                 prepared = std::move(collected);
                 CHECK(!receive(offer, block));
                 CHECK(calls == 1);
+                std::array commit_routes{std::ref(client_peer), std::ref(other_peer), std::ref(idle_peer)};
+                auto commit_local = [&](Bytes body) {
+                    return ProfileVoter(wire, g).commit_peers(std::span(commit_routes).first(view == 14 ? 3 : 1),
+                        encode_consensus_gossip(prepared), body, view, [&](Bytes bytes) { ++calls; return sign(bytes); });
+                };
                 if (view == 11) {
                     CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
-                    CHECK(!receive(prepared, block));
+                    CHECK(!commit_local(block));
+                    unsigned char extra;
+                    CHECK(calls == 1 && recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0);
                     CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
                 } else if (view == 13) {
                     secret = secrets[0];
@@ -740,8 +747,17 @@ int main(int argc, char** argv) {
                         unsigned char extra;
                         CHECK(calls == 1 && recv(other_pair[1], &extra, 1, MSG_DONTWAIT) < 0);
                     }
-                    auto second = exchange(topic, encode_consensus_gossip(prepared));
+                    // The collector already has Prepared and the body. No peer echoes either.
+                    const bool local = view == 1 || view == 2 || view == 14;
+                    if (local) CHECK(!commit_local(conflict) && calls == 1);
+                    auto second = local ? commit_local(block) : exchange(topic, encode_consensus_gossip(prepared));
                     CHECK(second && decode_consensus_gossip(second->vote) == packet(3, h.hash, {}, sign(*commit)));
+                    if (local) {
+                        auto sent = frame(1, 0, publication(topic, second->vote));
+                        CHECK(expect(sent));
+                        if (view == 14) CHECK(received(other_pair[1], sent) && received(idle_pair[1], sent));
+                        CHECK(!commit_local(block) && calls == 2);
+                    }
                     collected = collect(prepared, second->vote);
                     CHECK(collected == decide && !published.empty());
                     // Restart before receiving either copy of our own Decide.

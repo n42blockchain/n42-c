@@ -363,6 +363,21 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     return result;
 }
 
+std::optional<ProfileVoter::ConsensusResult> ProfileVoter::commit_peers(
+    std::span<const std::reference_wrapper<PeerSocket>> peers, Bytes prepared, Bytes block,
+    uint64_t current, const std::function<Data(Bytes)>& sign) const {
+    if (!std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
+        !std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return {};
+    auto bare = decode_consensus_gossip(prepared);
+    if (bare.empty() || bare.front() != 4) return {};
+    auto result = handle_consensus(bare, block, current, 0, sign);
+    if (!result) return {};
+    result->vote = encode_consensus_gossip(result->vote);
+    for (PeerSocket& peer : peers)
+        if (peer.can_publish() && !peer.publish_vote(result->vote)) return {};
+    return result;
+}
+
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes packet,
     const std::function<Data(const Hash&)>& lookup, uint64_t current, uint64_t now,
     const std::function<Data(Bytes)>& sign, Topic topic) const {

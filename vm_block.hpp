@@ -51,6 +51,10 @@ public:
     std::optional<ConsensusResult> vote_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint32_t lookup_stream, uint64_t current, uint64_t now,
         const std::function<codec::Data(codec::Bytes)>& sign) const;
+    // Vote directly on a collected Prepared without waiting for a peer echo.
+    std::optional<ConsensusResult> commit_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
+        codec::Bytes prepared, codec::Bytes block, uint64_t current,
+        const std::function<codec::Data(codec::Bytes)>& sign) const;
     struct TimeoutResult {
         uint64_t view;
         codec::Data tc;
