@@ -87,6 +87,8 @@ cmake --build build/vm --parallel 4
 ctest --test-dir build/vm --output-on-failure
 ```
 
+With the shared data, the optional VM suite executes the seven V3 state blocks, including contract creation, storage writes and deletions. It verifies each resulting state root. The test host supports only the single-frame programs used in these fixtures.
+
 The VM test runs SLOTNUM and SSTORE with EVMC ABI 19. It checks the returned slot, storage write and separate regular and state gas charges.
 
 ## State root benchmark
