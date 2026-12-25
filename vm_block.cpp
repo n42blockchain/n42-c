@@ -1,19 +1,22 @@
 #include "vm_block.hpp"
 #include "contract.hpp"
+#include "journal.hpp"
 #include "system_calls.hpp"
 #include <algorithm>
 #include <boost/json.hpp>
 
 namespace n42 {
-ReplayVM::ReplayVM(const boost::json::object& genesis)
+ReplayVM::ReplayVM(const boost::json::object& genesis, bool record)
   : chain_id(genesis.at("config").at("chainId").to_number<uint64_t>()),
     accounts(read_accounts(genesis.at("alloc").as_object()).value()) {
-    state.apply(changes({}, accounts));
+    auto initial = changes({}, accounts);
+    state.apply(initial);
+    if (record) journal = encode_batch(initial);
 }
 
 bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec::Data> raw,
                      std::span<const Reward> paid) {
-    auto result = execute_block(accounts, state, h, chain_id, raw, paid, child);
+    auto result = execute_block(accounts, state, h, chain_id, raw, paid, child, journal ? &*journal : nullptr);
     if (!result || result->receipts.size() != raw.size()) return false;
     if (child) {
         ++checked_blocks;
@@ -24,7 +27,7 @@ bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec
 
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
-    const Header* child) {
+    const Header* child, codec::Data* journal) {
     auto staged = accounts;
     if (!run_system_calls(staged, h, chain)) return {};
     BlockResult result;
@@ -49,6 +52,7 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
             if (!state.rollback(std::move(undo))) throw std::logic_error("state rollback failed");
             return {};
         }
+        if (journal) codec::append(*journal, encode_batch(writes));
     } else state.apply(writes);
     accounts.swap(staged);
     return result;

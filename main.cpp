@@ -4,6 +4,7 @@
 #include "recording.hpp"
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "checkpoint.hpp"
 #endif
 #include <boost/algorithm/hex.hpp>
 #include <fstream>
@@ -20,13 +21,13 @@ int main(int argc, char** argv) try {
     const std::string_view command = argc > 1 ? argv[1] : "";
     bool recording = argc == 5 && command == "verify-recording";
 #ifdef N42_WITH_VM
-    const bool execute = argc == 5 && command == "execute-recording";
+    const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
     recording |= execute;
 #endif
     if (!recording && (argc != 3 || command != "genesis")) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH\n";
+        std::cerr << "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n";
 #endif
         return 2;
     }
@@ -43,9 +44,18 @@ int main(int argc, char** argv) try {
         n42::BlockVisitor visit;
 #ifdef N42_WITH_VM
         std::optional<n42::ReplayVM> vm;
+        std::vector<n42::codec::Hash> roots;
+        n42::Accounts confirmed;
         if (execute) {
-            vm.emplace(*genesis);
-            visit = [&](const auto&... args) { return vm->apply(args...); };
+            vm.emplace(*genesis, argc == 6);
+            visit = [&](const auto& h, const auto* child, auto raw, auto paid) {
+                if (vm->journal) {
+                    // Each header commits its parent, including genesis. Keep the tip speculative.
+                    roots.push_back(h.state_root);
+                    if (!child) confirmed = vm->accounts;
+                }
+                return vm->apply(h, child, raw, paid);
+            };
         }
 #endif
         auto result = n42::verify_recording(*genesis, blocks, n42::codec::unhex(argv[4]), visit);
@@ -53,6 +63,12 @@ int main(int argc, char** argv) try {
             std::cerr << "Invalid recording, genesis or expected head\n";
             return 1;
         }
+#ifdef N42_WITH_VM
+        if (vm && vm->journal && !n42::save_checkpoint(argv[5], *vm->journal, roots, confirmed)) {
+            std::cerr << "Cannot save execution checkpoint\n";
+            return 1;
+        }
+#endif
         std::cout << "{\"blocks\":" << result->blocks << ",\"certificates\":" << result->certificates
                   << ",\"transactions\":" << result->transactions;
 #ifdef N42_WITH_VM

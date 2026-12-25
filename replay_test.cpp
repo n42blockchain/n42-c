@@ -2,6 +2,9 @@
 #include "recording.hpp"
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "checkpoint.hpp"
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 #include <boost/json.hpp>
 #include <filesystem>
@@ -12,7 +15,44 @@
 using namespace n42;
 using namespace n42::codec;
 
-static bool replay(const std::filesystem::path& dir, std::string name, unsigned count, unsigned txs,
+#ifdef N42_WITH_VM
+static bool export_requests(const char* cli, const std::filesystem::path& dir, std::string head,
+                            const std::vector<Hash>& roots) {
+    namespace fs = std::filesystem;
+    auto temp = fs::temp_directory_path() / ("n42-export-" + std::to_string(getpid()));
+    if (!fs::create_directory(temp)) return false;
+    auto path = temp / "state";
+    auto recording = dir / "requests.txt";
+    auto run = [&](int expected) {
+        auto pid = fork();
+        if (pid == 0) {
+            execl(cli, cli, "execute-recording", (dir / "requests-genesis.json").c_str(),
+                  recording.c_str(), head.c_str(), path.c_str(), nullptr);
+            _exit(127);
+        }
+        int status;
+        return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == expected;
+    };
+    bool ok = run(0) && load_checkpoint(path, roots).has_value();
+    fs::remove(path);
+    fs::create_directory(path);
+    ok = ok && run(1);
+    fs::remove(path);
+    fs::copy_file(recording, temp / "bad");
+    std::ofstream(temp / "bad", std::ios::app) << "\nbad\n";
+    recording = temp / "bad";
+    ok = ok && run(1) && !fs::exists(path);
+    recording = dir / "requests.txt";
+    head.back() = '7';
+    std::ofstream(path) << "keep";
+    std::string content;
+    ok = ok && run(1) && std::getline(std::ifstream(path), content) && content == "keep";
+    fs::remove_all(temp);
+    return ok;
+}
+#endif
+
+static bool replay(const char* cli, const std::filesystem::path& dir, std::string name, unsigned count, unsigned txs,
                    std::string_view head) {
     std::ifstream file(dir / (name + "-genesis.json")), blocks(dir / (name + ".txt"));
     auto genesis = parse_genesis_json(std::string(std::istreambuf_iterator<char>(file), {}));
@@ -37,7 +77,9 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
     BlockVisitor visit;
 #ifdef N42_WITH_VM
     ReplayVM vm(*genesis);
+    std::vector<Hash> roots;
     visit = [&](const Header& h, const Header* child, std::span<const Data> raw, std::span<const Reward> paid) {
+        roots.push_back(h.state_root);
         if (h.number == 5 && child) {
             // A rejected deferred root must leave a valid retry possible.
             auto wrong = *child;
@@ -54,6 +96,7 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
     if (!stats || stats->blocks != count || stats->transactions != txs || stats->certificates != count - 1)
         return false;
 #ifdef N42_WITH_VM
+    if (name == "requests" && !export_requests(cli, dir, std::string(head), roots)) return false;
     if (vm.checked_blocks != count - 1 || vm.checked_txs + vm.tip_txs != txs) return false;
     std::cout << name << ": " << vm.checked_blocks << " parent blocks executed, " << vm.checked_txs
               << " transactions, " << vm.tip_txs << " tip transactions without child commitments\n";
@@ -64,7 +107,7 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
 }
 
 int main(int argc, char** argv) {
-    return argc != 2 ||
-        !replay(argv[1], "contracts", 40, 167, "0xc97b14849f0dca9b63ac411531ca65ce66d620a233c766dfd5ce1d67b516499a") ||
-        !replay(argv[1], "requests", 7, 7, "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96");
+    return argc != 3 ||
+        !replay(argv[2], argv[1], "contracts", 40, 167, "0xc97b14849f0dca9b63ac411531ca65ce66d620a233c766dfd5ce1d67b516499a") ||
+        !replay(argv[2], argv[1], "requests", 7, 7, "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96");
 }

@@ -132,6 +132,10 @@ D=../n42-ra/testdata/recorded
 {"blocks":7,"certificates":6,"transactions":7,"checkedBlocks":6,"checkedTransactions":3,"unconfirmedTipTransactions":4}
 ```
 
+To export a checkpoint, append a destination path after the trusted head hash, for example `"$D_OUT/requests.chk"` with `D_OUT` set to a writable output directory. The JSON output stays the same. The command saves only after the recording, expected head and tip execution pass. A validation failure leaves the destination untouched. A save error returns a nonzero status. The directory sync caveat above applies.
+
+For `requests`, the checkpoint contains genesis and blocks 1–6. The replay test reloads it with the seven state roots from headers 1–7 in order. Block 7 has no child to confirm its results. The file does not store the trusted head hash. Keep the verified headers for recovery. CLI resume is pending.
+
 With both fixture repositories, the VM build runs 28 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
