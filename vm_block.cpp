@@ -413,7 +413,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::commit_peers(
     if (!std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
         !std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return {};
     auto bare = decode_consensus_gossip(prepared);
-    if (bare.empty() || bare.front() != 4) return {};
+    if (bare.size() < 13 || bare.front() != 4 ||
+        boost::endian::load_little_u64(bare.data() + 5) != current) return {};
     auto result = handle_consensus(bare, block, current, 0, sign);
     if (!result) return {};
     result->vote = encode_consensus_gossip(result->vote);
@@ -713,15 +714,18 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         reserved = reserve(block, current, view, qc, signature, now);
     } else {
         if ((kind != 4 && kind != 7) || !input.empty()) return {};
-        auto cert = decode_qc(qc);
+        bool learn = kind == 4 && view != current;
+        auto cert = learn ? verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare)
+                          : decode_qc(qc);
         if (!cert || cert->view != view || !std::ranges::equal(hash, cert->block)) return {};
         if (!load_block(requested)) return {};
-        if (kind == 7) {
-            auto next = enter_commit(current, qc, block);
+        if (kind == 7 || learn) {
+            auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare)
+                              : enter_commit(current, qc, block);
             if (!next) return {};
             return ConsensusResult{*next, {}};
         }
-        if (!sign || current != view) return {};
+        if (!sign) return {};
         reserved = reserve_commit(current, qc, block);
     }
     if (!reserved) return {};

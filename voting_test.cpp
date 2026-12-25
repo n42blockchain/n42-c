@@ -1051,6 +1051,38 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(refused, g).enter_commit(4, current == 1 ? decision : final_qc, block) == 4);
                     CHECK(ProfileVoter(refused, g).recover().value().block == h.hash);
                 }
+                // AM48 §1.2: Prepared outside the voting view carries an independent lock.
+                for (unsigned current : {2, 4}) {
+                    RoundOne receiver = late;
+                    receiver.directory = dir / ("prepared-" + std::to_string(current));
+                    CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                    auto high = future(VotePhase::prepare, h.hash);
+                    auto proof = packet(4, h.hash, high);
+                    proof[5] = 3;
+                    auto reopen = [&] { return ProfileVoter(receiver, g); };
+                    auto wrong = packet(4, h.hash, final_qc);
+                    wrong[5] = 3;
+                    CHECK(!reopen().handle_consensus(wrong, block, current, h.time, {}));
+                    CHECK(!reopen().handle_consensus(proof, conflict, current, h.time, {}));
+                    auto gossip = encode_consensus_gossip(proof);
+                    CHECK(!reopen().commit_peers(partial, gossip, block, current, sign));
+                    unsigned char id = 25 + current;
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, gossip))));
+                    CHECK(other_script.send_all(frame(id, 2, hello)));
+                    CHECK(other_script.send_all(frame(id, 0, by_hash)));
+                    CHECK(other_script.send_all(frame(id, 4, answer)));
+                    unsigned signatures = 0;
+                    auto result = reopen().vote_peer(other_peer, id, current, h.time,
+                        [&](Bytes bytes) { ++signatures; return sign(bytes); });
+                    CHECK(result && result->view == 4 && result->vote.empty() && !signatures);
+                    CHECK(reopen().recover().value().block == genesis);
+                    CHECK(!reopen().enter_commit(4, rival_qc, conflict));
+                    CHECK(reopen().reserve_timeout(4).value().high_qc == high);
+                    auto final = packet(7, h.hash, final_qc);
+                    final[5] = 3;
+                    CHECK(reopen().handle_consensus(final, block, 4, h.time, {}));
+                    CHECK(reopen().recover().value().block == h.hash);
+                }
                 secret = secrets[3];
                 CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
                 auto next = ProfileVoter(lagging, g).timeout_peers(routes, stream, 2, sign);
