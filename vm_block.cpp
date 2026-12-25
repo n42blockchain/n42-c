@@ -495,13 +495,13 @@ static std::optional<PeerSocket::Publication> next_consensus(
     for (;;) {
         bool stale = false;
         auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
+            if (item.held_for_commit && item.replay_after == current && retry_held && retry_held(item))
+                return true;
             if (item.inspected_timeout) return false;
             auto decoded = decode_consensus_gossip(item.packet);
             Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
             if (bare.size() >= 13) {
                 auto view = boost::endian::load_little_u64(bare.data() + 5);
-                if (item.held_for_commit && item.replay_after == current && retry_held && retry_held(item))
-                    return true;
                 if (item.replay_after && view >= current &&
                     (view != current || finalized < item.replay_after)) return false;
                 if (is_vote(bare) || item.replay_after) stale = view < current;
@@ -527,12 +527,14 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     auto routed = [&] {
         return std::ranges::any_of(peers, [](PeerSocket& peer) { return peer.can_publish(); });
     };
-    bool needs_vote = false, retain_share = false;
+    bool needs_vote = false, retain_share = false, retry_timeout = false;
     Data parent;
     auto message = next_consensus(peers, local, current, finalized, [&](Bytes bare, bool decisions) {
         if (decisions) return true;
         if (timeout_with_qc(bare, finalized + 1)) {
-            retain_share = boost::endian::load_little_u64(bare.data() + 5) >= current;
+            auto view = boost::endian::load_little_u64(bare.data() + 5);
+            retain_share = view >= current;
+            retry_timeout = view > current && boost::endian::load_little_u64(bare.data() + 17) == current;
             return true;
         }
         if (!bare.empty() && bare[0] == 5) return false;
@@ -546,6 +548,13 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     });
     if (!message || (needs_vote && !routed())) return {};
     if (message->held_for_commit && message->replay_after == current) {
+        if (message->inspected_timeout) {
+            // Recheck B+ against the saved CommitVote body. Keep the share for its own TC.
+            message->held_for_commit = false;
+            message->replay_after = 0;
+            if (!message->retain()) return {};
+            return handle_gossip(message->packet, [&](const Hash&) { return parent; }, current, now, {});
+        }
         // An external collector can close without a local CommitVote or saved body.
         auto result = handle_consensus(decode_consensus_gossip(message->packet), parent, current, now, {},
             [&](const Hash& hash) { return message->source.get().proposal_block(lookup_stream, hash); });
@@ -556,7 +565,11 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     }
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         // Only verified Timeout shares may stay queued for their own view.
-        if (retain_share && !message->retain_timeout()) return Data{};
+        if (retain_share) {
+            message->held_for_commit = retry_timeout;
+            message->replay_after = retry_timeout ? current : 0;
+            if (!message->retain_timeout()) return Data{};
+        }
         auto block = message->source.get().proposal_block(lookup_stream, hash);
         // A PRUNE can arrive during lookup. Do not consume a vote without a route.
         if (needs_vote && !routed()) return Data{};
