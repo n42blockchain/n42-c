@@ -96,7 +96,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
                                                 std::istream* history, uint64_t* failed_row,
                                                 std::optional<uint64_t>* unexpected_height,
-                                                int range_fd, uint64_t count) try {
+                                                std::span<const int> ranges, uint64_t count) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
@@ -162,10 +162,15 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         ++stats.transactions;
         return true;
     };
-    if (range_fd >= 0) {
-        if (!request_range(range_fd, count)) return {};
-        while (stats.blocks < count) {
-            auto block = read_body(range_fd, chain.front().hash);
+    for (int fd : ranges) {
+        if (stats.blocks == count) break;
+        auto start = stats.blocks + 1;
+        auto length = std::min<uint64_t>(count - stats.blocks, 1024);
+        if (!request_range(fd, start, length)) return {};
+        for (uint64_t i = 0; i < length; ++i) {
+            // Only a clean EOF between complete bodies permits continuation.
+            if (i && range_finished(fd)) break;
+            auto block = read_body(fd, chain.front().hash);
             Bytes encoded = block;
             auto fields = take(encoded, true).value();
             if (!encoded.empty()) return {};
@@ -190,8 +195,9 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                 paid.push_back(item);
             }
         }
-        if (!range_finished(range_fd)) return {};
+        if (!range_finished(fd)) return {};
     }
+    if (!input && stats.blocks != count) return {};
     for (std::string line; input && std::getline(history && stats.blocks < headers_only ? *history : *input, line);) {
         if (failed_row && history && stats.blocks < headers_only) *failed_row = stats.blocks + 1;
         std::istringstream row(line);
@@ -222,12 +228,12 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
                                                 std::istream* history, uint64_t* failed_row,
                                                 std::optional<uint64_t>* unexpected_height) {
     return verify_blocks(genesis, &input, expected_head, visit, headers_only, history, failed_row,
-                         unexpected_height, -1, 0);
+                         unexpected_height, {}, 0);
 }
 
-std::optional<RecordingStats> verify_range(const boost::json::object& genesis, int fd, uint64_t count,
+std::optional<RecordingStats> verify_range(const boost::json::object& genesis, std::span<const int> ranges, uint64_t count,
                                            Bytes expected_head, const BlockVisitor& visit) {
-    if (fd < 0 || !visit) return {};
-    return verify_blocks(genesis, nullptr, expected_head, visit, 0, nullptr, nullptr, nullptr, fd, count);
+    if (ranges.empty() || !visit) return {};
+    return verify_blocks(genesis, nullptr, expected_head, visit, 0, nullptr, nullptr, nullptr, ranges, count);
 }
 }

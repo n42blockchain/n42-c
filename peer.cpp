@@ -209,13 +209,13 @@ std::optional<uint64_t> peer_status(int fd, const codec::Hash& genesis, uint64_t
     return head;
 }
 
-bool request_range(int fd, uint64_t count) {
-    if (!count || count > 1024 || !negotiate(fd, "/rpc/bodies_by_range/1/ssz_snappy")) return false;
+bool request_range(int fd, uint64_t start, uint64_t count) {
+    if (!start || !count || count > 1024 || !negotiate(fd, "/rpc/bodies_by_range/1/ssz_snappy")) return false;
     codec::Data request(52);
     request[0] = 20;
     for (size_t i = 0; i < 8; ++i) request[4 + i] = count >> (8 * i);
     request[12] = 1; // Step
-    request[44] = 1; // Start at height 1, in the last SSZ limb.
+    for (size_t i = 0; i < 8; ++i) request[44 + i] = start >> (8 * i);
     return send_all(fd, frame(request)) && !shutdown(fd, SHUT_WR);
 }
 
@@ -229,7 +229,7 @@ codec::Data read_body(int fd, const codec::Hash& genesis) {
 bool range_finished(int fd) {
     unsigned char extra;
     ssize_t n;
-    do n = recv(fd, &extra, 1, 0); while (n < 0 && errno == EINTR);
+    do n = recv(fd, &extra, 1, MSG_PEEK); while (n < 0 && errno == EINTR);
     return n == 0;
 }
 }

@@ -23,6 +23,6 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
                                                 std::optional<uint64_t>* unexpected_height = nullptr);
 
 // Stage visitor effects privately until the complete range matches a trusted head.
-std::optional<RecordingStats> verify_range(const boost::json::object& genesis, int fd, uint64_t count,
+std::optional<RecordingStats> verify_range(const boost::json::object& genesis, std::span<const int> ranges, uint64_t count,
                                            codec::Bytes expected_head, const BlockVisitor& visit);
 }

@@ -10,6 +10,7 @@
 #include "checkpoint.hpp"
 #include <algorithm>
 #include <charconv>
+#include <vector>
 #include <sstream>
 #endif
 #include <boost/algorithm/hex.hpp>
@@ -30,7 +31,7 @@ int main(int argc, char** argv) try {
     bool recording = argc == 5 && command == "verify-recording";
     bool from_stdin = false;
 #ifdef N42_WITH_VM
-    sync = argc == 5 && command == "peer-sync";
+    sync = argc >= 5 && command == "peer-sync";
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
     const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
     const bool extend = argc == 7 && command == "checkpoint-suffix";
@@ -44,7 +45,7 @@ int main(int argc, char** argv) try {
     if (!sync && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c peer-sync GENESIS RANGE_FD HEAD_HASH\n"
+        std::cerr << "       n42-c peer-sync GENESIS RANGE_FD... HEAD_HASH\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
@@ -301,18 +302,24 @@ int main(int argc, char** argv) try {
         if (!head) return 1;
 #ifdef N42_WITH_VM
         if (sync) {
-            int fd;
-            std::string_view arg(argv[3]);
-            auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), fd);
-            if (ec != std::errc{} || end != arg.data() + arg.size() || fd < 3 || *head < 2) return 1;
-            for (int option : {SO_RCVTIMEO, SO_SNDTIMEO})
-                if (setsockopt(fd, SOL_SOCKET, option, &timeout, sizeof timeout)) return 1;
-            auto target = n42::codec::unhex(argv[4]);
+            if (*head < 2) return 1;
+            std::vector<int> ranges;
+            for (int i = 3; i < argc - 1; ++i) {
+                int fd;
+                std::string_view arg(argv[i]);
+                auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), fd);
+                if (ec != std::errc{} || end != arg.data() + arg.size() || fd < 3) return 1;
+                for (int option : {SO_RCVTIMEO, SO_SNDTIMEO})
+                    if (setsockopt(fd, SOL_SOCKET, option, &timeout, sizeof timeout)) return 1;
+                ranges.push_back(fd);
+            }
+            auto target = n42::codec::unhex(argv[argc - 1]);
+            auto count = std::min<uint64_t>(*head, 1024 * ranges.size());
             n42::ReplayVM vm(*genesis);
             auto apply = [&](const auto& h, const auto* child, auto raw, auto paid) {
                 return !child || vm.apply(h, child, raw, paid);
             };
-            if (!n42::verify_range(*genesis, fd, std::min<uint64_t>(*head, 1024), target, apply)) return 1;
+            if (!n42::verify_range(*genesis, ranges, count, target, apply)) return 1;
             std::cout << "{\"importedHeight\":" << vm.checked_blocks
                       << ",\"checkedTransactions\":" << vm.checked_txs << "}\n";
             return std::cout ? 0 : 1;
