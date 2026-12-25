@@ -652,7 +652,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
             }
         };
         auto retry_headers = [&](int height, const auto& report) {
-            feed_pipe(full, true);
+            feed_pipe(suffix ? longer_tail : full, true);
             ok = ok && recover(height, true) && bytes(temp / "result") == report &&
                  bytes(temp / "error").empty() && cache() == clean;
             close_batch();
@@ -704,6 +704,13 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
                 }
                 read_only = false;
                 retry_headers(height, report);
+                if (height == 4) {
+                    for (const auto& entry : truncated) std::ofstream(entry.first) << entry.second;
+                    ok = ok && cache() == truncated;
+                    suffix = true;
+                    retry_headers(height, report);
+                    suffix = false;
+                }
             };
             check_fallback(5, height_five_report);
             if (lost && !fresh) check_fallback(4, height_four_report);
