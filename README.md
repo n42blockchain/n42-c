@@ -311,7 +311,11 @@ If the directory sync fails after renaming `headers.txt`, the command exits with
 
 You can replace the final `5` with `auto` to infer H from the number of rows in a nonempty `headers.txt`. The command rechecks the combined chain against the trusted head and requires a valid checkpoint at exactly H. It ignores newer checkpoint files when choosing H. It cannot fall back to an earlier checkpoint because the suffix lacks the intervening bodies.
 
-If either suffix command in `auto` mode cannot load or verify `H.chk`, it reports the checkpoint height. Use `checkpoint-recording` with the full recording to recover. The VM test restores the old headers through height 4, corrupts `4.chk` and resends blocks 5–7. Both commands exit with `Cannot verify execution checkpoint at height 4`, print no success report and leave the headers and checkpoints 4–6 unchanged.
+If `checkpoint-suffix` cannot load or verify `H.chk`, both an explicit height and `auto` report the failed height. Retry with `checkpoint-recording` from block 1 using `auto` and the same trusted head. If no confirmed checkpoint passes, omit `auto` to rebuild from genesis.
+
+The VM test sends block 7 with a missing `6.chk` or a `contracts` checkpoint in its place. Both height 6 and `auto` reject the suffix without changing the cache. With checkpoints 4 and 5 also damaged and `6.chk` missing, full replay with `auto` resumes at 3 and restores checkpoints 4–6 and the headers byte for byte.
+
+A separate case restores the old headers through height 4, corrupts `4.chk` and resends blocks 5–7. Both suffix commands in `auto` mode exit with `Cannot verify execution checkpoint at height 4`, print no success report and leave the headers and checkpoints 4–6 unchanged.
 
 ### VM test coverage
 

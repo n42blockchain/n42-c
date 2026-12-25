@@ -348,10 +348,11 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     auto fourth = checkpoints / "4.chk";
     std::ofstream(fourth, std::ios::app) << "bad";
     const std::string retry_full = "Retry with resume-recording from block 1 using auto\n";
+    const std::string retry_repair = "Retry with checkpoint-recording from block 1 using auto\n";
     for (bool extend : {false, true}) {
         feed_pipe(longer_tail, true);
         ok = ok && run(1, "auto", extend) && bytes(temp / "result").empty() &&
-             bytes(temp / "error") == "Cannot verify execution checkpoint at height 4\n" + (extend ? "" : retry_full) &&
+             bytes(temp / "error") == "Cannot verify execution checkpoint at height 4\n" + (extend ? retry_repair : retry_full) &&
              bytes(history) == four_headers && bytes(fourth) == source + "bad" &&
              bytes(fifth) == before && bytes(last) == bytes(path) && !fs::exists(checkpoints / "7.chk");
         close_batch();
@@ -425,7 +426,7 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     read_only = true;
     auto retry_with_full = [&](std::string explicit_error, std::string auto_error, bool repair = false) {
         auto original = cache();
-        const std::string retry = repair ? "Retry with checkpoint-recording from block 1 using auto\n" : retry_full;
+        const auto& retry = repair ? retry_repair : retry_full;
         suffix = true;
         for (const char* height : {"auto", "6"}) {
             feed_pipe(tail.substr(tail.find("block ", 1)), true);
@@ -562,12 +563,14 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         const auto mixed = cache();
         // Block 7 alone cannot bridge the gap back to the usable checkpoint at 3.
         suffix = true;
-        for (const char* height : {"auto", "6"}) {
-            feed_pipe(tail.substr(tail.find("block ", 1)), true);
-            ok = ok && run(1, height) && bytes(temp / "result").empty() &&
-                 bytes(temp / "error") == "Cannot verify execution checkpoint at height 6\n" + retry_full &&
-                 cache() == mixed && bytes(resumed) == "keep";
-            close_batch();
+        for (bool extend : {false, true}) {
+            for (const char* height : {"auto", "6"}) {
+                feed_pipe(tail.substr(tail.find("block ", 1)), true);
+                ok = ok && run(1, height, extend) && bytes(temp / "result").empty() &&
+                     bytes(temp / "error") == "Cannot verify execution checkpoint at height 6\n" + (extend ? retry_repair : retry_full) &&
+                     cache() == mixed && bytes(resumed) == "keep";
+                close_batch();
+            }
         }
         suffix = false;
         check_read_only("auto", mixed, "");
