@@ -7,10 +7,9 @@
 #include <sys/socket.h>
 
 namespace n42 {
-namespace {
 using namespace codec;
 
-bool send_all(int fd, Bytes bytes) {
+bool PeerSocket::send_raw(Bytes bytes) {
     while (!bytes.empty()) {
         auto n = send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
         if (n < 0 && errno == EINTR) continue;
@@ -20,7 +19,7 @@ bool send_all(int fd, Bytes bytes) {
     return true;
 }
 
-bool receive(int fd, std::span<unsigned char> bytes) {
+bool PeerSocket::read_raw(std::span<unsigned char> bytes) {
     while (!bytes.empty()) {
         auto n = recv(fd, bytes.data(), bytes.size(), 0);
         if (n < 0 && errno == EINTR) continue;
@@ -30,19 +29,20 @@ bool receive(int fd, std::span<unsigned char> bytes) {
     return true;
 }
 
+namespace {
 enum : unsigned char { data = 0, update = 1, ping = 2 };
 enum : unsigned char { syn = 1, ack = 2, fin = 4, reset = 8 };
 
-bool send_header(int fd, unsigned char kind, unsigned char flags, uint32_t id, uint32_t value) {
+bool send_header(PeerSocket& socket, unsigned char kind, unsigned char flags, uint32_t id, uint32_t value) {
     uint32_t words[]{htonl((uint32_t(kind) << 16) | flags), htonl(id), htonl(value)};
-    return send_all(fd, {reinterpret_cast<const unsigned char*>(words), sizeof words});
+    return socket.send_all({reinterpret_cast<const unsigned char*>(words), sizeof words});
 }
 }
 
 bool PeerStream::write(Bytes bytes, bool finish) {
     // Negotiation and our single request fit in the initial send window.
-    if (id && !send_header(fd, data, finish ? fin : 0, id, bytes.size())) return false;
-    return send_all(fd, bytes) && (id || !finish || !shutdown(fd, SHUT_WR));
+    if (id && !send_header(socket, data, finish ? fin : 0, id, bytes.size())) return false;
+    return socket.send_all(bytes) && (id || !finish || !shutdown(socket.fd, SHUT_WR));
 }
 
 bool PeerStream::next_frame() {
@@ -50,27 +50,27 @@ bool PeerStream::next_frame() {
     if (remaining || ended || failed) return !failed;
     failed = true;
     if (consumed >= window / 2) {
-        if (!send_header(fd, update, 0, id, consumed)) return false;
+        if (!send_header(socket, update, 0, id, consumed)) return false;
         consumed = 0;
     }
     // Bound control traffic between data frames. Never treat transport EOF as FIN.
     for (int i = 0; i < 128; ++i) {
         uint32_t words[3];
-        if (!receive(fd, {reinterpret_cast<unsigned char*>(words), sizeof words})) return false;
+        if (!socket.receive({reinterpret_cast<unsigned char*>(words), sizeof words})) return false;
         auto tag = ntohl(words[0]), stream = ntohl(words[1]), value = ntohl(words[2]);
         auto kind = tag >> 16, flags = tag & 0xffff;
         if (kind == ping && !stream && flags == syn) {
-            if (!send_header(fd, ping, ack, 0, value)) return false;
+            if (!send_header(socket, ping, ack, 0, value)) return false;
             continue;
         }
         if (kind > update || !stream || flags > 15) return false;
         if (!(stream & 1)) {
             // Decline unsolicited inbound streams, including identify.
-            if ((flags & syn) && !send_header(fd, update, reset, stream, 0)) return false;
+            if ((flags & syn) && !send_header(socket, update, reset, stream, 0)) return false;
             if (kind == data) {
                 if (value > window) return false;
                 Data discard(value);
-                if (!receive(fd, discard)) return false;
+                if (!socket.receive(discard)) return false;
             }
             continue;
         }
@@ -91,11 +91,11 @@ bool PeerStream::next_frame() {
 }
 
 bool PeerStream::read(std::span<unsigned char> bytes) {
-    if (!id) return receive(fd, bytes);
+    if (!id) return socket.receive(bytes);
     while (!bytes.empty()) {
         if (!next_frame() || !remaining) return false;
         auto n = std::min<size_t>(remaining, bytes.size());
-        if (!receive(fd, bytes.first(n))) return false;
+        if (!socket.receive(bytes.first(n))) return false;
         remaining -= n;
         bytes = bytes.subspan(n);
     }
@@ -103,7 +103,7 @@ bool PeerStream::read(std::span<unsigned char> bytes) {
 }
 
 bool PeerStream::negotiate(std::string_view protocol) {
-    if (id && !send_header(fd, update, syn, id, 0)) return false;
+    if (id && !send_header(socket, update, syn, id, 0)) return false;
     for (auto line : {std::string_view("/multistream/1.0.0"), protocol}) {
         Data message{static_cast<unsigned char>(line.size() + 1)};
         message.insert(message.end(), line.begin(), line.end());
@@ -266,9 +266,9 @@ Data read_chunk(PeerStream& stream, size_t limit) {
 }
 }
 
-std::optional<uint64_t> peer_status(int fd, const codec::Hash& genesis, uint64_t height, bool yamux) {
-    if (yamux && !PeerStream(fd).negotiate("/yamux/1.0.0")) return {};
-    PeerStream stream(fd, yamux ? 1 : 0);
+std::optional<uint64_t> peer_status(PeerSocket& socket, const codec::Hash& genesis, uint64_t height, bool yamux) {
+    if (yamux && !PeerStream(socket).negotiate("/yamux/1.0.0")) return {};
+    PeerStream stream(socket, yamux ? 1 : 0);
     if (!stream.negotiate("/rpc/status/1/ssz_snappy")) return {};
     codec::Data local(status_size);
     std::copy(std::begin(offsets), std::end(offsets), local.begin());
@@ -308,7 +308,7 @@ bool PeerStream::finished() {
     if (id) return next_frame() && ended && !remaining;
     unsigned char extra;
     ssize_t n;
-    do n = recv(fd, &extra, 1, MSG_PEEK); while (n < 0 && errno == EINTR);
+    do n = recv(socket.fd, &extra, 1, MSG_PEEK); while (n < 0 && errno == EINTR);
     return n == 0;
 }
 }

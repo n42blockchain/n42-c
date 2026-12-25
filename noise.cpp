@@ -1,0 +1,215 @@
+#include "peer.hpp"
+#include <algorithm>
+#include <memory>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/sha.h>
+#include <secp256k1.h>
+#include <stdexcept>
+
+namespace n42 {
+namespace {
+using namespace codec;
+
+void require(bool ok) {
+    if (!ok) throw std::runtime_error("Noise transport failed");
+}
+
+using Key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+using Context = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+
+Hash public_key(const Key& key) {
+    Hash out;
+    size_t n = out.size();
+    require(key && EVP_PKEY_get_raw_public_key(key.get(), out.data(), &n) == 1 && n == out.size());
+    return out;
+}
+
+Hash agree(const Key& key, Bytes peer) {
+    Key remote(EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, nullptr, peer.data(), peer.size()), EVP_PKEY_free);
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(EVP_PKEY_CTX_new(key.get(), nullptr), EVP_PKEY_CTX_free);
+    Hash secret;
+    size_t n = secret.size();
+    require(remote && ctx && EVP_PKEY_derive_init(ctx.get()) == 1 &&
+            EVP_PKEY_derive_set_peer(ctx.get(), remote.get()) == 1 &&
+            EVP_PKEY_derive(ctx.get(), secret.data(), &n) == 1 && n == secret.size());
+    return secret;
+}
+
+Hash digest(Bytes data) {
+    Hash out;
+    require(SHA256(data.data(), data.size(), out.data()));
+    return out;
+}
+
+// Noise revision 34, HKDF with two outputs. The first replaces the chaining key.
+Hash derive(Hash& chain, Bytes input) {
+    auto mac = [](const Hash& key, Bytes bytes) {
+        Hash out;
+        require(HMAC(EVP_sha256(), key.data(), key.size(), bytes.data(), bytes.size(), out.data(), nullptr));
+        return out;
+    };
+    auto prk = mac(chain, input);
+    chain = mac(prk, Data{1});
+    Data second(chain.begin(), chain.end());
+    second.push_back(2);
+    return mac(prk, second);
+}
+
+Data crypt(bool encrypt, const Hash& key, uint64_t counter, Bytes aad, Bytes input) {
+    require(counter != UINT64_MAX && (encrypt || input.size() >= 16));
+    unsigned char nonce[12]{};
+    for (int i = 0; i < 8; ++i) nonce[4 + i] = counter >> (8 * i);
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    auto c = ctx.get();
+    require(c && EVP_CipherInit_ex(c, EVP_chacha20_poly1305(), nullptr, key.data(), nonce, encrypt) == 1);
+    if (!encrypt) {
+        auto tag = input.last(16);
+        input = input.first(input.size() - 16);
+        require(EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_TAG, 16, const_cast<unsigned char*>(tag.data())) == 1);
+    }
+    Data out(input.size() + 16);
+    int n, tail;
+    if (!aad.empty()) require(EVP_CipherUpdate(c, nullptr, &n, aad.data(), aad.size()) == 1);
+    require(EVP_CipherUpdate(c, out.data(), &n, input.data(), input.size()) == 1 &&
+            EVP_CipherFinal_ex(c, out.data() + n, &tail) == 1 && n + tail == int(input.size()));
+    if (encrypt) require(EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, 16, out.data() + n + tail) == 1);
+    else out.resize(input.size());
+    return out;
+}
+
+Data proof(Bytes key) {
+    constexpr std::string_view domain = "noise-libp2p-static-key:";
+    Data message(domain.begin(), domain.end());
+    append(message, key);
+    return message;
+}
+
+// Canonical libp2p key and signature fields without extensions.
+bool authenticated(Bytes pin, Bytes remote, Bytes payload) {
+    bool ed = pin.size() == 32;
+    Data prefix{10, static_cast<unsigned char>(4 + pin.size()), 8, static_cast<unsigned char>(ed ? 1 : 2),
+                18, static_cast<unsigned char>(pin.size())};
+    append(prefix, pin);
+    prefix.push_back(18);
+    if (payload.size() <= prefix.size() || !std::equal(prefix.begin(), prefix.end(), payload.begin())) return false;
+    auto signature = payload.subspan(prefix.size() + 1);
+    if (signature.size() != payload[prefix.size()] || signature.empty()) return false;
+    auto message = proof(remote);
+    if (ed) {
+        Key key(EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, pin.data(), pin.size()), EVP_PKEY_free);
+        Context ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        return key && ctx && EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) == 1 &&
+               EVP_DigestVerify(ctx.get(), signature.data(), signature.size(), message.data(), message.size()) == 1;
+    }
+    auto ctx = secp256k1_context_static;
+    secp256k1_pubkey key;
+    secp256k1_ecdsa_signature sig;
+    return secp256k1_ec_pubkey_parse(ctx, &key, pin.data(), pin.size()) &&
+           secp256k1_ecdsa_signature_parse_der(ctx, &sig, signature.data(), signature.size()) &&
+           secp256k1_ecdsa_verify(ctx, &sig, digest(message).data(), &key);
+}
+
+Data introduction(Bytes local) {
+    Key identity(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"), EVP_PKEY_free);
+    Data payload{10, 36, 8, 1, 18, 32};
+    append(payload, public_key(identity));
+    payload.insert(payload.end(), {18, 64});
+    auto message = proof(local);
+    Context ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    size_t n = 64;
+    auto pos = payload.size();
+    payload.resize(pos + n);
+    require(ctx && EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, identity.get()) == 1 &&
+            EVP_DigestSign(ctx.get(), payload.data() + pos, &n, message.data(), message.size()) == 1 && n == 64);
+    return payload;
+}
+}
+
+bool PeerSocket::send_packet(Bytes bytes) {
+    unsigned char length[]{static_cast<unsigned char>(bytes.size() >> 8), static_cast<unsigned char>(bytes.size())};
+    return bytes.size() <= 65535 && send_raw(length) && send_raw(bytes);
+}
+
+Data PeerSocket::read_packet() {
+    unsigned char length[2];
+    require(read_raw(length));
+    Data packet(length[0] * 256 + length[1]);
+    require(read_raw(packet));
+    return packet;
+}
+
+bool PeerSocket::noise(Bytes identity) {
+    if (encrypted || (identity.size() != 32 && identity.size() != 33) ||
+        !PeerStream(*this).negotiate("/noise")) return false;
+    constexpr std::string_view name = "Noise_XX_25519_ChaChaPoly_SHA256";
+    Hash chain;
+    static_assert(name.size() == chain.size());
+    std::copy(name.begin(), name.end(), chain.begin());
+    auto transcript = chain;
+    auto mix = [&](Bytes bytes) {
+        Data data(transcript.begin(), transcript.end());
+        append(data, bytes);
+        transcript = digest(data);
+    };
+    mix({}); // Empty prologue.
+    Key ephemeral(EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519"), EVP_PKEY_free);
+    auto e = public_key(ephemeral);
+    mix(e);
+    mix({}); // Empty first payload.
+    if (!send_packet(e)) return false;
+
+    // Responder: e, ee, s, es, signed identity.
+    auto packet = read_packet();
+    if (packet.size() < 96) return false;
+    Bytes reply(packet);
+    auto peer_e = reply.first(32);
+    mix(peer_e);
+    auto key = derive(chain, agree(ephemeral, peer_e));
+    auto sealed = reply.subspan(32, 48);
+    auto remote = crypt(false, key, 0, transcript, sealed);
+    mix(sealed);
+    key = derive(chain, agree(ephemeral, remote));
+    if (!authenticated(identity, remote, crypt(false, key, 0, transcript, reply.subspan(80)))) return false;
+    mix(reply.subspan(80));
+
+    // Initiator: s, se, signed identity. All local keys last one connection.
+    Key local(EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519"), EVP_PKEY_free);
+    auto pub = public_key(local);
+    auto response = crypt(true, key, 1, transcript, pub);
+    mix(response);
+    key = derive(chain, agree(local, peer_e));
+    append(response, crypt(true, key, 0, transcript, introduction(pub)));
+    if (!send_packet(response)) return false;
+    receiving = derive(chain, {});
+    sending = chain;
+    encrypted = true;
+    return true;
+}
+
+bool PeerSocket::send_all(Bytes bytes) {
+    if (!encrypted) return send_raw(bytes);
+    while (!bytes.empty()) {
+        auto part = bytes.first(std::min<size_t>(65519, bytes.size()));
+        if (!send_packet(crypt(true, sending, sent++, {}, part))) return false;
+        bytes = bytes.subspan(part.size());
+    }
+    return true;
+}
+
+bool PeerSocket::receive(std::span<unsigned char> bytes) {
+    if (!encrypted) return read_raw(bytes);
+    while (!bytes.empty()) {
+        if (offset == pending.size()) {
+            pending = crypt(false, receiving, received++, {}, read_packet());
+            if (pending.empty()) return false;
+            offset = 0;
+        }
+        auto n = std::min(bytes.size(), pending.size() - offset);
+        std::copy_n(pending.data() + offset, n, bytes.data());
+        offset += n;
+        bytes = bytes.subspan(n);
+    }
+    return true;
+}
+}

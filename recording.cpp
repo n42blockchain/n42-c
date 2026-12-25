@@ -96,7 +96,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
                                                 std::istream* history, uint64_t* failed_row,
                                                 std::optional<uint64_t>* unexpected_height,
-                                                std::span<const int> ranges, uint64_t count, int yamux_fd) try {
+                                                std::span<const int> ranges, uint64_t count, PeerSocket* yamux) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
@@ -164,9 +164,10 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     };
     // The status RPC used stream 1. Dialers allocate odd stream IDs.
     for (uint64_t id = 3; stats.blocks < count; id += 2) {
-        if (id > UINT32_MAX || (yamux_fd < 0 && ranges.empty())) return {};
-        PeerStream stream(yamux_fd < 0 ? ranges.front() : yamux_fd, yamux_fd < 0 ? 0 : id);
-        if (yamux_fd < 0) ranges = ranges.subspan(1);
+        if (id > UINT32_MAX || (!yamux && ranges.empty())) return {};
+        PeerSocket direct(yamux ? -1 : ranges.front());
+        PeerStream stream(yamux ? *yamux : direct, yamux ? id : 0);
+        if (!yamux) ranges = ranges.subspan(1);
         auto start = stats.blocks + 1;
         auto length = std::min<uint64_t>(count - stats.blocks, 1024);
         if (!stream.request_range(start, length)) return {};
@@ -231,12 +232,12 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
                                                 std::istream* history, uint64_t* failed_row,
                                                 std::optional<uint64_t>* unexpected_height) {
     return verify_blocks(genesis, &input, expected_head, visit, headers_only, history, failed_row,
-                         unexpected_height, {}, 0, -1);
+                         unexpected_height, {}, 0, nullptr);
 }
 
 std::optional<RecordingStats> verify_range(const boost::json::object& genesis, std::span<const int> ranges, uint64_t count,
-                                           Bytes expected_head, const BlockVisitor& visit, int yamux_fd) {
-    if ((yamux_fd < 0 && ranges.empty()) || !visit) return {};
-    return verify_blocks(genesis, nullptr, expected_head, visit, 0, nullptr, nullptr, nullptr, ranges, count, yamux_fd);
+                                           Bytes expected_head, const BlockVisitor& visit, PeerSocket* yamux) {
+    if ((!yamux && ranges.empty()) || !visit) return {};
+    return verify_blocks(genesis, nullptr, expected_head, visit, 0, nullptr, nullptr, nullptr, ranges, count, yamux);
 }
 }

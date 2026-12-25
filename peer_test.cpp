@@ -38,7 +38,8 @@ static bool exchange(const Hash& genesis, uint64_t height, const Data& request,
         if (!expect(request) || recv(fd[1], &extra, 1, 0) != 0) return false;
         return send_bytes(answer) && shutdown(fd[1], SHUT_WR) == 0;
     });
-    auto result = n42::peer_status(fd[0], genesis, height);
+    n42::PeerSocket socket(fd[0]);
+    auto result = n42::peer_status(socket, genesis, height);
     close(fd[0]);
     bool ok = peer.get();
     close(fd[1]);

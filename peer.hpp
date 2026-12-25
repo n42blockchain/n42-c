@@ -2,19 +2,40 @@
 #include "codec.hpp"
 
 namespace n42 {
-// Borrow a fresh substream, or negotiate yamux on a post-Noise socket.
+// One borrowed connection. Keep transport counters and unread plaintext across streams.
+class PeerSocket {
+    int fd;
+    bool encrypted{};
+    codec::Hash sending{}, receiving{};
+    uint64_t sent{}, received{};
+    codec::Data pending;
+    size_t offset{};
+    bool send_raw(codec::Bytes bytes);
+    bool read_raw(std::span<unsigned char> bytes);
+    bool send_packet(codec::Bytes bytes);
+    codec::Data read_packet();
+    friend class PeerStream;
+public:
+    explicit PeerSocket(int socket) : fd(socket) {}
+    PeerSocket(const PeerSocket&) = delete;
+    PeerSocket& operator=(const PeerSocket&) = delete;
+    bool noise(codec::Bytes identity);
+    bool send_all(codec::Bytes bytes);
+    bool receive(std::span<unsigned char> bytes);
+};
+
 // The caller sets deadlines and closes the socket.
-std::optional<uint64_t> peer_status(int fd, const codec::Hash& genesis, uint64_t height, bool yamux = false);
+std::optional<uint64_t> peer_status(PeerSocket& socket, const codec::Hash& genesis, uint64_t height, bool yamux = false);
 
 // One synchronous RPC at a time. Stream zero uses the supplied socket directly.
 class PeerStream {
-    int fd;
+    PeerSocket& socket;
     uint32_t id;
     uint32_t remaining{}, consumed{};
     bool ended{}, failed{};
     bool next_frame();
 public:
-    PeerStream(int socket, uint32_t stream = 0) : fd(socket), id(stream) {}
+    PeerStream(PeerSocket& connection, uint32_t stream = 0) : socket(connection), id(stream) {}
     bool negotiate(std::string_view protocol);
     bool write(codec::Bytes bytes, bool finish = false);
     bool read(std::span<unsigned char> bytes);
