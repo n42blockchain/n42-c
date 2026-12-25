@@ -9,8 +9,15 @@ int main(int argc, char** argv) {
     std::ifstream file(argv[1]);
     auto fixtures = boost::json::parse(file);
     size_t count = 0;
+    bool self = false;
     for (const auto& item : fixtures.at("vectors").as_array()) {
         std::string_view name = item.at("name").as_string();
+        if (name == "refuse_self_sponsored_authorization_alone") {
+            auto tx = decode_transaction(codec::unhex(item.at("body").at("transactions").at(0).as_string()),
+                                         fixtures.at("chainId").to_number<uint64_t>(), 480000000);
+            if (!tx || !recover_sender(*tx) || tx->authorizations.size() != 1) return 1;
+            self = recover_authority(tx->authorizations.front()) == recover_sender(*tx);
+        }
         auto rule = name.substr(name.find('_') + 1);
         if (!(rule.starts_with("intrinsic_") || rule.starts_with("floor_gas_") ||
               rule.starts_with("execution_gas_") || rule.starts_with("fee_cap_") ||
@@ -34,7 +41,7 @@ int main(int argc, char** argv) {
         ++count;
     }
     std::cout << count << " fee and gas vectors\n";
-    if (count != 16) return 1;
+    if (!self || count != 16) return 1;
 
     Transaction tx{};
     tx.fee = 12;

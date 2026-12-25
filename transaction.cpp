@@ -5,19 +5,19 @@
 namespace n42 {
 using namespace codec;
 
-std::optional<Address> recover_sender(const Transaction& tx) {
-    if (tx.parity > 1 || !tx.r || !tx.s) return {};
+static std::optional<Address> recover(const Hash& signing_hash, uint8_t parity, Fee r, Fee s) {
+    if (parity > 1 || !r || !s) return {};
     std::array<unsigned char, 64> compact{};
-    export_bits(tx.r, compact.begin() + 31 - boost::multiprecision::msb(tx.r) / 8, 8);
-    export_bits(tx.s, compact.begin() + 63 - boost::multiprecision::msb(tx.s) / 8, 8);
+    export_bits(r, compact.begin() + 31 - boost::multiprecision::msb(r) / 8, 8);
+    export_bits(s, compact.begin() + 63 - boost::multiprecision::msb(s) / 8, 8);
     const auto* ctx = secp256k1_context_static;
     secp256k1_ecdsa_recoverable_signature sig;
     secp256k1_ecdsa_signature standard;
     secp256k1_pubkey key;
-    if (!secp256k1_ecdsa_recoverable_signature_parse_compact(ctx, &sig, compact.data(), tx.parity) ||
+    if (!secp256k1_ecdsa_recoverable_signature_parse_compact(ctx, &sig, compact.data(), parity) ||
         !secp256k1_ecdsa_recoverable_signature_convert(ctx, &standard, &sig) ||
         secp256k1_ecdsa_signature_normalize(ctx, nullptr, &standard) ||
-        !secp256k1_ecdsa_recover(ctx, &key, &sig, tx.signing_hash.data())) return {};
+        !secp256k1_ecdsa_recover(ctx, &key, &sig, signing_hash.data())) return {};
     std::array<unsigned char, 65> bytes;
     size_t size = bytes.size();
     if (!secp256k1_ec_pubkey_serialize(ctx, bytes.data(), &size, &key, SECP256K1_EC_UNCOMPRESSED)) return {};
@@ -25,6 +25,21 @@ std::optional<Address> recover_sender(const Transaction& tx) {
     Address sender;
     std::copy_n(hash.end() - sender.size(), sender.size(), sender.begin());
     return sender;
+}
+
+std::optional<Address> recover_sender(const Transaction& tx) {
+    return recover(tx.signing_hash, tx.parity, tx.r, tx.s);
+}
+
+std::optional<Address> recover_authority(const Authorization& a) {
+    Data chain;
+    if (a.chain) export_bits(a.chain, std::back_inserter(chain), 8);
+    auto fields = rlp(chain);
+    append(fields, rlp(a.address));
+    append(fields, rlp(a.nonce));
+    Data message{0x05};
+    append(message, list(fields));
+    return recover(keccak(message), a.parity, a.r, a.s);
 }
 
 template<class T>
