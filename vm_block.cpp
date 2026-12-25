@@ -359,6 +359,8 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 (bare.size() >= 25 && load_little_u64(bare.data() + 17) > highest);
         });
         if (!item) return {};
+        // B+ ends at local timeout. Recheck held proofs against the durable CommitVote body.
+        if (item->held_view == current && block.empty()) block = local.commit_candidate(current);
         auto decoded = decode_consensus_gossip(item->packet);
         Bytes bare = item->decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
         auto view = load_little_u64(bare.data() + 5);

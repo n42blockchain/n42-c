@@ -512,7 +512,7 @@ int main(int argc, char** argv) {
                 for (std::string name : {"late-prepared", "late-prepared-commit", "prepared-first", "early-child",
                                          "held-child", "timeout-child", "collector-child", "pending-child", "delivered-child",
                                          "closed-collector", "closed-collector-voted",
-                                         "attached-delivered", "attached-timeout", "attached-decide",
+                                         "attached-delivered", "attached-timeout", "attached-decide", "pending-timeout",
                                          "fresh-timeout-child", "fresh-timeout-commit"}) {
                     auto current = name.starts_with("late-prepared") ? 2u : 1u;
                     bool early_prepare = current == 2 || name == "prepared-first";
@@ -521,9 +521,9 @@ int main(int argc, char** argv) {
                     bool delivered = name == "delivered-child" || name == "attached-delivered";
                     bool closed = name.starts_with("closed-collector");
                     bool voted = name == "closed-collector-voted";
-                    bool pending = delivered || name == "pending-child" || name == "attached-decide";
+                    bool pending = name.starts_with("pending-") || delivered || name == "attached-decide";
                     bool collecting = closed || name == "collector-child";
-                    bool timed_out = name == "attached-timeout" || name == "timeout-child" || name == "collector-child";
+                    bool timed_out = name.ends_with("-timeout") || name == "timeout-child" || name == "collector-child";
                     auto receiver = wire;
                     receiver.directory = dir / name;
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
@@ -569,7 +569,7 @@ int main(int argc, char** argv) {
                         CHECK(reopen().recover().value().block == genesis);
                         if (timed_out) {
                             id += 2;
-                            CHECK(reply(id, first_block));
+                            if (!pending) CHECK(reply(id, first_block));
                         }
                     }
                     if (timed_out || fresh) {
@@ -605,7 +605,7 @@ int main(int argc, char** argv) {
                     parent_decide[5] = 1;
                     CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(parent_decide)))));
                     CHECK(reply(id + 2, first_block));
-                    CHECK(active.vote_peers(routes, id + 2, pending && !delivered ? 1 : 2, h.time, {}));
+                    CHECK(active.vote_peers(routes, id + 2, pending && !delivered && !timed_out ? 1 : 2, h.time, {}));
                     auto tip = reopen().recover().value();
                     CHECK(tip.block == parent.hash);
                     // The attachment proves the parent but Start cannot justify the child.
@@ -1172,7 +1172,7 @@ int main(int argc, char** argv) {
                 }
                 // A higher Timeout carries QC(1), but its signature belongs to TC(2).
                 for (std::string_view mode : {"higher-prepare", "higher-commit", "higher-delivered",
-                                              "higher-closed", "higher-closed-voted"}) {
+                                              "higher-closed", "higher-closed-voted", "higher-pending"}) {
                     bool commit = mode == "higher-commit";
                     bool collecting = mode.starts_with("higher-closed");
                     bool voted = mode != "higher-closed";
@@ -1186,6 +1186,7 @@ int main(int argc, char** argv) {
                     secret = secrets[3];
                     unsigned char id = commit ? 65 : 61;
                     if (mode == "higher-delivered") id = 111;
+                    if (mode == "higher-pending") id = 131;
                     if (collecting) id = voted ? 123 : 117;
                     auto& carrier = commit ? right_timeout : prepare_timeout;
                     auto forged = decode_consensus_gossip(carrier);
@@ -1214,7 +1215,7 @@ int main(int argc, char** argv) {
                         else CHECK(jump && jump->view == 2 && jump->vote.empty());
                         id += 2;
                     }
-                    if (mode == "higher-delivered" || (collecting && voted)) {
+                    if (mode == "higher-delivered" || mode == "higher-pending" || (collecting && voted)) {
                         CHECK(!result && reopen().recover().value().block == genesis);
                         CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(prepared)))));
                         CHECK(supply(id + 2));
@@ -1224,8 +1225,13 @@ int main(int argc, char** argv) {
                         pending.pending_commit_view = 1;
                         CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(forged)))));
                         CHECK(!pending.vote_peer(other_peer, id + 4, 1, h.time, count_sign));
-                        auto jump = reopen().vote_peer(other_peer, id + 4, 1, h.time, count_sign);
-                        CHECK(jump && jump->view == 2 && jump->vote.empty() && signatures == 1);
+                        if (mode == "higher-pending") {
+                            auto jump = pending.timeout_peers(partial, id + 4, 1, count_sign);
+                            CHECK(jump && jump->view == 2 && jump->tc.empty() && signatures == 2);
+                        } else {
+                            auto jump = reopen().vote_peer(other_peer, id + 4, 1, h.time, count_sign);
+                            CHECK(jump && jump->view == 2 && jump->vote.empty() && signatures == 1);
+                        }
                     } else if (commit) {
                         CHECK(result && result->view == 2 && result->vote.empty());
                     } else if (!collecting) {
