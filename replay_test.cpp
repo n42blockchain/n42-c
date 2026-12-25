@@ -452,6 +452,13 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     std::ofstream(history) << damaged_headers << verified.substr(headers.size());
     const std::string bad_first = "Cannot verify headers.txt at height 1\n";
     retry_with_full(bad_first, bad_first);
+    const auto sixth_row = verified.substr(headers.size());
+    std::ofstream(history) << four_headers << sixth_row << headers.substr(four_headers.size());
+    const std::string swapped = "Cannot verify headers.txt at height 5: found block 6\n";
+    retry_with_full(swapped, swapped);
+    std::ofstream(history) << headers << headers.substr(four_headers.size());
+    const std::string duplicate = "Cannot verify headers.txt at height 6: found block 5\n";
+    retry_with_full(duplicate, duplicate);
     read_only = false;
     // Recover stale headers and a damaged checkpoint range from full standard input.
     std::ofstream(history) << four_headers;

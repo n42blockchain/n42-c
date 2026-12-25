@@ -202,12 +202,18 @@ int main(int argc, char** argv) try {
         }
 #endif
         uint64_t failed_row{};
-        auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only, cached_headers, &failed_row);
+        std::optional<uint64_t> unexpected_height;
+        auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only, cached_headers,
+                                            &failed_row, &unexpected_height);
         if (from_stdin && std::ferror(stdin)) return read_error();
         if (!result) {
 #ifdef N42_WITH_VM
-            if (failed_row && !export_checkpoint)
-                failure = "Cannot verify headers.txt at height " + std::to_string(failed_row) + "\n" + retry_full;
+            if (failed_row && !export_checkpoint) {
+                failure = "Cannot verify headers.txt at height " + std::to_string(failed_row);
+                if (unexpected_height) failure += ": found block " + std::to_string(*unexpected_height);
+                failure += "\n";
+                failure += retry_full;
+            }
 #endif
             std::cerr << failure;
             return 1;

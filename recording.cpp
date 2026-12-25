@@ -70,7 +70,7 @@ static Data recorded_tx(std::istringstream& row) {
 }
 
 // The recorded RPC rows omit fields fixed by Profile 1.
-static Header recorded_header(std::istringstream& row, bool empty_parent) {
+static Header recorded_header(std::istringstream& row) {
     std::string hash, parent, maker, state, txs, receipts, bloom, number, limit, used, time,
                 extra, fee, rewards, evidence, requests, registry;
     if (!(row >> hash >> parent >> maker >> state >> txs >> receipts >> bloom >> number >>
@@ -85,8 +85,6 @@ static Header recorded_header(std::istringstream& row, bool empty_parent) {
     numeric(number); numeric(limit); numeric(used); numeric(time); bytes(extra);
     field(Hash{}); field(Data(8)); numeric(fee); bytes(rewards); field(0); field(0);
     bytes(evidence); bytes(requests); field(0); numeric(number); bytes(registry);
-    if (empty_parent && !std::ranges::equal(receipts_root({}), unhex("0x" + receipts)))
-        throw std::invalid_argument("wrong deferred empty receipt root");
     auto h = decode_header(list(fields));
     if (!h || !std::ranges::equal(h->hash, unhex("0x" + hash)))
         throw std::invalid_argument("block hash mismatch at " + number);
@@ -95,7 +93,9 @@ static Header recorded_header(std::istringstream& row, bool empty_parent) {
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
                                                 Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
-                                                std::istream* history, uint64_t* failed_row) try {
+                                                std::istream* history, uint64_t* failed_row,
+                                                std::optional<uint64_t>* unexpected_height) try {
+    if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
     auto zero = block_zero(genesis);
@@ -138,8 +138,11 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
             const auto& parent = chain.back();
             const bool empty = parent.number && (parent.number <= headers_only
                 ? parent.tx_root == transaction_root({}) : raw.empty());
-            auto h = recorded_header(row, empty);
-            if (!links(h, chain.back(), chain.front().time, interval) ||
+            auto h = recorded_header(row);
+            if (unexpected_height && history && stats.blocks < headers_only && h.number != stats.blocks + 1)
+                *unexpected_height = h.number;
+            if ((empty && h.receipts_root != receipts_root({})) ||
+                !links(h, chain.back(), chain.front().time, interval) ||
                 !check_evidence(h, chain.back(), pool) ||
                 !check_committee(h, members, tenure, chain) ||
                 !verify_seal(h, keys.at(*leader(keys.size(), tenure, h.view)))) return {};
