@@ -1498,6 +1498,46 @@ int main(int argc, char** argv) {
                 // A future QC alone advances the view, without a TC or a decision.
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
+                // A future Prepared advances either collector without deciding the block.
+                for (auto [committing, fail_sync] : {std::pair{false, false}, {true, false}, {true, true}}) {
+                    unsigned char sent[4096];
+                    while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
+                    auto receiver = late;
+                    receiver.directory = dir / (fail_sync ? "prepared-sync-failure" :
+                        committing ? "prepared-during-commit" : "prepared-during-vote");
+                    CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                    auto reopen = [&] { return ProfileVoter(receiver, g); };
+                    secret = secrets[3];
+                    auto vote = reopen().handle_consensus(offer, block, 1, h.time, sign);
+                    CHECK(vote && !vote->vote.empty());
+                    CHECK(!reopen().handle_consensus(rival_offer, conflict, 1, other.time, sign));
+                    if (committing) {
+                        vote = reopen().handle_consensus(prepared, block, 1, h.time, sign);
+                        CHECK(vote && !vote->vote.empty());
+                    }
+                    auto high = future(VotePhase::prepare, h.hash);
+                    auto proof = packet(4, h.hash, high);
+                    proof[5] = 3;
+                    auto payload = encode_consensus_gossip(proof);
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, payload))));
+                    if (fail_sync) CHECK(!setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1));
+                    auto result = reopen().collect_peer(other_peer, encode_consensus_gossip(vote->vote),
+                                                        committing ? Bytes{} : Bytes(block));
+                    if (fail_sync) {
+                        CHECK(!unsetenv("N42_TEST_FAIL_DIR_SYNC"));
+                        CHECK(!result && recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) < 0);
+                    } else {
+                        CHECK(result && decode_consensus_gossip(*result) == proof);
+                        CHECK(received(other_pair[1], frame(1, 0, publication(topic, *result))));
+                    }
+                    // The injected directory sync failure leaves the replacement visible.
+                    CHECK(reopen().recover().value().block == genesis);
+                    CHECK(!reopen().reserve_timeout(2));
+                    CHECK(!reopen().enter_commit(4, rival_qc, conflict));
+                    CHECK(reopen().reserve_timeout(4).value().high_qc == high);
+                    CHECK(reopen().decide(final_qc));
+                    CHECK(reopen().recover().value().block == h.hash);
+                }
                 // A later Decide overtakes either collection round after restart.
                 for (bool committing : {false, true}) {
                     unsigned char sent[4096];

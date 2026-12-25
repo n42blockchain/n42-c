@@ -723,12 +723,13 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     Data locked;
     while (votes.size() < quorum) {
         auto packet = next_consensus(peers, local, view, finalized, [&](Bytes bare, bool) {
-            if (bare.size() >= 49 && ((preparing && bare[0] == 4) || bare[0] == 7) &&
+            if (bare.size() >= 49 && (bare[0] == 4 || bare[0] == 7) &&
                 std::ranges::equal(bare.subspan(13, 36), Bytes(votes.front()).subspan(13, 36))) {
                 const auto proof_view = boost::endian::load_little_u64(bare.data() + 5);
-                if (proof_view < view || (bare[0] == 4 && proof_view != view)) return false;
-                // A later CommitQC cannot be paired with the original PrepareQC.
-                if (bare[0] == 7 && (preparing ? block.empty() : proof_view > view)) {
+                if (proof_view < view || (bare[0] == 4 && !preparing && proof_view == view)) return false;
+                // Future QCs require replay. A CommitVote already has a durable body.
+                const bool replay_required = proof_view > view || (preparing && bare[0] == 7);
+                if (replay_required && (!preparing || block.empty())) {
                     Hash hash;
                     std::ranges::copy(bare.subspan(17, 32), hash.begin());
                     locked = local.locked_block(hash);
@@ -772,7 +773,9 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
             : decode_qc(qc);
         if (!cert || cert->view != load_little_u64(bare.data() + 5) ||
             !std::ranges::equal(bare.subspan(17, 32), cert->block)) return {};
-        if (bare.front() == 7) {
+        if (bare.front() == 4 && cert->view > view) {
+            if (!adopt_high(view, *cert, qc, block, VotePhase::prepare)) return {};
+        } else if (bare.front() == 7) {
             if (preparing || cert->view > view) {
                 if (!enter_commit(view, qc, block)) return {};
             } else if (!decide(qc)) return {};
