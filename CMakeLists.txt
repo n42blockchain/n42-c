@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(n42_c LANGUAGES CXX)
 find_package(Boost CONFIG REQUIRED)
-add_library(profile1 profile1.cpp header.cpp)
+add_library(profile1 profile1.cpp header.cpp codec.cpp)
 target_compile_features(profile1 PUBLIC cxx_std_20)
 target_link_libraries(profile1 PUBLIC Boost::headers)
 
@@ -22,3 +22,7 @@ set(headers "${CMAKE_CURRENT_SOURCE_DIR}/../n42-ra/testdata/profile-headers.txt"
 if(EXISTS "${headers}")
   add_test(NAME shared_headers COMMAND header_test "${headers}")
 endif()
+
+add_executable(codec_test codec_test.cpp)
+target_link_libraries(codec_test PRIVATE profile1)
+add_test(NAME codec COMMAND codec_test)
