@@ -403,9 +403,11 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         if (bare[0] == 1 || bare[0] == 7) {
             // Keep a held child for replay. Decide can advance without a TC.
             if (item->replay_after && !item->retain()) return {};
-            // A matching Decide can finish a learned lock even without a local CommitVote.
-            if (bare[0] == 7 && view == highest && block.empty()) block = local.locked_block(view, false);
             auto jump = handle_consensus(bare, block, current, 0, {}, [&](const Hash& parent) {
+                if (bare[0] == 7) {
+                    auto locked = local.locked_block(parent);
+                    if (!locked.empty()) return locked;
+                }
                 block = item->source.get().proposal_block(lookup_stream, parent);
                 return block;
             });
@@ -540,13 +542,11 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     };
     bool needs_vote = false, retain_share = false, retry_timeout = false;
     uint64_t proof_view = 0;
+    bool decision = false;
     Data parent;
     auto message = next_consensus(peers, local, current, finalized, [&](Bytes bare, bool decisions) {
-        if (bare.size() >= 13 && bare[0] == 7) {
-            proof_view = boost::endian::load_little_u64(bare.data() + 5);
-            return true;
-        }
-        if (decisions) return true;
+        decision = decisions || (!bare.empty() && bare[0] == 7);
+        if (decision) return true;
         if (timeout_with_qc(bare, finalized + 1)) {
             auto view = boost::endian::load_little_u64(bare.data() + 5);
             retain_share = view >= current;
@@ -589,8 +589,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
             message->held_for_collection = retry_timeout && collecting_commit_view == current;
             if (!message->retain_timeout()) return Data{};
         }
-        if (proof_view) {
-            auto locked = local.locked_block(proof_view, false);
+        if (decision || proof_view) {
+            auto locked = decision ? local.locked_block(hash) : local.locked_block(proof_view, false);
             if (!locked.empty()) return locked;
         }
         auto block = message->source.get().proposal_block(lookup_stream, hash);

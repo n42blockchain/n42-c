@@ -1479,9 +1479,11 @@ int main(int argc, char** argv) {
                     bool wrapped, prepare;
                     Bytes justify = {};
                     unsigned char carrier = 0, current = 2;
-                    bool prior_lock = false;
+                    bool prior_lock = false, direct = false;
                 };
-                for (auto [name, id, wrapped, prepare, justify, carrier, current, prior_lock] : {
+                for (auto [name, id, wrapped, prepare, justify, carrier, current, prior_lock, direct] : {
+                        Delivery{"locked-direct-e17", 115, true, false, {}, 0, 2, true, true},
+                        Delivery{"locked-future-decide", 117, false, false, {}, 0, 2, true},
                         Delivery{"late-decide", 101, false, false, {}, 0, 5},
                         Delivery{"late-e17", 103, true, false, {}, 0, 5},
                         Delivery{"future-decide", 71, false, false},
@@ -1522,12 +1524,18 @@ int main(int argc, char** argv) {
                     }
                     secret = secrets[3];
                     unsigned signatures = 0;
-                    auto next = reopen().timeout_peers(partial, id, current, [&](Bytes bytes) {
+                    auto signer = [&](Bytes bytes) {
                         ++signatures;
                         return sign(bytes);
-                    });
+                    };
                     const unsigned target = late_decision ? current : 4;
-                    CHECK(next && next->view == target && next->tc.empty() && signatures == 1);
+                    if (direct) {
+                        auto next = reopen().vote_peer(other_peer, id, current, h.time, signer);
+                        CHECK(next && next->view == target && next->vote.empty() && signatures == 0);
+                    } else {
+                        auto next = reopen().timeout_peers(partial, id, current, signer);
+                        CHECK(next && next->view == target && next->tc.empty() && signatures == 1);
+                    }
                     // Drain outgoing timeouts and lookup requests between scripted rounds.
                     unsigned char sent[4096];
                     while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
