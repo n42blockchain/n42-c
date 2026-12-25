@@ -252,6 +252,8 @@ For read-only replay, omit the output path from any `resume-suffix` command. Wit
 
 Both explicit heights and `auto` run the same checks and print the same JSON as replay with export. No checkpoint or header file is written. Block 7 still lacks a child header to confirm its execution.
 
+If the directory lacks `headers.txt`, read-only `resume-suffix` with `auto` or a positive height reports `Cannot open headers.txt` and prints no JSON. Retry with `resume-recording` from block 1 using `auto` and the same trusted head. The VM test sends block 7 alone, checks both failures, then pipes the full recording. It resumes at height 6 with the same report as replay with export. The cache stays unchanged and `headers.txt` remains absent.
+
 For `resume-suffix`, use `-` as the recording path to read from standard input. This read-only example produces the same JSON without creating `tail.txt`.
 
 ```sh

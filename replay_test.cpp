@@ -412,16 +412,34 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     if (ok) fs::resize_file(last, 1);
     fs::remove(fifth);
     ok = ok && recover(4, true) && bytes(fifth) == bytes(temp / "prefix");
-    // Recover stale headers and a damaged checkpoint range from full standard input.
-    std::ofstream(history) << four_headers;
-    for (const auto& file : {fourth, fifth, last}) std::ofstream(file) << "bad";
-    from_stdin = true;
     auto cache = [&] {
         std::map<fs::path, std::string> files;
         for (const auto& entry : fs::directory_iterator(checkpoints))
             files.emplace(entry.path(), bytes(entry.path()));
         return files;
     };
+    // The full recording supplies the missing headers even when the suffix cannot.
+    ok = ok && fs::remove(history) && recover(6) && !fs::exists(history);
+    const auto without_headers = cache();
+    const auto height_six_report = bytes(temp / "result");
+    from_stdin = true;
+    read_only = true;
+    suffix = true;
+    for (const char* height : {"auto", "6"}) {
+        feed_pipe(tail.substr(tail.find("block ", 1)), true);
+        ok = ok && run(1, height) && bytes(temp / "result").empty() &&
+             bytes(temp / "error") == "Cannot open headers.txt\n" + retry_full && cache() == without_headers;
+        close_batch();
+    }
+    suffix = false;
+    feed_pipe(bytes(recording), true);
+    ok = ok && run(0, "auto") && bytes(temp / "result") == height_six_report &&
+         bytes(temp / "error").empty() && cache() == without_headers;
+    close_batch();
+    read_only = false;
+    // Recover stale headers and a damaged checkpoint range from full standard input.
+    std::ofstream(history) << four_headers;
+    for (const auto& file : {fourth, fifth, last}) std::ofstream(file) << "bad";
     const auto original = cache();
     const auto full = bytes(recording);
     std::ofstream(resumed) << "keep";

@@ -87,10 +87,15 @@ int main(int argc, char** argv) try {
         std::istringstream snapshot;
         const std::filesystem::path directory(argc > 5 ? argv[5] : "");
         auto checkpoint = directory;
+        constexpr auto retry_full = "Retry with resume-recording from block 1 using auto\n";
         const bool full_history = extend || infer_height;
         if (full_history || (suffix && std::filesystem::is_directory(directory))) {
             std::ifstream history(checkpoint / "headers.txt");
-            if (full_history && !history) return 1;
+            if (!history && (full_history || height)) {
+                std::cerr << "Cannot open headers.txt\n";
+                if (!extend && !export_checkpoint) std::cerr << retry_full;
+                return 1;
+            }
             std::string combined, line;
             uint64_t count{};
             while ((infer_height || count < height) && std::getline(history, line)) {
@@ -168,7 +173,7 @@ int main(int argc, char** argv) try {
                             if (infer_height || (!incremental && !export_checkpoint))
                                 failure = "Cannot verify execution checkpoint at height " + std::to_string(height) + "\n";
                             if (cached_headers && !export_checkpoint)
-                                failure += "Retry with resume-recording from block 1 using auto\n";
+                                failure += retry_full;
                             return false;
                         }
                         vm->accounts = std::move(saved->accounts);
