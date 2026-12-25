@@ -27,4 +27,5 @@ std::vector<Reward> block_rewards(Address maker, Address faucet, Fee wei);
 codec::Hash rewards_root(std::span<const Reward> rewards);
 bool check_rewards(const Header& h, std::span<const Reward> paid, std::span<const Reward> body);
 codec::Hash receipts_root(std::span<const Receipt> receipts);
+std::array<unsigned char, 256> logs_bloom(std::span<const Receipt> receipts);
 }

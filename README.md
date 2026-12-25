@@ -67,7 +67,7 @@ With both fixture sets, CTest runs 19 tests. The checks cover the following case
 | Pre-vote checks | 16 gas and fee cases plus 126 batch verdicts covering balances, nonces and authorization conflicts |
 | Recorded chains | 47 blocks, 45 commit certificates, 94 rewards and 174 transactions across two chains |
 
-Run `ctest --test-dir build -R replay -V` to check the recorded chains. This test reconstructs headers and signed transactions from RPC rows. It checks links, signatures, fee rules and transaction roots. It uses the recorded post-genesis state roots. Recomputing those roots and nonempty receipts requires EVM execution.
+Run `ctest --test-dir build -R replay -V` to check the recorded chains. This test reconstructs headers and signed transactions from RPC rows. It checks links, signatures, fee rules and transaction roots. The default build reads post-genesis state roots from the recordings. Enable the VM tests below to recompute them.
 
 The in-memory account map stores balances, nonces, code and storage. Its change set updates the state tree, including deleted accounts and cleared slots. Historical reads and rollback are pending. Pre-vote checks apply before a validator signs a proposal. Importing a certified block requires separate execution checks.
 
@@ -87,7 +87,11 @@ cmake --build build/vm --parallel 4
 ctest --test-dir build/vm --output-on-failure
 ```
 
-With the shared data, the optional VM suite executes the seven V3 state blocks, including contract creation, storage writes and deletions. It verifies each resulting state root. The test host supports only the single-frame programs used in these fixtures.
+With both fixture repositories, the VM build runs 21 tests. The V3 test executes seven blocks from genesis and checks every state root, including contract creation, storage writes and deletions.
+
+The replay test executes 165 transactions in 45 parent blocks across two recorded chains. Profile 1 carries execution results in the next header. The test compares the computed QMDB root, receipt root, log bloom, gas used and empty requests hash with that header. Each recording ends without a child for its last block, so nine transactions in the two final blocks are decoded and checked without executing them.
+
+This path uses an isolated EVMC test host. It supports straight-line storage and log programs, the delegation patterns in these recordings and system contracts with empty request queues. Nested calls, arbitrary contract execution and nonempty request queues remain outside its scope.
 
 The VM test runs SLOTNUM and SSTORE with EVMC ABI 19. It checks the returned slot, storage write and separate regular and state gas charges.
 
@@ -99,7 +103,7 @@ For each size, insert sequential 64-bit little-endian values starting at zero, u
 
 ## Roadmap
 
-1. Replay recorded N42 blocks through an EVM. Match deferred gas, receipts, rewards and QMDB state roots at every height.
+1. Extend the execution host to handle nested calls, rollback and nonempty request queues. Verify each change against recorded execution results.
 2. Add read-only sync, HotStuff-2 voting and crash recovery. Test a mixed network with N42-gov5, N42-rs, n42-26 and n42-ra.
 3. Measure sustained throughput, tail latency, memory and disk writes on fixed workloads. Check every optimization against serial replay.
 4. Build Ethereum execution and consensus layers with separate fork rules, state commitments and interoperability tests.

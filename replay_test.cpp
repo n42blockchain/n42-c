@@ -7,7 +7,7 @@
 #include "trie.hpp"
 #include "transaction.hpp"
 #ifdef N42_WITH_VM
-#include "accounts.hpp"
+#include "contract.hpp"
 #include "system_calls.hpp"
 #endif
 #include <algorithm>
@@ -64,7 +64,7 @@ static Data recorded_tx(std::istringstream& row) {
 }
 
 // The recorded RPC rows omit fields fixed by Profile 1.
-static Header recorded_header(std::istringstream& row, Data& tx_root, Hash& evidence_root, bool empty_parent) {
+static Header recorded_header(std::istringstream& row, bool empty_parent) {
     std::string hash, parent, maker, state, txs, receipts, bloom, number, limit, used, time,
                 extra, fee, rewards, evidence, requests, registry;
     if (!(row >> hash >> parent >> maker >> state >> txs >> receipts >> bloom >> number >>
@@ -78,11 +78,7 @@ static Header recorded_header(std::istringstream& row, Data& tx_root, Hash& evid
     bytes(txs); bytes(receipts); bytes(bloom); field(0);
     integer(number); integer(limit); integer(used); integer(time); bytes(extra);
     field(Hash{}); field(Data(8)); integer(fee); bytes(rewards); field(0); field(0);
-    auto proof = unhex("0x" + evidence);
-    if (proof.size() != evidence_root.size()) throw std::invalid_argument("wrong evidence root length");
-    std::ranges::copy(proof, evidence_root.begin());
-    field(evidence_root); bytes(requests); field(0); integer(number); bytes(registry);
-    tx_root = unhex("0x" + txs);
+    bytes(evidence); bytes(requests); field(0); integer(number); bytes(registry);
     if (empty_parent && !std::ranges::equal(receipts_root({}), unhex("0x" + receipts)))
         throw std::invalid_argument("wrong deferred empty receipt root");
     auto h = decode_header(list(fields));
@@ -109,19 +105,17 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
     }
     std::vector<Header> chain{decode_header(block_zero(*genesis).value()).value()};
     std::vector<Reward> paid;
-    Data tx_root;
-    Hash evidence{};
 #ifdef N42_WITH_VM
     auto accounts = read_accounts(genesis->at("alloc").as_object()).value();
     StateTree state;
     state.apply(changes({}, accounts));
-    unsigned executed = 0;
+    unsigned executed = 0, executed_txs = 0;
 #endif
     std::vector<Data> raw;
     auto body_ok = [&] {
         auto& h = chain.back();
         return !h.number || (check_rewards(h, block_rewards(h.maker, faucet, reward), paid) &&
-                             std::ranges::equal(transaction_root(raw), tx_root));
+                             transaction_root(raw) == h.tx_root);
     };
     unsigned transactions = 0, certificates = 0;
     std::ifstream blocks(dir / (name + ".txt"));
@@ -132,24 +126,41 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
         if (tag == "block") {
             if (!body_ok()) return false;
             paid.clear();
+            const auto& parent = chain.back();
+            auto h = recorded_header(row, parent.number && raw.empty());
 #ifdef N42_WITH_VM
-            // A10 commits the parent execution in the child. Stop at the first transaction.
-            if (!transactions && chain.back().number) {
-                const auto& parent = chain.back();
-                const auto chain_id = config.at("chainId").to_number<uint64_t>();
+            // A10 puts the results of each block in its child.
+            const auto chain_id = config.at("chainId").to_number<uint64_t>();
+            TransferGas gas;
+            std::vector<Receipt> receipts;
+            if (parent.number) {
                 auto before = accounts;
-                if (!run_system_calls(accounts, parent, chain_id, evidence, true) ||
-                    !run_system_calls(accounts, parent, chain_id, evidence, false)) return false;
+                if (!run_system_calls(accounts, parent, chain_id, parent.evidence_root, true)) return false;
+                for (const auto& bytes : raw) {
+                    auto receipt = execute_transfer(accounts, gas, parent, chain_id, bytes);
+                    if (!receipt) receipt = execute_contract(accounts, gas, parent, chain_id, bytes);
+                    if (!receipt) {
+                        std::cerr << name << " unsupported transaction in block " << parent.number << '\n';
+                        return false;
+                    }
+                    ++executed_txs;
+                    receipts.push_back(std::move(*receipt));
+                }
+                if (!run_system_calls(accounts, parent, chain_id, parent.evidence_root, false)) return false;
                 for (const auto& r : block_rewards(parent.maker, faucet, reward))
-                    accounts[r.address].balance += r.wei;
+                    credit(accounts[r.address], r.wei);
                 state.apply(changes(before, accounts));
                 ++executed;
             }
-#endif
-            auto h = recorded_header(row, tx_root, evidence, chain.back().number && raw.empty());
-#ifdef N42_WITH_VM
-            if (!transactions && (h.used || h.state_root != state.root())) {
-                std::cerr << name << " state mismatch after " << chain.back().number << '\n';
+            const auto root = parent.number ? receipts_root(receipts) : parent.receipts_root;
+            if (h.used != std::max(gas.regular, gas.state) || h.state_root != state.root() ||
+                h.receipts_root != root || h.bloom != logs_bloom(receipts) ||
+                h.requests_hash != chain.front().requests_hash) {
+                std::cerr << name << " deferred mismatch after " << parent.number
+                          << " gas " << h.used << "/" << std::max(gas.regular, gas.state)
+                          << " state " << (h.state_root == state.root())
+                          << " receipts " << (h.receipts_root == root)
+                          << " bloom " << (h.bloom == logs_bloom(receipts)) << '\n';
                 return false;
             }
 #endif
@@ -177,8 +188,8 @@ static bool replay(const std::filesystem::path& dir, std::string name, unsigned 
         } else return false;
     }
 #ifdef N42_WITH_VM
-    if (executed != 4) return false;
-    std::cout << name << ": " << executed << " initial empty blocks executed\n";
+    if (executed != count - 1 || executed_txs + raw.size() != txs) return false;
+    std::cout << name << ": " << executed << " parent blocks executed, " << executed_txs << " transactions\n";
 #endif
     std::cout << name << ": " << chain.size() - 1 << " headers, " << certificates << " QCs, "
               << transactions << " transaction hashes\n";

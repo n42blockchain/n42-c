@@ -14,7 +14,8 @@ struct Certificate {
 
 struct Header {
     std::array<unsigned char, 32> seal_hash{};
-    std::array<unsigned char, 32> hash, parent, state_root, rewards_root;
+    std::array<unsigned char, 32> hash, parent, state_root, rewards_root, tx_root, receipts_root, evidence_root, requests_hash;
+    std::array<unsigned char, 256> bloom;
     Address maker;
     std::vector<unsigned char> extra;
     uint64_t view;

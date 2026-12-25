@@ -1,4 +1,7 @@
 #include "execution.hpp"
+#include "transfer.hpp"
+#include "transaction.hpp"
+#include <sstream>
 #include <boost/property_tree/json_parser.hpp>
 #include <iostream>
 #include <fstream>
@@ -16,7 +19,7 @@ static std::array<unsigned char, N> fixed(const std::string& hex) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) return 1;
+    if (argc != 4) return 1;
     boost::property_tree::ptree vectors;
     boost::property_tree::read_json(argv[1], vectors);
     unsigned roots = 0;
@@ -68,6 +71,34 @@ int main(int argc, char** argv) {
         if (receipts_root(selected) != fixed<32>(row.get<std::string>("receiptsRoot"))) return 1;
         ++roots;
     }
-    std::cout << roots << " V2 roots\n";
+    std::ifstream events(argv[3]);
+    std::vector<Receipt> transfers;
+    std::array<unsigned char, 256> combined{};
+    if (logs_bloom({}) != combined) return 1;
+    for (std::string line; std::getline(events, line);) {
+        std::istringstream row(line);
+        std::string kind, hex, bloom, root;
+        if (!(row >> kind) || kind != "bloom") continue;
+        if (!(row >> hex >> bloom >> root)) return 1;
+        Header h{};
+        h.limit = 480'000'000;
+        h.fee = 1'000'000'000;
+        auto raw = unhex("0x" + hex);
+        auto tx = decode_transaction(raw, 1144, h.limit).value();
+        Accounts accounts;
+        auto& sender = accounts[recover_sender(tx).value()];
+        sender.nonce = tx.nonce;
+        sender.balance = Fee(1) << 128;
+        // The first recipient is fresh, the second is the funded faucet.
+        accounts[fixed<20>("0x42e9819036f61bf665d5f727e8c03121f12f586e")].balance = 1;
+        TransferGas gas;
+        transfers.push_back(execute_transfer(accounts, gas, h, 1144, raw).value());
+        auto one = std::span(transfers).last(1);
+        auto expected = fixed<256>("0x" + bloom);
+        if (receipts_root(one) != fixed<32>("0x" + root) || logs_bloom(one) != expected) return 1;
+        for (size_t i = 0; i < combined.size(); ++i) combined[i] |= expected[i];
+    }
+    if (transfers.size() != 2 || logs_bloom(transfers) != combined) return 1;
+    std::cout << roots << " V2 roots and 2 transfer blooms\n";
     return roots != 10 || !checked_body;
 }

@@ -45,4 +45,22 @@ Hash receipts_root(std::span<const Receipt> receipts) {
     }
     return keccak(encoded);
 }
+
+std::array<unsigned char, 256> logs_bloom(std::span<const Receipt> receipts) {
+    std::array<unsigned char, 256> bloom{};
+    auto add = [&](Bytes value) {
+        auto hash = keccak(value);
+        for (int i : {0, 2, 4}) {
+            const auto bit = ((hash[i] << 8) | hash[i + 1]) & 2047;
+            bloom[255 - bit / 8] |= 1 << (bit % 8);
+        }
+    };
+    for (const auto& receipt : receipts) {
+        for (const auto& log : receipt.logs) {
+            add(log.address);
+            for (const auto& topic : log.topics) add(topic);
+        }
+    }
+    return bloom;
+}
 }
