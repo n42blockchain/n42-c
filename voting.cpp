@@ -228,6 +228,25 @@ std::optional<TimeoutVote> RoundOne::reserve_timeout(uint64_t current, std::span
                        std::move(record->prepare)};
 }
 
+std::optional<uint64_t> RoundOne::enter_timeout(uint64_t current, Bytes tc,
+    std::span<const Data> keys, uint64_t tenure, uint64_t epoch_length) const {
+    DirectoryLock guard(directory);
+    if (!current || !tenure || !epoch_length || std::ranges::find(keys, voter_key) == keys.end() ||
+        !guard.acquire()) return {};
+    auto record = load(*this);
+    if (!record || (record->lock && (record->lock->view > current ||
+        !verify_qc(record->prepare, keys, chain_id, genesis, VotePhase::prepare)))) return {};
+    auto view = verify_timeout(tc, keys, chain_id, genesis, record->prepare);
+    if (!view) return {};
+    // HighQC is already locked at or below current, so rotation wins even on a tie.
+    auto next = after_timeout(tenure, epoch_length, *view);
+    auto& marks = record->marks;
+    if (!next || *next <= current || !marks.may_vote(*next, *next)) return {};
+    marks.floor = *next - 1;
+    if (!save(*this, *record)) return {};
+    return next;
+}
+
 bool RoundOne::verify_decide(Bytes commit_qc, std::span<const Data> keys) const {
     DirectoryLock guard(directory);
     if (!guard.acquire()) return false;

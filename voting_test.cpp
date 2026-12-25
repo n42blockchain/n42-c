@@ -77,11 +77,14 @@ int main(int argc, char** argv) {
         RoundOne late{dir / "late", vm.chain_id, genesis, unhex(members[3].at("blsKey").as_string())};
         CHECK(fs::create_directory(late.directory) && late.initialize({}));
         auto follower = [&] { return ProfileVoter(late, g); };
-        auto maker = unhex(members[0].at("address").as_string());
+        Data tc;
         Hash requests = parent.requests_hash;
         Hash evidence{};
         Data justify, prior_qc;
-        for (unsigned char view : {1, 2}) {
+        for (unsigned char view : {1, 2, 3, 9, 10}) {
+            auto proposer = view / 10;
+            secret = secrets[proposer];
+            auto maker = unhex(members[proposer].at("address").as_string());
             auto build = [&](unsigned delay, bool wrong_root) {
                 std::array<Data, 24> fields;
                 for (auto i : {0, 1, 3, 4, 5, 13, 16, 19, 20, 23}) fields[i].resize(32);
@@ -92,7 +95,7 @@ int main(int argc, char** argv) {
                 std::ranges::copy(transaction_root({}), fields[4].begin());
                 std::ranges::copy(view == 1 ? parent.receipts_root : receipts_root({}), fields[5].begin());
                 fields[6].resize(256);
-                fields[8] = fields[22] = {view};
+                fields[8] = fields[22] = {static_cast<unsigned char>(parent.number + 1)};
                 export_bits(Fee(parent.limit), std::back_inserter(fields[9]), 8);
                 export_bits(Fee(parent.time + delay), std::back_inserter(fields[11]), 8);
                 fields[12] = {'N','4','2','H',view};
@@ -129,6 +132,26 @@ int main(int argc, char** argv) {
                 CHECK(!reserve(h, block));
                 justify[48] ^= 1;
             }
+            if (view == 3) {
+                auto invalid_tc = tc;
+                invalid_tc[12] ^= 1;
+                CHECK(!voter().enter_timeout(view, invalid_tc));
+                invalid_tc = tc;
+                invalid_tc.back() ^= 1;
+                CHECK(!voter().enter_timeout(view, invalid_tc));
+                CHECK(!voter().enter_timeout(10, tc));
+                CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
+                CHECK(!voter().enter_timeout(view, tc));
+                CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
+                CHECK(voter().enter_timeout(view, tc) == 10);
+                CHECK(follower().enter_timeout(view, tc) == 10);
+                CHECK(!reserve(h, block));
+                continue;
+            }
+            if (view == 9) {
+                CHECK(!reserve(h, block));
+                continue;
+            }
             auto prepare = reserve(h, block);
             CHECK(prepare);
             auto [other, conflict] = build(16, false);
@@ -142,7 +165,7 @@ int main(int argc, char** argv) {
                     blst_p2_uncompress(&sig, bytes.data());
                     blst_p2_add_or_double_affine(&aggregate, &aggregate, &sig);
                 }
-                secret = secrets[0];
+                secret = secrets[proposer];
                 Data qc(151);
                 qc[0] = view;
                 qc[8] = 32;
@@ -186,6 +209,16 @@ int main(int argc, char** argv) {
             justify = decision;
             CHECK(voter().decide(justify));
             CHECK(voter().recover().value().block == h.hash);
+            if (view == 2) {
+                auto timeout3 = voter().reserve_timeout(3);
+                CHECK(timeout3 && timeout3->high_qc == qc);
+                auto aggregate = quorum(timeout3->message);
+                tc.resize(8);
+                tc[0] = 3;
+                append(tc, Bytes(aggregate).subspan(44));
+                append(tc, Data{151, 0, 0, 0});
+                append(tc, qc);
+            }
             auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, {}, {});
             CHECK(result);
             requests = result->requests;
@@ -195,7 +228,7 @@ int main(int argc, char** argv) {
             evidence = evidence_root(parent, pool).value();
         }
         fs::remove_all(dir);
-        std::cout << "Verified two Profile 1 decisions with four disposable validators and VM replay\n";
+        std::cout << "Verified three Profile 1 decisions with four disposable validators and VM replay\n";
         return 0;
     }
 #endif

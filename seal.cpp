@@ -65,22 +65,45 @@ codec::Data vote_message(VotePhase phase, uint64_t chain_id, const codec::Hash& 
     return message;
 }
 
-std::optional<Certificate> verify_qc(Bytes qc, std::span<const codec::Data> keys,
-    uint64_t chain_id, const codec::Hash& genesis_hash, VotePhase phase) {
-    auto cert = decode_qc(qc);
-    if (!cert || cert->members != keys.size() ||
-        (phase != VotePhase::prepare && phase != VotePhase::commit)) return {};
+static bool verify_joined(Bytes joined_bytes, std::span<const codec::Data> keys, Bytes message) {
     blst_p1 aggregate{};
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (!(qc[150 + i / 8] & (1u << (i % 8)))) continue;
+        if (!(joined_bytes[106 + i / 8] & (1u << (i % 8)))) continue;
         blst_p1_affine pk;
         if (!public_key(keys[i], pk)) return {};
         blst_p1_add_or_double_affine(&aggregate, &aggregate, &pk);
     }
     blst_p1_affine joined;
     blst_p1_to_affine(&joined, &aggregate);
+    return verify(joined, message, joined_bytes.subspan(4, 96));
+}
+
+std::optional<uint64_t> verify_timeout(Bytes tc, std::span<const codec::Data> keys,
+    uint64_t chain_id, const codec::Hash& genesis_hash, Bytes expected_high) {
+    using namespace boost::endian;
+    const size_t end = 114 + (keys.size() + 7) / 8;
+    if (tc.size() < end + 4 || load_little_u32(tc.data() + end) != tc.size() - end - 4) return {};
+    auto high = tc.subspan(end + 4);
+    if (expected_high.empty()) {
+        codec::Data start(52);
+        start[8] = 32;
+        if (!std::ranges::equal(high, start)) return {};
+    } else if (!std::ranges::equal(high, expected_high)) return {};
+    auto view = load_little_u64(tc.data());
+    auto joined = tc.subspan(8, end - 8);
+    if (!view || view == UINT64_MAX || quorum_members(joined) != keys.size()) return {};
+    auto message = vote_message(VotePhase::timeout, chain_id, genesis_hash, view, {});
+    if (!verify_joined(joined, keys, message)) return {};
+    return view;
+}
+
+std::optional<Certificate> verify_qc(Bytes qc, std::span<const codec::Data> keys,
+    uint64_t chain_id, const codec::Hash& genesis_hash, VotePhase phase) {
+    auto cert = decode_qc(qc);
+    if (!cert || cert->members != keys.size() ||
+        (phase != VotePhase::prepare && phase != VotePhase::commit)) return {};
     auto message = vote_message(phase, chain_id, genesis_hash, cert->view, cert->block);
-    if (!verify(joined, message, qc.subspan(48, 96))) return {};
+    if (!verify_joined(qc.subspan(44), keys, message)) return {};
     return cert;
 }
 }

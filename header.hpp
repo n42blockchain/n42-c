@@ -32,6 +32,7 @@ struct CommitteePool {
 // B5 is a deterministic commitment from a public seed, not a quorum certificate.
 std::optional<std::array<unsigned char, 32>> evidence_root(const Header& parent, const CommitteePool& pool);
 bool check_evidence(const Header& child, const Header& parent, const CommitteePool& pool);
+std::optional<uint16_t> quorum_members(std::span<const unsigned char> joined);
 std::optional<Certificate> decode_qc(std::span<const unsigned char> encoded);
 std::optional<Header> decode_header(std::span<const unsigned char> encoded);
 // Supply already linked ancestors, oldest first. Does not verify signatures.

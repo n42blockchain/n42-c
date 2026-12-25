@@ -23,6 +23,8 @@ struct RoundOne {
 
     std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare_qc,
         codec::Bytes block, std::span<const codec::Data> keys) const;
+    std::optional<uint64_t> enter_timeout(uint64_t current, codec::Bytes tc,
+        std::span<const codec::Data> keys, uint64_t tenure, uint64_t epoch_length) const;
     bool adopt_prepare(uint64_t current, codec::Bytes prepare_qc, codec::Bytes block,
         std::span<const codec::Data> keys) const;
     std::optional<TimeoutVote> reserve_timeout(uint64_t current, std::span<const codec::Data> keys) const;

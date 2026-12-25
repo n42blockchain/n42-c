@@ -162,6 +162,13 @@ std::optional<TimeoutVote> ProfileVoter::reserve_timeout(uint64_t current) const
     return voter.reserve_timeout(current, keys);
 }
 
+std::optional<uint64_t> ProfileVoter::enter_timeout(uint64_t current, Bytes tc) const {
+    auto voter = local;
+    if (!replay(voter)) return {};
+    auto length = genesis.at("config").at("hotstuff").at("epochLength").to_number<uint64_t>();
+    return voter.enter_timeout(current, tc, keys, tenure, length);
+}
+
 bool ProfileVoter::decide(Bytes commit) const {
     auto voter = local;
     return replay(voter) && voter.decide(commit, keys);
