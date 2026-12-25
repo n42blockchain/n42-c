@@ -347,10 +347,11 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     read_only = true;
     auto fourth = checkpoints / "4.chk";
     std::ofstream(fourth, std::ios::app) << "bad";
+    const std::string retry_full = "Retry with resume-recording from block 1 using auto\n";
     for (bool extend : {false, true}) {
         feed_pipe(longer_tail, true);
         ok = ok && run(1, "auto", extend) && bytes(temp / "result").empty() &&
-             bytes(temp / "error") == "Cannot verify execution checkpoint at height 4\n" &&
+             bytes(temp / "error") == "Cannot verify execution checkpoint at height 4\n" + (extend ? "" : retry_full) &&
              bytes(history) == four_headers && bytes(fourth) == source + "bad" &&
              bytes(fifth) == before && bytes(last) == bytes(path) && !fs::exists(checkpoints / "7.chk");
         close_batch();
@@ -506,22 +507,27 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
     // Skip a valid contracts snapshot above the last usable requests checkpoint.
     if (ok) fs::copy_file(temp / "contracts" / "6.chk", last, fs::copy_options::overwrite_existing);
     std::ofstream(history) << verified;
-    const auto mixed = cache();
-    // Block 7 alone cannot bridge the gap back to the usable checkpoint at 3.
-    suffix = true;
-    for (const char* height : {"auto", "6"}) {
-        feed_pipe(tail.substr(tail.find("block ", 1)), true);
-        ok = ok && run(1, height) && bytes(temp / "result").empty() &&
-             bytes(temp / "error") == "Cannot verify execution checkpoint at height 6\n" &&
-             cache() == mixed && bytes(resumed) == "keep";
+    for (bool missing : {false, true}) {
+        if (missing) ok = ok && fs::remove(last);
+        read_only = true;
+        std::ofstream(resumed) << "keep";
+        const auto mixed = cache();
+        // Block 7 alone cannot bridge the gap back to the usable checkpoint at 3.
+        suffix = true;
+        for (const char* height : {"auto", "6"}) {
+            feed_pipe(tail.substr(tail.find("block ", 1)), true);
+            ok = ok && run(1, height) && bytes(temp / "result").empty() &&
+                 bytes(temp / "error") == "Cannot verify execution checkpoint at height 6\n" + retry_full &&
+                 cache() == mixed && bytes(resumed) == "keep";
+            close_batch();
+        }
+        suffix = false;
+        check_read_only("auto", mixed, "");
+        read_only = false;
+        feed_pipe(full, true);
+        ok = ok && recover(3) && bytes(temp / "result") == full_report && cache() == mixed;
         close_batch();
     }
-    suffix = false;
-    check_read_only("auto", mixed, "");
-    read_only = false;
-    feed_pipe(full, true);
-    ok = ok && recover(3) && bytes(temp / "result") == full_report && cache() == mixed;
-    close_batch();
     ok = ok && recover(3, true) && bytes(history) == verified && bytes(fourth) == source &&
          bytes(fifth) == before && !fs::exists(checkpoints / "7.chk");
     fs::remove_all(checkpoints);

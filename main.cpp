@@ -167,6 +167,8 @@ int main(int argc, char** argv) try {
                         if (!saved) {
                             if (infer_height || (!incremental && !export_checkpoint))
                                 failure = "Cannot verify execution checkpoint at height " + std::to_string(height) + "\n";
+                            if (cached_headers && !export_checkpoint)
+                                failure += "Retry with resume-recording from block 1 using auto\n";
                             return false;
                         }
                         vm->accounts = std::move(saved->accounts);

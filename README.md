@@ -187,9 +187,9 @@ If no checkpoint passes for any confirmed height, read-only `auto` exits with an
 
 At an explicit height, read-only `resume-recording` reports `Cannot verify execution checkpoint at height 3` if it cannot load or validate the height 3 checkpoint. The VM test substitutes a valid `contracts` checkpoint at that height while the other five files remain damaged. Both explicit height 3 and `auto` reject it for `requests` and succeed after restoring the original file. The check uses the recorded state roots. It cannot distinguish chains with identical root histories.
 
-The VM test uses `requests` headers through height 6, a `contracts` snapshot at 6 and damaged files at 5 and 4. Given only block 7, read-only `resume-suffix` with `auto` or explicit height 6 reports `Cannot verify execution checkpoint at height 6` and prints no JSON. The suffix lacks blocks 4–6, so it cannot resume from height 3.
+The VM test uses `requests` headers through height 6 and damaged checkpoints at 5 and 4. It tests both a `contracts` snapshot at 6 and a missing `6.chk`. Given only block 7, read-only `resume-suffix` with `auto` or explicit height 6 reports `Cannot verify execution checkpoint at height 6` and prints no JSON. In directory mode the error also suggests retrying with `resume-recording` from block 1 using `auto`. The suffix lacks blocks 4–6, so it cannot resume from height 3.
 
-To retry without changing the cache, pipe the full recording from block 1 into `resume-recording` with `auto`. In the same test, both read-only replay and replay with export fall back to height 3 and match the explicit height 3 report. The cache stays unchanged throughout. The exported height 6 checkpoint matches full replay byte for byte.
+To retry without changing the cache, pipe the full recording from block 1 into `resume-recording` with `auto`. In both cases, read-only replay and replay with export fall back to height 3 and match the explicit height 3 report. The cache stays unchanged throughout. The exported height 6 checkpoint matches full replay byte for byte.
 
 Read-only replay still requires the full recording and trusted head. It leaves damaged checkpoints untouched. Both forms of `resume-recording` accept `-` for standard input. To export the last confirmed checkpoint without updating the source directory, use a separate output path.
 
