@@ -160,6 +160,12 @@ All RPC nodes agreed on genesis and on the block hash, parent hash, state root, 
 
 On the seven-validator full mesh, some loopback peers closed the connection before Noise negotiation. A different peer served the same chain. The seven-validator run above used a ring between validators. The cause of the full-mesh disconnects remains open.
 
+### Mixed voting experiment
+
+A temporary macOS adapter ran the C++ `ProfileVoter` at `eb8e96d` before one n42-ra validator signed each prepare and commit vote. It reopened the same voter directory on every call. The validator compared the returned bytes with its own signing message and signed only a match. N42-ra still handled proposal construction, timeouts, signing and networking.
+
+With 3 of 4 and 5 of 7 validators online, both phases matched for blocks 1–7 in each run. N42-gov5, n42-26, N42-rs and the active validators agreed on hashes and roots through block 6. With everyone online the adapter could miss a local commit vote when the network finalized first. Recovery from that ordering and standalone C++ network voting remain open.
+
 ## Reserve HotStuff-2 votes
 
 The C++ library exposes `RoundOne` in `voting.hpp`. For a new disposable validator, provision a dedicated, durable empty directory and call `initialize` once with the trusted vote watermarks and a zero CommitVote watermark. Existing Round-1 records with a nonzero CommitVote watermark but no lock fail closed. Use the same directory, chain ID, genesis hash and voter public key on every restart. Never initialize on recovery, restore an older copy or use a second directory for that signer. The checksum detects corruption but cannot detect rollback.
