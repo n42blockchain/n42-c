@@ -219,7 +219,9 @@ If the directory sync fails after replacing even the first checkpoint, the comma
 
 The VM test also interrupts an `auto` repair after it replaces `4.chk` but fails to sync the directory. Checkpoints 1–3 are valid. Checkpoints 5–6 and the headers remain damaged. Resending the full recording with `auto` resumes at 4 if the new file survives or at 3 if the old damaged file returns. The retries check two and three confirmed blocks respectively. Both restore all seven files byte for byte against clean replay.
 
-If writing `headers.txt` fails before rename, `checkpoint-recording` leaves the old headers in place and prints no JSON. With at least one confirmed block, it suggests retrying from block 1 with `auto` after fixing the storage error. The VM test sets the file size limit one byte below the new header file size. All six checkpoints are valid, but the headers still end at 4. The retry resumes at 6 and restores all seven files byte for byte against clean replay.
+If writing `headers.txt` fails before rename, `checkpoint-recording` prints no JSON. Any old headers stay in place. On a first write, the file remains absent. With at least one confirmed block, fix the storage error and resend the full recording from block 1 with `auto`. Recovery does not require cached headers.
+
+The VM test sets the file size limit one byte below the new header file size. Both a fresh replay and a repair with headers through height 4 leave six valid checkpoints. In both cases the retry resumes at 6, checks zero additional confirmed blocks and produces all seven files byte for byte as in a clean replay. This tests a short write, not power loss.
 
 If the directory sync fails after replacing `headers.txt`, `checkpoint-recording` exits without printing JSON. When at least one block is confirmed, it suggests resending the full recording from block 1 with `auto` after fixing the storage error. The VM test models both the new headers through 6 and the old headers through 4. In both cases, `auto` verifies `6.chk`, resumes at 6 and republishes the headers. All seven files match clean replay byte for byte. The test does not simulate power loss.
 

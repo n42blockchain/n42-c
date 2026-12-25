@@ -640,17 +640,27 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
         ok = ok && recover(height, true) && bytes(temp / "error").empty() && cache() == clean;
         close_batch();
     }
-    // A short header write leaves the old history behind six repaired checkpoints.
-    for (const auto& entry : original) std::ofstream(entry.first) << entry.second;
-    auto stale = clean;
-    stale.at(history) = four_headers;
-    feed_pipe(full, true);
-    ok = ok && run(1, "auto", true, verified.size() - 1) && bytes(temp / "result").empty() &&
-         cache() == stale && bytes(temp / "error") == "Cannot save checkpoint headers\n" + retry_repair;
-    close_batch();
-    feed_pipe(full, true);
-    ok = ok && recover(6, true) && bytes(temp / "error").empty() && cache() == clean;
-    close_batch();
+    // A short header write preserves the previous history, including its absence.
+    for (bool fresh : {false, true}) {
+        auto expected = clean;
+        if (fresh) {
+            fs::remove_all(checkpoints);
+            fs::create_directory(checkpoints);
+            expected.erase(history);
+        } else {
+            for (const auto& entry : original) std::ofstream(entry.first) << entry.second;
+            expected.at(history) = four_headers;
+        }
+        feed_pipe(full, true);
+        ok = ok && run(1, fresh ? nullptr : "auto", true, verified.size() - 1) &&
+             bytes(temp / "result").empty() && cache() == expected &&
+             bytes(temp / "error") == "Cannot save checkpoint headers\n" + retry_repair;
+        close_batch();
+        feed_pipe(full, true);
+        ok = ok && recover(6, true) && bytes(temp / "result") == height_six_report &&
+             bytes(temp / "error").empty() && cache() == clean;
+        close_batch();
+    }
     // Both header histories share the same six synced checkpoints after repair.
     for (const auto& entry : original) std::ofstream(entry.first) << entry.second;
     fail_sync = "headers.txt";
