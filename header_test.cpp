@@ -152,6 +152,24 @@ int main(int argc, char** argv) {
             ++rejected;
         }
     }
+    // AM44: a PrepareQC can raise the lock while the proposal awaits import.
+    const auto& block = chain.at(2);
+    justify = {chain[1].view, block.parent, 4};
+    Certificate lock{block.view, block.hash, 4};
+    if (!deferred_lock_ok(block, justify, lock, {})) return 1;
+    lock.block = block.parent;
+    if (!deferred_lock_ok(block, justify, lock, {})) return 1;
+    lock.block = chain.front().hash;
+    auto parents = std::span(chain).first(2);
+    if (!deferred_lock_ok(block, justify, lock, parents) ||
+        deferred_lock_ok(block, justify, lock, {}) ||
+        deferred_lock_ok(block, justify, lock, parents.first(1))) return 1;
+    lock.block[0] ^= 1;
+    if (deferred_lock_ok(block, justify, lock, parents)) return 1;
+    lock.view = justify.view;
+    if (!deferred_lock_ok(block, justify, lock, {})) return 1;
+    justify.block[0] ^= 1;
+    if (deferred_lock_ok(block, justify, lock, parents)) return 1;
     std::cout << chain.size() << " valid, " << rejected << " rejected\n";
     return chain.size() != 3 || rejected != 21;
 }

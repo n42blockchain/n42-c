@@ -168,6 +168,19 @@ bool proposal_header_ok(const Header& h, uint64_t proposal_view, const Certifica
            proposer == leader(validators.size(), tenure, h.view);
 }
 
+bool deferred_lock_ok(const Header& h, const Certificate& justify, const Certificate& lock,
+                      std::span<const Header> ancestors) {
+    if (h.parent != justify.block) return false;
+    if (justify.view >= lock.view || h.hash == lock.block) return true;
+    auto hash = h.parent;
+    while (hash != lock.block) {
+        if (ancestors.empty() || ancestors.back().hash != hash) return false;
+        hash = ancestors.back().parent;
+        ancestors = ancestors.first(ancestors.size() - 1);
+    }
+    return true;
+}
+
 bool links(const Header& child, const Header& parent, uint64_t genesis_time, uint64_t interval_ms) {
     if (!interval_ms || child.parent != parent.hash || parent.number == UINT64_MAX ||
         child.view <= parent.view || child.number != parent.number + 1 || child.limit != parent.limit ||

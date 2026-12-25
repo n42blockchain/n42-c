@@ -38,5 +38,9 @@ bool check_committee(const Header& h, std::span<const Address> validators, uint6
 // AM38 proposal binding only. The verified proposal justify is distinct from h.qc.
 bool proposal_header_ok(const Header& h, uint64_t proposal_view, const Certificate& justify,
                         std::span<const Address> validators, uint64_t tenure);
+// AM44 item 3: recheck an already verified Round-1 proposal against the current lock.
+// Supply verified ancestors oldest first, ending at the parent when known.
+bool deferred_lock_ok(const Header& h, const Certificate& justify, const Certificate& lock,
+                      std::span<const Header> ancestors);
 bool links(const Header& child, const Header& parent, uint64_t genesis_time, uint64_t interval_ms);
 }
