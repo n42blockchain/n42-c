@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
         RoundOne b{dir / "b", vm.chain_id, genesis, unhex(members[1].at("blsKey").as_string())};
         CHECK(fs::create_directory(a.directory) && a.initialize({}));
         CHECK(fs::create_directory(b.directory) && b.initialize({}));
-        Data tc, network_tc;
+        Data tc, network_tc, old_vote;
         std::vector<Hash> roots;
         auto confirmed = wire.directory / "confirmed.chk";
         Hash requests = parent.requests_hash;
@@ -658,6 +658,12 @@ int main(int argc, char** argv) {
                     // The same vote may arrive on both routes before the next signer.
                     if (view == 10 && !other_script.send_all(frame(2, 0, publication(topic, left->vote))))
                         return Data{};
+                    if (view == 1 && request.front() == 1) old_vote = left->vote;
+                    if (view == 2 && request.front() == 1) {
+                        // Delayed copies must not fill the 32-message queue before current votes.
+                        for (int i = 0; i < 33; ++i)
+                            if (!send(topic, old_vote)) return Data{};
+                    }
                     if (view == 14) {
                         // The first peer stalls partway through a subscription RPC.
                         if (!script.send_all(frame(2, 0, Bytes(subscription_rpc).first(1))) ||

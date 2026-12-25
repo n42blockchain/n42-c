@@ -454,7 +454,9 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     votes.push_back(std::move(first));
     const bool preparing = votes.front()[0] == 2;
     std::optional<Data> certificate;
+    const auto view = boost::endian::load_little_u64(votes.front().data() + 5);
     while (votes.size() < quorum) {
+        bool stale = false;
         auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
             auto decoded = decode_consensus_gossip(item.packet);
             Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
@@ -465,12 +467,16 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 certificate.emplace(bare.begin(), bare.end());
                 return true;
             }
-            if (is_vote(bare))
-                return same_round(bare, votes.front());
+            if (is_vote(bare)) {
+                // A relayed vote from a previous view cannot contribute to this or a later quorum.
+                stale = boost::endian::load_little_u64(bare.data() + 5) < view;
+                return stale || same_round(bare, votes.front());
+            }
             // Leave proposals and other certificates for vote_peer. Fail on unsupported input.
             return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 5 && bare[0] != 7);
         });
         if (!packet) return {};
+        if (stale) continue;
         if (certificate) break;
         if (packet->decisions) return {};
         auto vote = decode_consensus_gossip(packet->packet);
