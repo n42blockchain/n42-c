@@ -56,6 +56,7 @@ public:
     bool finished();
     std::optional<uint64_t> status();
     bool identify();
+    codec::Data block_by_hash(const codec::Hash& genesis, const codec::Hash& hash);
     bool request_range(uint64_t start, uint64_t count);
     codec::Data read_body(const codec::Hash& genesis);
 };

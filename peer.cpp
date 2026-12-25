@@ -1,4 +1,5 @@
 #include "peer.hpp"
+#include "voting.hpp"
 #include <algorithm>
 #include <bit>
 #include <arpa/inet.h>
@@ -428,6 +429,15 @@ std::optional<uint64_t> PeerStream::status() {
     uint64_t head = 0;
     for (size_t i = 0; i < 8; ++i) head |= uint64_t(remote[64 + i]) << (8 * i);
     return head;
+}
+
+Data PeerStream::block_by_hash(const Hash& genesis, const Hash& hash) {
+    if (!negotiate("/rpc/block_by_hash/1/ssz_snappy") || !write(hash, true)) return {};
+    auto block = read_body(genesis);
+    if (block.empty() || !finished()) return {};
+    auto header = block_header(block);
+    if (!header || header->hash != hash) return {};
+    return block;
 }
 
 bool PeerStream::request_range(uint64_t start, uint64_t count) {

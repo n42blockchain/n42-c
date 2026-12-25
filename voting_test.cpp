@@ -5,6 +5,8 @@
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
 #include "peer.hpp"
+#include "peer_test_chunk.hpp"
+#include <sys/socket.h>
 #include "genesis.hpp"
 #include "block_zero.hpp"
 #include <boost/algorithm/hex.hpp>
@@ -257,7 +259,52 @@ int main(int argc, char** argv) {
                 append(compressed, Bytes(offer).first(length));
                 append(compressed, Data{126, 1, 0});
                 CHECK(!gossip(Bytes(compressed).first(compressed.size() - 1), block, h.hash));
-                auto first = gossip(compressed, block, h.hash);
+                // Script a one-shot peer and verify the entire request, including write shutdown.
+                bool fetched = false;
+                auto fetch = [&](Data reply) {
+                    int sockets[2];
+                    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) std::abort();
+                    PeerSocket client(sockets[0]), server(sockets[1]);
+                    Data expected;
+                    for (std::string_view line : {"/multistream/1.0.0\n", "/rpc/block_by_hash/1/ssz_snappy\n"}) {
+                        expected.push_back(line.size());
+                        expected.insert(expected.end(), line.begin(), line.end());
+                    }
+                    if (!server.send_all(expected) || !server.send_all(reply) || shutdown(sockets[1], SHUT_WR))
+                        std::abort();
+                    auto result = ProfileVoter(wire, g).handle_gossip(compressed, [&](const Hash& hash) {
+                        auto body = PeerStream(client).block_by_hash(genesis, hash);
+                        fetched = !body.empty();
+                        return body;
+                    }, view, other.time, [&](Bytes bytes) { ++calls; return sign(bytes); });
+                    append(expected, h.hash);
+                    Data request(expected.size());
+                    unsigned char extra;
+                    if (recv(sockets[1], request.data(), request.size(), MSG_DONTWAIT) != ssize_t(request.size()) ||
+                        request != expected || recv(sockets[1], &extra, 1, MSG_DONTWAIT) != 0)
+                        std::abort();
+                    close(sockets[0]);
+                    close(sockets[1]);
+                    return result;
+                };
+                Data response{0};
+                append(response, Bytes(genesis).first(4));
+                auto wrong = response;
+                chunk(wrong, conflict);
+                CHECK(!fetch(wrong) && !fetched);
+                CHECK(!fetch({3}) && !fetched);
+                chunk(response, block);
+                auto trailing = response;
+                trailing.push_back(0);
+                CHECK(!fetch(trailing) && !fetched);
+                wrong = response;
+                wrong[1] ^= 1;
+                CHECK(!fetch(wrong) && !fetched);
+                wrong = response;
+                wrong.pop_back();
+                CHECK(!fetch(wrong) && !fetched);
+                CHECK(!calls);
+                auto first = fetch(response);
                 CHECK(first && first->view == view && decode_consensus_gossip(first->vote) == packet(2, h.hash, {}, sign(*prepare)));
                 auto collect = [&](Bytes request, const Data& reply) {
                     secret = secrets[0];

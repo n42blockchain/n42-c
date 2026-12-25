@@ -1,7 +1,6 @@
 #include "json_input.hpp"
 #include "recording.hpp"
-#include <boost/crc.hpp>
-#include <bit>
+#include "peer_test_chunk.hpp"
 #include <cerrno>
 #include <cstdio>
 #include <netinet/in.h>
@@ -41,22 +40,6 @@ static Data body(const Header& h, std::span<const Data> raw, std::span<const Rew
     auto block = list(header);
     append(block, list(txs)); append(block, list({})); append(block, list(paid));
     return list(block);
-}
-
-static void chunk(Data& out, Bytes payload) {
-    size_t n = payload.size();
-    while (n >= 128) {
-        out.push_back(n | 128);
-        n >>= 7;
-    }
-    out.push_back(n);
-    out.insert(out.end(), {255, 6, 0, 0, 's', 'N', 'a', 'P', 'p', 'Y', 1});
-    for (int i = 0; i < 3; ++i) out.push_back((payload.size() + 4) >> (8 * i));
-    boost::crc_optimal<32, 0x1edc6f41, 0xffffffff, 0xffffffff, true, true> crc;
-    crc.process_bytes(payload.data(), payload.size());
-    auto sum = std::rotr(uint32_t(crc.checksum()), 15) + 0xa282ead8u;
-    for (int i = 0; i < 4; ++i) out.push_back(sum >> (8 * i));
-    append(out, payload);
 }
 
 static bool serve(int fd, std::string_view protocol, Bytes reply, bool resumed = false) {
