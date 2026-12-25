@@ -985,6 +985,28 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(interrupted, g).enter_commit(2, decision, block) == 2);
                     CHECK(ProfileVoter(interrupted, g).recover().value().block == h.hash);
                 }
+                // A late Timeout can raise the lock but cannot contribute to the current TC.
+                auto delayed = [&](Bytes packet) {
+                    auto bare = decode_consensus_gossip(packet);
+                    bare[5] = 1;
+                    secret = secrets[1];
+                    auto signature = sign(vote_message(VotePhase::timeout, vm.chain_id, genesis, 1, {}));
+                    std::ranges::copy(signature, bare.end() - 100);
+                    secret = secrets[3];
+                    return encode_consensus_gossip(bare);
+                };
+                RoundOne behind = late;
+                behind.directory = dir / "late-timeout";
+                CHECK(fs::create_directory(behind.directory) && behind.initialize({}));
+                CHECK(other_script.send_all(frame(2, 0, publication(topic, delayed(prepare_timeout)))));
+                CHECK(other_script.send_all(frame(55, 2, hello)));
+                CHECK(other_script.send_all(frame(55, 0, by_hash)));
+                CHECK(other_script.send_all(frame(55, 4, answer)));
+                CHECK(other_script.send_all(frame(2, 0, publication(topic, left_timeout))));
+                CHECK(other_script.send_all(frame(2, 0, publication(topic, right_timeout))));
+                auto rotation = ProfileVoter(behind, g).timeout_peers(partial, 55, 2, sign);
+                CHECK(rotation && rotation->view == 10 && !rotation->tc.empty());
+                CHECK(ProfileVoter(behind, g).reserve_timeout(10).value().high_qc == qc);
                 // A future QC alone advances the view, without a TC or a decision.
                 auto future = [&](VotePhase phase, const Hash& hash) {
                     auto proof = quorum(vote_message(phase, vm.chain_id, genesis, 3, hash), hash);
@@ -993,15 +1015,17 @@ int main(int argc, char** argv) {
                 };
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
-                for (bool commit : {false, true}) {
+                for (bool delayed_qc : {false, true}) for (bool commit : {false, true}) {
                     RoundOne early = late;
-                    early.directory = dir / (commit ? "future-commit" : "future-prepare");
+                    early.directory = dir / (std::string(delayed_qc ? "late-" : "") +
+                        (commit ? "future-commit" : "future-prepare"));
                     CHECK(fs::create_directory(early.directory) && early.initialize({}));
                     auto high = commit ? final_qc : future(VotePhase::prepare, h.hash);
                     auto bare = decode_consensus_gossip(right_timeout);
                     std::ranges::copy(high, bare.begin() + 17);
-                    unsigned char id = commit ? 9 : 7;
-                    CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bare)))));
+                    unsigned char id = delayed_qc ? (commit ? 59 : 57) : (commit ? 9 : 7);
+                    auto gossip = encode_consensus_gossip(bare);
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, delayed_qc ? delayed(gossip) : gossip))));
                     CHECK(other_script.send_all(frame(id, 2, hello)));
                     CHECK(other_script.send_all(frame(id, 0, by_hash)));
                     CHECK(other_script.send_all(frame(id, 4, answer)));

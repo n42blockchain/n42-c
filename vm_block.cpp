@@ -295,10 +295,12 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         auto item = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& pub) {
             if (pub.decisions) return false;
             auto bare = decode_consensus_gossip(pub.packet);
-            return bare.size() >= 13 && bare[0] == 5 && load_little_u64(bare.data() + 5) == current;
+            return bare.size() >= 13 && bare[0] == 5 && load_little_u64(bare.data() + 5) <= current;
         });
         if (!item) return {};
         auto bare = decode_consensus_gossip(item->packet);
+        auto view = load_little_u64(bare.data() + 5);
+        if (!view) return {};
         auto input = Bytes(bare).subspan(13);
         Bytes qc, sig, attached;
         if (load_little_u32(bare.data() + 1) != bare.size() - 5 ||
@@ -307,13 +309,19 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         input = input.subspan(4);
         if (sender >= keys.size() || !read_field(input, sig) || !read_field(input, attached) ||
             !input.empty() || !attached.empty()) return {};
-        auto& bits = tc[114 + sender / 8];
-        auto bit = 1u << (sender % 8);
-        if (bits & bit) continue;
-        if (!verify_bls_signature(keys[sender], reserved->message, sig) ||
-            blst_aggregate_in_g2(&aggregate, &aggregate, sig.data()) != BLST_SUCCESS) return {};
-        bits |= bit;
-        ++count;
+        if (view == current) {
+            auto& bits = tc[114 + sender / 8];
+            auto bit = 1u << (sender % 8);
+            if (bits & bit) continue;
+            if (!verify_bls_signature(keys[sender], reserved->message, sig) ||
+                blst_aggregate_in_g2(&aggregate, &aggregate, sig.data()) != BLST_SUCCESS) return {};
+            bits |= bit;
+            ++count;
+        } else {
+            // AM48 §1.2: a late Timeout carries an independent QC, never a current TC share.
+            auto message = vote_message(VotePhase::timeout, local.chain_id, local.genesis, view, {});
+            if (!verify_bls_signature(keys[sender], message, sig)) return {};
+        }
         if (std::ranges::equal(qc, start)) continue;
         VotePhase phase;
         auto cert = verify_high(qc, phase);
