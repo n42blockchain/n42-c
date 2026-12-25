@@ -338,6 +338,17 @@ static bool export_requests(const char* cli, const std::filesystem::path& dir, s
          !fs::exists(checkpoints / "7.chk") &&
          boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 6;
     close_batch();
+    // Model the other crash outcome with both newer checkpoints still intact.
+    std::ofstream(history) << four_headers;
+    read_only = true;
+    feed_pipe(longer_tail, true);
+    ok = ok && run(0, "auto") && bytes(history) == four_headers &&
+         bytes(fifth) == before && bytes(last) == bytes(path) &&
+         boost::json::parse(bytes(temp / "result")).as_object().at("resumedHeight").as_int64() == 4;
+    close_batch();
+    read_only = false;
+    retry_from_four();
+    ok = ok && error.find("If headers.txt ends at height 4, retry from block 5 with auto") != std::string::npos;
     ok = ok && error.find("directory sync failed") != std::string::npos &&
          error.find("height 6") != std::string::npos && error.find("block 7") != std::string::npos;
     from_stdin = false;
