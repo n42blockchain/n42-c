@@ -616,6 +616,13 @@ int main(int argc, char** argv) {
                             collector.collect_peer(client_peer, reply) ||
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
+                    if (view == 2 && request.front() == 1) {
+                        // A CommitQC for the same block cannot substitute for a PrepareQC.
+                        unsigned char extra;
+                        if (!send(topic, encode_consensus_gossip(packet(4, h.hash, decision))) ||
+                            collector.collect_peer(client_peer, reply) ||
+                            recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
+                    }
                     if ((view == 1 || view == 2) && request.front() == 4) {
                         if (view == 1) {
                             if (!send(topic, left->vote) || !send(topic, right->vote)) return Data{};
@@ -665,7 +672,10 @@ int main(int argc, char** argv) {
                         if (!early || !send(topic, early->vote)) return Data{};
                     }
                     pid_t responder = 0;
-                    if ((view == 2 || view == 18) && request.front() == 4) {
+                    if (view == 2 && request.front() == 1) {
+                        // The peer sent its CommitVote and Prepared instead of the last Vote.
+                        if (!send(topic, *expected)) return Data{};
+                    } else if ((view == 2 || view == 18) && request.front() == 4) {
                         // A peer finalized first. The last CommitVote never arrives.
                         if (view == 2 ? !send(decisions, published) : !send(topic, *expected)) return Data{};
                     } else if (view == 14 && request.front() == 1) {

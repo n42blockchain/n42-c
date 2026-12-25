@@ -442,8 +442,9 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
             auto decoded = decode_consensus_gossip(item.packet);
             Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
-            // A peer may have the CommitQC before we receive the last CommitVote.
-            if (votes.front()[0] == 3 && bare.size() >= 49 && bare[0] == 7 &&
+            // A peer may have the phase's QC before we receive the last vote.
+            auto kind = votes.front()[0] == 2 ? 4 : 7;
+            if (bare.size() >= 49 && bare[0] == kind &&
                 std::ranges::equal(bare.subspan(5, 44), Bytes(votes.front()).subspan(5, 44))) {
                 certificate.emplace(bare.begin(), bare.end());
                 return true;
@@ -468,18 +469,22 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         votes.push_back(std::move(vote));
     }
     Data decisions;
+    const bool from_peer = certificate.has_value();
     if (!certificate) certificate = collect_votes(votes);
     if (!certificate) return {};
-    if (certificate->front() == 7) {
+    if (from_peer || certificate->front() == 7) {
         using namespace boost::endian;
         Bytes bare = *certificate, qc;
         auto input = bare.subspan(49);
         if (bare.size() > 5 + 8192 || load_little_u32(bare.data() + 1) != bare.size() - 5 ||
             load_little_u32(bare.data() + 13) != 32 ||
             !read_field(input, qc) || !input.empty()) return {};
-        auto cert = decode_qc(qc);
+        auto cert = bare.front() == 4
+            ? verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare)
+            : decode_qc(qc);
         if (!cert || cert->view != load_little_u64(bare.data() + 5) ||
-            !std::ranges::equal(bare.subspan(17, 32), cert->block) || !decide(qc)) return {};
+            !std::ranges::equal(bare.subspan(17, 32), cert->block)) return {};
+        if (bare.front() == 7 && !decide(qc)) return {};
     }
     auto result = encode_certificate(*certificate, &decisions);
     if (!result) return {};
