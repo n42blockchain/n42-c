@@ -65,6 +65,18 @@ static bool snapshots() {
     live[key(2)] = little(8199);
     auto undo = state.apply_reversible({{key(2), std::nullopt}, {key(3), little(7)}});
     if (!state.rollback(std::move(undo))) return false;
+    auto cycle = [](StateTree& tree) {
+        auto erased = tree.apply_reversible({{key(1), std::nullopt}, {key(2), std::nullopt}});
+        auto recreated = tree.apply_reversible({{key(1), little(11)}, {key(2), little(22)}});
+        return tree.rollback(std::move(recreated)) && tree.rollback(std::move(erased));
+    };
+    auto copy = state;
+    auto fork = state.fork();
+    if (!cycle(copy) || !cycle(fork)) return false;
+    fork.commit_to(state);
+    if (state.root() != copy.root() || state.live() != live.size() ||
+        state.live() != copy.live() || state.snapshot() != copy.snapshot()) return false;
+
     auto branch = state.fork();
     auto old = state.root();
     auto discarded = branch.apply_reversible({{key(1), std::nullopt}, {key(2), little(13)}});
