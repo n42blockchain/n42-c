@@ -22,6 +22,7 @@
 #include <charconv>
 #include <chrono>
 #include <csignal>
+#include <deque>
 #include <future>
 #include <list>
 #include <map>
@@ -259,18 +260,16 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (route.pin.size() != 32 && route.pin.size() != 33) return 1;
     }
     if (follow && !retry) return 1;
-    std::mutex relay_mutex;
-    std::vector<codec::Data> submitted;
-    size_t submitted_bytes = 0;
+    StateLock* relay_lock = nullptr;
+    std::deque<std::pair<codec::Hash, uint64_t>> submitted;
     std::optional<HttpServer> server;
     if (port) {
-        auto& rpc = voter.enable_rpc(limits, [&] { server.reset(); });
+        auto& rpc = voter.enable_rpc(limits, [&] { server.reset(); relay_lock = nullptr; });
+        relay_lock = rpc.lock;
         if (!follow) rpc.publish = [&](codec::Bytes raw) {
-            // Match the per-route output budget. Only the consensus thread touches peers.
-            std::lock_guard guard(relay_mutex);
-            if (submitted_bytes + raw.size() > 320 << 10) return;
-            submitted.emplace_back(raw.begin(), raw.end());
-            submitted_bytes += raw.size();
+            // Called under the pool lock. The pool already owns the bytes.
+            if (submitted.size() == PoolLimits{zero.limit}.count) submitted.pop_front();
+            submitted.emplace_back(codec::keccak(raw), 0);
         };
         server.emplace([&rpc](std::string_view text) { return rpc.answer(text); }, port, "127.0.0.1", HttpLimits{}, [&rpc] {
             auto session = std::make_shared<RpcSession>(rpc);
@@ -428,12 +427,24 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             check_clock();
             if (retry && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
             if (stopping || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
-            if (port) {
+            if (relay_lock) {
                 std::vector<codec::Data> batch;
                 {
-                    std::lock_guard guard(relay_mutex);
-                    batch.swap(submitted);
-                    submitted_bytes = 0;
+                    std::lock_guard guard(*relay_lock);
+                    // n42-ra queues 16 messages per peer. Retry pending hashes at most once per view.
+                    size_t bytes = 0;
+                    for (size_t checked = 0; checked < 256 && !submitted.empty() && batch.size() < 16; ++checked) {
+                        const auto& [hash, offered] = submitted.front();
+                        if (offered == view) break;
+                        auto tx = pool.find(hash);
+                        if (tx) {
+                            if (!batch.empty() && bytes + tx->size() > 256 << 10) break;
+                            bytes += tx->size();
+                            batch.push_back(*tx);
+                            submitted.emplace_back(hash, view);
+                        }
+                        submitted.pop_front();
+                    }
                 }
                 for (const auto& tx : batch)
                     for (PeerSocket& peer : peers) peer.queue_transaction(tx);
