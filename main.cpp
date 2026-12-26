@@ -166,12 +166,18 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     }
     RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, std::move(pub)};
     Pool pool(local.chain_id, PoolLimits{zero.limit});
+    int options = 6;
+    unsigned threads{};
+    if (internal && options < argc && std::string_view(argv[options]) == "--share-executions") {
+        if (++options == argc || !number(argv[options++], threads) || threads > 256) return 1;
+        local.bodies = std::make_shared<RoundOne::Bodies>(); // The voter gets a copy that shares it.
+    }
     ProfileVoter voter(local, genesis, follow ? nullptr : &pool);
+    if (local.bodies) voter.share_executions(threads);
     const bool fresh = std::string_view(argv[argc - 1]) == "--new";
     if (fresh) --argc;
     uint16_t port{};
     RpcLimits limits;
-    int options = 6;
     if (internal && options < argc && std::string_view(argv[options]) == "--rpc-port") {
         if (++options == argc || !number(argv[options++], port)) return 1;
         if (options < argc && std::string_view(argv[options]) == "--rpc-states") {

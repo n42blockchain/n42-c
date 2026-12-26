@@ -234,6 +234,7 @@ void ProfileVoter::share_executions(unsigned threads) {
     if (!threads || (chain != 7742 && chain != 1220 && (chain < 1300 || chain > 1399)))
         throw std::invalid_argument("shared executions are for test chains only");
     executions = std::make_shared<Executions>(Executions{threads});
+    if (!local.bodies) local.bodies = std::make_shared<RoundOne::Bodies>();
 }
 
 ProfileVoter::ExecutionCount ProfileVoter::execution_count() const {

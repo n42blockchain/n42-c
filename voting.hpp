@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
+#include <memory>
+#include <mutex>
 
 namespace n42 {
 std::ostream& node_log();
@@ -24,6 +26,14 @@ struct RoundOne {
     // Independently import or confirm the full block and durable ancestry by hash.
     // Called under the directory lock, including on recovery. Must be idempotent.
     std::function<std::optional<codec::Hash>(codec::Bytes)> import_block{};
+
+    // With this, records name a block by the Keccak hash of its bytes, which stand once in their own file.
+    // Without it they hold the bytes. Both forms are always read.
+    struct Bodies {
+        std::mutex mutex;
+        std::vector<std::pair<codec::Hash, std::shared_ptr<const codec::Data>>> synced; // The last ones.
+    };
+    std::shared_ptr<Bodies> bodies{};
 
     std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare_qc,
         codec::Bytes block, std::span<const codec::Data> keys) const;

@@ -392,6 +392,16 @@ A disposable seven-seat macOS run used one C++ validator and six n42-ra members.
 
 The local four-seat `profile_voting` test launches two CLI processes on fresh scripted Yamux sockets. It checks both signing requests per view, recovery of each decided block and rejection of conflicting proposals. On macOS the CLI also connected over TCP and Noise to two or four n42-ra members (adapted rustc build at `9818fff`) in four- and seven-seat committees. The first proposal arrived after a wait longer than the two-second future tolerance. A disposable signer handled eight requests per run. The CLI stopped before view 3 and restarted on new connections. The C++ decision hashes matched every active n42-ra member at heights 1–4. This exercise covered follower voting only.
 
+### Share executions between the steps of a round
+
+`run` accepts `--share-executions THREADS` (1–256) directly after the stop view. It is an experiment for large blocks, off by default, and refused except on the test chains 1220, 1300–1399 and 7742.
+
+- The proposal, both votes and the decision use one execution of a block. A kept result belongs to the exact block bytes, which include the parent hash, and to the state root before them. It is dropped when its branch loses.
+- Senders of a new block are recovered on up to `THREADS` threads, once per transaction in the voter. The pool still recovers its own on admission.
+- The bytes of a block are synced once to `body-HASH`, named by their Keccak hash. Only then is the vote record or decision that names the hash synced. A record whose body is missing or damaged refuses the start. Without the option, records hold the bytes as before, and both forms are always read. Keep the `body-*` files when copying a directory. The bodies of locked blocks that lost their branch are not removed.
+
+`ctest --test-dir build/vm -R '^shared_work$'` compares this voter with a plain one over transfers, a contract, a replaced branch, restarts and crashes around the two writes.
+
 ### Vote with direct GossipSub peers
 
 For a named sender, create one `NoiseIdentity sender` before dialing. Use `sender.peer_id()` for the Base58 name in an n42-ra peer argument such as `127.0.0.1:PORT/PEER_ID`. Configure the receiving nodes with that name before dialing. Use `sender.public_key()` for the raw 32-byte Ed25519 key. Call `socket.noise(pin, sender)` on each connection with that peer's own trusted pin. Noise and Identify use the same sender key. Each handshake generates fresh X25519 keys. Keep the object for reconnects. The identity is memory-only and changes on restart. Omitting the sender creates a new identity per handshake.

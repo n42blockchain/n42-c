@@ -85,7 +85,8 @@ public:
     ProfileVoter(RoundOne voter, const boost::json::object& config, Pool* pool = nullptr);
     // Stop all users of the returned reference before the index is discarded.
     Rpc& enable_rpc(const RpcLimits& limits, std::function<void()> stop);
-    // Experimental. Execute each block once and recover its senders on that many threads. Throws except on test chains.
+    // Experimental. Execute each block once, recover its senders on that many threads and store its bytes once.
+    // Throws except on test chains.
     void share_executions(unsigned threads);
     struct ExecutionCount { size_t blocks, reused; };
     ExecutionCount execution_count() const;

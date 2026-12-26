@@ -3,6 +3,7 @@
 #include "checkpoint.hpp"
 #include "seal.hpp"
 #include <algorithm>
+#include <boost/algorithm/hex.hpp>
 #include <boost/endian/conversion.hpp>
 #include <chrono>
 #include <ctime>
@@ -103,6 +104,56 @@ bool persist(const std::filesystem::path& path, Bytes bytes) {
     return false;
 }
 
+// No record or decision starts with this byte. The hash of the block's file follows, then all but the block.
+constexpr unsigned char names_body = 0;
+
+auto body_path(const std::filesystem::path& directory, const Hash& hash) {
+    std::string name = "body-";
+    boost::algorithm::hex_lower(hash.begin(), hash.end(), std::back_inserter(name));
+    return directory / name;
+}
+
+// The block must be durable before anything names it.
+std::optional<Hash> save_body(const RoundOne& voter, Bytes block) {
+    std::lock_guard guard(voter.bodies->mutex);
+    auto& synced = voter.bodies->synced;
+    for (const auto& [hash, bytes] : synced)
+        if (std::ranges::equal(*bytes, block)) return hash;
+    const auto hash = keccak(block);
+    if (!persist(body_path(voter.directory, hash), block)) return {};
+    if (synced.size() == 4) synced.erase(synced.begin());
+    synced.emplace_back(hash, std::make_shared<const Data>(block.begin(), block.end()));
+    return hash;
+}
+
+std::shared_ptr<const Data> read_body(const RoundOne& voter, const Hash& hash) {
+    if (voter.bodies) {
+        std::lock_guard guard(voter.bodies->mutex);
+        for (const auto& [known, bytes] : voter.bodies->synced)
+            if (known == hash) return bytes;
+    }
+    std::ifstream file(body_path(voter.directory, hash), std::ios::binary | std::ios::ate);
+    const auto length = static_cast<size_t>(file.tellg());
+    if (!file || length > max_block) return {};
+    auto bytes = std::make_shared<Data>(length);
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(bytes->data()), length) || keccak(*bytes) != hash) return {};
+    return bytes;
+}
+
+bool persist_with(const RoundOne& voter, const std::filesystem::path& path, Data bytes, Bytes block) {
+    if (voter.bodies && !block.empty()) {
+        auto hash = save_body(voter, block);
+        if (!hash) return false;
+        Data named{names_body};
+        append(named, *hash);
+        append(named, bytes);
+        bytes = std::move(named);
+    } else append(bytes, block);
+    append(bytes, keccak(bytes));
+    return persist(path, bytes);
+}
+
 bool save(const RoundOne& voter, const Record& record, uint64_t prepared = 0) {
     auto marks = record.marks;
     auto bytes = identity(voter);
@@ -122,13 +173,11 @@ bool save(const RoundOne& voter, const Record& record, uint64_t prepared = 0) {
             append(head, record.tip);
             append(bytes, rlp(head));
         }
-        append(bytes, record.block);
     }
-    append(bytes, keccak(bytes));
-    return persist(journal(voter, prepared), bytes);
+    return persist_with(voter, journal(voter, prepared), std::move(bytes), record.lock ? Bytes(record.block) : Bytes{});
 }
 
-std::optional<Data> read_checked(const std::filesystem::path& path) {
+std::optional<Data> read_checked(const RoundOne& voter, const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto length = static_cast<size_t>(file.tellg());
     Hash checksum;
@@ -138,13 +187,25 @@ std::optional<Data> read_checked(const std::filesystem::path& path) {
     if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
         !file.read(reinterpret_cast<char*>(checksum.data()), checksum.size()) ||
         file.peek() != EOF || file.bad() || checksum != keccak(bytes)) return {};
+    if (bytes.front() != names_body) return bytes;
+    Hash hash;
+    if (bytes.size() < 1 + hash.size()) return {};
+    std::copy_n(bytes.begin() + 1, hash.size(), hash.begin());
+    auto block = read_body(voter, hash);
+    if (!block) {
+        node_log() << "Missing or damaged " << body_path(voter.directory, hash).filename().string() << ", named by "
+                   << path.filename().string() << '\n';
+        return {};
+    }
+    bytes.erase(bytes.begin(), bytes.begin() + 1 + hash.size());
+    append(bytes, *block);
     return bytes;
 }
 
 std::optional<Record> load(const RoundOne& voter, bool replay = false, uint64_t prepared = 0) {
     auto prefix = identity(voter);
     const auto base = prefix.size() + 4 * 8 + 32;
-    auto data = read_checked(journal(voter, prepared));
+    auto data = read_checked(voter, journal(voter, prepared));
     if (!data || data->size() < base || !std::equal(prefix.begin(), prefix.end(), data->begin())) return {};
     Bytes bytes = *data;
     auto p = bytes.data() + prefix.size();
@@ -274,9 +335,7 @@ auto decision_path(const RoundOne& voter, uint64_t height) {
 bool write_decision(const RoundOne& voter, uint64_t number, Bytes block, Bytes prepare, Bytes commit) {
     auto bytes = rlp(prepare);
     append(bytes, rlp(commit));
-    append(bytes, block);
-    append(bytes, keccak(bytes));
-    return persist(decision_path(voter, number), bytes);
+    return persist_with(voter, decision_path(voter, number), std::move(bytes), block);
 }
 
 // The committed tip in round1 is the publication boundary. A failed publish
@@ -397,7 +456,7 @@ Data RoundOne::highest_qc() const {
     auto record = load(*this, true);
     if (!record || !record->lock) return {};
     if (record->lock->block != record->tip) return std::move(record->lock_qc);
-    auto bytes = read_checked(decision_path(*this, record->height));
+    auto bytes = read_checked(*this, decision_path(*this, record->height));
     if (!bytes) return {};
     Bytes raw = *bytes;
     if (!take(raw)) return {};
@@ -407,7 +466,7 @@ Data RoundOne::highest_qc() const {
 
 // The caller already knows this height is final. Its decision file is immutable.
 Data RoundOne::decision_block(uint64_t number) const {
-    auto bytes = read_checked(decision_path(*this, number));
+    auto bytes = read_checked(*this, decision_path(*this, number));
     if (!bytes) return {};
     Bytes raw = *bytes;
     if (!take(raw) || !take(raw)) return {};
@@ -649,7 +708,7 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* t
     if (void_views && !void_views->certified && start > void_views->number) {
         // A range import may store the anchor's commit only in its child.
         auto header_at = [&](uint64_t n) -> std::optional<Header> {
-            auto bytes = read_checked(decision_path(*this, n));
+            auto bytes = read_checked(*this, decision_path(*this, n));
             if (!bytes) return {};
             Bytes raw = *bytes;
             if (!take(raw) || !take(raw) || raw.size() > max_block) return {};
@@ -664,7 +723,7 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* t
             !verify_commit_qc(*child, keys, chain_id, genesis) || !void_views->certified) return {};
     }
     for (uint64_t n = start; n <= record->height; ++n) {
-        auto bytes = read_checked(decision_path(*this, n));
+        auto bytes = read_checked(*this, decision_path(*this, n));
         if (!bytes) return {};
         Bytes raw = *bytes;
         auto prepare = take(raw);
