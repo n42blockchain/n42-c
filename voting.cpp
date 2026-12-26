@@ -437,6 +437,10 @@ bool RoundOne::decide(Bytes commit_qc, std::span<const Data> keys) const {
 }
 
 std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {
+    return recover(keys, nullptr);
+}
+
+std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* tip_qc) const {
     DirectoryLock guard(directory);
     if (!guard.acquire() || std::ranges::find(keys, voter_key) == keys.end()) return {};
     auto record = load(*this, true);
@@ -455,6 +459,7 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {
         if (!cert || !h || h->number != n || h->hash != cert->block || h->parent != tip.block ||
             h->view > cert->view || cert->view <= tip.view || cert->view > record->lock->view ||
             import_block(raw) != cert->block) return {};
+        if (tip_qc && n == record->height) tip_qc->assign(commit->begin(), commit->end());
         tip = *cert;
     }
     if (record->height && tip.block != record->tip) return {};

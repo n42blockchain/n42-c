@@ -104,6 +104,7 @@ struct ProfileVoter::Confirmed {
 struct ProfileVoter::BuildContext {
     Header parent, child;
     std::optional<ReplayVM> vm;
+    Data* tip_qc;
 };
 
 std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate,
@@ -119,7 +120,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
         head = h->hash;
         return head;
     };
-    auto tip = voter.recover(keys);
+    auto tip = voter.recover(keys, build ? build->tip_qc : nullptr);
     voter.import_block = {};
     if (!tip) return {};
     const auto saved = blocks.size();
@@ -1052,14 +1053,22 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
 
 std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc, uint64_t slot_time,
     std::span<const Data> transactions, const std::function<Data(Bytes)>& sign, Batch batch) const {
+    return build_block(current, commit_qc, slot_time, transactions, sign, batch, nullptr);
+}
+
+std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc, uint64_t slot_time,
+    std::span<const Data> transactions, const std::function<Data(Bytes)>& sign, Batch batch, Data* tip_qc) const {
     auto index = leader(keys.size(), tenure, current);
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
     auto zero = decode_header(block_zero(genesis).value()).value();
-    BuildContext build{zero, zero, {}}; // Block 1 carries genesis results.
+    BuildContext build{zero, zero, {}, tip_qc}; // Block 1 carries genesis results.
     auto voter = local;
     auto tip = replay(voter, {}, nullptr, false, &build);
     if (!tip || current <= tip->view) return {};
-    if (tip->view) {
+    if (tip_qc) {
+        // Recovery already verified this decision against the same replayed parent.
+        commit_qc = *tip_qc;
+    } else if (tip->view) {
         auto qc = verify_qc(commit_qc, keys, local.chain_id, local.genesis, VotePhase::commit);
         if (!qc || qc->view != tip->view || qc->block != tip->block) return {};
     } else if (!commit_qc.empty()) return {};
@@ -1073,9 +1082,12 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     h.number = parent.number + 1;
     h.limit = parent.limit;
     h.fee = *fee;
+    auto interval = hs.at("blockIntervalMs").to_number<uint64_t>();
+    if (tip_qc && interval && interval % 1000 == 0 && slot_time >= zero.time)
+        slot_time -= (slot_time - zero.time) % (interval / 1000);
     h.time = slot_time;
     h.view = current;
-    if (!links(h, parent, zero.time, hs.at("blockIntervalMs").to_number<uint64_t>())) return {};
+    if (!links(h, parent, zero.time, interval)) return {};
 
     const auto& params = hs.at("committeePool");
     CommitteePool pool{{}, params.at("poolSize").to_number<uint64_t>(),
@@ -1157,6 +1169,17 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     if (!verify_bls_signature(local.voter_key, header->seal_hash, seal)) return {};
     std::ranges::copy(seal, block.begin() + (block.size() - body.size()) + seal_offset);
     return block;
+}
+
+std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
+    std::span<const std::reference_wrapper<PeerSocket>> peers, uint64_t current, uint64_t now,
+    std::span<const Data> pending, const std::function<Data(Bytes)>& sign, uint32_t push_stream) const {
+    Data justify;
+    auto block = build_block(current, {}, now, pending, sign, Batch::contract_pool, &justify);
+    if (!block) return {};
+    auto vote = propose_peers(peers, *block, current, justify, now, sign, push_stream);
+    if (!vote) return {};
+    return LeaderProposal{std::move(*block), std::move(*vote)};
 }
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(

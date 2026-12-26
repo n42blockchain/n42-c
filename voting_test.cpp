@@ -785,7 +785,17 @@ int main(int argc, char** argv) {
                     CHECK(accept(script, view == 17 ? Data{1} : Data{}));
                     if (split) CHECK(accept(other_script, Data{0}));
                 }
-                own = propose(scheduled, block);
+                auto lead = [&](RoundOne& member, uint64_t now) {
+                    return ProfileVoter(member, g).lead_peers(selected, view, now, pending,
+                        [&](Bytes bytes) { ++signed_count; return sign(bytes); }, 3);
+                };
+                CHECK(!lead(proposer ? a : b, h.time) && !signed_count);
+                CHECK(!lead(scheduled, h.time - 1) && !signed_count);
+                auto proposal = lead(scheduled, h.time + 3);
+                if (proposal) {
+                    CHECK(proposal->block == block);
+                    own = std::move(proposal->round);
+                }
                 if (pushing) {
                     Data request{0};
                     append(request, Bytes(genesis).first(4));
@@ -805,14 +815,14 @@ int main(int argc, char** argv) {
                 }
                 if (view == 15) {
                     CHECK(!unsetenv("N42_TEST_FAIL_DIR_SYNC"));
-                    CHECK(!own && !signed_count);
+                    CHECK(!own && signed_count == 1);
                 } else if (view == 17) {
                     unsigned char extra;
-                    CHECK(!own && signed_count == 2 && recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0);
+                    CHECK(!own && signed_count == 3 && recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0);
                     CHECK(ProfileVoter(scheduled, g).recover().value().block == parent.hash);
-                    CHECK(!propose(scheduled, conflict) && signed_count == 2);
+                    CHECK(!propose(scheduled, conflict) && signed_count == 3);
                 } else {
-                    CHECK(own && own->view == view && signed_count == 2);
+                    CHECK(own && own->view == view && signed_count == 3);
                     auto expected = frame(1, 0, publication(topic, encode_consensus_gossip(offer)));
                     // Forward the actual publication on the scripted inbound stream.
                     Data sent(expected.size());
@@ -824,7 +834,7 @@ int main(int argc, char** argv) {
                         CHECK(received(other_pair[1], frame(1, 0, publication(topic, own->vote))));
                     }
                     CHECK(ProfileVoter(scheduled, g).recover().value().block == parent.hash);
-                    CHECK(!propose(scheduled, conflict) && signed_count == 2);
+                    CHECK(!propose(scheduled, conflict) && signed_count == 3);
                 }
                 secret = secrets[2];
             }

@@ -55,6 +55,14 @@ public:
         uint64_t replay_after{}; // Proposal awaits finality of this parent view.
         bool held_for_commit{}; // Recheck the proof when B+ clears, even without a child.
     };
+    struct LeaderProposal {
+        codec::Data block;
+        ConsensusResult round;
+    };
+    // Run the scheduled leader for the latest due slot using the journal's tip QC.
+    std::optional<LeaderProposal> lead_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
+        uint64_t current, uint64_t now, std::span<const codec::Data> pending,
+        const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream) const;
     std::optional<ConsensusResult> propose_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         codec::Bytes block, uint64_t current, codec::Bytes justify, uint64_t now,
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream = 0) const;
@@ -106,6 +114,10 @@ public:
     std::optional<TimeoutVote> reserve_timeout(uint64_t current) const;
     bool decide(codec::Bytes commit) const;
     std::optional<Certificate> recover() const;
+private:
+    std::optional<codec::Data> build_block(uint64_t current, codec::Bytes commit_qc, uint64_t slot_time,
+        std::span<const codec::Data> transactions, const std::function<codec::Data(codec::Bytes)>& sign,
+        Batch batch, codec::Data* tip_qc) const;
 };
 
 struct BlockResult {
