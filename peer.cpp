@@ -94,9 +94,17 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
         auto line = first ? hello : slot->push ? push : slot->status ? status : slot->mesh ? mesh : identify;
         auto pos = first ? matched : matched - hello.size();
         if (pos == line.size()) break;
-        if (bytes.front() != line[pos]) return reject();
+        if (slot->mesh && pos == mesh.find('2') && bytes.front() == '3') slot->unsupported = true;
+        else if (bytes.front() != line[pos]) return reject();
         bytes = bytes.subspan(1);
         ++matched;
+        // Let a peer offering meshsub 1.3 retry 1.2 on this stream.
+        if (pos + 1 == line.size() && slot->unsupported) {
+            if (!reply.write(Data{3, 'n', 'a', '\n'})) return false;
+            matched = hello.size();
+            slot->mesh = slot->unsupported = false;
+            continue;
+        }
         if (pos + 1 == line.size() && !reply.write({reinterpret_cast<const unsigned char*>(line.data()), line.size()}))
             return false;
     }

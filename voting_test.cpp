@@ -531,12 +531,20 @@ int main(int argc, char** argv) {
                 CHECK(!ProfileVoter(joining, g).recover());
             }
             auto connect_peer = [&](PeerSocket& client, PeerSocket& remote, int fd) {
-                CHECK(remote.send_all(frame(2, 1, hello)) && remote.send_all(frame(2, 0, mesh)));
+                CHECK(remote.send_all(frame(2, 1, hello)));
+                if (view == 1) {
+                    auto newer = line("/meshsub/1.3.0");
+                    CHECK(remote.send_all(frame(2, 0, Bytes(newer).first(13))));
+                    CHECK(remote.send_all(frame(2, 0, Bytes(newer).subspan(13))));
+                }
+                CHECK(remote.send_all(frame(2, 0, mesh)));
                 CHECK(remote.send_all(frame(2, 0, subscription_rpc)));
                 CHECK(remote.send_all(frame(1, 2, hello)) && remote.send_all(frame(1, 0, mesh)));
                 CHECK(client.subscribe(1));
                 CHECK(received(fd, frame(1, 1, {}, 1)) && received(fd, frame(1, 0, hello)) && received(fd, frame(2, 2, {}, 1)));
-                CHECK(received(fd, frame(2, 0, hello)) && received(fd, frame(2, 0, mesh)) && received(fd, frame(1, 0, mesh)));
+                CHECK(received(fd, frame(2, 0, hello)));
+                if (view == 1) CHECK(received(fd, frame(2, 0, line("na"))));
+                CHECK(received(fd, frame(2, 0, mesh)) && received(fd, frame(1, 0, mesh)));
                 // Only forward mesh traffic after both topic grafts.
                 CHECK(received(fd, frame(1, 0, join_rpc)));
                 return 0;

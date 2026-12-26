@@ -50,7 +50,7 @@ class PeerSocket {
     struct Inbound {
         uint32_t id{};
         size_t matched{}, consumed{};
-        bool status{}, mesh{}, push{};
+        bool status{}, mesh{}, push{}, unsupported{};
         codec::Data request;
     } inbound[4]; // Identify, status, optional GossipSub and one block push.
     friend std::optional<uint64_t> peer_status(PeerSocket&, const codec::Hash&, uint64_t, bool);
