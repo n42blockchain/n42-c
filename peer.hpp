@@ -37,7 +37,7 @@ class PeerSocket {
     codec::Data identity_field, remote_key;
     codec::Data local_status;
     std::optional<codec::Hash> gossip_genesis;
-    codec::Data consensus_topic, incoming, pushed;
+    codec::Data consensus_topic, block_topic, incoming, pushed;
     codec::Hash pushed_hash{};
     size_t cursor{}, rpc_end{}, scanned{};
     using Clock = std::chrono::steady_clock;
@@ -45,7 +45,8 @@ class PeerSocket {
     bool graft(bool subscribe, Clock::time_point now);
     bool scan_controls();
     unsigned controls{}, pushes{}, fields{};
-    uint32_t gossip_in{}, gossip_out{}, credit{};
+    uint32_t gossip_in{}, gossip_out{};
+    bool wants_blocks{};
     bool stalled{};
     bool send_gossip(codec::Bytes rpc);
     struct Inbound {
@@ -58,7 +59,9 @@ class PeerSocket {
         uint64_t next_block{}, left{};
         Clock::time_point progress{};
         std::shared_ptr<const codec::Data> outgoing;
-    } inbound[5]; // Four inbound streams and one local block push.
+    } inbound[6]; // Four inbound streams, then block gossip and a local push.
+    Inbound& gossip_writer() { return inbound[4]; }
+    Inbound& push_writer() { return inbound[5]; }
     friend std::optional<uint64_t> peer_status(PeerSocket&, const codec::Hash&, uint64_t, bool);
     Clock::time_point refill{};
     unsigned requests{};

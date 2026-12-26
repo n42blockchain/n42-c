@@ -490,8 +490,9 @@ int main(int argc, char** argv) {
             auto field = [](unsigned char tag, Bytes body) {
                 Data out;
                 if (tag) out.push_back(tag);
-                if (body.size() >= 128) out.push_back(body.size() | 128);
-                out.push_back(body.size() >= 128 ? body.size() >> 7 : body.size());
+                auto n = body.size();
+                for (; n >= 128; n >>= 7) out.push_back(n | 128);
+                out.push_back(n);
                 append(out, body);
                 return out;
             };
@@ -737,6 +738,61 @@ int main(int argc, char** argv) {
                 CHECK(received(fd, frame(1, 0, join_rpc)));
                 return 0;
             };
+            if (view == 1) {
+                // A subscribed peer receives the body once on the block topic, after the vote.
+                int link[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                PeerSocket publisher(link[0], genesis), subscriber(link[1]);
+                CHECK(!connect_peer(publisher, subscriber, link[1]));
+                auto path = "/n42/" + hex(Bytes(genesis).first(4)).substr(2) + "/block/ssz_snappy";
+                Data blocks(path.begin(), path.end()), sub{8, 1};
+                append(sub, field(18, blocks));
+                CHECK(subscriber.send_all(frame(2, 0, field(0, field(10, sub)))));
+                auto drain = [&] {
+                    publisher.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+                    return !publisher.next_publication(genesis) && publisher.expired;
+                };
+                CHECK(drain());
+                std::array routes{std::ref(publisher)};
+                auto vote = encode_consensus_gossip(packet(2, h.hash, {}, sign(*prepare)));
+                CHECK(publisher.publish_vote(vote));
+                PeerSocket::queue_push(routes, 3, genesis, block);
+                CHECK(drain() && received(link[1], frame(1, 0, publication(topic, vote))));
+                CHECK(received(link[1], frame(1, 0, publication(blocks, encode_consensus_gossip(block)))));
+                CHECK(received(link[1], frame(3, 1, {}, 1)));
+                Data header(12);
+                CHECK(subscriber.receive(header));
+                Data pushed((header[10] << 8) | header[11]);
+                CHECK(subscriber.receive(pushed));
+
+                // Cross the initial yamux window. Inject a vote after the first fragment.
+                Data large(1 << 20, 42), literal{128, 128, 64, 248, 255, 255, 15};
+                append(literal, large);
+                auto expected = publication(blocks, literal);
+                auto next_vote = publication(topic, vote);
+                append(expected, next_vote);
+                PeerSocket::queue_push(routes, 0, genesis, large);
+                timeval limit{3, 0};
+                CHECK(!setsockopt(link[1], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit));
+                auto reading = std::async(std::launch::async, [&] {
+                    Data got;
+                    while (got.size() < expected.size()) {
+                        if (!subscriber.receive(header)) return false;
+                        Data part((header[10] << 8) | header[11]);
+                        if (part.empty() || header[3] || header[7] != 1 || !subscriber.receive(part)) return false;
+                        if (got.empty() && !subscriber.send_all(frame(2, 0, next_vote))) return false;
+                        append(got, part);
+                        header[1] = 1;
+                        if (!subscriber.send_all(header)) return false;
+                    }
+                    return got == expected && subscriber.send_all(frame(2, 0, next_vote));
+                });
+                publisher.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                CHECK(publisher.next_publication(genesis) && publisher.publish_vote(vote));
+                CHECK(publisher.next_publication(genesis) && reading.get());
+                close(link[0]);
+                close(link[1]);
+            }
             if (view == 1) {
                 // A full send buffer on one body reply must not delay another socket's vote.
                 int stalled[2], ready[2];

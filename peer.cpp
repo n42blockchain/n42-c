@@ -74,8 +74,9 @@ bool PeerStream::write(Bytes bytes, bool finish) {
 
 // Return to the shared reader at zero credit. Keep only one encoded body per request.
 bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
+    const bool gossip = slot.id == gossip_out;
     while (slot.credit) {
-        if (slot.outgoing && !slot.sent && !send_header(*this, update, syn, slot.id, 0)) return false;
+        if (!gossip && slot.outgoing && !slot.sent && !send_header(*this, update, syn, slot.id, 0)) return false;
         if (!slot.outgoing && slot.sent == slot.request.size()) {
             slot.request = answer_one(*this, *gossip_genesis, nullptr, slot.next_block, slot.left);
             slot.sent = 0;
@@ -83,10 +84,21 @@ bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
         Bytes payload = slot.outgoing ? *slot.outgoing : slot.request;
         auto n = std::min<size_t>({slot.credit, payload.size() - slot.sent, shared ? 16384u : 262144u});
         bool last = !slot.left && slot.sent + n == payload.size();
-        if (!send_header(*this, data, last ? fin : 0, slot.id, n) ||
+        if (!send_header(*this, data, last && !gossip ? fin : 0, slot.id, n) ||
             !send_all(payload.subspan(slot.sent, n))) return false;
-        if (last) { slot = {}; break; }
         slot.credit -= n;
+        if (last) {
+            if (gossip && slot.outgoing && !slot.request.empty()) {
+                slot.outgoing.reset();
+                slot.sent = 0;
+                slot.progress = Clock::now();
+            } else {
+                auto remaining = slot.credit;
+                slot = {};
+                if (gossip) slot.credit = remaining;
+            }
+            break;
+        }
         slot.sent += n;
         slot.progress = Clock::now();
         if (shared) break;
@@ -293,11 +305,16 @@ bool PeerStream::next_frame(bool await_credit) {
             continue;
         }
         if (stream == socket.gossip_out) {
-            if (kind != update || flags || value > UINT32_MAX - socket.credit) return false;
-            socket.credit += value;
+            auto& available = socket.gossip_writer().credit;
+            if (kind != update || flags || value > UINT32_MAX - available) return false;
+            available += value;
+            if (value && socket.gossip_writer().id) {
+                if (++inbound_frames > 16384) return false;
+                --i;
+            }
             continue;
         }
-        auto& push = socket.inbound[4];
+        auto& push = socket.push_writer();
         if (stream == push.id) {
             if (flags & (reset | fin)) push = {};
             else if (kind == update) {
@@ -624,23 +641,23 @@ bool answer_status(PeerStream& reply, Bytes request, Bytes local) {
 // E16 uses raw Snappy with no RPC framing. One literal suffices for small messages.
 static constexpr size_t consensus_limit = 5 + 8192;
 
-Data encode_consensus_gossip(Bytes bare) {
-    auto size = bare.size();
-    if (!size || size > consensus_limit) return {};
+static Data raw_snappy(Bytes bare) {
     Data packet;
-    if (size < 128) packet.push_back(size);
+    put_length(packet, bare.size());
+    const auto last = bare.size() - 1;
+    if (last < 60) packet.push_back(last << 2);
     else {
-        packet.push_back(128 | (size & 127));
-        packet.push_back(size >> 7);
-    }
-    if (size <= 60) packet.push_back((size - 1) << 2);
-    else {
-        packet.push_back((size <= 256 ? 60 : 61) << 2);
-        packet.push_back((size - 1) & 255);
-        if (size > 256) packet.push_back((size - 1) >> 8);
+        const size_t width = (std::bit_width(last) + 7) / 8;
+        packet.push_back((59 + width) << 2);
+        for (size_t i = 0; i < width; ++i) packet.push_back(last >> (8 * i));
     }
     append(packet, bare);
     return packet;
+}
+
+Data encode_consensus_gossip(Bytes bare) {
+    if (bare.empty() || bare.size() > consensus_limit) return {};
+    return raw_snappy(bare);
 }
 
 Data decode_consensus_gossip(Bytes packet) {
@@ -729,6 +746,19 @@ bool PeerSocket::scan_controls() {
             unsigned char tag;
             Bytes control;
             if (!take_field(rpc, tag, control)) return false;
+            if (tag == 10) {
+                Bytes topic;
+                auto sub = control;
+                bool joined = false;
+                while (!sub.empty()) {
+                    if (sub.front() == 8 && sub.size() >= 2) {
+                        joined = sub[1] == 1;
+                        sub = sub.subspan(2);
+                    } else if (!take_field(sub, tag, topic) || tag != 18) break;
+                }
+                if (std::ranges::equal(topic, block_topic)) wants_blocks = joined;
+                continue;
+            }
             if (tag != 26) continue;
             while (!control.empty()) {
                 Bytes prune, topic;
@@ -751,6 +781,8 @@ bool PeerSocket::scan_controls() {
 PeerSocket::PeerSocket(int socket, const Hash& genesis) : fd(socket), gossip_genesis(genesis) {
     std::string name = "/n42/";
     boost::algorithm::hex_lower(genesis.begin(), genesis.begin() + 4, std::back_inserter(name));
+    auto blocks = name + "/block/ssz_snappy";
+    block_topic.assign(blocks.begin(), blocks.end());
     name += "/hotstuff_consensus/ssz_snappy";
     consensus_topic.assign(name.begin(), name.end());
 }
@@ -759,8 +791,15 @@ bool PeerSocket::send_gossip(Bytes rpc) {
     Data frame;
     put_length(frame, rpc.size());
     append(frame, rpc);
-    if (!gossip_out || frame.size() > credit) return false;
-    credit -= frame.size();
+    auto& writer = gossip_writer();
+    // Never splice another RPC into a partially written block publication.
+    if (writer.sent || !writer.request.empty()) {
+        if (writer.request.size() + frame.size() > 65536) return false;
+        append(writer.request, frame);
+        return true;
+    }
+    if (!gossip_out || frame.size() > writer.credit) return false;
+    writer.credit -= frame.size();
     return PeerStream(*this, gossip_out).write(frame);
 }
 
@@ -771,7 +810,7 @@ bool PeerSocket::subscribe(uint32_t stream) {
     timeval limit{0, 20000};
     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit)) return false;
     gossip_out = stream;
-    credit = (256 << 10) - 36; // Both multistream lines.
+    gossip_writer().credit = (256 << 10) - 36; // Both multistream lines.
     return graft(true, Clock::now());
 }
 
@@ -1058,11 +1097,31 @@ void PeerSocket::queue_push(std::span<const std::reference_wrapper<PeerSocket>> 
                             const Hash& genesis, Bytes block) {
     // Pipeline both multistream lines and the request. The receiver may reset this optional stream.
     constexpr std::string_view prefix = "\x13/multistream/1.0.0\n\x1d/rpc/block_push/1/ssz_snappy\n";
-    auto request = std::make_shared<Data>(prefix.begin(), prefix.end());
-    append_body(*request, genesis, block);
+    if (block.empty() || block.size() > 64 << 20) return;
+    std::shared_ptr<Data> request, publication;
     for (PeerSocket& peer : peers) {
-        auto& slot = peer.inbound[4];
-        if (!peer.can_publish() || stream <= peer.gossip_out || slot.id) continue;
+        auto& writer = peer.gossip_writer();
+        if (!peer.can_publish()) continue;
+        if (peer.wants_blocks && !writer.id) {
+            if (!publication) {
+                Data message, rpc;
+                put_field(message, 18, raw_snappy(block));
+                put_field(message, 34, peer.block_topic);
+                put_field(rpc, 18, message);
+                publication = std::make_shared<Data>();
+                put_length(*publication, rpc.size());
+                append(*publication, rpc);
+            }
+            writer.id = peer.gossip_out;
+            writer.outgoing = publication;
+            writer.progress = Clock::now();
+        }
+        auto& slot = peer.push_writer();
+        if (stream <= peer.gossip_out || slot.id) continue;
+        if (!request) {
+            request = std::make_shared<Data>(prefix.begin(), prefix.end());
+            append_body(*request, genesis, block);
+        }
         slot.id = stream;
         slot.outgoing = request;
         slot.progress = Clock::now();
