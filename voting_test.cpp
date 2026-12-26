@@ -1152,8 +1152,8 @@ int main(int argc, char** argv) {
                 else CHECK(load_checkpoint(confirmed, roots));
                 CHECK(!exchange({}, {}, true));
                 prepared = std::move(collected);
-                CHECK(!receive(offer, block));
-                CHECK(calls == 1);
+                auto repeated_offer = receive(offer, block);
+                CHECK(repeated_offer && repeated_offer->view == view && repeated_offer->vote.empty() && calls == 1);
                 std::array commit_routes{std::ref(client_peer), std::ref(other_peer), std::ref(idle_peer)};
                 auto commit_local = [&](Bytes body) {
                     return ProfileVoter(wire, g).commit_peers(std::span(commit_routes).first(view == 14 ? 3 : 1),
@@ -1303,7 +1303,7 @@ int main(int argc, char** argv) {
                             remote.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
                             remote.send_all(frame(id, 4, response));
                     };
-                    CHECK(send(offer) && reply(3) && send(prepared) && reply(5));
+                    CHECK(send(offer) && reply(3) && send(offer) && reply(5) && send(prepared) && reply(7));
                 }
                 CHECK(send(decide));
                 secret = secrets[1];
@@ -1312,12 +1312,12 @@ int main(int argc, char** argv) {
                     unsigned signatures = 0, events = 0;
                     auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
                         if (current > view) return {};
-                        if (++events > 3 || leading != (current == 10)) return {};
+                        if (++events > 4 || leading != (current == 10)) return {};
                         return ProfileVoter::Tick{h.time, pending, leading ? 0u : 2 * events + 1, expire && current == 3};
                     };
                     auto stopped = ProfileVoter(node, g).run_views(routes, view == 10 ? 3 : view, next,
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
-                    CHECK(stopped == view + 1 && events == (view == 10 ? 2 : 3));
+                    CHECK(stopped == view + 1 && events == (view == 10 ? 2 : 4));
                     CHECK(signatures == (view == 10 ? (expire ? 5 : 3) : 2));
                     return 0;
                 };

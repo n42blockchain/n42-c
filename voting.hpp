@@ -67,6 +67,6 @@ private:
     std::optional<codec::Data> reserve_round(const Header& h, uint64_t current, uint64_t view,
         const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
         std::span<const Address> validators, uint64_t tenure, codec::Bytes leader_key,
-        std::optional<codec::Bytes> proposal_signature, uint64_t now) const;
+        std::optional<codec::Bytes> proposal_signature, uint64_t now, bool allow_repeat = false) const;
 };
 }

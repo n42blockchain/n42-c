@@ -252,7 +252,7 @@ std::optional<Data> RoundOne::reserve(const Header& h, uint64_t current, uint64_
 std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, uint64_t view,
     const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
     std::span<const Address> validators, uint64_t tenure, Bytes leader_key,
-    std::optional<Bytes> proposal_signature, uint64_t now) const {
+    std::optional<Bytes> proposal_signature, uint64_t now, bool allow_repeat) const {
     if (lock.view > current || !proposal_header_ok(h, view, justify, validators, tenure) ||
         !deferred_lock_ok(h, justify, lock, ancestors) || !live_time_ok(h.time, now) ||
         !verify_seal(h, leader_key)) return {};
@@ -265,6 +265,9 @@ std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, u
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};
     auto record = load(*this);
+    // Several peers can relay one proposal. Never sign it twice.
+    if (allow_repeat && record && record->marks.voted == view && record->voted_block == h.hash)
+        return Data{};
     if (!record || !record->marks.may_vote(current, view) ||
         (record->height && (h.number != record->height + 1 || h.parent != record->tip)) ||
         (record->lock && (view <= record->lock->view ||

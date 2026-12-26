@@ -1027,7 +1027,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         if (!sign || current != view || !load_block(requested)) return {};
         auto h = block_header(block);
         if (!h || !std::ranges::equal(hash, h->hash)) return {};
-        reserved = reserve(block, current, view, qc, signature, now);
+        reserved = reserve_round(*h, block, view, qc, signature, now, true);
     } else {
         if ((kind != 4 && kind != 7) || !input.empty()) return {};
         bool learn = kind == 4 && view != current;
@@ -1051,9 +1051,9 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         auto voter = local;
         if (!replay(voter, block)) return {};
         reserved = voter.process_prepare(current, qc, block, keys, true);
-        if (reserved && reserved->empty()) return ConsensusResult{current, {}};
     }
     if (!reserved) return {};
+    if (reserved->empty()) return ConsensusResult{current, {}};
     // Both votes carry the validated view and hash, signer index, signature and empty TC.
     Data vote{static_cast<unsigned char>(kind == 1 ? 2 : 3)};
     vote.resize(5);
@@ -1316,7 +1316,7 @@ std::optional<Data> ProfileVoter::reserve(Bytes block, uint64_t current, uint64_
 }
 
 std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, uint64_t view,
-    Bytes justify, std::optional<Bytes> signature, uint64_t now) const {
+    Bytes justify, std::optional<Bytes> signature, uint64_t now, bool allow_repeat) const {
     Certificate parent{0, local.genesis, 0};
     if (!justify.empty()) {
         VotePhase phase;
@@ -1330,7 +1330,7 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
     auto tip = replay(voter, block);
     if (!tip || tip->block != parent.block || tip->view != parent.view) return {};
     return voter.reserve_round(h, view, view, parent, *tip, {}, members, tenure,
-                               keys[*leader(keys.size(), tenure, view)], signature, now);
+                               keys[*leader(keys.size(), tenure, view)], signature, now, allow_repeat);
 }
 
 std::optional<Data> ProfileVoter::reserve_commit(uint64_t current, Bytes prepare, Bytes block) const {

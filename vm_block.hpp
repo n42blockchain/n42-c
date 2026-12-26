@@ -26,7 +26,7 @@ class ProfileVoter {
 
     std::optional<codec::Data> encode_certificate(codec::Bytes certificate, codec::Data* decisions) const;
     std::optional<codec::Data> reserve_round(const Header& h, codec::Bytes block, uint64_t view,
-        codec::Bytes justify, std::optional<codec::Bytes> signature, uint64_t now) const;
+        codec::Bytes justify, std::optional<codec::Bytes> signature, uint64_t now, bool allow_repeat = false) const;
     std::optional<Certificate> verify_high(codec::Bytes qc, VotePhase& phase) const;
     std::optional<uint64_t> adopt_high(uint64_t current, const Certificate& cert, codec::Bytes qc,
         codec::Bytes block, VotePhase phase, uint64_t carrier = 0, bool allow_locked_parent = false) const;
