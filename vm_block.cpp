@@ -1016,7 +1016,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         Bytes signature, prepared, transactions;
         if (!read_field(input, signature) || signature.size() != 96 ||
             !read_field(input, prepared) || !read_field(input, transactions) ||
-            !std::ranges::equal(transactions, Hash{}) || !input.empty()) return {};
+            transactions.size() != Hash{}.size() || !input.empty()) return {};
         std::optional<Certificate> attached;
         if (!prepared.empty()) {
             attached = verify_qc(prepared, keys, local.chain_id, local.genesis, VotePhase::prepare);
@@ -1070,6 +1070,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         if (!sign || current != view || !load_block(requested)) return {};
         auto h = block_header(block);
         if (!h || !std::ranges::equal(hash, h->hash)) return {};
+        if (!std::ranges::equal(transactions, Hash{}) && !std::ranges::equal(transactions, h->tx_root)) return {};
         reserved = reserve_round(*h, block, view, qc, signature, now, true);
     } else {
         if ((kind != 4 && kind != 7) || !input.empty()) return {};

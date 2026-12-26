@@ -270,7 +270,7 @@ The voter syncs `decision-H` first, then publishes the tip, lock, block and vote
 
 ### Handle consensus messages with the VM
 
-Call `ProfileVoter::handle_consensus(message, block, current, now, sign)` with a decompressed E16 bare message from `hotstuff_consensus` and the matching full block obtained separately. The caller tracks the current view and supplies local time in seconds. The handler checks the length prefix, block hash and message fields. It accepts payloads up to 8 KiB. A Proposal requires a canonical Start or a parent QC, the scheduled proposer and a zero transaction hint.
+Call `ProfileVoter::handle_consensus(message, block, current, now, sign)` with a decompressed E16 bare message from `hotstuff_consensus` and the matching full block obtained separately. The caller tracks the current view and supplies local time in seconds. The handler checks the length prefix, block hash and message fields. It accepts payloads up to 8 KiB. A Proposal requires a canonical Start or a parent QC, the scheduled proposer and a 32-byte transaction hint. Before voting, the voter checks that the hint is zero or matches the transaction root of the proposed block.
 
 Under AM36 item 5, the handler refuses a Proposal whose justify view equals or exceeds the proposal view. For an otherwise well-formed message from the scheduled leader, it checks the proposal signature and independently verifies the PrepareQC or CommitQC. Supply the block named by the QC in this case, or pass an empty block and a sixth argument `lookup(hash)`. When no body is supplied, the handler first tries the outstanding journal lock at the verified proof view. It calls the lookup only if no locked body is available. It must replay as the direct successor of the published tip.
 

@@ -765,7 +765,12 @@ int main(int argc, char** argv) {
                     }
                     CHECK(reopen().recover().value().block == parent.hash);
                     CHECK(!reopen().reserve_commit(1, prior_qc, first_block));
-                    auto vote = reopen().handle_consensus(offer, block, view, h.time, sign);
+                    auto rooted = offer;
+                    std::ranges::copy(h.tx_root, rooted.end() - 32);
+                    rooted.back() ^= 1;
+                    CHECK(!reopen().handle_consensus(rooted, block, view, h.time, sign));
+                    rooted.back() ^= 1;
+                    auto vote = reopen().handle_consensus(rooted, block, view, h.time, sign);
                     CHECK(vote && !vote->vote.empty());
                     CHECK(!reopen().handle_consensus(rival_offer, conflict, view, other.time, sign));
                     auto second = reopen().handle_consensus(prepared, block, view, h.time, sign);
