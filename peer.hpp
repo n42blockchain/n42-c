@@ -57,6 +57,10 @@ class PeerSocket {
     Clock::time_point tx_reset{};
     size_t tx_bytes{}, attempts{}, refused{};
     bool stalled{};
+    codec::Data unsent;
+    Clock::time_point last_write = Clock::now(), vote_wait{};
+    bool drain();
+    const char* rule = "protocol";
     bool send_gossip(codec::Bytes rpc);
     struct Inbound {
         uint32_t id{};
@@ -81,6 +85,8 @@ public:
     // The first socket owns the absolute deadline for a serialized group read.
     Clock::time_point deadline = Clock::time_point::max();
     bool expired{}, disconnected{};
+    bool drop(const char* reason);
+    std::string drop_details() const;
     std::function<codec::Data(uint64_t, const codec::Hash*)> lookup;
     std::function<codec::Data()> commit_proof;
     std::function<std::optional<uint64_t>()> committed_height;

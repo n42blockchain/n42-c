@@ -16,26 +16,49 @@
 namespace n42 {
 using namespace codec;
 
+bool PeerSocket::drop(const char* reason) {
+    if (!disconnected) rule = reason;
+    disconnected = true;
+    return false;
+}
+
+std::string PeerSocket::drop_details() const {
+    size_t waiting = unsent.size() + tx_out.size();
+    for (const auto& slot : inbound)
+        if (slot.progress != Clock::time_point{})
+            waiting += slot.request.size() + (slot.outgoing ? slot.outgoing->size() : 0) - slot.sent;
+    return std::string(" rule=") + rule + " waiting_bytes=" + std::to_string(waiting) +
+           " since_write_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - last_write).count());
+}
+
 bool PeerSocket::send_raw(Bytes bytes) {
-    auto until = Clock::now() + std::chrono::milliseconds(20);
-    while (!bytes.empty()) {
-        auto n = send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
-        if (gossip_out && n < ssize_t(bytes.size()) && Clock::now() >= until) {
-            disconnected = true;
-            return false;
-        }
+    while (!bytes.empty() && unsent.empty()) {
+        auto n = send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL | (gossip_out ? MSG_DONTWAIT : 0));
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { disconnected = true; return false; }
+        if (gossip_out && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n <= 0) return drop("send");
+        last_write = Clock::now();
         bytes = bytes.subspan(n);
     }
+    // Preserve the exact wire order, including partially sent Noise records.
+    if (unsent.size() + bytes.size() > 256 << 10) return drop("send-queue-full");
+    if (!bytes.empty()) append(unsent, bytes);
     return true;
+}
+
+bool PeerSocket::drain() {
+    Data bytes;
+    bytes.swap(unsent);
+    bool ok = send_raw(bytes);
+    if (vote_wait != Clock::time_point{} && unsent.size() < bytes.size()) vote_wait = last_write;
+    return ok;
 }
 
 bool PeerSocket::read_raw(std::span<unsigned char> bytes) {
     while (!bytes.empty()) {
         auto n = recv(fd, bytes.data(), bytes.size(), 0);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { disconnected = true; return false; }
+        if (n <= 0) return drop(n ? "recv" : "eof");
         bytes = bytes.subspan(n);
     }
     return true;
@@ -88,6 +111,7 @@ bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
         if (!send_header(*this, data, last && !gossip ? fin : 0, slot.id, n) ||
             !send_all(payload.subspan(slot.sent, n))) return false;
         slot.credit -= n;
+        if (gossip && vote_wait != Clock::time_point{}) vote_wait = Clock::now();
         if (last) {
             if (gossip && slot.outgoing && !slot.request.empty()) {
                 slot.outgoing.reset();
@@ -831,12 +855,16 @@ bool PeerSocket::send_gossip(Bytes rpc) {
     append(frame, rpc);
     auto& writer = gossip_writer();
     // Never splice another RPC into a partially written block publication.
-    if (writer.sent || !writer.request.empty()) {
-        if (writer.request.size() + frame.size() > 65536) return false;
+    if (writer.sent || !writer.request.empty() || frame.size() > writer.credit) {
+        if (writer.request.size() + frame.size() > 65536) return drop("gossip-queue-full");
+        if (!writer.id) {
+            writer.id = gossip_out;
+            writer.progress = Clock::now();
+        }
         append(writer.request, frame);
         return true;
     }
-    if (!gossip_out || frame.size() > writer.credit) return false;
+    if (!gossip_out) return false;
     writer.credit -= frame.size();
     return PeerStream(*this, gossip_out).write(frame);
 }
@@ -931,7 +959,10 @@ bool PeerSocket::publish_vote(Bytes packet, bool decision) {
     if (decision) put_field(message, 34, Data(decisions.begin(), decisions.end()));
     else put_field(message, 34, consensus_topic);
     put_field(rpc, 18, message);
-    return send_gossip(rpc);
+    if (!send_gossip(rpc)) return false;
+    if (vote_wait == Clock::time_point{} && (!unsent.empty() || !gossip_writer().request.empty()))
+        vote_wait = Clock::now();
+    return true;
 }
 
 std::optional<PeerSocket::Publication> PeerSocket::next_publication(const Hash& genesis,
@@ -963,10 +994,11 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
     bool check_queue = true;
     size_t start = 0;
     // The caller drops only the failed route.
-    auto fail = [](PeerSocket& peer) {
-        peer.disconnected = true;
+    auto fail = [](PeerSocket& peer, const char* reason) {
+        peer.drop(reason);
         return std::nullopt;
     };
+    auto ready_slot = [](const Inbound& slot) { return slot.progress != Clock::time_point{} && slot.credit; };
     auto idle = Clock::now();
     for (;;) {
         auto now = Clock::now();
@@ -988,13 +1020,18 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                 }
                 peer.tx_out.clear();
             }
-            for (auto& slot : peer.inbound) {
-                if (slot.progress == Clock::time_point{}) continue;
-                auto due = slot.progress + std::chrono::seconds(2);
-                if (now >= due) { peer.stalled = peer.disconnected = true; break; }
-                if (slot.credit) sockets[i].events |= POLLOUT;
-                wake = std::min(wake, due);
+            if (peer.vote_wait != Clock::time_point{}) {
+                if (peer.unsent.empty() && writer.request.empty()) peer.vote_wait = {};
+                else {
+                    auto due = peer.vote_wait + std::chrono::seconds(5);
+                    if (now >= due) {
+                        peer.drop("vote-stalled");
+                        peer.stalled = true;
+                    }
+                    wake = std::min(wake, due);
+                }
             }
+            if (!peer.unsent.empty() || std::ranges::any_of(peer.inbound, ready_slot)) sockets[i].events |= POLLOUT;
             if (peer.stalled) {
                 sockets[i].fd = -1;
                 continue;
@@ -1003,7 +1040,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             for (auto due : peer.retry) {
                 if (due == Clock::time_point{}) continue;
                 if (due > now) wake = std::min(wake, due);
-                else if (!peer.graft(false, now)) return fail(peer);
+                else if (!peer.graft(false, now)) return fail(peer, "graft");
             }
         }
         if (!active) return {};
@@ -1027,9 +1064,9 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                 bool incomplete = false;
                 auto packet = peer.read_publication(incomplete);
                 if (incomplete) break;
-                if (!packet) return fail(peer);
+                if (!packet) return fail(peer, "publication");
                 if (!accept || accept(*packet)) return packet;
-                if (peer.deferred.size() == 32) return fail(peer);
+                if (peer.deferred.size() == 32) return fail(peer, "deferred-full");
                 peer.deferred.push_back(std::move(*packet));
             }
             buffered |= peer.offset < peer.pending.size();
@@ -1055,13 +1092,15 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             if (peer.stalled) continue;
             if (reading) {
                 if (!(sockets[index].revents & ~POLLOUT) && peer.offset == peer.pending.size()) continue;
-                if (!PeerStream(peer).next_frame()) return fail(peer);
+                if (!PeerStream(peer).next_frame()) return fail(peer, "yamux");
             } else {
                 if (!(sockets[index].revents & POLLOUT)) continue;
-                for (auto& slot : peer.inbound) {
-                    if (slot.progress == Clock::time_point{} || !slot.credit) continue;
-                    if (!peer.flush_blocks(slot, true)) peer.stalled = peer.disconnected = true;
-                    break;
+                if (!peer.unsent.empty()) {
+                    if (!peer.drain()) peer.stalled = true;
+                } else if (auto slot = std::ranges::find_if(peer.inbound, ready_slot);
+                           slot != std::end(peer.inbound) && !peer.flush_blocks(*slot, true)) {
+                    peer.drop("body-write");
+                    peer.stalled = true;
                 }
             }
             idle = Clock::now();

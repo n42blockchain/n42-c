@@ -373,7 +373,7 @@ static bool relevant_new_view(Bytes bare, uint64_t current, uint64_t highest, si
 }
 
 static std::nullopt_t drop_route(PeerSocket* peer) {
-    if (peer) peer->disconnected = true;
+    if (peer) peer->drop("consensus");
     return std::nullopt;
 }
 
@@ -413,7 +413,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         for (PeerSocket& peer : peers) {
             if (!peer.can_publish()) continue;
             if (!peer.publish_vote(packet)) {
-                peer.disconnected = true;
+                peer.drop("publish");
                 return false;
             }
             sent = true;
@@ -740,7 +740,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     // A relay may refuse just this RPC. Keep the other routes and wait for another copy.
     if (!result && (lookup_refused || refused_child) && needs_vote) return ConsensusResult{current, {}};
     // Give up only the route that delivered an unusable message.
-    if (!result) message->source.get().disconnected = true;
+    if (!result) message->source.get().drop("vote");
     if (result && (result->replay_after || result->held_for_commit)) {
         message->replay_after = result->replay_after;
         message->held_view = result->held_for_commit ? current : 0;

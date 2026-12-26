@@ -831,7 +831,7 @@ int main(int argc, char** argv) {
                 close(link[0]);
                 close(link[1]);
             }
-            if (view == 1) {
+            if (view == 1) for (int pause : {1, 3, 10}) {
                 // A full send buffer on one body reply must not delay another socket's vote.
                 int stalled[2], ready[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, stalled));
@@ -859,6 +859,31 @@ int main(int argc, char** argv) {
                 auto result = PeerSocket::next_from(group, genesis, {});
                 CHECK(sent.get() && result && result->packet == vote && !live.disconnected);
                 CHECK(steady_clock::now() - start < milliseconds(500));
+                // While the reader executes a block, keep the route and resume the partial frame before the vote.
+                slow.deadline = start + seconds(pause);
+                CHECK(!slow.next_publication(genesis) && slow.expired && !slow.disconnected);
+                CHECK(slow.publish_vote(vote));
+                CHECK(!setsockopt(stalled[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout));
+                auto resume = std::async(std::launch::async, [&] {
+                    Data header(12);
+                    while (reader.receive(header)) {
+                        if (header[1]) continue;
+                        Data body((header[10] << 8) | header[11]);
+                        if (!reader.receive(body)) return false;
+                        if (header[7] == 1) return body == publication(topic, vote) && reader.send_all(frame(2, 0, body));
+                    }
+                    return false;
+                });
+                slow.deadline = steady_clock::now() + seconds(2);
+                auto echo = slow.next_publication(genesis);
+                CHECK(resume.get() && echo && echo->packet == vote && !slow.disconnected);
+                if (pause == 10) {
+                    // This time even the vote cannot drain.
+                    CHECK(slow.publish_vote(Data(65500, 1)));
+                    slow.deadline = steady_clock::now() + seconds(7);
+                    CHECK(!slow.next_publication(genesis) && slow.disconnected && !slow.expired);
+                    CHECK(slow.drop_details().find("rule=vote-stalled") != std::string::npos);
+                }
                 for (int fd : {stalled[0], stalled[1], ready[0], ready[1]}) close(fd);
             }
             CHECK(!connect_peer(client_peer, script, pair[1]));

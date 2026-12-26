@@ -397,7 +397,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             // Poll only committed heads. Drain gossip and serve inbound RPCs between polls.
             for (auto& source : sources) {
                 auto height = PeerStream(*source.peer, stream += 2).status();
-                if (!height) source.peer->disconnected = true;
+                if (!height) source.peer->drop("status");
                 else source.height = *height;
             }
             voter.catch_up(sources, stream);
@@ -417,7 +417,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         bool dropped = false;
         for (auto& route : routes) {
             if (route.link && route.link->peer.disconnected) {
-                node_log() << "Peer disconnected route=" << (&route - routes.data()) << '\n';
+                node_log() << "Peer disconnected route=" << (&route - routes.data()) << " peer=" << route.address << route.link->peer.drop_details() << '\n';
                 route.link.reset();
                 route.retry_at = steady_clock::now() + seconds(3);
                 dropped = true;
