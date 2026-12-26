@@ -758,10 +758,11 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         auto timeout = verify_timeout(tc, keys, local.chain_id, local.genesis);
         if (!timeout || after_timeout(tenure, epoch_length, timeout->view) != view) return {};
         auto voter = local;
-        auto tip = replay(voter);
+        Certificate lock{};
+        auto tip = replay(voter, {}, nullptr, nullptr, nullptr, &lock);
         if (!tip) return {};
         Data block;
-        if (timeout->high && timeout->high->block != tip->block) {
+        if (timeout->high && timeout->high->view >= lock.view && timeout->high->block != tip->block) {
             // Replay checked the outstanding body. A later HighQC can certify it again.
             block = local.locked_block(timeout->high->block);
             if (block.empty()) {

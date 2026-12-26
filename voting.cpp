@@ -207,6 +207,7 @@ std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint
     const std::optional<Certificate>& high, Bytes qc, Bytes block, std::span<const Data> keys,
     VotePhase phase = VotePhase::prepare, bool commit_work = false) {
     // AM48 1.2–1.3: only a higher-view carrier can advance on QC(current), never a stale TC.
+    bool advancing_tc = target > current;
     bool current_qc = !target && high && high->view == current;
     if (!current || (!current_qc && target <= current && (!high || high->view <= current)) ||
         std::ranges::find(keys, voter.voter_key) == keys.end()) return {};
@@ -221,8 +222,10 @@ std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint
         if (!voter.import_block || voter.import_block(block) != high->block) return {};
         return current;
     }
-    // Preserve a matching published lock or the PrepareQC for this round.
-    if (phase == VotePhase::commit && high &&
+    // A timeout quorum can advance the view without knowing our strongest QC.
+    if (advancing_tc && record->lock && (!high || high->view < record->lock->view)) {
+        if (!verify_qc(record->lock_qc, keys, voter.chain_id, voter.genesis, record->phase)) return {};
+    } else if (phase == VotePhase::commit && high &&
         ((record->height && record->tip == high->block) ||
          (current_qc && record->lock && record->lock->view == current))) {
         if (!record->lock || record->lock->block != high->block || record->lock->view != high->view ||

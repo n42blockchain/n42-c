@@ -26,6 +26,29 @@
         qc[0] = at;
         return qc;
     };
+    auto timeout = [&](unsigned char at, Bytes proof) {
+        Data tc(8);
+        tc[0] = at;
+        append(tc, Bytes(cert(VotePhase::timeout, at, {})).subspan(44));
+        append(tc, Data{static_cast<unsigned char>(proof.size()), 0, 0, 0});
+        append(tc, proof);
+        return tc;
+    };
+    auto new_view = [&](unsigned char next, Bytes tc) {
+        unsigned char index = next / 10;
+        Data notice(17);
+        notice[0] = 6;
+        notice[5] = next;
+        notice[13] = tc.size() & 255;
+        notice[14] = tc.size() >> 8;
+        append(notice, tc);
+        append(notice, Data{index, 0, 0, 0, 96, 0, 0, 0});
+        secret = keys[index];
+        append(notice, sign(vote_message(VotePhase::new_view, 7742, zero.hash, next, {})));
+        notice[1] = (notice.size() - 5) & 255;
+        notice[2] = (notice.size() - 5) >> 8;
+        return encode_consensus_gossip(notice);
+    };
     auto build = [&](unsigned at, unsigned slot, Bytes parent, Bytes proof) {
         auto member = seat(at / 10, "leader-" + std::to_string(at));
         if (!fs::create_directory(member.directory) || !member.initialize({})) return Data{};
@@ -73,23 +96,8 @@
             continue;
         }
         if (mode == 1) {
-            Data tc(8);
-            tc[0] = 20;
-            append(tc, Bytes(cert(VotePhase::timeout, 20, {})).subspan(44));
-            append(tc, Data{151, 0, 0, 0});
-            append(tc, high);
-            Data notice(17);
-            notice[0] = 6;
-            notice[5] = 30;
-            notice[13] = tc.size() & 255;
-            notice[14] = tc.size() >> 8;
-            append(notice, tc);
-            append(notice, Data{3, 0, 0, 0, 96, 0, 0, 0});
-            secret = keys[3];
-            append(notice, sign(vote_message(VotePhase::new_view, 7742, zero.hash, 30, {})));
-            notice[1] = (notice.size() - 5) & 255;
-            notice[2] = (notice.size() - 5) >> 8;
-            auto jump = open().handle_gossip(encode_consensus_gossip(notice), lookup, 20, zero.time + 24, {});
+            auto notice = new_view(30, timeout(20, high));
+            auto jump = open().handle_gossip(notice, lookup, 20, zero.time + 24, {});
             CHECK(jump && jump->view == 30);
         } else if (mode == 4) {
             CHECK(crash("round1", [&] { return open().adopt_prepare(20, high, rival); }));
@@ -117,6 +125,64 @@
         CHECK(open().recover().value().block == zero.hash);
         CHECK(open().enter_commit(30, final, child) == 31);
         CHECK(open().recover().value().block == id);
+    }
+    {
+        auto member = seat(6, "lower");
+        CHECK(fs::create_directory(member.directory) && member.initialize({}));
+        auto open = [&] { return ProfileVoter(member, chain); };
+        auto second = build(19, 2, first, low);
+        auto lock = cert(VotePhase::prepare, 19, block_header(second)->hash);
+        CHECK(open().adopt_prepare(1, low, first));
+        CHECK(open().adopt_prepare(19, lock, second));
+        auto jump = open().handle_gossip(new_view(20, timeout(19, low)), {}, 19, zero.time + 24, {});
+        CHECK(jump && jump->view == 20);
+        CHECK(open().reserve_timeout(20).value().high_qc == lock);
+        auto other = build(21, 3, first, low);
+        auto other_hash = block_header(other)->hash;
+        CHECK(open().adopt_prepare(21, cert(VotePhase::prepare, 21, other_hash), other));
+        CHECK(open().enter_commit(21, cert(VotePhase::commit, 21, other_hash), other) == 22);
+        CHECK(open().recover().value().block == other_hash);
+    }
+    // Only seat 4 receives the delayed PrepareQC. Seats 5 and 6 then leave.
+    auto live = [&](unsigned i) { return ProfileVoter(seat(i, "live-" + std::to_string(i)), chain); };
+    secret = keys[0];
+    auto proposal = sign(vote_message(VotePhase::proposal, 7742, zero.hash, 1, first_hash));
+    for (unsigned i = 0; i < 7; ++i) {
+        auto member = seat(i, "live-" + std::to_string(i));
+        CHECK(fs::create_directory(member.directory) && member.initialize({}));
+        CHECK(live(i).reserve(first, 1, 1, {}, proposal, zero.time + 8) ==
+              vote_message(VotePhase::prepare, 7742, zero.hash, 1, first_hash));
+        CHECK(live(i).reserve_timeout(1).value().high_qc.empty());
+    }
+    CHECK(live(4).adopt_prepare(1, low, first));
+    Data start(52);
+    start[8] = 32;
+    auto empty_tc = timeout(1, start);
+    for (unsigned i = 0; i < 5; ++i) {
+        CHECK(live(i).enter_timeout(1, empty_tc) == 10);
+        auto share = live(i).reserve_timeout(10).value();
+        CHECK(share.high_qc == (i == 4 ? low : Data{}));
+    }
+    auto tc = timeout(10, low);
+    for (unsigned i = 0; i < 5; ++i) CHECK(live(i).enter_timeout(10, tc, first) == 20);
+    auto proof = low;
+    for (unsigned at : {20, 21}) {
+        secret = keys[2];
+        auto now = zero.time + (at - 18) * 8;
+        auto body = live(2).build_empty_block(at, proof, now, sign).value();
+        auto value = block_header(body)->hash;
+        auto signature = sign(vote_message(VotePhase::proposal, 7742, zero.hash, at, value));
+        for (unsigned i = 0; i < 5; ++i)
+            CHECK(live(i).reserve(body, at, at, proof, signature, now) ==
+                  vote_message(VotePhase::prepare, 7742, zero.hash, at, value));
+        auto qc = cert(VotePhase::prepare, at, value);
+        for (unsigned i = 0; i < 5; ++i)
+            CHECK(live(i).reserve_commit(at, qc, body) == vote_message(VotePhase::commit, 7742, zero.hash, at, value));
+        proof = cert(VotePhase::commit, at, value);
+        for (unsigned i = 0; i < 5; ++i) {
+            CHECK(live(i).enter_commit(at, proof, body) == at + 1);
+            CHECK(live(i).recover().value().block == value);
+        }
     }
     secret = secrets[proposer];
 }
