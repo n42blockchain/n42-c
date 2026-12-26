@@ -18,6 +18,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <csignal>
 #include <future>
 #include <list>
 #include <map>
@@ -132,11 +133,19 @@ struct SigningKey {
     }
 };
 
+static std::atomic_bool stopping{};
+static_assert(std::atomic_bool::is_always_lock_free);
+
 static int vote(int argc, char** argv, const boost::json::object& genesis, const n42::codec::Hash& hash) {
     using namespace n42;
     uint64_t stop{};
     if (std::string_view(argv[5]) != "forever" && !number(argv[5], stop)) return 1;
     bool internal = std::string_view(argv[1]) == "run";
+    if (internal) {
+        auto stop_node = [](int) { stopping = true; };
+        std::signal(SIGINT, stop_node);
+        std::signal(SIGTERM, stop_node);
+    }
     bool follow = internal && std::string_view(argv[4]) == "--follow";
     if (follow && stop) return 1;
     SigningKey key;
@@ -229,7 +238,11 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (route.pin.size() != 32 && route.pin.size() != 33) return 1;
     }
     if (follow && !retry) return 1;
-    if (retry && !void_views && !fresh && !voter.recover()) return 1;
+    if (retry && !void_views && !fresh && !voter.recover()) {
+        std::cerr << "Cannot recover node journal, refusing to start\n";
+        return 1;
+    }
+    if (retry && !fresh) std::cerr << "Recovered journal at height " << local.height().value() << '\n';
     std::map<std::string_view, Listener> listeners;
     for (auto& route : routes) {
         if (!route.address.starts_with("listen:")) continue;
@@ -314,15 +327,29 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     // Allow one dial retry before starting with a partial set of peers.
     if (retry && fresh) {
         auto until = steady_clock::now() + seconds(4);
-        while (steady_clock::now() < until) {
+        while (!stopping && steady_clock::now() < until) {
             refresh();
             if (std::ranges::all_of(routes, [](const Route& r) { return bool(r.link); })) break;
             std::this_thread::sleep_for(milliseconds(10));
         }
     }
+    auto offset = [] { return system_clock::now().time_since_epoch() - steady_clock::now().time_since_epoch(); };
+    auto previous = offset();
+    auto check_clock = [&] {
+        auto now = offset();
+        if (abs(now - previous) >= seconds(1))
+            std::cerr << "Wall clock stepped by " << duration_cast<milliseconds>(now - previous).count()
+                      << " ms, retaining monotonic deadlines and vote history\n";
+        previous = now;
+    };
     ProfileVoter::ViewClock clock;
     uint32_t stream = 5;
     for (;;) {
+        if (stopping) {
+            std::cerr << "Stopping node at a round boundary\n";
+            return 0;
+        }
+        check_clock();
         if (retry) refresh();
         std::vector<std::reference_wrapper<PeerSocket>> peers;
         std::vector<ProfileVoter::Source> sources;
@@ -345,7 +372,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             continue;
         }
         auto next = [&](uint64_t view, bool) -> std::optional<ProfileVoter::Tick> {
-            if ((stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
+            check_clock();
+            if (stopping || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
             stream += 2;
             return ProfileVoter::Tick{std::nullopt, {}, stream};
         };

@@ -6,6 +6,7 @@
 #include <boost/endian/conversion.hpp>
 #include <fcntl.h>
 #include <fstream>
+#include <iostream>
 #include <sys/file.h>
 #include <unistd.h>
 
@@ -79,6 +80,14 @@ auto journal(const RoundOne& voter, uint64_t prepared) {
     return voter.directory / (prepared ? "prepare-" + std::to_string(prepared) : "round1");
 }
 
+bool persist(const std::filesystem::path& path, Bytes bytes) {
+    auto result = save_headers(path, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+    if (result == PublishResult::synced) return true;
+    std::cerr << (result == PublishResult::renamed_unsynced ? "Cannot sync " : "Cannot write ")
+              << path.filename().string() << ", check free space and permissions\n";
+    return false;
+}
+
 bool save(const RoundOne& voter, const Record& record, uint64_t prepared = 0) {
     auto marks = record.marks;
     auto bytes = identity(voter);
@@ -101,8 +110,7 @@ bool save(const RoundOne& voter, const Record& record, uint64_t prepared = 0) {
         append(bytes, record.block);
     }
     append(bytes, keccak(bytes));
-    return save_headers(journal(voter, prepared),
-        {reinterpret_cast<const char*>(bytes.data()), bytes.size()}) == PublishResult::synced;
+    return persist(journal(voter, prepared), bytes);
 }
 
 std::optional<Data> read_checked(const std::filesystem::path& path) {
@@ -251,8 +259,7 @@ bool write_decision(const RoundOne& voter, uint64_t number, Bytes block, Bytes p
     append(bytes, rlp(commit));
     append(bytes, block);
     append(bytes, keccak(bytes));
-    return save_headers(decision_path(voter, number),
-        {reinterpret_cast<const char*>(bytes.data()), bytes.size()}) == PublishResult::synced;
+    return persist(decision_path(voter, number), bytes);
 }
 
 // The committed tip in round1 is the publication boundary. A failed publish

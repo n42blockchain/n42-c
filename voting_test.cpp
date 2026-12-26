@@ -1497,6 +1497,7 @@ int main(int argc, char** argv) {
                     auto failed = commit_local(block);
                     std::cerr.rdbuf(previous);
                     CHECK(!failed && refusal.str().find("No CommitVote view=11 reason=") != std::string::npos);
+                    CHECK(refusal.str().find("Cannot sync round1") != std::string::npos);
                     unsigned char extra;
                     CHECK(calls == 1 && recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0);
                     CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
