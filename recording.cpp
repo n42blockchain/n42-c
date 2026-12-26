@@ -97,7 +97,8 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 std::istream* history, uint64_t* failed_row,
                                                 std::optional<uint64_t>* unexpected_height,
                                                 std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
-                                                std::vector<Data>* headers = nullptr, std::span<const Data> local = {}) try {
+                                                std::vector<Data>* headers = nullptr, std::span<const Data> local = {},
+                                                uint64_t anchor = 0) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
@@ -246,8 +247,14 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         if (row >> tag) return {};
         if (failed_row) *failed_row = 0;
     }
-    if ((input && (input->bad() || !input->eof())) || !stats.blocks ||
-        !std::ranges::equal(chain.back().hash, expected_head) || !body_ok(nullptr)) return {};
+    if ((input && (input->bad() || !input->eof())) || !stats.blocks) return {};
+    if (anchor) {
+        if (anchor >= stats.blocks) return {};
+        const auto& qc = chain.back().qc;
+        const auto& parent = chain[stats.blocks - 1];
+        if (!qc || qc->block != parent.hash || qc->view < parent.view) return {};
+    }
+    if (!std::ranges::equal(chain[anchor ? anchor : stats.blocks].hash, expected_head) || !body_ok(nullptr)) return {};
     return stats;
 } catch (const std::exception&) {
     return {};
@@ -269,8 +276,8 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
 
 std::optional<RecordingStats> verify_range(const boost::json::object& genesis, std::span<const int> ranges, uint64_t count,
                                            Bytes expected_head, const BlockVisitor& visit, PeerSocket* yamux, uint64_t available,
-                                           std::vector<Data>* headers) {
+                                           std::vector<Data>* headers, uint64_t anchor) {
     if ((!yamux && ranges.empty()) || !visit) return {};
-    return verify_blocks(genesis, nullptr, expected_head, visit, 0, nullptr, nullptr, nullptr, ranges, count, yamux, available, headers);
+    return verify_blocks(genesis, nullptr, expected_head, visit, 0, nullptr, nullptr, nullptr, ranges, count, yamux, available, headers, {}, anchor);
 }
 }

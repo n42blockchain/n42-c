@@ -12,6 +12,7 @@
 #include "checkpoint.hpp"
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <deque>
 #include <netinet/in.h>
 #include <vector>
@@ -50,7 +51,11 @@ static int dial(std::string_view text) {
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons(port);
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0 || !deadlines(fd) || connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address)) return -1;
+    if (fd < 0) return -1;
+    if (!deadlines(fd) || connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address)) {
+        close(fd);
+        return -1;
+    }
     return fd;
 }
 
@@ -146,7 +151,7 @@ static int run(int argc, char** argv) try {
     if (!voting && !sync && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) [follow:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
+        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY STOP_VIEW (yamux:FD | tcp:PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
@@ -422,24 +427,68 @@ static int run(int argc, char** argv) try {
                 !std::filesystem::exists(store / "void-views")) return 1;
         }
     }
+    using Clock = std::chrono::steady_clock;
+    std::vector<Clock::time_point> retry;
+    size_t peer = 0;
+    uint64_t anchor{};
+    n42::codec::Data pin;
+    if (sync && std::string_view(argv[argc - 1]).starts_with("watch:")) {
+        std::string_view arg(argv[argc - 1]);
+        arg.remove_prefix(6);
+        auto colon = arg.find(':');
+        if (argc < 6 || argc % 2 || store.empty() || colon == arg.npos ||
+            !number(arg.substr(0, colon), anchor) || anchor < 2) return 1;
+        for (int i = 3; i < argc - 1; i += 2) {
+            uint16_t port{};
+            std::string_view route(argv[i]), identity(argv[i + 1]);
+            if (!route.starts_with("tcp:") || !number(route.substr(4), port) || !identity.starts_with("noise:")) return 1;
+            auto key = n42::codec::unhex(identity.substr(6));
+            if (key.size() != 32 && key.size() != 33) return 1;
+            retry.emplace_back();
+        }
+        pin = n42::codec::unhex(arg.substr(colon + 1));
+        if (pin.size() != 32) return 1;
+        if (headers.size() >= anchor) {
+            auto saved = n42::decode_header(headers[anchor - 1]);
+            if (!saved || !std::ranges::equal(saved->hash, pin)) return 1;
+        }
+    }
     if (sync && !n42::save_void_views(store)) return 1;
+
 #endif
-    if (sync || command == "peer-status") {
+    while (sync || command == "peer-status") {
         int fd = STDIN_FILENO;
         std::string_view mode = sync && argc == 5 ? argv[3] : "";
 #ifdef N42_WITH_VM
+        int route = 3;
+        if (anchor) {
+            if (peer == retry.size()) {
+                sleep(1);
+                peer = 0;
+            }
+            route += 2 * peer;
+            if (Clock::now() < retry[peer++]) continue;
+        }
+        struct Connection {
+            int& fd;
+            ~Connection() { if (fd >= 0 && fd != STDIN_FILENO) close(fd); }
+        } connection{fd};
         if (sync && std::string_view(argv[3]).starts_with("tcp:")) {
-            if (argc != 6 || !std::string_view(argv[4]).starts_with("noise:")) return 1;
-            mode = argv[4];
-            fd = dial(std::string_view(argv[3]).substr(4));
+            if (!anchor && (argc != 6 || !std::string_view(argv[4]).starts_with("noise:"))) return 1;
+            mode = argv[route + 1];
+            fd = dial(std::string_view(argv[route]).substr(4));
+            if (fd < 0 && anchor) continue;
             if (fd < 0) return 1;
         }
 #endif
         if (fd == STDIN_FILENO && !deadlines(fd)) return 1;
         n42::PeerSocket socket(fd);
         bool yamux = mode == "yamux" || mode.starts_with("noise:");
-        if (mode.starts_with("noise:") && !socket.noise(n42::codec::unhex(mode.substr(6)))) return 1;
-        auto head = n42::peer_status(socket, header->hash, 0, yamux);
+        bool ready = !mode.starts_with("noise:") || socket.noise(n42::codec::unhex(mode.substr(6)));
+        auto head = ready ? n42::peer_status(socket, header->hash, 0, yamux) : std::nullopt;
+#ifdef N42_WITH_VM
+        if (anchor && (!head || *head < anchor || (headers.size() >= anchor && *head <= headers.size() + 1))) continue;
+#endif
         if (!head) return 1;
 #ifdef N42_WITH_VM
         if (sync) {
@@ -457,7 +506,9 @@ static int run(int argc, char** argv) try {
             std::string_view target_arg = argv[argc - 1];
             bool follow = yamux && target_arg.starts_with("follow:");
             if (follow) target_arg.remove_prefix(7);
-            if (auto colon = target_arg.find(':'); colon != std::string_view::npos) {
+            const bool extending = anchor && headers.size() >= anchor;
+            if (anchor) count = extending ? std::min<uint64_t>(*head, headers.size() + 1024) : anchor;
+            else if (auto colon = target_arg.find(':'); colon != std::string_view::npos) {
                 uint64_t height{};
                 auto end = target_arg.data() + colon;
                 auto [ptr, ec] = std::from_chars(target_arg.data(), end, height);
@@ -465,15 +516,18 @@ static int run(int argc, char** argv) try {
                 count = height;
                 target_arg.remove_prefix(colon + 1);
             } else if (follow) return 1;
-            auto target = n42::codec::unhex(target_arg);
+            auto target = anchor ? pin : n42::codec::unhex(target_arg);
             if (!store.empty() && !yamux) return 1;
             std::vector<n42::codec::Hash> roots;
             auto resumed = headers.empty() ? 0 : headers.size() - 1;
             auto checkpoint = [&](size_t height) { return store / ("peer-" + std::to_string(height) + ".chk"); };
             n42::ReplayVM vm(*genesis, !store.empty());
             auto apply = [&](const auto& h, const auto* child, auto raw, auto paid) {
+                // The witness certifies its parent. Only the parent and earlier headers persist.
+                if (extending && h.number == count) return true;
                 if (vm.journal) {
                     roots.push_back(h.state_root);
+                    if (extending && h.number == count - 1) return true;
                     if (h.number <= resumed) return child != nullptr;
                     if (resumed && h.number == resumed + 1) {
                         auto saved = n42::load_checkpoint(checkpoint(resumed), roots);
@@ -485,8 +539,21 @@ static int run(int argc, char** argv) try {
                 }
                 return !child || vm.apply(h, child, raw, paid);
             };
+            auto previous = headers.size();
+            auto refused = n42::void_views ? n42::void_views->refused : 0;
             if (!n42::verify_range(*genesis, ranges, count, target, apply, yamux ? &socket : nullptr, *head,
-                                   store.empty() ? nullptr : &headers)) return 1;
+                                   store.empty() ? nullptr : &headers, extending ? anchor : 0)) {
+                if (!anchor || (n42::void_views && n42::void_views->wrong)) return 1;
+                headers.resize(previous);
+                if (n42::void_views && n42::void_views->refused != refused)
+                    retry[peer - 1] = Clock::now() + std::chrono::minutes(5);
+                std::cerr << "Peer range not verified\n";
+                continue;
+            }
+            if (extending) {
+                headers.pop_back();
+                --count;
+            }
             if (vm.journal && vm.checked_blocks) {
                 // Publish the history last so a failed update leaves the old checkpoint usable.
                 if (!n42::save_checkpoint(checkpoint(count - 1), *vm.journal, roots, vm.accounts)) return 1;
@@ -495,7 +562,8 @@ static int run(int argc, char** argv) try {
                 if (n42::save_headers(history, rows) != n42::PublishResult::synced) return 1;
             }
             std::cout << "{\"importedHeight\":" << resumed + vm.checked_blocks
-                      << ",\"checkedTransactions\":" << vm.checked_txs << "}\n";
+                      << ",\"checkedTransactions\":" << vm.checked_txs << "}\n" << std::flush;
+            if (anchor && std::cout) continue;
             return std::cout ? 0 : 1;
         }
 #endif

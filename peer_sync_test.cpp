@@ -271,6 +271,23 @@ int main(int argc, char** argv) {
     };
     if (!genesis || !verify_recording(*genesis, rows, unhex(head), encode)) return 1;
     if (emit) return std::fwrite(answer.data(), 1, answer.size(), stdout) != answer.size();
+    auto extension = [&](Data anchor, bool expected) {
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;
+        auto pid = fork();
+        if (!pid) {
+            close(pair[0]);
+            _exit(!serve(pair[1], "/rpc/bodies_by_range/1/ssz_snappy\n", answer));
+        }
+        close(pair[1]);
+        auto visit = [](const Header&, const Header*, auto, auto) { return true; };
+        auto result = verify_range(*genesis, {pair, 1}, 7, anchor, visit, nullptr, 7, nullptr, 6);
+        close(pair[0]);
+        int status;
+        return pid > 0 && waitpid(pid, &status, 0) == pid && status == 0 && result.has_value() == expected;
+    };
+    if (!extension(unhex("0x1bc690862bb9e7ef6662157371ecb02e951ce443301f9835a6849795f8e3924b"), true) ||
+        !extension(unhex(head), false)) return 1;
     Bytes refresh, stored_reply;
     const char* store = nullptr;
     const char* range = nullptr;

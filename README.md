@@ -95,9 +95,17 @@ If a sibling is catching up to an independently trusted block, use `follow:HEIGH
 
 The CLI requests blocks through the smaller of the advertised height and the target. If it still needs blocks, it opens a fresh status stream and checks the full genesis hash again. The reported height must increase on each refresh. A stalled or regressing peer fails the run immediately. The CLI keeps the staged VM and resumes at the next missing block. It stops at the pinned height even if the peer advances further. It never waits for new blocks or reconnects.
 
+For continuous sync, create a dedicated empty directory and supply an independently trusted height (at least 2) and hash.
+
+```sh
+./build/vm/n42-c peer-sync GENESIS tcp:PORT noise:PUBLIC_KEY [tcp:PORT noise:PUBLIC_KEY ...] watch:HEIGHT:HEAD_HASH --store DIRECTORY
+```
+
+The follower polls the loopback peers in order and waits one second between rounds. It first checks the pinned block, then requires a verified commit certificate on the parent of each batch’s final block. That final block serves as a witness. The follower persists headers through its parent and executes through its grandparent. Each successful update prints one JSON line. A refused void view pauses that peer for five minutes. Stop with Ctrl+C and run the same command to resume. The follower rechecks saved headers on each update and retains older checkpoint files. Monitor disk use on long runs.
+
 Each request asks for up to 1024 remaining blocks. After a clean EOF following one or more complete bodies, the CLI requests the next missing height on a fresh stream until it reaches N. Each body needs a success code, the first four genesis bytes and a checksummed Snappy chunk containing at most 64 MiB of decoded block RLP. An empty reply, a truncated body, extra data beyond the requested count, too few streams, a wrong hash or a validation failure discards the entire run.
 
-The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. By default, state lasts only until the command exits. Without `follow:`, the command takes one status snapshot. The VM limitations below apply.
+The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. By default, state lasts only until the command exits. Without `follow:` or `watch:`, the command takes one status snapshot. The VM limitations below apply.
 
 For the seven-block `requests` fixture, stdout is
 
