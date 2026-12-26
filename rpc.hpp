@@ -74,8 +74,8 @@ public:
     bool add(RpcBlock block);
     std::string answer(std::string_view request, RpcSession* session = {});
 
-    // Held for each call of a request, and for each execution of an estimate. With it, several threads may call
-    // `answer`. Hold it to change the accounts or the pool and to call `add`.
+    // Held for each call of a request, but while the EVM runs an unsigned call only for each read of the state. With
+    // it, several threads may call `answer`. Hold it to change the accounts or the pool and to call `add`.
     StateLock* lock{};
     // Called with each transaction that the pool took from a caller, under the lock.
     std::function<void(codec::Bytes)> publish;
@@ -83,6 +83,7 @@ public:
 private:
     friend class RpcSession;
     struct Execution;
+    struct View;
     struct Query { // An empty place matches anything.
         std::set<Address> addresses;
         std::vector<std::set<codec::Hash>> topics;

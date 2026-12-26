@@ -692,13 +692,12 @@ The listener binds to `127.0.0.1` and opens after the node rebuilds the index fr
 
 To use the library directly, supply your own transport. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it. Give each block its `undo(before, after)` from `accounts.hpp` as well, where `after` may be the working fork of `before`, to make the states before it available.
 
-Set `lock` to a `StateLock` to call `answer` from several threads, and hold it to change the accounts or the pool and to call `add`. Each call of a request takes the lock anew, and an estimate takes it anew for each execution. A change goes before all waiting queries, so it waits for one call or execution at most.
+Set `lock` to a `StateLock` to call `answer` from several threads, and hold it to change the accounts or the pool and to call `add`. Each call of a request takes the lock anew. `eth_call`, `eth_estimateGas` and `eth_createAccessList` run the EVM without the lock and take it for each read of the state, which stays that of their block while others are added. When the undo data of that block goes meanwhile, they fail with error 4444. A change goes before all waiting queries.
 
 On an Apple M1 Max, a Release build measured the following longest uninterrupted times inside the query lock. Each case ran three times against a local index. The timer excluded HTTP and JSON serialization. These measurements are examples, not upper bounds.
 
 | Query | Work | Longest hold |
 | --- | --- | ---: |
-| `eth_call` | Precompile call with a 30 million gas allowance | 373 ms |
 | `debug_traceBlockByNumber` | Two transactions using 30 million gas in total | 330 ms |
 | `eth_getLogs` | 4,096 blocks, one million items examined and 10,000 logs returned | 46 ms |
 

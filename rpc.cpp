@@ -320,18 +320,6 @@ std::string_view fault(Bytes raw, uint64_t chain) {
     if (!typed) named = named < 35 ? Fee(chain) : (named - 35) / 2;
     return named == chain ? "invalid transaction" : "invalid chain id";
 }
-
-// Calls may come from an account with code.
-struct CallView : WorldView {
-    Address sender;
-    CallView(const Accounts& accounts, const Header& h, const Address& a) : WorldView(accounts, h), sender(a) {}
-    std::optional<Account> get_account(const evmc::address& address) const noexcept override {
-        auto account = WorldView::get_account(address);
-        if (account && std::bit_cast<Address>(address) == sender)
-            account->code_hash = std::bit_cast<evmc::bytes32>(keccak({}));
-        return account;
-    }
-};
 }
 
 namespace {
@@ -341,7 +329,81 @@ struct Turn {
     ~Turn() { if (lock) lock->unlock(); }
     Turn(const Turn&) = delete;
 };
+// Lets changes and other queries in for a while.
+struct Pause {
+    StateLock* lock;
+    explicit Pause(StateLock* l) : lock(l) { if (lock) lock->unlock(); }
+    ~Pause() { if (lock) lock->lock_query(); }
+    Pause(const Pause&) = delete;
+};
 }
+
+// The state after one block, also while others are added. Made under the lock. Then each read takes it and puts back
+// what the blocks since then changed.
+struct Rpc::View : WorldView {
+    // Of one account, oldest first, by the blocks before `next`.
+    struct Changes {
+        uint64_t next;
+        std::vector<const AccountUndo*> old;
+    };
+    const Rpc& rpc;
+    std::optional<Address> caller; // Counts as an account without code.
+    mutable std::map<Address, Changes> seen;
+    mutable bool lost{}; // The undo data has gone, and all answers since then are wrong.
+
+    View(const Rpc& r, const Header& h) : WorldView(r.accounts, h), rpc(r) { rpc.undone(h.number); }
+    void check() const { if (lost) throw Error{4444, "the state of the block was pruned during the call"}; }
+
+    void read(const evmc::address& name, auto take) const {
+        const auto address = std::bit_cast<Address>(name);
+        const Turn turn(rpc.lock);
+        const auto& blocks = rpc.blocks;
+        const auto first = blocks.front().header.number, last = blocks.back().header.number;
+        // The oldest undo data goes first.
+        if (header.number < last && (header.number + 1 < first || !blocks[header.number + 1 - first].undo)) lost = true;
+        auto& [next, old] = seen.try_emplace(address, Changes{header.number + 1, {}}).first->second;
+        for (; !lost && next <= last; ++next) {
+            const auto& undo = blocks[next - first].undo;
+            if (!undo) lost = true;
+            else if (const auto it = undo->find(address); it != undo->end()) old.push_back(&it->second);
+        }
+        if (lost) return;
+        static const n42::Account none;
+        const auto it = world.find(address);
+        take(it == world.end() ? none : it->second, old);
+    }
+
+    std::optional<Account> get_account(const evmc::address& address) const noexcept override {
+        n42::Account then;
+        bool has_storage = false;
+        read(address, [&](const auto& now, const auto& old) {
+            then.nonce = now.nonce, then.balance = now.balance, then.code = now.code;
+            if (!old.empty()) then.nonce = old[0]->nonce, then.balance = old[0]->balance, then.code = old[0]->code;
+            // Only asked of an account without nonce and code. With storage it can never get them, nor other storage.
+            has_storage = !now.storage.empty() && !now.nonce && now.code.empty();
+        });
+        if (then.empty()) return {};
+        const auto& code = caller == std::bit_cast<Address>(address) ? Code() : then.code;
+        return Account{then.nonce, word(then.balance), std::bit_cast<evmc::bytes32>(code.hash()), has_storage};
+    }
+
+    evmc::bytes get_account_code(const evmc::address& address) const noexcept override {
+        Code code; // Shared, so that it is copied without the lock.
+        read(address, [&](const auto& now, const auto& old) { code = old.empty() ? now.code : old[0]->code; });
+        return {code.begin(), code.end()};
+    }
+
+    evmc::bytes32 get_storage(const evmc::address& address, const evmc::bytes32& key) const noexcept override {
+        const auto slot = std::bit_cast<Hash>(key);
+        Hash value{};
+        read(address, [&](const auto& now, const auto& old) {
+            for (const auto* change : old)
+                if (const auto it = change->storage.find(slot); it != change->storage.end()) return void(value = it->second);
+            if (const auto it = now.storage.find(slot); it != now.storage.end()) value = it->second;
+        });
+        return std::bit_cast<evmc::bytes32>(value);
+    }
+};
 
 struct Rpc::Execution {
     bool success{}, reverted{}, no_gas{};
@@ -866,10 +928,13 @@ json::value Rpc::fees(const json::array& params, Budget& left) const {
     return out;
 }
 
-// Runs an unsigned call in the context of the newest block, on the state after it. Nothing is kept.
+// Runs an unsigned call in the context of a block, on the state after it. Nothing is kept.
 Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, uint64_t gas, Budget& left, Touched* list) {
-    Accounts past;
-    const auto [head, accounts] = state(height_of(name), past);
+    const auto* block_asked = find(name);
+    if (!block_asked) failed("unknown block");
+    const auto head = block_asked->header;
+    View view(*this, head);
+    const Pause pause(lock);
     for (auto name : {"authorizationList", "blobVersionedHashes"})
         if (optional(call, name)) bad(std::string(name) + " is not supported");
     auto amount = [&](std::string_view name) {
@@ -893,7 +958,7 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
     input.sender = std::bit_cast<evmc::address>(sender);
     if (const auto to = who("to")) input.to = std::bit_cast<evmc::address>(*to);
     input.chain_id = chain;
-    if (const auto it = accounts.find(sender); it != accounts.end()) input.nonce = it->second.nonce;
+    if (const auto account = view.get_account(input.sender)) input.nonce = account->nonce;
     if (const auto* wanted = optional(call, "gas")) gas = std::min(gas, quantity64(*wanted));
     input.gas_limit = static_cast<int64_t>(std::min({gas, limits.gas, head.limit}));
     input.max_gas_price = word(fee);
@@ -931,12 +996,13 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
         }
     }
 
-    const CallView callable(accounts, head, sender);
-    const WorldView view(accounts, head);
     auto block = block_info(head, chain);
     if (!fee) block.base_fee = 0; // A call without a price pays nothing.
-    const auto check = vmstate::validate_transaction(callable, block, input, EVMC_AMSTERDAM,
+    view.caller = sender; // Calls may come from an account with code.
+    const auto check = vmstate::validate_transaction(view, block, input, EVMC_AMSTERDAM,
                                                      block.gas_limit, block.gas_limit, 0);
+    view.caller.reset();
+    view.check();
     if (const auto* why = std::get_if<std::error_code>(&check)) {
         if (*why == vmstate::make_error_code(vmstate::INTRINSIC_GAS_TOO_LOW)) return {.no_gas = true};
         if (*why == vmstate::make_error_code(vmstate::INSUFFICIENT_ACCOUNT_FUNDS))
@@ -966,6 +1032,7 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
         const auto result = host.call(message);
         capture.output.assign(result.output_data, result.output_data + result.output_size);
     }
+    view.check();
     return {receipt.status == EVMC_SUCCESS, receipt.status == EVMC_REVERT, false, uint64_t(receipt.gas_used),
             std::move(capture.output)};
 }
@@ -979,7 +1046,6 @@ json::value Rpc::access_list(const json::object& call, const json::value* block,
         result = execute(call, block, limits.gas, left, &list);
         if (result.no_gas) failed("intrinsic gas too low");
         same = list.all == before;
-        if (!same && lock) lock->unlock(), lock->lock_query(); // As for an estimate.
     }
     json::array out;
     for (const auto& [address, keys] : list.all) {
@@ -1003,11 +1069,8 @@ uint64_t Rpc::estimate(const json::object& call, const json::value* block, Budge
     if (!result.success) failed("execution failed or ran out of gas");
     // Most calls need what they pay. Others need more on the way, or get a refund.
     auto few = result.used;
-    auto enough = [&](uint64_t gas) {
-        // Let a change in between. A call after the newest block then goes on after the new one.
-        if (lock) lock->unlock(), lock->lock_query();
-        return execute(call, block, gas, left).success;
-    };
+    // When a block came in between, a call after the newest one goes on after that.
+    auto enough = [&](uint64_t gas) { return execute(call, block, gas, left).success; };
     if (enough(few)) return few;
     while (most - few > most / 64) {
         const auto middle = few + (most - few) / 2;

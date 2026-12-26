@@ -201,7 +201,7 @@ static int calls() {
         CHECK(now.at(at(2)).storage.at(Hash{}).back() == 3 && !now.at(at(2)).storage.contains([] { Hash v{}; v.back() = 1; return v; }()));
     }
 
-    // A change waits for one execution, not for the batch or the estimate it is in.
+    // A change doesn't wait for a batch or an estimate.
     StateLock lock;
     rpc.lock = &lock;
     // Runs for a while and wants more gas than it uses.
@@ -222,12 +222,84 @@ static int calls() {
     const std::string five = R"("params":[{"to":"0xaa00000000000000000000000000000000000005"}]})", five_call = R"({"id":1,"method":"eth_call",)" + five;
     CHECK(turns("[" + five_call + "," + five_call + "," + five_call + "," + five_call + "]") >= 4);
     CHECK(turns(R"({"id":1,"method":"eth_estimateGas",)" + five) >= 4);
+    CHECK(turns(five_call) >= 4); // Nor for the execution itself.
+    return 0;
+}
+
+// A call sees the state after its block while blocks are added that change or remove every account.
+static int calls_between_blocks() {
+    const unsigned count = 1000;
+    auto word = [](unsigned value) {
+        Hash out{};
+        out[30] = value >> 8, out[31] = value;
+        return out;
+    };
+    Accounts first;
+    Address sum{}, slots{};
+    sum[0] = 0xcc, slots[0] = 0xdd;
+    for (unsigned i = 1; i <= count; ++i) {
+        Address one{};
+        one[0] = 0xbb, one[18] = i >> 8, one[19] = i;
+        first[one].code = Data{0x61, one[18], one[19], 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3}; // Returns i.
+        first[sum].storage[word(i)] = first[slots].storage[word(i)] = word(3 * i);
+    }
+    // Adds up its slots and what the other accounts return, from the last one down.
+    first[sum].code = unhex("0x5f6103e85b80549091019060205f5f5f8473bb" + std::string(38, '0') +
+                            "015afa505f51909101906001900380600457505f5260205ff3");
+    // Only its slots.
+    first[slots].code = unhex("0x5f6103e85b8054909101906001900380600457505f5260205ff3");
+    auto request = [&](std::string_view to) {
+        return R"({"id":1,"method":"eth_call","params":[{"to":"0x)" + std::string(to) + std::string(38, '0') + R"("},"0x1"]})";
+    };
+    const std::string requests[] = {request("cc"), request("dd")};
+    for (const size_t states : {1000, 2, 2, 2, 2, 2, 2, 2, 2}) {
+        auto now = first;
+        RpcLimits limits;
+        limits.states = states;
+        Rpc rpc(7742, now, nullptr, limits);
+        StateLock lock;
+        rpc.lock = &lock;
+        Header head{};
+        head.number = 1, head.limit = 30'000'000;
+        CHECK(rpc.add({head, 0, {}, {}, {}}));
+        const std::string wanted[] = {rpc.answer(requests[0]), rpc.answer(requests[1])};
+        for (size_t i : {0, 1}) CHECK(integer(json::parse(wanted[i]).at("result")) == (4 - i) * count * (count + 1) / 2);
+        std::atomic_bool done = false;
+        std::atomic_size_t right = 0, gone = 0, wrong = 0;
+        std::thread caller([&] {
+            for (size_t i = 0; !done; ++i) {
+                const auto answer = rpc.answer(requests[i % 2]);
+                if (answer == wanted[i % 2]) ++right;
+                else if (answer.find("4444") != answer.npos) ++gone;
+                else ++wrong;
+            }
+        });
+        bool all = true;
+        for (unsigned char i = 1; i <= (states == 2 ? 10 : 60); ++i) {
+            auto next = i % 3 ? first : Accounts{};
+            for (auto& [address, account] : next) {
+                ++account.nonce, account.code = Data{0xfe, i};
+                for (auto& [slot, value] : account.storage) value[0] = i;
+            }
+            auto changed = undo(now, next);
+            std::this_thread::sleep_for(std::chrono::microseconds(100 * (i % 7)));
+            std::lock_guard change(lock);
+            now = std::move(next);
+            head.parent = head.hash;
+            head.hash = keccak(head.hash);
+            ++head.number;
+            all &= rpc.add({head, 0, {}, {}, {}, std::move(changed)});
+        }
+        done = true;
+        caller.join();
+        CHECK(all && !wrong && (states == 2 ? gone > 0 : right > 0 && !gone));
+    }
     return 0;
 }
 
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
-    if (calls()) return 1;
+    if (calls() || calls_between_blocks()) return 1;
     const std::string base = argv[1];
     std::ifstream genesis_file(base + "-genesis.json"), rows(base + ".txt"), again(base + ".txt");
     const auto genesis = json::parse(genesis_file).as_object();
