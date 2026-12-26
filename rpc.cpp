@@ -2,13 +2,13 @@
 #include "contract.hpp"
 #include "gas.hpp"
 #include "inclusion.hpp"
+#include "vm.hpp"
 #include "world.hpp"
 #include <algorithm>
 #include <boost/algorithm/hex.hpp>
 #include <boost/endian/conversion.hpp>
 #include <boost/json.hpp>
 #include <charconv>
-#include <evmone/evmone.h>
 #include <set>
 #include <test/state/host.hpp>
 #include <test/state/state.hpp>
@@ -224,7 +224,7 @@ json::object block_json(const RpcBlock& block, uint64_t chain, bool full) {
 
 // evmone's transition drops the output, so keep that of the outermost frame.
 struct OutputVM : evmc_vm {
-    evmc::VM inner{evmc_create_evmone()};
+    evmc::VM inner{create_vm()};
     Data output;
 
     OutputVM() : evmc_vm{EVMC_ABI_VERSION, "output", "", [](evmc_vm*) {}, run, nullptr} {}

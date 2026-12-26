@@ -1,7 +1,7 @@
 #include "contract.hpp"
 #include "transaction.hpp"
+#include "vm.hpp"
 #include "world.hpp"
-#include <evmone/evmone.h>
 #include <test/state/state.hpp>
 
 namespace n42 {
@@ -43,7 +43,7 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
         if (reason) *reason = std::get<std::error_code>(check).message();
         return {};
     }
-    evmc::VM vm{evmc_create_evmone()};
+    evmc::VM vm{create_vm()};
     if (!vm || !vm.is_abi_compatible()) return {};
     auto result = vmstate::transition(view, block, view, input, EVMC_AMSTERDAM, vm, *props);
     if (result.status < 0 || gas.paid > UINT64_MAX - result.gas_used) return {};
