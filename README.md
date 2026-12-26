@@ -8,7 +8,7 @@ The `genesis` command rebuilds block zero from a genesis file. Use it offline to
 
 ## Build
 
-Use a POSIX system, CMake 3.24 or later, a C++20 compiler, a C compiler with assembly support, Boost.JSON and OpenSSL with `KECCAK-256`. The build downloads [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2), [blst 0.3.16](https://github.com/supranational/blst/tree/v0.3.16) and [libsecp256k1 0.8.0](https://github.com/bitcoin-core/secp256k1/tree/v0.8.0) for state hashing, certificate verification and sender recovery. CMake checks the archives against pinned SHA-256 digests.
+Use a POSIX system, CMake 3.24 or later, a C++20 compiler, a C compiler with assembly support, Boost.JSON, the Boost.Asio and Boost.Beast headers for the VM build, and OpenSSL with `KECCAK-256`. The build downloads [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2), [blst 0.3.16](https://github.com/supranational/blst/tree/v0.3.16) and [libsecp256k1 0.8.0](https://github.com/bitcoin-core/secp256k1/tree/v0.8.0) for state hashing, certificate verification and sender recovery. CMake checks the archives against pinned SHA-256 digests.
 
 On Debian and Ubuntu releases with OpenSSL 3.2 or later, install `libboost-json-dev` and `libssl-dev` alongside the build tools. The build needs no sibling checkouts. The cross-client tests use the checkouts listed below.
 
@@ -672,6 +672,36 @@ The first linked block must carry the genesis state root, gas used, receipt root
 
 Refusals that depend on the state or the pool cost one signature recovery each time. The network layer must limit what each peer sends. Run `ctest --test-dir build -R '^pool$' -V` for the fixed cases and 6,000 seeded additions under tight limits, where each selection is checked with `check_inclusion`.
 
+### Answer JSON-RPC queries
+
+`Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. It needs the VM build. It has no transport or threads and is not yet connected to the CLI. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it.
+
+Set `lock` to a `StateLock` to call `answer` from several threads, and hold it to change the accounts or the pool and to call `add`. Each call of a request takes the lock anew, and an estimate takes it anew for each execution. A change goes before all waiting queries, so it waits for one call or execution at most.
+
+| Topic | Methods |
+| --- | --- |
+| Chain | `eth_chainId`, `net_version`, `web3_clientVersion`, `eth_blockNumber`, `eth_syncing`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory` |
+| Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`, `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash` |
+| Transactions | `eth_getTransactionByHash`, `eth_getRawTransactionByHash`, `eth_getTransactionReceipt`, `eth_sendRawTransaction` |
+| State | `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` |
+| Execution | `eth_call`, `eth_estimateGas` |
+| Logs | `eth_getLogs` by range or block hash, address and topics |
+
+- The tags `latest`, `safe`, `finalized` and `pending` all name the newest final block. `eth_getTransactionCount` with `pending` also counts pooled transactions.
+- `eth_syncing` is always false, since the caller has not yet a way to say otherwise. `eth_feeHistory` covers at most 1,024 blocks and takes the gas used from the headers, as the base fee does.
+- State and calls are only available after the newest block. Older heights return error 4444, as do blocks older than the newest 4,096.
+- The `stateRoot`, `gasUsed`, `receiptsRoot`, `logsBloom` and `requestsHash` of a block are its Profile 1 header fields, which describe the parent's execution. Receipts describe the block itself.
+- `eth_call` runs in the context of the newest block with at most 30 million gas and pays nothing without a price. A revert returns error 3 with its data and, for `Error(string)`, its text. State overrides, block overrides, authorizations and blobs are refused. `eth_estimateGas` returns at most 1/64 of the gas cap above the least sufficient gas.
+- One request holds at most 100 calls and runs at most 240 million gas, where a call to a precompile counts twice. Its log and fee queries look at most at one million blocks, receipts and logs together, where a transaction whose tip is asked for counts 16 times. One log query returns at most 10,000 logs.
+
+`HttpServer` in `http.hpp` is the transport: `HttpServer server([&](std::string_view text) { return rpc.answer(text); }, 8545);`. It listens on 127.0.0.1 unless given another address.
+
+- It takes `POST` with `Content-Type: application/json` only and sends no CORS header, so a web page can neither ask nor read. A `Host` that is a name must be listed in `HttpLimits::hosts`, by default only `localhost`.
+- The defaults are 64 connections, 4 threads that answer, 8 KiB of header and 2 MiB of body. A whole request, with the wait for it, has 10 seconds and an answer 30. A slow caller loses its own connection and does not hold up the others. Connections above the bound are closed at once.
+- It has no authentication and no TLS. Put a proxy in front to serve other machines.
+
+Run `ctest --test-dir build -R '^rpc$' -V`. The test replays 40 recorded blocks, sends their transactions through the pool before each block and checks every block, receipt and log query. The `http` test needs no sibling repository.
+
 ### Restore the QMDB tree
 
 Append the bytes from `encode_batch` for each final write set, starting with genesis. Each RLP batch holds sorted entries of the form `[key, value]` for a write or `[key]` for a deletion. Keep an empty batch for a block with no writes.
@@ -692,7 +722,7 @@ The consensus layer encodes and decodes the 112-byte SSZ `BeaconBlockHeader` and
 
 ## Optional Amsterdam VM replay
 
-The VM uses evmone for Amsterdam instruction dispatch. The host supplies the transaction origin, effective gas price, block context and the recent block hashes from the parent and the EIP-2935 history contract. Profile 1 has no blobs and uses a blob base fee of one. The `vm_chain` test includes a 37-byte constructor that returns the current block number as runtime code.
+The VM uses evmone for Amsterdam instruction dispatch. The host supplies the transaction origin, effective gas price, block context and the recent block hashes from the parent and the EIP-2935 history contract. Profile 1 has no blobs and uses a blob base fee of one. An account keeps the hash of its code, so a cold access does not hash the code again. `ecrecover` runs on libsecp256k1 through evmone's own adapter. The `ecrecover` test compares it with evmone's implementation on 5,000 random and edge inputs. Run `build/precompile_test --ecrecover COUNT SEED` for more. Each contract is analyzed for jump destinations once per transaction, not in every call. The `vm_analysis` test compares the results with plain evmone. The `vm_chain` test includes a 37-byte constructor that returns the current block number as runtime code.
 
 The VM build compiles the state transition, journaled host and precompile dispatcher from the evmone source tree, links its full precompile archive and fetches SHA-256 pinned intx v0.16.0.
 

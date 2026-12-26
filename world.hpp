@@ -20,7 +20,7 @@ struct WorldView : evmone::state::StateView, evmone::state::BlockHashes {
         auto it = world.find(std::bit_cast<Address>(addr));
         if (it == world.end() || it->second.empty()) return {};
         const auto& a = it->second;
-        return Account{a.nonce, word(a.balance), std::bit_cast<evmc::bytes32>(codec::keccak(a.code)), !a.storage.empty()};
+        return Account{a.nonce, word(a.balance), std::bit_cast<evmc::bytes32>(a.code.hash()), !a.storage.empty()};
     }
 
     evmc::bytes get_account_code(const evmc::address& addr) const noexcept override {
@@ -64,7 +64,7 @@ inline void apply_diff(Accounts& accounts, const evmone::state::StateDiff& diff)
         auto& a = accounts[std::bit_cast<Address>(change.addr)];
         a.nonce = change.nonce;
         import_bits(a.balance, &change.balance[0], &change.balance[0] + 4, 64, false);
-        if (change.code) a.code.assign(change.code->begin(), change.code->end());
+        if (change.code) a.code = codec::Data(change.code->begin(), change.code->end());
         for (const auto& [key, value] : change.modified_storage) {
             auto slot = std::bit_cast<codec::Hash>(key);
             if (value == evmc::bytes32{}) a.storage.erase(slot);

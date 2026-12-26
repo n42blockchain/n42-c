@@ -1,0 +1,360 @@
+#include "rpc.hpp"
+#include "block_zero.hpp"
+#include "recording.hpp"
+#include "transaction.hpp"
+#include "vm_block.hpp"
+#include <algorithm>
+#include <atomic>
+#include <boost/json.hpp>
+#include <fstream>
+#include <iomanip>
+#include <set>
+#include <iostream>
+#include <sstream>
+#include <thread>
+
+using namespace n42;
+using namespace n42::codec;
+namespace json = boost::json;
+
+#define CHECK(x) do { if (!(x)) { std::cerr << "Failed line " << __LINE__ << '\n'; return 1; } } while (0)
+
+static json::value ask(Rpc& rpc, std::string_view method, std::string_view params = "[]") {
+    return json::parse(rpc.answer(R"({"jsonrpc":"2.0","id":7,"method":")" + std::string(method) + R"(","params":)" +
+                                  std::string(params) + "}"));
+}
+static json::value result(Rpc& rpc, std::string_view method, std::string_view params = "[]") {
+    auto answer = ask(rpc, method, params);
+    if (!answer.as_object().contains("result")) std::cerr << method << ' ' << params << ' ' << answer << '\n';
+    return answer.at("result");
+}
+static int64_t code(Rpc& rpc, std::string_view method, std::string_view params = "[]") {
+    auto answer = ask(rpc, method, params);
+    const auto* error = answer.as_object().if_contains("error");
+    return error ? error->at("code").as_int64() : 0;
+}
+static std::string quoted(const json::value& value) { return "[" + json::serialize(value) + "]"; }
+static uint64_t integer(const json::value& value) { return std::stoull(std::string(value.as_string()), nullptr, 16); }
+
+static int calls() {
+    // Calldata word 0 is stored at slot 0 when present. The old value is returned.
+    const auto store = unhex("0x600054600052366000146013576000356000555b60206000f3");
+    // Reverts with one word.
+    const auto revert = unhex("0x602a60005260206000fd");
+    Accounts accounts;
+    auto at = [](unsigned char n) { Address a{}; a[0] = 0xaa; a.back() = n; return a; };
+    accounts[at(1)].balance = 1'000'000'000'000'000'000;
+    accounts[at(1)].nonce = 3;
+    accounts[at(2)].code = store;
+    accounts[at(2)].storage[Hash{}] = [] { Hash h{}; h.back() = 9; return h; }();
+    accounts[at(3)].code = revert;
+    accounts[at(3)].balance = 5;
+    Header head{};
+    head.number = 40;
+    head.limit = 30'000'000;
+    head.fee = 1'000'000'000;
+    Rpc rpc(7742, accounts);
+    CHECK(code(rpc, "eth_blockNumber") == -32000 && rpc.add({head, 0, {}, {}, {}}));
+    const std::string one = "0xaa00000000000000000000000000000000000001", two = "0xaa00000000000000000000000000000000000002",
+                      three = "0xaa00000000000000000000000000000000000003";
+    auto params = [](std::string fields) { return "[{" + fields + R"(},"latest"])"; };
+
+    CHECK(result(rpc, "eth_chainId") == "0x1e3e" && result(rpc, "net_version") == "7742");
+    CHECK(result(rpc, "eth_blockNumber") == "0x28");
+    CHECK(result(rpc, "eth_getBalance", R"([")" + one + R"("])") == "0xde0b6b3a7640000");
+    CHECK(result(rpc, "eth_getTransactionCount", R"([")" + one + R"(","pending"])") == "0x3");
+    CHECK(result(rpc, "eth_getBalance", R"([")" + std::string("0x") + std::string(40, '1') + R"(",null])") == "0x0");
+    CHECK(result(rpc, "eth_getCode", R"([")" + three + R"(","0x28"])") == "0x602a60005260206000fd");
+    const std::string nine = "0x" + std::string(63, '0') + "9";
+    CHECK(result(rpc, "eth_getStorageAt", R"([")" + two + R"(","0x0","latest"])") == json::value(nine));
+    CHECK(code(rpc, "eth_getBalance", R"([")" + one + R"(","0x27"])") == 4444);
+    CHECK(code(rpc, "eth_getBalance", R"([")" + one + R"(","0x29"])") == -32000);
+
+    // Calls change nothing and see the state after the block.
+    const json::value forty_two("0x" + std::string(62, '0') + "2a");
+    const auto word = "0x" + std::string(62, '0') + "11";
+    CHECK(result(rpc, "eth_call", params(R"("to":")" + two + R"(","data":")" + word + "\"")) == json::value(nine));
+    CHECK(result(rpc, "eth_call", params(R"("from":")" + three + R"(","to":")" + two + "\"")) == json::value(nine));
+    CHECK(accounts.at(at(2)).storage.at(Hash{}).back() == 9 && accounts.at(at(1)).nonce == 3);
+    auto reverted = ask(rpc, "eth_call", params(R"("to":")" + three + "\""));
+    CHECK(reverted.at("error").at("code") == 3 && reverted.at("error").at("data") == forty_two);
+    CHECK(code(rpc, "eth_estimateGas", params(R"("to":")" + three + "\"")) == 3);
+    // The text of Error(string) goes into the message, with only plain characters.
+    auto reason = [&](const std::string& length) {
+        accounts[at(6)].code = unhex("0x6064600c60003960646000fd08c379a0" + std::string(62, '0') + "20" + std::string(64 - length.size(), '0') +
+                                     length + "6e6f0a" + std::string(58, '0'));
+        const auto answer = ask(rpc, "eth_call", params(R"("to":"0xaa00000000000000000000000000000000000006")"));
+        return answer.at("error").at("message");
+    };
+    CHECK(reason("3") == "execution reverted: no?" && reason("0") == "execution reverted");
+    CHECK(reason("21") == "execution reverted" && reason(std::string(64, 'f')) == "execution reverted");
+    CHECK(result(rpc, "eth_syncing") == false);
+    // Creation returns the deployed code, and a precompile its output.
+    CHECK(result(rpc, "eth_call", params(R"("input":"0x602a60005260206000f3")")) == forty_two);
+    CHECK(result(rpc, "eth_call", params(R"("to":"0x0000000000000000000000000000000000000004","data":"0x1234")")) == "0x1234");
+    // Value and prices need a balance. Without a price nothing is paid.
+    CHECK(code(rpc, "eth_call", params(R"("from":")" + two + R"(","to":")" + one + R"(","value":"0x1")")) == -32000);
+    CHECK(code(rpc, "eth_call", params(R"("from":")" + one + R"(","to":")" + two + R"(","gasPrice":"0x1")")) == -32000);
+    CHECK(result(rpc, "eth_call", params(R"("from":")" + one + R"(","to":")" + two + R"(","gasPrice":"0x3b9aca00")")) == json::value(nine));
+    CHECK(code(rpc, "eth_call", params(R"("to":")" + two + R"(","gas":"0x64")")) == -32000);
+    CHECK(code(rpc, "eth_call", params(R"("to":")" + two + R"(","data":"0x01","input":"0x02")")) == -32602);
+
+    // The estimate succeeds and is close to the least gas.
+    for (auto fields : {R"("from":")" + one + R"(","to":")" + two + R"(","data":")" + word + "\"",
+                        R"("from":")" + one + R"(","to":")" + one + R"(","value":"0x1")",
+                        R"("from":")" + one + R"(","to":"0x1234567812345678123456781234567812345678","value":"0x1")",
+                        R"("from":")" + one + R"(","data":"0x602a60005260206000f3")"}) {
+        const auto gas = integer(result(rpc, "eth_estimateGas", params(fields)));
+        auto with = [&](uint64_t gas) {
+            std::ostringstream hex;
+            hex << std::hex << gas;
+            return code(rpc, "eth_call", params(fields + R"(,"gas":"0x)" + hex.str() + "\""));
+        };
+        CHECK(!with(gas) && with(gas - gas / 32 - 1) == -32000);
+    }
+
+    // Requests.
+    CHECK(json::parse(rpc.answer("{")).at("error").at("code") == -32700);
+    CHECK(json::parse(rpc.answer("[]")).at("error").at("code") == -32600);
+    CHECK(json::parse(rpc.answer("1")).at("error").at("code") == -32600);
+    CHECK(json::parse(rpc.answer(R"({"id":"x","method":"eth_blockNumber","params":{}})")).at("error").at("code") == -32600);
+    CHECK(code(rpc, "eth_nothing") == -32601 && code(rpc, "eth_getBalance") == -32602);
+    CHECK(code(rpc, "eth_getBalance", R"(["0x12"])") == -32602 && code(rpc, "eth_getBalance", "[5]") == -32602);
+    CHECK(code(rpc, "eth_sendRawTransaction", R"(["0x00"])") == -32000);
+    const auto batch = json::parse(rpc.answer(R"([{"id":1,"method":"eth_chainId"},{"id":"b","method":"no"},7])")).as_array();
+    CHECK(batch.size() == 3 && batch[0].at("id") == 1 && batch[1].at("id") == "b" && batch[2].at("id").is_null());
+    std::string many = "[7";
+    for (int i = 0; i < 100; ++i) many += ",7";
+    CHECK(json::parse(rpc.answer(many + "]")).is_object());
+
+    // One request cannot run more than its share.
+    accounts[at(4)].code = unhex("0x5b600056"); // Loops until its gas ends.
+    std::string loops = "[";
+    for (int i = 0; i < 20; ++i)
+        loops += std::string(i ? "," : "") + R"({"id":1,"method":"eth_call","params":[{"to":"0xaa00000000000000000000000000000000000004"}]})";
+    const auto answers = json::parse(rpc.answer(loops + "]")).as_array();
+    CHECK(answers.front().at("error").at("message") == "execution failed or ran out of gas");
+    CHECK(answers.back().at("error").at("message") == "the calls of this request use too much gas");
+    // A precompile runs twice and needs twice its gas limit, which the first of these calls no longer leaves.
+    RpcLimits tight;
+    tight.gas = 100'000;
+    tight.request_gas = 205'000;
+    Rpc small(7742, accounts, nullptr, tight);
+    CHECK(small.add({head, 0, {}, {}, {}}));
+    auto twice = [&](std::string_view to) {
+        const auto call = R"({"id":1,"method":"eth_call","params":[{"to":")" + std::string(to) + R"("}]})";
+        return json::parse(small.answer("[" + call + "," + call + "]")).as_array();
+    };
+    CHECK(twice(two)[1].as_object().contains("result"));
+    const auto precompiles = twice("0x0000000000000000000000000000000000000004");
+    CHECK(precompiles[0].as_object().contains("result"));
+    CHECK(precompiles[1].at("error").at("message") == "the calls of this request use too much gas");
+
+    // A change waits for one execution, not for the batch or the estimate it is in.
+    StateLock lock;
+    rpc.lock = &lock;
+    // Runs for a while and wants more gas than it uses.
+    accounts[at(5)].code = unhex("0x5a62989680116100ff57620300005b6001900380600e5700");
+    auto turns = [&](std::string request) {
+        std::atomic_bool done = false;
+        std::string text;
+        std::thread caller([&] { text = rpc.answer(request); done = true; });
+        size_t turns = 0;
+        while (!done) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            std::lock_guard change(lock);
+            accounts[at(1)].nonce = ++turns;
+        }
+        caller.join();
+        return text.find("result") == text.npos ? 0 : turns;
+    };
+    const std::string five = R"("params":[{"to":"0xaa00000000000000000000000000000000000005"}]})", five_call = R"({"id":1,"method":"eth_call",)" + five;
+    CHECK(turns("[" + five_call + "," + five_call + "," + five_call + "," + five_call + "]") >= 4);
+    CHECK(turns(R"({"id":1,"method":"eth_estimateGas",)" + five) >= 4);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 1;
+    if (calls()) return 1;
+    const std::string base = argv[1];
+    std::ifstream genesis_file(base + "-genesis.json"), rows(base + ".txt"), again(base + ".txt");
+    const auto genesis = json::parse(genesis_file).as_object();
+    std::string head;
+    for (std::string line, tag, hash; std::getline(again, line);)
+        if (std::istringstream row(line); row >> tag >> hash && tag == "block") head = hash;
+
+    ReplayVM vm(genesis);
+    const auto chain = vm.chain_id;
+    const auto zero = block_zero(genesis).value();
+    const auto first = decode_header(zero).value();
+    Pool pool(chain, {first.limit});
+    Rpc rpc(chain, vm.accounts, &pool);
+    size_t published = 0, sent = 0, logs = 0;
+    rpc.publish = [&](Bytes) { ++published; };
+    auto hex = [](Bytes bytes) {
+        std::ostringstream out;
+        out << "0x" << std::hex << std::setfill('0');
+        for (auto b : bytes) out << std::setw(2) << int(b);
+        return out.str();
+    };
+    if (!rpc.add({first, zero.size(), {}, {}, {}})) return 1;
+    std::vector<uint64_t> used{0};
+    std::vector<RpcBlock> added;
+    auto visit = [&](const Header& h, const Header* child, std::span<const Data> raw, std::span<const Reward> paid) {
+        // Before the block, its transactions are valid for the pool.
+        for (const auto& tx : raw) {
+            const auto id = json::value(hex(keccak(tx)));
+            const auto answer = ask(rpc, "eth_sendRawTransaction", quoted(json::value(hex(tx))));
+            if (const auto* taken = answer.as_object().if_contains("result")) {
+                if (*taken != id || !result(rpc, "eth_getTransactionByHash", quoted(id)).at("blockHash").is_null() ||
+                    !result(rpc, "eth_getTransactionReceipt", quoted(id)).is_null()) return false;
+                ++sent;
+            }
+        }
+        auto done = execute_block(vm.accounts, vm.state, h, chain, raw, paid, child);
+        if (!done) return false;
+        for (const auto& receipt : done->receipts) logs += receipt.logs.size();
+        used.push_back(done->used);
+        added.push_back({h, 0, {raw.begin(), raw.end()}, {paid.begin(), paid.end()}, done->receipts});
+        return rpc.add(added.back());
+    };
+    CHECK(verify_recording(genesis, rows, unhex("0x" + head), visit));
+    CHECK(sent > 10 && published == sent && logs > 0);
+    CHECK(!rpc.add(added.front())); // Not a child of the newest block.
+
+    size_t found = 0;
+    for (const auto& block : added) {
+        const auto id = json::value(hex(block.header.hash));
+        const auto whole = result(rpc, "eth_getBlockByHash", "[" + json::serialize(id) + ",true]");
+        CHECK(whole == result(rpc, "eth_getBlockByNumber", "[" + json::serialize(whole.at("number")) + ",true]"));
+        CHECK(whole.at("hash") == id && whole.at("transactions").as_array().size() == block.transactions.size());
+        CHECK(whole.at("withdrawals").as_array().size() == block.rewards.size());
+        for (const auto& [method, name] : {std::pair{"eth_getBlockTransactionCountByHash", id}, {"eth_getBlockTransactionCountByNumber", whole.at("number")}})
+            CHECK(integer(result(rpc, method, quoted(name))) == block.transactions.size());
+        const auto receipts = result(rpc, "eth_getBlockReceipts", quoted(id)).as_array();
+        const auto range = json::serialize(json::object{{"blockHash", id}});
+        auto in_block = result(rpc, "eth_getLogs", "[" + range + "]").as_array();
+        found += in_block.size();
+        json::array expected;
+        for (size_t i = 0; i < block.transactions.size(); ++i) {
+            const auto hash = json::value(hex(keccak(block.transactions[i])));
+            const auto tx = result(rpc, "eth_getTransactionByHash", quoted(hash));
+            CHECK(tx == whole.at("transactions").at(i) && tx.at("hash") == hash);
+            CHECK(result(rpc, "eth_getRawTransactionByHash", quoted(hash)) == json::value(hex(block.transactions[i])));
+            const auto receipt = result(rpc, "eth_getTransactionReceipt", quoted(hash));
+            CHECK(receipt == receipts.at(i) && receipt.at("from") == tx.at("from"));
+            CHECK(receipt.at("contractAddress").is_null() != tx.at("to").is_null());
+            if (tx.at("to").is_null() && receipt.at("status") == "0x1")
+                CHECK(result(rpc, "eth_getCode", quoted(receipt.at("contractAddress"))) != "0x");
+            for (const auto& log : receipt.at("logs").as_array()) expected.push_back(log);
+        }
+        CHECK(in_block == expected);
+        for (size_t i = 0; i < in_block.size(); ++i) CHECK(integer(in_block[i].at("logIndex")) == i);
+    }
+    CHECK(found == logs);
+    const auto all = result(rpc, "eth_getLogs", R"([{"fromBlock":"earliest"}])").as_array();
+    CHECK(all.size() == logs && result(rpc, "eth_getLogs", "[{}]").as_array().size() <= logs);
+    // Filters select what a scan of all logs selects.
+    const auto& sample = all.back();
+    auto count = [&](auto matches) { return size_t(std::ranges::count_if(all, matches)); };
+    const auto address = json::serialize(sample.at("address")), topic = json::serialize(sample.at("topics").at(0));
+    auto filtered = [&](const std::string& fields) {
+        return result(rpc, "eth_getLogs", R"([{"fromBlock":"0x0",)" + fields + "}]").as_array().size();
+    };
+    CHECK(filtered(R"("address":)" + address) == count([&](auto& l) { return l.at("address") == sample.at("address"); }));
+    const auto same = count([&](auto& l) { return !l.at("topics").as_array().empty() && l.at("topics").at(0) == sample.at("topics").at(0); });
+    CHECK(filtered(R"("topics":[)" + topic + "]") == same && filtered(R"("topics":[[)" + topic + "," + topic + "]]") == same);
+    CHECK(filtered(R"("topics":[null])") == count([](auto& l) { return !l.at("topics").as_array().empty(); }));
+    CHECK(filtered(R"("address":"0x1111111111111111111111111111111111111111")") == 0);
+    // The log searches of one request share one bound on what they look at, whether it matches or not.
+    size_t looked = added.size() + 1 + logs;
+    for (const auto& block : added) looked += block.receipts.size();
+    for (size_t spare : {0, 1}) {
+        RpcLimits bound;
+        bound.searched = 2 * looked - spare;
+        Rpc searched(chain, vm.accounts, nullptr, bound);
+        CHECK(searched.add({first, zero.size(), {}, {}, {}}));
+        for (const auto& block : added) CHECK(searched.add(block));
+        const std::string call = R"({"id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x0","address":"0x1111111111111111111111111111111111111111"}]})";
+        for (int again = 0; again < 2; ++again) { // Each request starts anew.
+            const auto both = json::parse(searched.answer("[" + call + "," + call + "]")).as_array();
+            CHECK(both[0].as_object().contains("result") && both[1].as_object().contains("result") == !spare);
+        }
+    }
+    CHECK(code(rpc, "eth_getLogs", R"([{"blockHash":)" + json::serialize(sample.at("blockHash")) + R"(,"toBlock":"0x1"}])") == -32602);
+    CHECK(result(rpc, "eth_getBlockByNumber", R"(["0xffff",false])").is_null());
+    CHECK(code(rpc, "eth_getBlockByNumber", quoted(sample.at("blockHash"))) == -32602);
+
+    // The fees are those of the headers, and the tips those that were paid.
+    const auto fees = result(rpc, "eth_feeHistory", R"(["0x400","latest",[0,50.5,100]])").as_object();
+    CHECK(fees.at("oldestBlock") == "0x0" && fees.at("baseFeePerGas").as_array().size() == added.size() + 2);
+    CHECK(fees.at("gasUsedRatio").as_array().size() == added.size() + 1 && fees.at("reward").as_array().size() == added.size() + 1);
+    for (const auto& block : added) {
+        const auto n = block.header.number;
+        CHECK(integer(fees.at("baseFeePerGas").at(n)) == block.header.fee);
+        CHECK(fees.at("gasUsedRatio").at(n).to_number<double>() == double(block.header.used) / double(block.header.limit));
+        std::vector<uint64_t> tips;
+        const auto receipts = result(rpc, "eth_getBlockReceipts", quoted(json::value(hex(block.header.hash))));
+        for (const auto& receipt : receipts.as_array())
+            tips.push_back(integer(receipt.at("effectiveGasPrice")) - uint64_t(block.header.fee));
+        std::ranges::sort(tips);
+        const auto& paid = fees.at("reward").at(n).as_array();
+        CHECK(paid.size() == 3 && integer(paid[0]) == (tips.empty() ? 0 : tips.front()));
+        CHECK(integer(paid[2]) == (tips.empty() ? 0 : tips.back()) && integer(paid[0]) <= integer(paid[1]) && integer(paid[1]) <= integer(paid[2]));
+    }
+    const auto some = result(rpc, "eth_feeHistory", R"([2,"0x5",[]])").as_object();
+    CHECK(some.at("oldestBlock") == "0x4" && some.at("baseFeePerGas").as_array().size() == 3 && !some.contains("reward"));
+    CHECK(some.at("baseFeePerGas").at(2) == fees.at("baseFeePerGas").at(6));
+    for (auto wrong : {R"([2,"latest",[50,10]])", R"([2,"latest",[101]])", R"([2,"latest",["1"]])", R"([-1,"latest"])", R"([2,"latest",5])"})
+        CHECK(code(rpc, "eth_feeHistory", wrong) == -32602);
+
+    // Refusals say what is wrong.
+    auto refusal = [&](Rpc& at, const Data& raw) {
+        return std::string(ask(at, "eth_sendRawTransaction", quoted(json::value(hex(raw)))).at("error").at("message").as_string());
+    };
+    Pool elsewhere(chain + 1, {first.limit});
+    Rpc other(chain + 1, vm.accounts, &elsewhere);
+    CHECK(other.add({first, zero.size(), {}, {}, {}}));
+    std::set<int> kinds;
+    for (const auto& block : added)
+        for (const auto& raw : block.transactions) {
+            const auto tx = decode_transaction(raw, chain, UINT32_MAX).value();
+            if (!tx.chain) continue;
+            kinds.insert(tx.type);
+            CHECK(refusal(other, raw) == "invalid chain id");
+        }
+    CHECK(kinds.contains(2) && kinds.contains(4) && refusal(rpc, Data{2, 0xc0}) == "invalid transaction");
+    Data fields;
+    for (uint64_t value : {chain, uint64_t(0), uint64_t(1), uint64_t(2'000'000'000), uint64_t(10'000)}) append(fields, rlp(value));
+    for (const auto& part : {rlp(Data(20, 7)), rlp(0), rlp(Data{}), Data{0xc0}, rlp(0), rlp(Data(32, 1)), rlp(Data(32, 1))}) append(fields, part);
+    Data low{2};
+    append(low, list(fields));
+    CHECK(refusal(rpc, low) == "intrinsic gas too low");
+    auto legacy = [&](uint64_t v) {
+        Data fields;
+        for (uint64_t value : {0, 2'000'000'000, 10'000}) append(fields, rlp(value));
+        for (const auto& part : {rlp(Data(20, 7)), rlp(0), rlp(Data{}), rlp(v), rlp(Data(32, 1)), rlp(Data(32, 1))}) append(fields, part);
+        return list(fields);
+    };
+    CHECK(refusal(rpc, legacy(chain * 2 + 36)) == "intrinsic gas too low" && refusal(rpc, legacy(chain * 2 + 37)) == "invalid chain id");
+    CHECK(refusal(rpc, legacy(27)) == "transaction names no chain" && refusal(rpc, legacy(29)) == "invalid transaction");
+
+    // Older blocks leave together with their transactions.
+    RpcLimits few;
+    few.blocks = 2;
+    Rpc recent(chain, vm.accounts, nullptr, few);
+    size_t last = 0;
+    for (const auto& block : added) {
+        CHECK(recent.add(block));
+        if (!block.transactions.empty()) last = block.header.number;
+    }
+    CHECK(code(recent, "eth_getBlockByNumber", R"(["0x1",false])") == 4444);
+    CHECK(result(recent, "eth_getBlockByHash", "[" + json::serialize(json::value(hex(added[0].header.hash))) + ",false]").is_null());
+    for (const auto& block : added)
+        for (const auto& tx : block.transactions)
+            CHECK(result(recent, "eth_getTransactionReceipt", quoted(json::value(hex(keccak(tx))))).is_null() ==
+                  (block.header.number + 2 <= added.size()));
+    CHECK(last);
+    std::cout << added.size() << " blocks, " << sent << " transactions sent, " << logs << " logs\n";
+}

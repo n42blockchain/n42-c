@@ -17,7 +17,7 @@ inline Accounts load(const test::TestState& source) {
         auto& out = result[std::bit_cast<Address>(addr)];
         out.nonce = a.nonce;
         import_bits(out.balance, &a.balance[0], &a.balance[0] + 4, 64, false);
-        out.code.assign(a.code.begin(), a.code.end());
+        out.code = codec::Data(a.code.begin(), a.code.end());
         for (auto& [k, v] : a.storage)
             out.storage[std::bit_cast<codec::Hash>(k)] = std::bit_cast<codec::Hash>(v);
     }

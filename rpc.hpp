@@ -1,0 +1,103 @@
+#pragma once
+#include "accounts.hpp"
+#include "execution.hpp"
+#include "pool.hpp"
+#include <boost/json/value.hpp>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+
+namespace n42 {
+struct RpcBlock {
+    Header header;
+    size_t size; // Of the encoded block.
+    std::vector<codec::Data> transactions;
+    std::vector<Reward> rewards;
+    std::vector<Receipt> receipts;
+};
+
+struct RpcLimits {
+    size_t blocks = 4096; // Kept for queries, the newest ones.
+    size_t batch = 100;   // Calls in one request.
+    size_t logs = 10'000, answer = 16 << 20;
+    size_t searched = 1'000'000; // Blocks, receipts and logs that the searches of one request look at.
+    // Gas of one execution, and of all executions in one request together.
+    uint64_t gas = 30'000'000, request_gas = 240'000'000;
+};
+
+// Shared by the node, which changes the accounts and the pool, and by queries. A change goes before all waiting
+// queries, so it waits for one of them at most.
+class StateLock {
+    std::mutex mutex;
+    std::condition_variable freed;
+    unsigned changes{}; // Waiting ones.
+    bool held{};
+
+public:
+    void lock() {
+        std::unique_lock guard(mutex);
+        ++changes;
+        freed.wait(guard, [&] { return !held; });
+        --changes;
+        held = true;
+    }
+    void lock_query() {
+        std::unique_lock guard(mutex);
+        freed.wait(guard, [&] { return !held && !changes; });
+        held = true;
+    }
+    void unlock() {
+        std::lock_guard guard(mutex);
+        held = false;
+        freed.notify_all();
+    }
+};
+
+// JSON-RPC over final blocks. The state is the one after the newest block. The caller supplies the transport.
+class Rpc {
+public:
+    // The accounts outlive this object. Without a pool, transactions are refused.
+    Rpc(uint64_t chain, const Accounts& accounts, Pool* pool = {}, RpcLimits limits = {})
+        : chain(chain), accounts(accounts), pool(pool), limits(limits) {}
+
+    // Start with genesis or a trusted final block, then add each final block once the accounts include it.
+    bool add(RpcBlock block);
+    std::string answer(std::string_view request);
+
+    // Held for each call of a request, and for each execution of an estimate. With it, several threads may call
+    // `answer`. Hold it to change the accounts or the pool and to call `add`.
+    StateLock* lock{};
+    // Called with each transaction that the pool took from a caller, under the lock.
+    std::function<void(codec::Bytes)> publish;
+
+private:
+    struct Execution;
+    struct Budget { // Left for one request.
+        uint64_t gas;
+        size_t searched;
+        void look(size_t cost = 1);
+    };
+    struct Place { uint64_t number; size_t index; };
+
+    uint64_t chain;
+    const Accounts& accounts;
+    Pool* pool;
+    RpcLimits limits;
+    std::deque<RpcBlock> blocks;
+    std::map<codec::Hash, uint64_t> numbers;
+    std::map<codec::Hash, Place> places;
+
+    boost::json::value answer_one(const boost::json::value& request, Budget& left);
+    boost::json::value call(std::string_view method, const boost::json::array& params, Budget& left);
+    std::optional<uint64_t> height_of(const boost::json::value* block) const;
+    const RpcBlock* find(const boost::json::value* block) const;
+    const Account& account(const boost::json::array& params, size_t block) const;
+    boost::json::value logs(const boost::json::value& filter, Budget& left) const;
+    boost::json::value fees(const boost::json::array& params, Budget& left) const;
+    Execution execute(const boost::json::object& call, uint64_t gas, Budget& left);
+    uint64_t estimate(const boost::json::object& call, Budget& left);
+};
+
+// Decode a block without checking it against its header.
+std::optional<RpcBlock> rpc_block(codec::Bytes encoded);
+}

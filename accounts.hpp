@@ -2,12 +2,45 @@
 #include "header.hpp"
 #include "state.hpp"
 #include <boost/json/object.hpp>
+#include <memory>
 
 namespace n42 {
+// Contract code with its hash, taken once. It only changes as a whole, and copies share it.
+class Code {
+    struct Kept {
+        codec::Data bytes;
+        codec::Hash hash;
+    };
+    std::shared_ptr<const Kept> kept; // Null when empty.
+
+public:
+    Code() = default;
+    Code(codec::Data code) {
+        if (code.empty()) return;
+        const auto hash = codec::keccak(code);
+        kept = std::make_shared<const Kept>(Kept{std::move(code), hash});
+    }
+    Code(std::initializer_list<unsigned char> code) : Code(codec::Data(code)) {}
+    const codec::Hash& hash() const {
+        static const auto none = codec::keccak({});
+        return kept ? kept->hash : none;
+    }
+    const codec::Data& bytes() const {
+        static const codec::Data none;
+        return kept ? kept->bytes : none;
+    }
+    bool empty() const { return !kept; }
+    size_t size() const { return bytes().size(); }
+    auto data() const { return bytes().data(); }
+    auto begin() const { return bytes().begin(); }
+    auto end() const { return bytes().end(); }
+    bool operator==(const Code& other) const { return hash() == other.hash(); }
+};
+
 struct Account {
     uint64_t nonce{};
     Fee balance{};
-    codec::Data code;
+    Code code;
     std::map<codec::Hash, codec::Hash> storage;
 
     bool empty() const { return !nonce && !balance && code.empty(); }
