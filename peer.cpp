@@ -16,6 +16,11 @@
 namespace n42 {
 using namespace codec;
 
+static int milliseconds_to(std::chrono::steady_clock::time_point end) {
+    auto left = std::chrono::ceil<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()).count();
+    return std::clamp<int64_t>(left, 0, INT_MAX);
+}
+
 bool PeerSocket::drop(std::string reason) {
     if (!disconnected) rule = std::move(reason);
     disconnected = true;
@@ -56,6 +61,13 @@ bool PeerSocket::drain() {
 
 bool PeerSocket::read_raw(std::span<unsigned char> bytes) {
     while (!bytes.empty()) {
+        if (read_until != Clock::time_point::max()) {
+            // The rest of a frame. Without it the record order is lost, so the connection goes.
+            pollfd input{fd, POLLIN, 0};
+            auto ready = poll(&input, 1, milliseconds_to(read_until));
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready <= 0) return drop("recv");
+        }
         auto n = recv(fd, bytes.data(), bytes.size(), 0);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return drop(n ? "recv" : "eof");
@@ -310,12 +322,17 @@ bool PeerStream::next_frame(bool await_credit) {
             if (socket.controls >= 128) return socket.drop("yamux-control-limit");
             return true;
         }
-        // Abandon only the proof stream between frames if this route is silent.
-        if (proof_deadline != PeerSocket::Clock::time_point{} && socket.offset == socket.pending.size()) {
-            auto left = std::chrono::ceil<std::chrono::milliseconds>(proof_deadline - PeerSocket::Clock::now()).count();
+        // Between frames, a late answer costs only this stream.
+        if (deadline != PeerSocket::Clock::time_point::max()) {
+            const bool buffered = socket.offset != socket.pending.size();
             pollfd input{socket.fd, POLLIN, 0};
-            if (left <= 0 || poll(&input, 1, left) <= 0) {
-                send_header(socket, update, reset, id, 0);
+            int left, ready;
+            do {
+                left = milliseconds_to(deadline);
+                ready = !left ? 0 : buffered ? 1 : poll(&input, 1, left);
+            } while (ready < 0 && errno == EINTR);
+            if (ready <= 0) {
+                refused = send_header(socket, update, reset, id, 0);
                 return false;
             }
         }
@@ -1035,10 +1052,14 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         bool active = false;
         for (size_t i = 0; i < peers.size(); ++i) {
             PeerSocket& peer = peers[i];
+            if (peer.disconnected) {
+                sockets[i].fd = -1;
+                continue;
+            }
             sockets[i].events = POLLIN;
             auto& writer = peer.gossip_writer();
             if (!writer.id && !peer.tx_out.empty()) {
-                if (!peer.stalled && peer.retry[2] == Clock::time_point{}) {
+                if (peer.retry[2] == Clock::time_point{}) {
                     writer.id = peer.gossip_out;
                     writer.outgoing = std::make_shared<Data>(std::move(peer.tx_out));
                     writer.progress = now;
@@ -1059,16 +1080,13 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                     auto due = peer.vote_wait + std::chrono::seconds(5);
                     if (now >= due) {
                         peer.drop("vote-stalled");
-                        peer.stalled = true;
+                        sockets[i].fd = -1;
+                        continue;
                     }
                     wake = std::min(wake, due);
                 }
             }
             if (!peer.unsent.empty() || std::ranges::any_of(peer.inbound, ready_slot)) sockets[i].events |= POLLOUT;
-            if (peer.stalled) {
-                sockets[i].fd = -1;
-                continue;
-            }
             active = true;
             for (auto due : peer.retry) {
                 if (due == Clock::time_point{}) continue;
@@ -1080,7 +1098,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         if (check_queue) {
             check_queue = false;
             for (PeerSocket& peer : peers) {
-                if (peer.stalled) continue;
+                if (peer.disconnected) continue;
                 auto& queue = peer.deferred;
                 for (auto it = queue.begin(); it != queue.end(); ++it) {
                     if (accept && !accept(*it)) continue;
@@ -1092,7 +1110,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         }
         bool buffered = false;
         for (PeerSocket& peer : peers) {
-            if (peer.stalled) continue;
+            if (peer.disconnected) continue;
             while (peer.cursor < peer.incoming.size()) {
                 bool incomplete = false;
                 auto packet = peer.read_publication(incomplete);
@@ -1122,18 +1140,17 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         for (size_t i = 0; i < peers.size(); ++i) {
             auto index = (start + i) % peers.size();
             PeerSocket& peer = peers[index];
-            if (peer.stalled) continue;
+            if (peer.disconnected) continue;
             if (reading) {
                 if (!(sockets[index].revents & ~POLLOUT) && peer.offset == peer.pending.size()) continue;
                 if (!PeerStream(peer).next_frame()) return fail(peer, "yamux");
             } else {
                 if (!(sockets[index].revents & POLLOUT)) continue;
                 if (!peer.unsent.empty()) {
-                    if (!peer.drain()) peer.stalled = true;
+                    peer.drain(); // It drops a route that fails.
                 } else if (auto slot = std::ranges::find_if(peer.inbound, ready_slot);
                            slot != std::end(peer.inbound) && !peer.flush_blocks(*slot, true)) {
                     peer.drop("body-write");
-                    peer.stalled = true;
                 }
             }
             idle = Clock::now();
@@ -1249,7 +1266,7 @@ std::optional<uint64_t> PeerStream::status() {
 }
 
 ViewProof PeerStream::view_proof(uint64_t view) {
-    if (id && view) proof_deadline = PeerSocket::Clock::now() + std::chrono::milliseconds(200);
+    if (id && view) deadline = PeerSocket::Clock::now() + std::chrono::milliseconds(200);
     Data query(8);
     boost::endian::store_little_u64(query.data(), view);
     unsigned char code;
@@ -1273,11 +1290,13 @@ Data PeerStream::commit_proof() {
     return proof.kind == 2 ? std::move(proof.bytes) : Data{};
 }
 
-Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused) {
+Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused, Clock::time_point until) {
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
     PeerStream request(*this, stream);
+    request.deadline = read_until = until;
     auto body = request.block_by_hash(*gossip_genesis, hash);
+    read_until = Clock::time_point::max();
     if (refused) *refused = request.refused;
     return body;
 }

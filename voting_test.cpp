@@ -1431,6 +1431,8 @@ int main(int argc, char** argv) {
                 if (!hit && !source.send_all(frame(id, 4, answer))) std::abort();
                 auto signer = [&](Bytes bytes) { ++calls; return sign(bytes); };
                 auto voter = ProfileVoter(wire, g);
+                // Reuse the connections after a rejection.
+                client_peer.disconnected = other_peer.disconnected = false;
                 // The proposal and queued conflict arrive on the second connection.
                 std::array routes{std::ref(other_peer), std::ref(client_peer)};
                 auto result = view == 2 ? voter.vote_peers(std::span(routes).last(1), id, view, other.time, signer, 1)
@@ -1609,6 +1611,7 @@ int main(int argc, char** argv) {
                 CHECK(first && first->view == view && decode_consensus_gossip(first->vote) == packet(2, h.hash, {}, sign(*prepare)));
                 std::optional<ProfileVoter::ConsensusResult> early;
                 auto collect = [&](Bytes request, const Data& reply) {
+                    client_peer.disconnected = other_peer.disconnected = false;
                     secret = secrets[0];
                     auto left = own && !proposer ? own : early ? early : ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(request), lookup, view, h.time, sign);
                     secret = secrets[1];
@@ -1635,21 +1638,25 @@ int main(int argc, char** argv) {
                         return script.send_all(frame(2, 0, publication(channel, vote)));
                     };
                     auto collector = ProfileVoter(wire, g);
+                    auto collect_again = [&](Bytes vote) {
+                        client_peer.disconnected = false; // Reuse the connection after each rejection.
+                        return collector.collect_peer(client_peer, vote);
+                    };
                     if (view == 1) {
                         unsigned char extra;
                         auto bad = decode_consensus_gossip(right->vote);
                         bad[57] ^= 1;
-                        if (collector.collect_peer(client_peer, left->vote) ||
-                            !send(decisions, left->vote) || collector.collect_peer(client_peer, reply) ||
+                        if (collect_again(left->vote) ||
+                            !send(decisions, left->vote) || collect_again(reply) ||
                             !send(topic, left->vote) || !send(topic, encode_consensus_gossip(bad)) ||
-                            collector.collect_peer(client_peer, reply) ||
+                            collect_again(reply) ||
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
                     if (view == 2 && request.front() == 1) {
                         // A CommitQC for the same block cannot substitute for a PrepareQC.
                         unsigned char extra;
                         if (!send(topic, encode_consensus_gossip(packet(4, h.hash, decision))) ||
-                            collector.collect_peer(client_peer, reply) ||
+                            collect_again(reply) ||
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0) return Data{};
                     }
                     if ((view == 1 || view == 2) && request.front() == 4) {
@@ -1659,10 +1666,10 @@ int main(int argc, char** argv) {
                             auto bad = decode_consensus_gossip(published);
                             bad[83 + 53 + 48] ^= 1; // Damage the CommitQC signature inside E17.
                             if (!send(decisions, encode_consensus_gossip(bad)) ||
-                                collector.collect_peer(client_peer, reply) || !send(decisions, published)) return Data{};
+                                collect_again(reply) || !send(decisions, published)) return Data{};
                         }
                         if (setenv("N42_TEST_FAIL_DIR_SYNC", view == 1 ? "decision-1" : "decision-2", 1)) return Data{};
-                        auto failed = collector.collect_peer(client_peer, reply);
+                        auto failed = collect_again(reply);
                         unsigned char extra;
                         if (unsetenv("N42_TEST_FAIL_DIR_SYNC") || failed ||
                             recv(pair[1], &extra, 1, MSG_DONTWAIT) >= 0 ||
@@ -1682,7 +1689,7 @@ int main(int argc, char** argv) {
                         right->vote = encode_consensus_gossip(attached);
                         attached.back() ^= 1;
                         if (!send(topic, left->vote) || !send(topic, encode_consensus_gossip(attached)) ||
-                            collector.collect_peer(client_peer, reply)) return Data{};
+                            collect_again(reply)) return Data{};
                     }
                     // Reuse the scripted connection after the rejected certificates and shares.
                     client_peer.disconnected = false;
@@ -1736,7 +1743,7 @@ int main(int argc, char** argv) {
                         if (!other_script.send_all(frame(2, 0, publication(topic, right->vote, prune)))) return Data{};
                     } else if (!send(topic, right->vote)) return Data{};
                     auto result = view == 2 ? collector.collect_peers(std::span(peers).first(1), reply, {}, 1)
-                                : split ? collector.collect_peers(peers, reply) : collector.collect_peer(client_peer, reply);
+                                : split ? collector.collect_peers(peers, reply) : collect_again(reply);
                     int status;
                     if (responder && (waitpid(responder, &status, 0) != responder ||
                         !WIFEXITED(status) || WEXITSTATUS(status))) return Data{};
@@ -1764,12 +1771,12 @@ int main(int argc, char** argv) {
                 std::cerr.rdbuf(previous);
                 CHECK(!refused);
                 CHECK(refusal.str().find("No Vote view=" + std::to_string(view) + " reason=") != std::string::npos);
-                client_peer.disconnected = other_peer.disconnected = false; // Reuse after the conflicting offer.
                 prepared = std::move(collected);
                 auto repeated_offer = receive(offer, block);
                 CHECK(repeated_offer && repeated_offer->view == view && repeated_offer->vote.empty() && calls == 1);
                 std::array commit_routes{std::ref(client_peer), std::ref(other_peer), std::ref(idle_peer)};
                 auto commit_local = [&](Bytes body) {
+                    client_peer.disconnected = false;
                     return ProfileVoter(wire, g).commit_peers(std::span(commit_routes).first(view == 14 ? 3 : 1),
                         encode_consensus_gossip(prepared), body, view, [&](Bytes bytes) { ++calls; return sign(bytes); });
                 };

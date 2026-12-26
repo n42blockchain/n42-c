@@ -1,0 +1,173 @@
+#include "peer.hpp"
+#include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
+#include <future>
+#include <iostream>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+
+using namespace n42;
+using namespace n42::codec;
+using namespace std::chrono;
+using namespace std::chrono_literals;
+
+#define CHECK(x) do { if (!(x)) { std::cerr << "Failed line " << __LINE__ << '\n'; return 1; } } while (0)
+
+static const Hash genesis = [] { Hash h; h.fill(7); return h; }();
+static const std::string votes = "/n42/07070707/hotstuff_consensus/ssz_snappy", blocks = "/n42/07070707/block/ssz_snappy";
+
+static void add(Data& to, Bytes bytes) { to.insert(to.end(), bytes.begin(), bytes.end()); }
+static Data text(std::string_view s) { return Data(s.begin(), s.end()); }
+static Data line(const std::string& s) {
+    Data out{static_cast<unsigned char>(s.size() + 1)};
+    add(out, text(s + '\n'));
+    return out;
+}
+static Data frame(uint32_t id, unsigned flags, Bytes body, unsigned kind = 0, uint32_t value = 0) {
+    const uint32_t words[]{htonl(kind << 16 | flags), htonl(id), htonl(kind ? value : body.size())};
+    const auto* raw = reinterpret_cast<const unsigned char*>(words);
+    Data out(raw, raw + sizeof words);
+    add(out, body);
+    return out;
+}
+static Data sized(Bytes body) {
+    Data out;
+    auto n = body.size();
+    for (; n >= 128; n >>= 7) out.push_back(n | 128);
+    out.push_back(n);
+    add(out, body);
+    return out;
+}
+static Data field(unsigned char tag, Bytes body) {
+    Data out{tag};
+    add(out, sized(body));
+    return out;
+}
+static Data publication(const std::string& topic, Bytes packet) {
+    auto message = field(18, packet);
+    add(message, field(34, text(topic)));
+    return sized(field(18, message));
+}
+
+// A subscribed node with a scripted peer. Its socket limits are those of a real connection.
+struct Link {
+    int fd[2];
+    std::unique_ptr<PeerSocket> node, remote;
+    Link() {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) std::abort();
+        const timeval limit{5, 0};
+        for (int option : {SO_RCVTIMEO, SO_SNDTIMEO}) setsockopt(fd[0], SOL_SOCKET, option, &limit, sizeof limit);
+        node = std::make_unique<PeerSocket>(fd[0], genesis);
+        remote = std::make_unique<PeerSocket>(fd[1]);
+        Data join{8, 1};
+        add(join, field(18, text(blocks)));
+        const auto hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
+        for (const auto& part : {frame(2, 1, hello), frame(2, 0, mesh), frame(2, 0, sized(field(10, join))),
+                                 frame(1, 2, hello), frame(1, 0, mesh)}) remote->send_all(part);
+        if (!node->subscribe(1)) std::abort();
+        run(50ms);
+        unsigned char greeting[4096];
+        while (recv(fd[1], greeting, sizeof greeting, MSG_DONTWAIT) > 0) {}
+    }
+    ~Link() {
+        hang_up();
+        for (int end : fd) close(end);
+    }
+    void hang_up() const { for (int end : fd) shutdown(end, SHUT_RDWR); }
+    void run(milliseconds time) {
+        node->deadline = steady_clock::now() + time;
+        node->next_publication(genesis);
+    }
+    // The next frame from the node.
+    struct Frame { uint32_t stream; unsigned char kind, flags; Data body; };
+    std::optional<Frame> next() const {
+        Data header(12);
+        if (!remote->receive(header)) return {};
+        uint32_t words[3];
+        std::ranges::copy(header, reinterpret_cast<unsigned char*>(words));
+        Frame out{ntohl(words[1]), header[1], header[3], Data(header[1] ? 0 : ntohl(words[2]))};
+        if (!remote->receive(out.body)) return {};
+        return out;
+    }
+};
+static auto background(auto work) { return std::async(std::launch::async, std::move(work)); }
+
+// A lookup that gets no answer in time ends its own stream. A late answer does not disturb the connection.
+static int late_answer() {
+    for (int answers : {0, 1, 2, 3}) { // Frames that come before the peer goes silent.
+        Link link;
+        const Data hello = line("/multistream/1.0.0"), protocol = line("/rpc/block_by_hash/1/ssz_snappy");
+        const std::array replies{frame(3, 2, hello), frame(3, 0, protocol), frame(3, 0, Data{0, 7, 7, 7, 7})};
+        for (int i = 0; i < answers; ++i) link.remote->send_all(replies[i]);
+        bool refused = false;
+        const auto begin = steady_clock::now();
+        CHECK(link.node->proposal_block(3, Hash{}, &refused, begin + 200ms).empty());
+        const auto took = steady_clock::now() - begin;
+        CHECK(took >= 200ms && took < 1s && refused && !link.node->disconnected);
+        bool reset = false;
+        while (!reset) {
+            auto got = link.next();
+            CHECK(got);
+            reset = got->stream == 3 && got->flags == 8;
+        }
+        for (int i = answers; i < 3; ++i) link.remote->send_all(replies[i]);
+        link.remote->send_all(frame(3, 4, Data(1000, 5)));
+        // The next request on the same connection finds its own answer, and so does a vote.
+        link.remote->send_all(frame(5, 8, {}, 1));
+        refused = false;
+        CHECK(link.node->proposal_block(5, Hash{}, &refused, steady_clock::now() + 1s).empty());
+        CHECK(refused && !link.node->disconnected);
+        link.remote->send_all(frame(2, 0, publication(votes, Data(100, 1))));
+        link.node->deadline = steady_clock::now() + 1s;
+        CHECK(link.node->next_publication(genesis) && !link.node->disconnected);
+    }
+    return 0;
+}
+
+// Other traffic does not move the deadline, neither whole frames nor parts of one.
+static int busy_lookup() {
+    for (bool whole : {true, false}) {
+        Link link;
+        std::atomic_bool stop = false;
+        auto writing = background([&] {
+            const auto one = whole ? frame(2, 0, publication(votes, Data(10, 1))) : frame(2, 0, Data(2000, 1));
+            for (size_t i = 0; !stop; i = whole ? 0 : i + 1) {
+                if (!link.remote->send_all(whole ? Bytes(one) : Bytes(one).subspan(i, 1))) break;
+                std::this_thread::sleep_for(5ms);
+            }
+        });
+        bool refused = false;
+        const auto begin = steady_clock::now();
+        CHECK(link.node->proposal_block(3, Hash{}, &refused, begin + 300ms).empty());
+        const auto took = steady_clock::now() - begin;
+        stop = true;
+        // Inside a frame the record order cannot be kept.
+        CHECK(took < 1s && refused == whole && link.node->disconnected != whole);
+    }
+    return 0;
+}
+
+// A route that is gone is no reason to give up the others.
+static int lost_route() {
+    Link gone, live;
+    std::array both{std::ref(*gone.node), std::ref(*live.node)};
+    gone.hang_up();
+    while (gone.node->publish_vote(Data(100, 1))) {}
+    CHECK(gone.node->disconnected && !gone.node->can_publish() && !gone.node->can_publish(true));
+    live.remote->send_all(frame(2, 0, publication(votes, Data(100, 1))));
+    gone.node->deadline = steady_clock::now() + 2s;
+    auto got = PeerSocket::next_from(both, genesis, {});
+    CHECK(got && &got->source.get() == live.node.get() && live.node->can_publish());
+    CHECK(!gone.node->next_publication(genesis) && !gone.node->expired);
+    return 0;
+}
+
+int main() {
+    std::vector<std::future<int>> all;
+    for (auto* one : {late_answer, busy_lookup, lost_route}) all.push_back(std::async(std::launch::async, one));
+    int failed = 0;
+    for (auto& one : all) failed |= one.get();
+    return failed;
+}

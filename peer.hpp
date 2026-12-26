@@ -61,9 +61,8 @@ class PeerSocket {
     codec::Data tx_out;
     Clock::time_point tx_reset{};
     size_t tx_bytes{}, attempts{}, refused{};
-    bool stalled{};
     codec::Data unsent;
-    Clock::time_point last_write = Clock::now(), vote_wait{};
+    Clock::time_point last_write = Clock::now(), vote_wait{}, read_until = Clock::time_point::max();
     bool drain();
     std::string rule = "protocol";
     bool send_gossip(codec::Bytes rpc);
@@ -128,12 +127,14 @@ public:
         const std::function<bool(const Publication&)>& accept = {});
     static std::optional<Publication> next_from(std::span<const std::reference_wrapper<PeerSocket>> peers,
         const codec::Hash& genesis, const std::function<bool(const Publication&)>& accept);
-    codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* refused = nullptr);
+    // Past the deadline it resets the stream and sets refused. The connection stays, unless it is inside a frame.
+    codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* refused = nullptr,
+                               Clock::time_point until = Clock::time_point::max());
     bool subscribed_to(const codec::Hash& genesis) const {
         return gossip_out && gossip_genesis == genesis;
     }
     bool can_publish(bool decision = false) const {
-        return !stalled && gossip_out && retry[decision] == Clock::time_point{};
+        return !disconnected && gossip_out && retry[decision] == Clock::time_point{};
     }
     bool publish_vote(codec::Bytes packet, bool decision = false);
     static void queue_push(std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t stream,
@@ -161,7 +162,7 @@ class PeerStream {
     uint32_t id;
     uint32_t remaining{}, consumed{}, credit{256 << 10};
     bool ended{}, failed{}, refused{};
-    std::chrono::steady_clock::time_point proof_deadline{};
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     friend class PeerSocket;
     bool next_frame(bool await_credit = false);
 public:
