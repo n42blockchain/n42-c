@@ -8,7 +8,7 @@ namespace n42 {
 namespace vmstate = evmone::state;
 
 std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
-                                        std::string* reason) {
+                                        std::string* reason, evmc_vm* tracer) {
     auto tx = decode_transaction(raw, chain, h.limit);
     if (!tx || h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit) return {};
     auto sender = recover_sender(*tx);
@@ -43,7 +43,7 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
         if (reason) *reason = std::get<std::error_code>(check).message();
         return {};
     }
-    evmc::VM vm{create_vm()};
+    evmc::VM vm{tracer ? tracer : create_vm()};
     if (!vm || !vm.is_abi_compatible()) return {};
     auto result = vmstate::transition(view, block, view, input, EVMC_AMSTERDAM, vm, *props);
     if (result.status < 0 || gas.paid > UINT64_MAX - result.gas_used) return {};

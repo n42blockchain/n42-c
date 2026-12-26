@@ -107,7 +107,10 @@ private:
     std::optional<uint64_t> height_of(const boost::json::value* block) const;
     const RpcBlock* find(const boost::json::value* block) const;
     // The header of a block and the accounts after it, which are in `past` unless it is the newest one.
-    std::pair<const Header&, const Accounts&> state(const boost::json::value* block, Accounts& past) const;
+    std::pair<const Header&, const Accounts&> state(std::optional<uint64_t> height, Accounts& past) const;
+    std::vector<const Undo*> undone(uint64_t height) const;
+    // The calls in one transaction of a block, or in all of them.
+    boost::json::value trace(uint64_t height, std::optional<size_t> only, const boost::json::value* options, Budget& left);
     static Query query(const boost::json::object& filter);
     // The last block may be above the newest one.
     boost::json::value logs(const Query& query, uint64_t first, uint64_t last, Budget& left) const;

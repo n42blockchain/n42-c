@@ -2,16 +2,18 @@
 #include "contract.hpp"
 #include "gas.hpp"
 #include "inclusion.hpp"
+#include "system_calls.hpp"
+#include "trace.hpp"
 #include "vm.hpp"
 #include "world.hpp"
 #include <algorithm>
 #include <boost/algorithm/hex.hpp>
-#include <boost/endian/conversion.hpp>
 #include <boost/json.hpp>
 #include <charconv>
 #include <random>
 #include <set>
 #include <test/state/host.hpp>
+#include <test/state/precompiles.hpp>
 #include <test/state/state.hpp>
 
 namespace n42 {
@@ -170,18 +172,20 @@ json::object log_json(const RpcBlock& block, const Hash& tx, size_t index, size_
             {"transactionIndex", number(index)}, {"logIndex", number(log_index)}, {"removed", false}};
 }
 
+Address created(const Address& sender, uint64_t nonce) {
+    auto fields = rlp(sender);
+    append(fields, rlp(nonce));
+    const auto id = keccak(list(fields));
+    Address out;
+    std::copy_n(id.begin() + 12, 20, out.begin());
+    return out;
+}
+
 json::object receipt_json(const RpcBlock& block, uint64_t chain, size_t index) {
     const auto& raw = block.transactions[index];
     const auto& receipt = block.receipts[index];
     const auto [tx, sender, v] = read(raw, chain);
     const auto hash = keccak(raw);
-    std::optional<Address> created;
-    if (!tx.to) {
-        auto fields = rlp(sender);
-        append(fields, rlp(tx.nonce));
-        const auto id = keccak(list(fields));
-        std::copy_n(id.begin() + 12, 20, created.emplace().begin());
-    }
     size_t log_index = 0;
     for (size_t i = 0; i < index; ++i) log_index += block.receipts[i].logs.size();
     json::array logs;
@@ -191,7 +195,7 @@ json::object receipt_json(const RpcBlock& block, uint64_t chain, size_t index) {
             {"blockHash", hex(block.header.hash)}, {"blockNumber", number(block.header.number)},
             {"from", hex(sender)}, {"to", address_or_null(tx.to)},
             {"cumulativeGasUsed", number(receipt.cumulative_gas)}, {"gasUsed", number(receipt.cumulative_gas - before)},
-            {"contractAddress", address_or_null(created)}, {"logs", std::move(logs)},
+            {"contractAddress", tx.to ? json::value() : json::value(hex(created(sender, tx.nonce)))}, {"logs", std::move(logs)},
             {"logsBloom", hex(logs_bloom({&receipt, 1}))}, {"status", number(receipt.success)},
             {"effectiveGasPrice", number(block.header.fee + std::min(tx.tip, Fee(tx.fee - block.header.fee)))},
             {"type", number(tx.type)}};
@@ -240,16 +244,8 @@ struct OutputVM : evmc_vm {
 };
 
 [[noreturn]] void reverted(const Data& output) {
-    std::string message = "execution reverted";
-    // Error(string): selector, offset 32, length, text.
-    const auto prefix = unhex("0x08c379a0" + std::string(62, '0') + "20" + std::string(56, '0'));
-    if (output.size() >= 68 && std::ranges::equal(prefix, Bytes(output).first(prefix.size()))) {
-        const auto size = boost::endian::load_big_u32(output.data() + 64);
-        if (size && size <= output.size() - 68) message += ": ";
-        if (size <= output.size() - 68)
-            for (auto c : Bytes(output).subspan(68, std::min(size, 1024u))) message += c < 0x20 || c > 0x7e ? '?' : char(c);
-    }
-    throw Error{3, std::move(message), hex(output)};
+    const auto reason = revert_reason(output);
+    throw Error{3, reason.empty() ? "execution reverted" : "execution reverted: " + reason, hex(output)};
 }
 
 // Why the pool calls a transaction invalid.
@@ -415,20 +411,86 @@ const RpcBlock* Rpc::find(const json::value* block) const {
     return &blocks[*height - first];
 }
 
-std::pair<const Header&, const Accounts&> Rpc::state(const json::value* name, Accounts& past) const {
-    const auto height = height_of(name);
-    const auto latest = blocks.back().header.number;
-    if (!height || *height > latest) failed("unknown block");
-    if (*height == latest) return {blocks.back().header, accounts};
-    std::vector<const Undo*> undone;
-    auto block = blocks.rbegin();
-    for (; block->header.number > *height; ++block) {
+// What the blocks after this height changed, newest first.
+std::vector<const Undo*> Rpc::undone(uint64_t height) const {
+    std::vector<const Undo*> out;
+    for (auto block = blocks.rbegin(); block->header.number > height; ++block) {
         if (!block->undo || block + 1 == blocks.rend())
-            throw Error{4444, "state is only available after blocks " + std::to_string(block->header.number) + " to " + std::to_string(latest)};
-        undone.push_back(&*block->undo);
+            throw Error{4444, "state is only available after blocks " + std::to_string(block->header.number) + " to " +
+                              std::to_string(blocks.back().header.number)};
+        out.push_back(&*block->undo);
     }
-    past = accounts.before(std::move(undone));
-    return {block->header, past};
+    return out;
+}
+
+std::pair<const Header&, const Accounts&> Rpc::state(std::optional<uint64_t> height, Accounts& past) const {
+    const auto& head = blocks.back().header;
+    if (!height || *height > head.number) failed("unknown block");
+    if (*height == head.number) return {head, accounts};
+    past = accounts.before(undone(*height));
+    return {blocks[*height - blocks.front().header.number].header, past};
+}
+
+json::value Rpc::trace(uint64_t height, std::optional<size_t> only, const json::value* options, Budget& left) {
+    const auto* tracer = options ? optional(object(*options), "tracer") : nullptr;
+    if (!tracer || text(*tracer) != "callTracer") bad("only the callTracer is supported");
+    const auto* config = optional(options->get_object(), "tracerConfig");
+    auto flag = [&](std::string_view name) {
+        const auto* value = config ? optional(object(*config), name) : nullptr;
+        if (value && !value->is_bool()) bad("expected a boolean");
+        return value && value->get_bool();
+    };
+    const bool nested = !flag("onlyTopCall");
+    if (flag("withLog")) bad("withLog is not supported");
+    if (!height) failed("genesis is not traceable");
+
+    auto past = accounts.before(undone(height - 1));
+    auto block = [&]() -> const RpcBlock& { return blocks[height - blocks.front().header.number]; };
+    const auto end = only ? *only + 1 : block().transactions.size();
+    // The output of a precompile takes a second run.
+    const auto cost = end ? 2 * block().receipts[end - 1].cumulative_gas : 0;
+    if (cost > left.gas) failed("the calls of this request use too much gas");
+    left.gas -= cost;
+    if (!run_system_calls(past, block().header, chain)) failed("the replay differs from the block");
+    json::array out;
+    TransferGas gas;
+    auto room = limits.answer;
+    for (size_t i = 0; i < end; ++i) {
+        if (i && lock) {
+            // Let a change in between, which may add a block to undo.
+            lock->unlock(), lock->lock_query();
+            past.undo_first(undone(height - 1));
+        }
+        const auto& [h, size, transactions, rewards, receipts, undo] = block();
+        const auto& raw = transactions[i];
+        const auto [tx, sender, v] = read(raw, chain);
+        const bool wanted = !only || i == *only;
+        Tracer calls(room, nested);
+        auto receipt = wanted ? std::nullopt : execute_transfer(past, gas, h, chain, raw);
+        if (!receipt) receipt = execute_contract(past, gas, h, chain, raw, nullptr, wanted ? &calls : nullptr);
+        if (!receipt || receipt->success != receipts[i].success || receipt->cumulative_gas != receipts[i].cumulative_gas)
+            failed("the replay differs from the block");
+        if (!wanted) continue;
+        if (receipt->success && tx.to && precompile(*tx.to)) {
+            evmc_message message{};
+            message.gas = tx.gas;
+            message.code_address = std::bit_cast<evmc::address>(*tx.to);
+            message.input_data = tx.data.data();
+            message.input_size = tx.data.size();
+            const auto result = vmstate::call_precompile(EVMC_AMSTERDAM, message);
+            calls.output.assign(result.output_data, result.output_data + result.output_size);
+        }
+        const auto text = 500 + 2 * (tx.data.size() + calls.output.size());
+        if (calls.full || room < text) failed("trace too large");
+        room -= text;
+        json::object frame{{"type", tx.to ? "CALL" : "CREATE"}, {"from", hex(sender)},
+                           {"to", hex(tx.to ? *tx.to : created(sender, tx.nonce))}, {"value", number(tx.value)}, {"gas", number(tx.gas)},
+                           {"gasUsed", number(receipt->cumulative_gas - (i ? receipts[i - 1].cumulative_gas : 0))}, {"input", hex(tx.data)}};
+        calls.finish(frame, receipt->success);
+        if (only) return frame;
+        out.push_back(json::object{{"txHash", hex(keccak(raw))}, {"result", std::move(frame)}});
+    }
+    return out;
 }
 
 json::value Rpc::call(std::string_view method, const json::array& params, Budget& left) {
@@ -437,7 +499,7 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
     auto account = [&](size_t block) -> const Account& {
         static const Account empty{};
         const auto address = fixed<20>(param(params, 0));
-        const auto& then = state(optional(params, block), past).second;
+        const auto& then = state(height_of(optional(params, block)), past).second;
         const auto it = then.find(address);
         return it == then.end() ? empty : it->second;
     };
@@ -467,10 +529,24 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         const auto it = storage.find(word32(param(params, 1)));
         return hex(it == storage.end() ? Hash{} : it->second);
     }
-    if (method == "eth_getBlockByNumber" || method == "eth_getBlockByHash") {
+    auto named = [&]() -> const json::value& {
         const auto& name = param(params, 0);
-        if ((name.is_string() && name.get_string().size() == 66) != (method == "eth_getBlockByHash"))
+        if ((name.is_string() && name.get_string().size() == 66) != method.ends_with("ByHash"))
             bad("expected a block number or hash as the method says");
+        return name;
+    };
+    if (method == "debug_traceBlockByNumber" || method == "debug_traceBlockByHash") {
+        const auto* block = find(&named());
+        if (!block) failed("unknown block");
+        return trace(block->header.number, {}, optional(params, 1), left);
+    }
+    if (method == "debug_traceTransaction") {
+        const auto it = places.find(fixed<32>(param(params, 0)));
+        if (it == places.end()) failed("transaction not found");
+        return trace(it->second.number, it->second.index, optional(params, 1), left);
+    }
+    if (method == "eth_getBlockByNumber" || method == "eth_getBlockByHash") {
+        const auto& name = named();
         const auto* full = optional(params, 1);
         if (full && !full->is_bool()) bad("expected a boolean");
         const auto* block = find(&name);
@@ -687,7 +763,7 @@ json::value Rpc::fees(const json::array& params, Budget& left) const {
 // Runs an unsigned call in the context of the newest block, on the state after it. Nothing is kept.
 Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, uint64_t gas, Budget& left) {
     Accounts past;
-    const auto [head, accounts] = state(name, past);
+    const auto [head, accounts] = state(height_of(name), past);
     for (auto name : {"authorizationList", "blobVersionedHashes"})
         if (optional(call, name)) bad(std::string(name) + " is not supported");
     auto amount = [&](std::string_view name) {

@@ -251,6 +251,71 @@ int main(int argc, char** argv) {
     CHECK(sent > 10 && published == sent && logs > 0);
     CHECK(!rpc.add(added.front())); // Not a child of the newest block.
 
+    // Each trace agrees with the transaction and its receipt, and a block has those of its transactions.
+    {
+        const std::string tracer = R"({"tracer":"callTracer"})";
+        size_t traced = 0, made = 0;
+        for (const auto& block : added) {
+            const auto id = json::value(hex(block.header.hash));
+            const auto all = result(rpc, "debug_traceBlockByHash", "[" + json::serialize(id) + "," + tracer + "]").as_array();
+            CHECK(all.size() == block.transactions.size());
+            for (size_t i = 0; i < all.size(); ++i) {
+                const auto hash = json::value(hex(keccak(block.transactions[i])));
+                const auto one = result(rpc, "debug_traceTransaction", "[" + json::serialize(hash) + "," + tracer + "]");
+                const auto tx = result(rpc, "eth_getTransactionByHash", quoted(hash)), receipt = result(rpc, "eth_getTransactionReceipt", quoted(hash));
+                CHECK(all[i] == json::value({{"txHash", hash}, {"result", one}}));
+                const auto& frame = one.as_object();
+                CHECK(frame.at("from") == tx.at("from") && frame.at("value") == tx.at("value") && frame.at("input") == tx.at("input"));
+                CHECK(frame.at("gas") == tx.at("gas") && frame.at("gasUsed") == receipt.at("gasUsed"));
+                const bool good = receipt.at("status") == "0x1", create = tx.at("to").is_null();
+                CHECK(frame.contains("error") == !good && frame.at("type") == (create ? "CREATE" : "CALL"));
+                if (good) CHECK(frame.at("to") == (create ? receipt.at("contractAddress") : tx.at("to")));
+                if (good && create) CHECK(frame.at("output") == result(rpc, "eth_getCode", "[" + json::serialize(frame.at("to")) + "," + json::serialize(receipt.at("blockNumber")) + "]"));
+                ++traced, made += create;
+            }
+        }
+        std::cout << traced << " traces, " << made << " of creations\n";
+        CHECK(traced > 100 && made);
+        CHECK(code(rpc, "debug_traceBlockByNumber", "[\"0x0\"," + tracer + "]") == -32000);
+        CHECK(code(rpc, "debug_traceBlockByNumber", "[\"0xffff\"," + tracer + "]") == -32000);
+        CHECK(code(rpc, "debug_traceBlockByNumber", R"(["0x1"])") == -32602 && code(rpc, "debug_traceBlockByNumber", R"(["0x1",{"tracer":"prestateTracer"}])") == -32602);
+        CHECK(code(rpc, "debug_traceBlockByNumber", R"(["0x1",{"tracer":"callTracer","tracerConfig":{"withLog":true}}])") == -32602);
+        CHECK(code(rpc, "debug_traceTransaction", "[\"0x" + std::string(64, '1') + "\"," + tracer + "]") == -32000);
+    }
+
+    // Blocks may be added while another is traced. Each of them changes all accounts.
+    for (const auto& block : added) {
+        if (block.transactions.size() < 3 || block.header.number < 2) continue;
+        const auto request = R"({"id":1,"method":"debug_traceBlockByHash","params":[)" + json::serialize(json::value(hex(block.header.hash))) +
+                             R"(,{"tracer":"callTracer"}]})";
+        const auto wanted = rpc.answer(request);
+        auto now = states[block.header.number];
+        Rpc live(chain, now);
+        StateLock turn;
+        live.lock = &turn;
+        auto newest = added[block.header.number - 2].header;
+        CHECK(live.add({newest, 0, {}, {}, {}}) && live.add(block));
+        newest = block.header;
+        std::atomic_bool done = false, differs = false;
+        std::atomic_size_t rounds = 0;
+        std::thread caller([&] { for (; !done; ++rounds) if (live.answer(request) != wanted) differs = true; });
+        bool all = true;
+        for (unsigned char i = 1; i <= 30; ++i) {
+            for (const auto before = rounds.load(); rounds == before;) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::microseconds(10 * i)); // At another point of the trace each time.
+            std::lock_guard change(turn);
+            const auto before = now;
+            for (auto& [address, account] : now) ++account.nonce, account.code = Data{0xfe, i};
+            newest.parent = newest.hash;
+            newest.hash = keccak(newest.hash);
+            ++newest.number;
+            all &= live.add({newest, 0, {}, {}, {}, undo(before, now)});
+        }
+        done = true;
+        caller.join();
+        CHECK(all && !differs);
+    }
+
     // The state after each kept block is what it was then, for all accounts and slots of any time.
     {
         std::map<Address, std::set<Hash>> known;

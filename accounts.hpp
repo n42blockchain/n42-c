@@ -99,6 +99,8 @@ public:
         result.undone = std::move(blocks);
         return result;
     }
+    // The same state again, after the accounts it is a fork of have gone on.
+    void undo_first(std::vector<const Undo*> blocks) { undone = std::move(blocks); }
     bool is_fork() const { return base; }
     void commit_to(Accounts& target) {
         for (auto& [key, value] : entries) target.entries.insert_or_assign(key, std::move(value));
