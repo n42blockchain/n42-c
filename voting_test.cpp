@@ -1513,6 +1513,23 @@ int main(int argc, char** argv) {
                             [&](Bytes bytes) { ++calls; return sign(bytes); }));
                         unsigned char extra;
                         CHECK(calls == 1 && recv(other_pair[1], &extra, 1, MSG_DONTWAIT) < 0);
+                        // An unusable message or frame costs only the route that delivered it.
+                        int bad_pair[2];
+                        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, bad_pair));
+                        CHECK(!setsockopt(bad_pair[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
+                        PeerSocket bad_peer(bad_pair[0], genesis), bad_script(bad_pair[1]);
+                        CHECK(!connect_peer(bad_peer, bad_script, bad_pair[1]));
+                        std::array mixed{std::ref(client_peer), std::ref(bad_peer)};
+                        auto forged = prepared;
+                        forged[17] ^= 1;
+                        for (auto& bytes : {frame(2, 0, publication(topic, encode_consensus_gossip(forged))), frame(0, 0, {}, 9)}) {
+                            client_peer.disconnected = bad_peer.disconnected = false;
+                            CHECK(bad_script.send_all(bytes));
+                            CHECK(!ProfileVoter(wire, g).vote_peers(mixed, first_stream, view, h.time, sign));
+                            CHECK(bad_peer.disconnected && !client_peer.disconnected);
+                        }
+                        close(bad_pair[0]);
+                        close(bad_pair[1]);
                     }
                     // The collector already has Prepared and the body. No peer echoes either.
                     const bool local = view == 1 || view == 2 || view == 14;
@@ -1690,16 +1707,18 @@ int main(int argc, char** argv) {
                 response = {0};
                 append(response, Bytes(genesis).first(4));
                 chunk(response, block);
-                // A relay can reset the lookup or report a missing body. A later copy succeeds.
-                CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
-                if (internal) {
-                    Data missing{3};
-                    chunk(missing, Data{'m','i','s','s'});
-                    CHECK(stream(7, "/rpc/block_by_hash/1/ssz_snappy", missing));
-                } else CHECK(remote.send_all(frame(7, 2, hello)) && remote.send_all(frame(7, 8, {}, 1)));
+                // Relays without the body answer with a code and a reason, or reset the lookup stream.
+                // A later copy still has a body.
+                Data miss{3};
+                chunk(miss, Data{'m', 'i', 's', 's'});
+                auto relay = [&] { return remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))); };
+                CHECK(relay() && stream(7, "/rpc/block_by_hash/1/ssz_snappy", miss));
+                CHECK(relay() && stream(9, "/rpc/block_by_hash/1/ssz_snappy", {}));
+                CHECK(remote.send_all(frame(9, 0, Data{3})) && remote.send_all(frame(9, 4, Bytes(miss).subspan(1))));
+                CHECK(relay() && remote.send_all(frame(11, 2, hello)) && remote.send_all(frame(11, 8, {}, 1)));
                 for (auto msg : {&offer, &prepared, &decide}) {
                     CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(*msg)))));
-                    if (msg == &offer) CHECK(stream(9, "/rpc/block_by_hash/1/ssz_snappy", response));
+                    if (msg == &offer) CHECK(stream(13, "/rpc/block_by_hash/1/ssz_snappy", response));
                 }
                 secret = secrets[1];
                 auto replies = hex(sign(*prepare)) + "\n" + hex(sign(*commit)) + "\n";

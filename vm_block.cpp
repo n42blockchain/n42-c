@@ -681,7 +681,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     }
     vote_failure = "message validation failed";
     refused_child = false;
-    bool lookup_unavailable = false, used_stream = false, retry_child = false;
+    bool lookup_refused = false, used_stream = false, retry_child = false;
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         // Only verified Timeout shares may stay queued for their own view.
         if (retain_share) {
@@ -699,17 +699,19 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
             return Data{};
         }
         used_stream = true;
-        auto block = message->source.get().proposal_block(lookup_stream, hash, &lookup_unavailable);
+        auto block = message->source.get().proposal_block(lookup_stream, hash, &lookup_refused);
         // A PRUNE can arrive during lookup. Do not consume a vote without a route.
         if (needs_vote && !routed()) return Data{};
         return block;
     }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
     if (!result) report(!routed() ? "no publishing peer" : retry_child ? "parent fetched, retrying child" :
-                        lookup_unavailable ? "peer declined block lookup" : vote_failure);
+                        lookup_refused ? "peer refused block lookup" : vote_failure);
     else if (result->vote.empty()) report("already voted or deferred");
     if (retry_child && message->retain()) return ConsensusResult{current, {}};
     // A relay may refuse just this RPC. Keep the other routes and wait for another copy.
-    if (!result && (lookup_unavailable || refused_child) && needs_vote) return ConsensusResult{current, {}};
+    if (!result && (lookup_refused || refused_child) && needs_vote) return ConsensusResult{current, {}};
+    // Give up only the route that delivered an unusable message.
+    if (!result) message->source.get().disconnected = true;
     if (result && (result->replay_after || result->held_for_commit)) {
         message->replay_after = result->replay_after;
         message->held_view = result->held_for_commit ? current : 0;
