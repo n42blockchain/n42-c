@@ -194,8 +194,44 @@ static bool host_calls() {
     return returns_address();
 }
 
+// Deposit events of the deposit contract are requests of their block. One with another layout makes it invalid.
+static bool deposits() {
+    Header h{};
+    h.number = 1;
+    Accounts accounts;
+    for (auto address : {evmone::state::WITHDRAWAL_REQUEST_ADDRESS, evmone::state::CONSOLIDATION_REQUEST_ADDRESS})
+        accounts[std::bit_cast<Address>(address)].code = {0};
+    const auto contract = fixed<20>("00000000219ab540356cbb839cbe05303d7705fa");
+    const auto event = fixed<32>("649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5");
+    Data data(576);
+    size_t at = 160;
+    unsigned char field = 0;
+    for (size_t size : {48, 32, 8, 96, 8}) {
+        data[32 * field + 30] = at >> 8, data[32 * field + 31] = at;
+        data[at + 31] = size;
+        std::fill_n(data.begin() + at + 32, size, ++field);
+        at += 32 + (size + 31) / 32 * 32;
+    }
+    auto hash = [&](std::vector<Log> logs) -> std::optional<Hash> {
+        const std::vector<Receipt> receipts{{true, 1, {logs.front()}}, {true, 2, {logs.begin() + 1, logs.end()}}};
+        Hash out;
+        return run_system_calls(accounts, h, 1, &out, receipts) ? std::optional(out) : std::nullopt;
+    };
+    const Log good{contract, {event}, data};
+    const auto none = fixed<32>("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    const auto two = fixed<32>("b1b097ee2f60cce64dd4667b9770c6fc275280f48674f6e242a191373c82abe7");
+    if (hash({good, {contract, {event, Hash{}}, data}}) != two) return false;
+    if (hash({{contract, {}, data}, {contract, {Hash{}, event}, {}}, {Address{}, {event}, data}}) != none) return false;
+    auto longer = data, moved = data;
+    longer.resize(608);
+    moved[31] ^= 32;
+    for (const auto& wrong : {Data(data.begin(), data.end() - 1), longer, moved, Data{}})
+        if (hash({good, {contract, {event}, wrong}})) return false;
+    return true;
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2 || !host_calls()) return 1;
+    if (argc != 2 || !host_calls() || !deposits()) return 1;
     return !replay(argv[1], "state", 7, 10) ||
            !replay(argv[1], "logs", 8, 16) || !replay(argv[1], "edges", 5, 13) ||
            !replay(argv[1], "requests", 8, 6) || !replay(argv[1], "plain", 1, 14) ||

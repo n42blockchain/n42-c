@@ -15,7 +15,7 @@ struct SystemHost : evmone::state::Host {
 };
 
 bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
-                      codec::Hash* requests_hash) {
+                      codec::Hash* requests_hash, std::span<const Receipt> receipts) {
     using namespace evmone::state;
     evmc::VM vm{evmc_create_evmone()};
     if (!vm || !vm.is_abi_compatible()) return false;
@@ -52,9 +52,19 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
         apply_diff(accounts, state.build_diff(EVMC_AMSTERDAM));
         return true;
     };
-    // Profile 1 ignores failed history writes and requests only withdrawals and consolidations.
+    // Profile 1 ignores failed history writes and requests only deposits, withdrawals and consolidations.
     if (!requests_hash)
         return call(BEACON_ROOTS_ADDRESS, h.evidence_root) && call(HISTORY_STORAGE_ADDRESS, h.parent);
+    TransactionReceipt events;
+    for (const auto& receipt : receipts)
+        for (const auto& log : receipt.logs) {
+            if (std::bit_cast<evmc::address>(log.address) != DEPOSIT_CONTRACT_ADDRESS) continue;
+            auto& event = events.logs.emplace_back(DEPOSIT_CONTRACT_ADDRESS, evmc::bytes(log.data.begin(), log.data.end()));
+            for (const auto& topic : log.topics) event.topics.push_back(std::bit_cast<evmc::bytes32>(topic));
+        }
+    auto deposits = collect_deposit_requests({&events, 1});
+    if (!deposits) return false;
+    requests.push_back(std::move(*deposits));
     if (!call(WITHDRAWAL_REQUEST_ADDRESS, {}, Requests::Type::withdrawal) ||
         !call(CONSOLIDATION_REQUEST_ADDRESS, {}, Requests::Type::consolidation)) return false;
     *requests_hash = std::bit_cast<codec::Hash>(calculate_requests_hash(requests));

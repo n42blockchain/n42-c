@@ -137,7 +137,7 @@ inline void run(const test::BlockchainTest& t) {
             continue;
         }
         codec::Hash requests{};
-        bool success = run_system_calls(staged, h, bi.chain_id, &requests);
+        bool success = run_system_calls(staged, h, bi.chain_id, &requests, results);
         if (invalid_call) {
             if (success) throw std::runtime_error("accepted-system-call");
             continue;

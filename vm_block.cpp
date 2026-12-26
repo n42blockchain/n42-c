@@ -69,7 +69,7 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         }
         result.receipts.push_back(std::move(*receipt));
     }
-    if (!run_system_calls(staged, h, chain, &result.requests)) return fail(h, "post-transaction system call");
+    if (!run_system_calls(staged, h, chain, &result.requests, result.receipts)) return fail(h, "post-transaction system call or deposit event");
     for (const auto& reward : rewards) credit(staged[reward.address], reward.wei);
     result.used = std::max(gas.regular, gas.state);
     if (child) {
