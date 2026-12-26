@@ -95,7 +95,7 @@ int main() {
     const PoolLimits usual{30'000'000};
     const Fee base = gwei;
     const size_t room = 1 << 20;
-    auto pick = [&](const Pool& pool) { return pool.pick(state, base, usual.gas, room); };
+    auto pick = [&](const Pool& pool, uint64_t number = 2) { return pool.pick(state, number, base, usual.gas, room); };
     using List = std::vector<Data>;
 
     { // Signature, chain and shape.
@@ -135,7 +135,7 @@ int main() {
         CHECK(pool.add(make(1, {.tip = usual.least_tip, .fee = gwei / 2 - 1}), state, base) == too_cheap);
         auto low = make(1, {.tip = usual.least_tip, .fee = gwei / 2});
         CHECK(pool.add(low, state, base) == added && pick(pool) == List{a}); // Waits for a lower base fee.
-        CHECK(pool.pick(state, gwei / 4, usual.gas, room).size() == 2);
+        CHECK(pool.pick(state, 0, gwei / 4, usual.gas, room).size() == 2);
         accounts[who[0]].nonce = 0;
     }
     { // The balance covers the whole queue. A replacement releases what it replaces.
@@ -250,13 +250,13 @@ int main() {
         auto c = make(2, {.tip = 7 * gwei, .fee = 15 * gwei / 2, .gas = 14'000'000});
         for (auto& raw : {a, b, c}) CHECK(pool.add(raw, state, base) == added);
         CHECK((pick(pool) == List{c, b})); // Never above the block's gas.
-        CHECK((pool.pick(state, 3 * gwei, usual.gas, room) == List{b, c})); // The cap leaves c 4.5 gwei.
-        CHECK(pool.pick(state, base, usual.gas, c.size() + 9) == List{c});
-        CHECK(pool.pick(state, base, 13'999'999, room).empty());
+        CHECK((pool.pick(state, 0, 3 * gwei, usual.gas, room) == List{b, c})); // The cap leaves c 4.5 gwei.
+        CHECK(pool.pick(state, 0, base, usual.gas, c.size() + 9) == List{c});
+        CHECK(pool.pick(state, 0, base, 13'999'999, room).empty());
         // One sender may not declare more than its share of a large block.
         Pool large(chain, {.gas = 120'000'000});
         for (uint64_t n : {0, 1, 2}) CHECK(large.add(make(3, {.nonce = n, .gas = 16'000'000}), state, base) == added);
-        CHECK(large.pick(state, base, 120'000'000, room).size() == 2);
+        CHECK(large.pick(state, 0, base, 120'000'000, room).size() == 2);
     }
     { // An authority cannot also send in the block.
         Pool pool(chain, usual);
@@ -265,9 +265,53 @@ int main() {
         auto sender = make(1, {}), other = make(3, {.tip = gwei / 2});
         for (auto& raw : {carrier, sender, other}) CHECK(pool.add(raw, state, base) == added);
         CHECK((pick(pool) == List{carrier, other}));
+        CHECK((pick(pool, 0) == List{sender, other}) && (pick(pool, 1) == List{carrier, other}));
         PoolLimits one = usual;
         one.authorizations = 1;
         CHECK(Pool(chain, one).add(carrier, state, base) == too_many_authorizations);
+    }
+    { // Anyone can carry an old authorization, and an authority can keep sending. Neither shuts out the other.
+        for (bool carried : {true, false}) for (uint64_t start : {0, 1, 2}) {
+            Pool pool(chain, usual);
+            accounts[who[1]].nonce = 9; // Uses up the authorization for nonce 0.
+            const Spec carrying{.tip = 5 * gwei, .type = 4, .signers = {1}};
+            auto waiting = carried ? make(1, {.nonce = 9}) : make(0, {.type = 4, .signers = {1}});
+            unsigned blocks = 0;
+            for (bool found = false; !found; ++blocks) {
+                CHECK(blocks < 3);
+                auto rival = carried ? carrying : Spec{.tip = 5 * gwei};
+                rival.nonce = carried ? blocks : 9 + blocks;
+                rival.signers = carried ? std::vector<unsigned>{1} : std::vector<unsigned>{};
+                CHECK(pool.add(make(carried ? 2 : 1, rival), state, base) == added);
+                if (!blocks) CHECK(pool.add(waiting, state, base) == added);
+                auto chosen = pick(pool, start + blocks);
+                CHECK(check_inclusion(chosen, accounts, chain, base, usual.gas));
+                found = std::ranges::find(chosen, waiting) != chosen.end();
+                for (auto& raw : chosen) CHECK(accounts[recover_sender(decode_transaction(raw, chain, usual.gas).value()).value()].reserve(
+                    decode_transaction(raw, chain, usual.gas).value()));
+            }
+            for (auto& [_, account] : accounts) account = {0, ether, false};
+        }
+        { // The second rotation favors a carrier over an earlier sender. The third favors the earlier one.
+            Pool pool(chain, usual);
+            auto own = make(1, {}), carrier = make(0, {.type = 4, .signers = {1}});
+            CHECK(pool.add(own, state, base) == added && pool.add(carrier, state, base) == added);
+            CHECK(pick(pool, 0) == List{own} && pick(pool, 1) == List{carrier} && pick(pool, 2) == List{own});
+        }
+        { // Entries set aside return when the one they waited for no longer has room.
+            Pool pool(chain, usual);
+            auto b = make(0, {.tip = 9 * gwei, .gas = 2'000'000, .type = 4, .signers = {1}});
+            auto c = make(2, {.tip = 8 * gwei, .gas = 2'000'000, .type = 4, .signers = {1}});
+            auto d = make(3, {.tip = 5 * gwei, .gas = 15'000'000}), e = make(4, {.tip = 3 * gwei, .gas = 12'000'000});
+            for (auto& raw : {b, c, d, e, make(1, {.gas = 5'000'000})}) CHECK(pool.add(raw, state, base) == added);
+            CHECK((pick(pool, 0) == List{d, e, b}));
+        }
+        // A carrier without room keeps nobody out.
+        Pool pool(chain, usual);
+        auto large = make(3, {.tip = 9 * gwei, .gas = 29'000'000}), own = make(1, {});
+        auto carrier = make(0, {.tip = 5 * gwei, .gas = 2'000'000, .type = 4, .signers = {1}});
+        for (auto& raw : {carrier, large, own}) CHECK(pool.add(raw, state, base) == added);
+        for (uint64_t n : {0, 1, 2}) CHECK((pick(pool, n) == List{large, own}));
     }
     { // State is read only for senders that the order reaches. At equal tips the earlier arrival comes first.
         Pool pool(chain, usual);
@@ -275,7 +319,7 @@ int main() {
         for (unsigned i = 0; i < 8; ++i) CHECK(pool.add(all.emplace_back(make(i, {.gas = 10'000'000})), state, base) == added);
         size_t asked = 0;
         auto counted = [&](const Address& a) { ++asked; return state(a); };
-        CHECK((pool.pick(counted, base, usual.gas, room) == List{all[0], all[1], all[2]}) && asked == 3);
+        CHECK((pool.pick(counted, 0, base, usual.gas, room) == List{all[0], all[1], all[2]}) && asked == 3);
     }
     // Random use under tight limits. Every pick must pass the AM19 rule that voters apply.
     PoolLimits tight = usual;
@@ -296,18 +340,18 @@ int main() {
         s.data = rng() % 4 ? 0 : rng() % 4000;
         if (rng() % 6 == 0) s.type = 4, s.signers = {static_cast<unsigned>(rng() % who.size())};
         const auto size = pool.size(), bytes = pool.bytes();
-        const auto before = pool.pick(state, fee, usual.gas, room);
+        const auto before = pool.pick(state, step, fee, usual.gas, room);
         std::vector<std::optional<uint64_t>> next;
         for (auto& a : who) next.push_back(pool.next_nonce(a));
         auto raw = make(id, s);
         if (pool.add(raw, state, fee) == added) seen.push_back(raw);
         else {
             ++refused;
-            CHECK(pool.size() == size && pool.bytes() == bytes && pool.pick(state, fee, usual.gas, room) == before);
+            CHECK(pool.size() == size && pool.bytes() == bytes && pool.pick(state, step, fee, usual.gas, room) == before);
             for (size_t i = 0; i < who.size(); ++i) CHECK(pool.next_nonce(who[i]) == next[i]);
         }
         CHECK(pool.size() <= tight.count && pool.bytes() <= tight.bytes);
-        const auto chosen = pool.pick(state, fee, usual.gas, room);
+        const auto chosen = pool.pick(state, step, fee, usual.gas, room);
         CHECK(check_inclusion(chosen, accounts, chain, fee, usual.gas));
         taken += chosen.size();
         if (step % 5) continue;

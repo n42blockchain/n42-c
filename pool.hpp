@@ -35,8 +35,9 @@ public:
     PoolResult add(codec::Bytes raw, const State& state, const Fee& base_fee);
 
     // Best tips first within the block's declared gas and bytes, then earlier arrivals. The state precedes the block
-    // on any branch.
-    std::vector<codec::Data> pick(const State& state, const Fee& base_fee, uint64_t gas, size_t bytes) const;
+    // on any branch. The block number rotates who goes first when an authority also sends.
+    std::vector<codec::Data> pick(const State& state, uint64_t number, const Fee& base_fee, uint64_t gas,
+                                  size_t bytes) const;
 
     // Call only for final blocks, with the accounts they changed. Entries of replaced blocks are still here.
     void advance(Changes changed);
@@ -87,6 +88,7 @@ private:
     uint64_t next_age = UINT64_MAX;
     size_t carriers = 0; // Entries with authorizations.
 
+    static Names go_first(const std::vector<const Entry*>& chosen, uint64_t number);
     void insert(Entry entry, uint64_t nonce);
     std::optional<Removed> remove(Place place);
     void count_gaps(Queue& queue, uint64_t nonce);

@@ -177,51 +177,86 @@ bool Pool::Names::sends(const Entry& entry) const {
     return std::ranges::any_of(entry.authorities, [&](const Address& a) { return senders.contains(a); });
 }
 
-std::vector<Data> Pool::pick(const State& state, const Fee& base_fee, uint64_t gas, size_t bytes) const {
+// Anyone can carry an authorization again, so tips alone could shut out its signer forever. As in n42-ra, the
+// senders that carry no other sender go first in every third block, then those nobody carries, then the earliest.
+Pool::Names Pool::go_first(const std::vector<const Entry*>& chosen, uint64_t number) {
+    Names all, first;
+    for (const auto* entry : chosen) all.add(*entry);
+    std::vector<std::tuple<bool, uint64_t, const Entry*>> sorted;
+    for (const auto* entry : chosen)
+        sorted.emplace_back(number % 3 == 0 ? all.sends(*entry) : number % 3 == 1 ? all.carries(*entry) : true,
+                            ~entry->age, entry);
+    std::ranges::sort(sorted);
+    for (const auto& [later, came, entry] : sorted)
+        if (!first.excludes(*entry)) first.add(*entry);
+    return first;
+}
+
+std::vector<Data> Pool::pick(const State& state, uint64_t number, const Fee& base_fee, uint64_t gas,
+                             size_t bytes) const {
     struct Turn { SenderState account; uint64_t gas_left; };
-    std::map<Address, Turn> turns;
-    std::map<std::pair<Fee, uint64_t>, const Entry*> order; // Paid tip and age. The best is last.
-    std::vector<const Entry*> chosen;
-    Names taken;
-    // What has no room now has none later.
-    auto has_room = [&](const Entry& entry) {
-        return entry.tx.gas <= gas && entry.raw.size() + 9 <= bytes; // Longest RLP prefix.
-    };
-    auto offer = [&](const Entry& entry) {
-        if (entry.tx.fee >= base_fee && has_room(entry))
-            order.emplace(std::pair{std::min(entry.tx.tip, Fee(entry.tx.fee - base_fee)), entry.age}, &entry);
-    };
-    auto offer_next = [&](const Address& sender, uint64_t nonce) {
-        const auto& entries = senders.at(sender).entries;
-        if (auto it = entries.find(nonce); it != entries.end()) offer(it->second);
-    };
-    auto unseen = by_tip.rbegin();
-    while (gas >= minimum_tx_gas) {
-        // The tip bounds what an entry pays, so the rest of the index can wait while the best pays more.
-        while (unseen != by_tip.rend() &&
-               (order.empty() || std::tie(std::get<0>(unseen->first), std::get<1>(unseen->first)) >
-                                     std::tie(order.rbegin()->first.first, order.rbegin()->first.second)))
-            offer(*unseen++->second);
-        if (order.empty()) break;
-        const auto& entry = *order.extract(std::prev(order.end())).mapped();
-        const auto& sender = entry.place.first;
-        if (!has_room(entry)) continue;
-        auto turn = turns.find(sender);
-        if (turn == turns.end()) {
-            turn = turns.emplace(sender, Turn{state(sender), limits.gas_one}).first;
-            offer_next(sender, turn->second.account.nonce);
-            continue;
+    std::map<Address, SenderState> accounts;
+    auto select = [&](Names first, bool trial, uint64_t gas, size_t bytes) {
+        std::map<Address, Turn> turns;
+        std::map<std::pair<Fee, uint64_t>, const Entry*> order; // Paid tip and age. The best is last.
+        std::vector<const Entry*> chosen, aside;
+        Names taken;
+        // What has no room now has none later.
+        auto has_room = [&](const Entry& entry) {
+            return entry.tx.gas <= gas && entry.raw.size() + 9 <= bytes; // Longest RLP prefix.
+        };
+        auto offer = [&](const Entry& entry) {
+            if (entry.tx.fee >= base_fee && has_room(entry))
+                order.emplace(std::pair{std::min(entry.tx.tip, Fee(entry.tx.fee - base_fee)), entry.age}, &entry);
+        };
+        auto offer_next = [&](const Address& sender, uint64_t nonce) {
+            const auto& entries = senders.at(sender).entries;
+            if (auto it = entries.find(nonce); it != entries.end()) offer(it->second);
+        };
+        auto unseen = by_tip.rbegin();
+        while (gas >= minimum_tx_gas) {
+            // The tip bounds what an entry pays, so the rest of the index can wait while the best pays more.
+            while (unseen != by_tip.rend() &&
+                   (order.empty() || std::tie(std::get<0>(unseen->first), std::get<1>(unseen->first)) >
+                                         std::tie(order.rbegin()->first.first, order.rbegin()->first.second)))
+                offer(*unseen++->second);
+            if (order.empty()) {
+                if (aside.empty()) break;
+                first = {};
+                for (const auto* entry : aside) offer(*entry);
+                aside.clear();
+                continue;
+            }
+            const auto& entry = *order.extract(std::prev(order.end())).mapped();
+            const auto& sender = entry.place.first;
+            if (!has_room(entry)) continue;
+            auto turn = turns.find(sender);
+            if (turn == turns.end()) {
+                auto known = accounts.find(sender);
+                if (known == accounts.end()) known = accounts.emplace(sender, state(sender)).first;
+                turns.emplace(sender, Turn{known->second, limits.gas_one});
+                offer_next(sender, known->second.nonce);
+                continue;
+            }
+            auto& [account, gas_left] = turn->second;
+            if (first.excludes(entry)) {
+                aside.push_back(&entry);
+                continue;
+            }
+            // AM19 counts the worst-case cost from the state before the block. A later nonce is offered again in turn.
+            if (entry.tx.gas > gas_left || (!trial && taken.excludes(entry)) || !account.reserve(entry.tx)) continue;
+            gas -= entry.tx.gas;
+            gas_left -= entry.tx.gas;
+            bytes -= entry.raw.size() + 9;
+            if (carriers) taken.add(entry);
+            chosen.push_back(&entry);
+            offer_next(sender, account.nonce);
         }
-        auto& [account, gas_left] = turn->second;
-        // AM19 counts the worst-case cost from the state before the block. A later nonce is offered again in turn.
-        if (entry.tx.gas > gas_left || taken.excludes(entry) || !account.reserve(entry.tx)) continue;
-        gas -= entry.tx.gas;
-        gas_left -= entry.tx.gas;
-        bytes -= entry.raw.size() + 9;
-        if (carriers) taken.add(entry);
-        chosen.push_back(&entry);
-        offer_next(sender, account.nonce);
-    }
+        return chosen;
+    };
+    // Only entries that would all be chosen by their tips can keep each other out.
+    auto chosen = select({}, carriers, gas, bytes);
+    if (carriers) chosen = select(go_first(chosen, number), false, gas, bytes);
     std::vector<Data> raw;
     for (const auto* entry : chosen) raw.push_back(entry->raw);
     return raw;
