@@ -918,7 +918,9 @@ Run `sh spec.sh build/vm --native` to replay the same archive through N42. This 
 
 The state skips are blob transactions. Blockchain skips include 5,385 blob cases, 733 blob header cases, 117 withdrawal or reward cases, 4 malformed inputs and 228 other Ethereum validation cases. The runner prints counts by reason. A skipped test with several blocks counts once.
 
-The native command returns nonzero on differences. On macOS, supplying Ethereum PREVRANDAO and slot values in a separate diagnostic build resolved 31 state and 33 blockchain differences. Adding Ethereum deposit logs and builder deposit and exit processing resolved the remaining 498 blockchain differences. Profile 1 uses the block number for the slot and processes withdrawal and consolidation requests. The diagnostic changes are outside the node and excluded from the table.
+Direct `spec_test DIRECTORY --native` runs return nonzero on differences. The full `spec.sh` command checks the counts by reason in `spec_native.expected` and the SHA-256 of the sorted case IDs and reasons. A new difference fails the check even if another disappears. The build directory retains `native.summary` and `native.cases` for inspection.
+
+On macOS, supplying Ethereum PREVRANDAO and slot values in a separate diagnostic build resolved 31 state and 33 blockchain differences. Adding Ethereum deposit logs and builder deposit and exit processing resolved the remaining 498 blockchain differences. Profile 1 uses the block number for the slot and processes withdrawal and consolidation requests. The diagnostic changes are outside the node and excluded from the table.
 
 ## State benchmarks
 

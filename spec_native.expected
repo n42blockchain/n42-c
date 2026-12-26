@@ -1,0 +1,28 @@
+skipped=22 reason=BlockException.BLOB_GAS_USED_ABOVE_LIMIT|BlockException.INCORRECT_BLOB_GAS_USED
+skipped=6 reason=BlockException.BLOCK_ACCESS_LIST_GAS_LIMIT_EXCEEDED
+skipped=462 reason=BlockException.INCORRECT_BLOB_GAS_USED
+skipped=2 reason=BlockException.INCORRECT_BLOCK_FORMAT
+skipped=249 reason=BlockException.INCORRECT_EXCESS_BLOB_GAS
+skipped=1 reason=BlockException.INVALID_BAL_HASH|BlockException.INVALID_BLOCK_HASH
+skipped=1 reason=BlockException.INVALID_BASEFEE_PER_GAS
+skipped=112 reason=BlockException.INVALID_BLOCK_ACCESS_LIST
+skipped=27 reason=BlockException.INVALID_BLOCK_ACCESS_LIST|BlockException.BLOCK_ACCESS_LIST_GAS_LIMIT_EXCEEDED
+skipped=1 reason=BlockException.INVALID_BLOCK_ACCESS_LIST|BlockException.INVALID_GAS_USED
+skipped=23 reason=BlockException.INVALID_DEPOSIT_EVENT_LAYOUT
+skipped=2 reason=BlockException.INVALID_GASLIMIT|BlockException.BLOCK_ACCESS_LIST_GAS_LIMIT_EXCEEDED
+skipped=49 reason=BlockException.INVALID_REQUESTS
+skipped=3 reason=BlockException.INVALID_WITHDRAWALS_ROOT|BlockException.INVALID_BLOCK_HASH
+skipped=1 reason=BlockException.RLP_BLOCK_LIMIT_EXCEEDED
+skipped=5385 reason=blob
+skipped=117 reason=rewards
+skipped=4 reason=tests with invalidly rlp-encoded blocks are not supported
+tests=26417 passed=19419 failed=531 skipped=6467 valid_blocks=27066 invalid_blocks=5755
+skipped=832 reason=blob
+tests=16907 passed=16044 failed=31 skipped=832 valid_blocks=0 invalid_blocks=0
+different=8 reason=accepted-system-call
+different=2 reason=bloom
+different=10 reason=gas
+different=4 reason=receipts
+different=476 reason=requests
+different=62 reason=state
+cases=29ff727a088ec32cf016ba3cf044f5ff68af24039bab35af97e271d618ec01ae
