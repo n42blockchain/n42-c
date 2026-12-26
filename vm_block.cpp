@@ -1234,7 +1234,9 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
 std::optional<uint64_t> ProfileVoter::run_views(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint64_t current,
     const std::function<std::optional<Tick>(uint64_t, bool)>& next,
-    const std::function<Data(Bytes)>& sign, bool automatic) const {
+    const std::function<Data(Bytes)>& sign, bool automatic, ViewClock* clock) const {
+    ViewClock single;
+    auto& pace = clock ? *clock : single;
     using namespace std::chrono;
     if (!next || !sign || peers.empty()) return {};
     auto& timer = peers.front().get();
@@ -1242,11 +1244,14 @@ std::optional<uint64_t> ProfileVoter::run_views(
         PeerSocket& peer;
         ~Reset() { peer.deadline = steady_clock::time_point::max(); peer.expired = false; }
     } reset{timer};
-    uint64_t timed_view = 0, timeouts = 0;
+    auto& timed_view = pace.view;
+    auto& timeouts = pace.timeouts;
     uint64_t persisted_view;
     auto tip = recover_tip(persisted_view);
     if (!tip || tip->view == UINT64_MAX) return {};
     auto finalized = tip->view;
+    if (finalized > pace.finalized) pace = {0, finalized};
+    if (automatic && timed_view) timer.deadline = pace.deadline;
     // AM38 item 9: resume unfinished votes, but never propose in the saved view.
     const auto proposal_floor = current ? 0 : persisted_view;
     if (!current) current = std::max(finalized + 1, proposal_floor);
@@ -1263,7 +1268,7 @@ std::optional<uint64_t> ProfileVoter::run_views(
         if (!tick) return current;
         auto arm = [&](uint64_t wait) {
             auto now = steady_clock::now();
-            timer.deadline = now + milliseconds(std::min<uint64_t>(wait,
+            pace.deadline = timer.deadline = now + milliseconds(std::min<uint64_t>(wait,
                 duration_cast<milliseconds>(steady_clock::time_point::max() - now).count()));
             timer.expired = false;
         };
@@ -1299,7 +1304,7 @@ std::optional<uint64_t> ProfileVoter::run_views(
             // A late Decide can change the finalized tip without advancing the view.
             if (result->finalized) finalized = result->finalized;
         }
-        if (finalized > before) timeouts = 0;
+        if (finalized > before) pace = {0, finalized};
     }
     return {};
 }

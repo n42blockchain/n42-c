@@ -18,7 +18,7 @@ bool PeerSocket::send_raw(Bytes bytes) {
     while (!bytes.empty()) {
         auto n = send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
+        if (n <= 0) { disconnected = true; return false; }
         bytes = bytes.subspan(n);
     }
     return true;
@@ -28,7 +28,7 @@ bool PeerSocket::read_raw(std::span<unsigned char> bytes) {
     while (!bytes.empty()) {
         auto n = recv(fd, bytes.data(), bytes.size(), 0);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
+        if (n <= 0) { disconnected = true; return false; }
         bytes = bytes.subspan(n);
     }
     return true;

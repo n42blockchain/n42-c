@@ -1697,6 +1697,27 @@ int main(int argc, char** argv) {
                     secret = secrets[3];
                     return encode_consensus_gossip(bare);
                 };
+                // Keep the same live session as an extra route leaves and rejoins.
+                RoundOne changing = late;
+                changing.directory = dir / "changing";
+                CHECK(fs::create_directory(changing.directory) && changing.initialize({}));
+                ProfileVoter::ViewClock clock;
+                CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
+                std::array links{std::ref(other_peer), std::ref(idle_peer)};
+                for (unsigned round = 0; round < 5; ++round) {
+                    unsigned char sent[4096];
+                    while (recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
+                    unsigned char at = round ? round * 10 : 1;
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, retime(left_timeout, at, 0)))));
+                    CHECK(other_script.send_all(frame(2, 0, publication(topic, retime(initial_timeout, at, 1)))));
+                    auto tick = [&](uint64_t v, bool) -> std::optional<ProfileVoter::Tick> {
+                        if (v != at) return {};
+                        return ProfileVoter::Tick{h.time, {}, 53, true};
+                    };
+                    auto active = std::span(links).first(1 + round % 2);
+                    CHECK(ProfileVoter(changing, g).run_views(active, 0, tick, sign, true, &clock) == (round + 1) * 10);
+                    CHECK(clock.timeouts == round + 1);
+                }
                 RoundOne behind = late;
                 behind.directory = dir / "late-timeout";
                 CHECK(fs::create_directory(behind.directory) && behind.initialize({}));

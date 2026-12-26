@@ -1,6 +1,7 @@
 #pragma once
 #include "transfer.hpp"
 #include "voting.hpp"
+#include <chrono>
 
 namespace n42 {
 class PeerSocket;
@@ -69,10 +70,14 @@ public:
         uint32_t stream; // Fresh lookup or push stream. Zero disables leader push.
         bool timeout{}; // Collect timeouts instead of leading or following.
     };
+    struct ViewClock {
+        uint64_t view{}, finalized{}, timeouts{};
+        std::chrono::steady_clock::time_point deadline{};
+    };
     // Pass zero to resume from disk. Stop at the current view when next(view, leading) returns no work.
     std::optional<uint64_t> run_views(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, const std::function<std::optional<Tick>(uint64_t, bool)>& next,
-        const std::function<codec::Data(codec::Bytes)>& sign, bool automatic = false) const;
+        const std::function<codec::Data(codec::Bytes)>& sign, bool automatic = false, ViewClock* clock = nullptr) const;
     // Use the latest due slot at a fixed time, or wait for the next live slot.
     std::optional<LeaderProposal> lead_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, std::optional<uint64_t> now, std::span<const codec::Data> pending,

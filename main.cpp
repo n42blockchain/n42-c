@@ -139,6 +139,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         }
         return added;
     };
+    ProfileVoter::ViewClock clock;
     uint32_t stream = 5;
     for (;;) {
         if (retry) refresh();
@@ -160,11 +161,20 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             return ProfileVoter::Tick{std::nullopt, {}, stream};
         };
         if (!retry || voter.catch_up(sources, stream)) {
-            auto stopped = voter.run_views(peers, 0, next, sign, !stop);
+            auto stopped = voter.run_views(peers, 0, next, sign, !stop, &clock);
             if (!retry) return stop && stopped && *stopped >= stop ? 0 : 1;
             if (stopped && stream != UINT32_MAX) continue;
         }
         if ((void_views && void_views->wrong) || !voter.recover()) return 1;
+        bool dropped = false;
+        for (auto& route : routes) {
+            if (route.link && route.link->peer.disconnected) {
+                route.link.reset();
+                route.retry_at = steady_clock::now() + seconds(3);
+                dropped = true;
+            }
+        }
+        if (dropped) continue;
         for (auto& route : routes) route.link.reset();
         stream = 5;
         sleep(1);
