@@ -1252,7 +1252,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         uint64_t remaining = h.limit;
         size_t space = 64 << 20;
         for (const auto& raw : transactions) {
-            if (selected.size() == h.limit / 21000) break;
+            if (selected.size() == h.limit / minimum_tx_gas) break;
             if (raw.size() > space) continue;
             auto tx = decode_transaction(raw, local.chain_id, h.limit);
             if (!tx || !tx->chain || tx->gas > remaining) continue;
@@ -1273,7 +1273,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         }
         transactions = selected;
     }
-    if (transactions.size() > h.limit / 21000) return {};
+    if (transactions.size() > h.limit / minimum_tx_gas) return {};
     Data encoded;
     for (const auto& tx : transactions) {
         if (tx.size() > (64 << 20) - encoded.size()) return {};

@@ -6,6 +6,8 @@
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
 #include "contract.hpp"
+#include <secp256k1_recovery.h>
+#include <random>
 #include "recording.hpp"
 #include "transaction.hpp"
 #include "checkpoint.hpp"
@@ -495,6 +497,7 @@ int main(int argc, char** argv) {
             if (view == 1) {
 #include "bad_child_test.hpp"
 #include "branch_test.hpp"
+#include "transfer_limits_test.hpp"
                 RoundOne isolated{dir / "execution", vm.chain_id, genesis, a.voter_key};
                 CHECK(fs::create_directory(isolated.directory) && isolated.initialize({}));
                 txs.push_back(txs.front());

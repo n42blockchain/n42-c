@@ -7,7 +7,7 @@ std::optional<Gas> check_gas(const Transaction& tx, const Address& sender, Fee b
     const Fee tip = std::min(tx.tip, Fee(tx.fee - base_fee));
 
     // Amsterdam charges account access and value only when sending to another account.
-    uint64_t base = 12'000;
+    uint64_t base = minimum_tx_gas;
     if (!tx.to) base += 12'000;
     else if (*tx.to != sender) base += tx.value ? 9'000 : 3'000;
 

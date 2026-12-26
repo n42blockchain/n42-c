@@ -36,22 +36,23 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     auto from = recover_sender(*tx);
     if (!from) return {};
     auto cost = check_gas(*tx, *from, h.fee);
-    if (!cost || gas.regular > h.limit - std::min<uint64_t>(tx->gas, 1 << 24) ||
+    const auto regular = std::min<uint64_t>(tx->gas, 1 << 24);
+    if (!cost || gas.regular > h.limit - regular ||
         gas.state > h.limit - tx->gas) return {};
     const Account empty{};
     const auto& payer = accounts.contains(*from) ? accounts.at(*from) : empty;
     if (payer.nonce != tx->nonce || !payer.code.empty() || payer.balance < tx->value ||
         payer.balance - tx->value < tx->gas * tx->fee) return {};
 
-    // EIP-8037 charges new accounts separately. Exhaustion still pays gas and consumes the nonce.
+    // EIP-8037 charges new accounts separately. Exhaustion returns the unused reservoir.
     const bool move = tx->value && to != *from;
     const bool fresh = move && (target == accounts.end() || target->second.empty());
     const uint64_t state = fresh ? 120 * 1530 : 0;
     const bool success = cost->intrinsic + state <= tx->gas;
-    const auto paid = success ? std::max(cost->floor, cost->intrinsic + state) : tx->gas;
+    const auto paid = success ? std::max(cost->floor, cost->intrinsic + state) : regular;
     if (gas.paid > UINT64_MAX - paid) return {};
     gas.paid += paid;
-    gas.regular += success ? std::max(cost->floor, cost->intrinsic) : tx->gas;
+    gas.regular += success ? std::max(cost->floor, cost->intrinsic) : regular;
     gas.state += success ? state : 0;
     auto& sender = accounts[*from];
     ++sender.nonce;

@@ -2,6 +2,7 @@
 #include "transaction.hpp"
 
 namespace n42 {
+inline constexpr uint64_t minimum_tx_gas = 12'000;
 struct Gas {
     uint64_t intrinsic, floor;
     Fee price, tip;

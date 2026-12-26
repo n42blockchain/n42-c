@@ -187,7 +187,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         }
         while (!txs.empty()) {
             auto tx = take(txs).value();
-            if (raw.size() >= chain.back().limit / 21000 || !accept_tx(Data(tx.begin(), tx.end()))) return false;
+            if (raw.size() >= chain.back().limit / minimum_tx_gas || !accept_tx(Data(tx.begin(), tx.end()))) return false;
         }
         while (!rewards.empty()) {
             auto entry = take(rewards, true).value();
