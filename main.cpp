@@ -68,15 +68,9 @@ static int open_tcp(std::string_view route) {
     if (fd < 0) return -1;
     auto addr = reinterpret_cast<sockaddr*>(&address);
     if (route.starts_with("listen:")) {
-        int reuse = 1, client = -1;
-        pollfd event{fd, POLLIN, 0};
+        int reuse = 1;
         if (!setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) &&
-            !bind(fd, addr, sizeof address) && !listen(fd, 1) && poll(&event, 1, 5000) == 1 &&
-            (event.revents & POLLIN)) client = accept(fd, nullptr, nullptr);
-        close(fd);
-        fd = client;
-        if (fd < 0) return -1;
-        if (deadlines(fd)) return fd;
+            !bind(fd, addr, sizeof address) && !listen(fd, SOMAXCONN)) return fd;
     } else if (deadlines(fd) && !connect(fd, addr, sizeof address)) return fd;
     close(fd);
     return -1;
@@ -117,9 +111,42 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (pin.empty()) {
             if (!number(route.substr(6), fd) || fd < 3 || !deadlines(fd)) return {};
         } else if ((fd = open_tcp(route)) < 0) return {};
-        Link link(new Connection{pin.empty() ? -1 : fd, PeerSocket(fd, hash)});
+        Link link;
+        if (route.starts_with("listen:")) {
+            struct Pending {
+                std::vector<pollfd> sockets;
+                ~Pending() { for (auto p : sockets) close(p.fd); }
+            } pending{{{fd, POLLIN, 0}}};
+            auto& sockets = pending.sockets;
+            auto until = steady_clock::now() + seconds(5);
+            while (!link) {
+                auto left = duration_cast<milliseconds>(until - steady_clock::now()).count();
+                if (left <= 0 || poll(sockets.data(), sockets.size(), left) <= 0) return {};
+                // The initiator speaks first. Leave silent sockets out of the handshake.
+                for (size_t i = sockets.size() - 1; i && !link; --i) {
+                    if (!sockets[i].revents) continue;
+                    int client = sockets[i].fd;
+                    sockets.erase(sockets.begin() + i);
+                    Link attempt(new Connection{client, PeerSocket(client, hash)});
+                    try {
+                        if (deadlines(client) && attempt->peer.noise(pin, sender, true)) link = std::move(attempt);
+                    } catch (const std::runtime_error&) { continue; }
+                }
+                if (!link && (sockets.front().revents & POLLIN)) {
+                    int client = accept(fd, nullptr, nullptr);
+                    if (client < 0) return {};
+                    if (sockets.size() > 32) {
+                        close(sockets[1].fd);
+                        sockets.erase(sockets.begin() + 1);
+                    }
+                    sockets.push_back({client, POLLIN, 0});
+                }
+            }
+        } else {
+            link.reset(new Connection{pin.empty() ? -1 : fd, PeerSocket(fd, hash)});
+            if (!pin.empty() && !link->peer.noise(pin, sender)) return {};
+        }
         auto& peer = link->peer;
-        if (!pin.empty() && !peer.noise(pin, sender, route.starts_with("listen:"))) return {};
         auto height = peer_status(peer, hash, 0, true);
         if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5)) return {};
         link->height = *height;

@@ -1313,7 +1313,8 @@ std::optional<uint64_t> ProfileVoter::run_views(
                 duration_cast<milliseconds>(steady_clock::time_point::max() - now).count()));
             timer.expired = false;
         };
-        if (automatic && timed_view != current) {
+        // A live finite run must also wait through slots longer than the socket idle timeout.
+        if ((automatic || !tick->now) && timed_view != current) {
             auto parent = local.lock_time();
             if (!parent) return {};
             auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
