@@ -182,8 +182,14 @@
     for (int fd : {slow[0], slow[1], fast[0], fast[1]}) close(fd);
 
     // Only one copy arrives. Its slot is three seconds ahead of the local clock.
-    std::this_thread::sleep_until(std::chrono::ceil<std::chrono::seconds>(std::chrono::system_clock::now()));
-    chain["timestamp"] = std::time(nullptr) - 5;
+    // Check the same clock at four consecutive second boundaries, without a grace period.
+    for (int i = 0; i < 4; ++i) {
+        using namespace std::chrono;
+        auto boundary = floor<seconds>(system_clock::now()) + seconds(1);
+        std::this_thread::sleep_until(boundary);
+        CHECK(wall_seconds() >= uint64_t(boundary.time_since_epoch().count()));
+    }
+    chain["timestamp"] = wall_seconds() - 5;
     zero = decode_header(block_zero(chain).value()).value();
     RoundOne clock_leader{dir / "clock-maker", 7742, zero.hash, a.voter_key};
     CHECK(fs::create_directory(clock_leader.directory) && clock_leader.initialize({}));
@@ -216,7 +222,7 @@
         secret = secrets[0];
         CHECK(!client.disconnected);
         if (expire) CHECK(client.expired && (!result || result->vote.empty()));
-        else CHECK(result && !result->vote.empty() && uint64_t(std::time(nullptr)) >= zero.time + 6);
+        else CHECK(result && !result->vote.empty() && wall_seconds() >= zero.time + 6);
         close(fds[0]);
         close(fds[1]);
     }

@@ -18,7 +18,6 @@
 #include <boost/algorithm/hex.hpp>
 #include <iostream>
 #include <chrono>
-#include <ctime>
 #include <blst.h>
 #include <boost/json.hpp>
 #include <boost/endian/conversion.hpp>
@@ -792,7 +791,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         report("no publishing peer");
         return {};
     }
-    const auto now = at ? *at : uint64_t(std::time(nullptr));
+    const auto now = at ? *at : wall_seconds();
     if (message->held_view && message->held_view == current) {
         if (message->inspected_timeout) {
             // After collection closes, a matching Round-1 vote can still hold B+ until delivery.
@@ -1318,7 +1317,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         auto h = block_header(block);
         if (!h || !std::ranges::equal(hash, h->hash)) return {};
         if (!std::ranges::equal(transactions, Hash{}) && !std::ranges::equal(transactions, h->tx_root)) return {};
-        if (!live.empty()) now = std::time(nullptr);
+        if (!live.empty()) now = wall_seconds();
         if (!live.empty() && !live_time_ok(h->time, now)) {
             using namespace std::chrono;
             // Proposals without a parent proof have not yet authenticated the leader.
@@ -1334,7 +1333,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             }
             if (!wait_until_slot(sys_seconds{seconds(due)}, live, local.genesis) ||
                 steady_clock::now() >= live.front().get().deadline || !std::ranges::any_of(live, publishing)) return ConsensusResult{current, {}};
-            now = std::time(nullptr);
+            now = wall_seconds();
         }
         vote_failure = "proposal header or time rejected";
         reserved = reserve_round(*h, block, view, qc, signature, now, true);
@@ -1649,7 +1648,7 @@ std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
     Data justify;
     auto block = build_block(current, {}, now, pending, sign, Batch::contract_pool, &justify, peers);
     if (!block) return {};
-    const auto at = now ? *now : uint64_t(std::time(nullptr));
+    const auto at = now ? *now : wall_seconds();
     if (push_stream && !(push_stream & 1)) return {};
     auto vote = propose_peers(peers, *block, current, justify, at, sign, now ? push_stream : 0);
     if (!vote) return {};
