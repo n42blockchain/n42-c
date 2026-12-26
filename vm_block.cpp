@@ -1195,6 +1195,11 @@ std::optional<uint64_t> ProfileVoter::run_views(
         auto index = leader(keys.size(), tenure, current);
         if (!index) return {};
         bool leading = keys[*index] == local.voter_key;
+        if (leading) {
+            auto available = local.may_propose(current);
+            if (!available) return {};
+            leading = *available;
+        }
         auto tick = next(current, leading);
         if (!tick) return current;
         if (tick->timeout) {

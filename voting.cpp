@@ -270,6 +270,15 @@ std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, u
     return vote_message(VotePhase::prepare, chain_id, genesis, view, h.hash);
 }
 
+// Routing hint only. reserve_round still checks the durable slot before signing.
+std::optional<bool> RoundOne::may_propose(uint64_t current) const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return {};
+    auto record = load(*this, true);
+    if (!record) return {};
+    return record->marks.may_vote(current, current) && (!record->lock || current > record->lock->view);
+}
+
 // Routing hint only. Adoption rechecks the lock under the directory lock.
 std::optional<uint64_t> RoundOne::lock_view() const {
     DirectoryLock guard(directory);

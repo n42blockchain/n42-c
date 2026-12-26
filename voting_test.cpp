@@ -465,6 +465,40 @@ int main(int argc, char** argv) {
                     return remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bare))));
                 };
                 if (view == 1) {
+                    // Restart the scheduled leader after either durable voting phase.
+                    for (bool committed : {false, true}) {
+                        auto node = leader;
+                        node.directory = dir / (committed ? "restart-commit" : "restart-vote");
+                        CHECK(fs::create_directory(node.directory) && node.initialize({}));
+                        secret = secrets[0];
+                        auto proposal = ProfileVoter(node, g).lead_peers(routes, view, h.time, pending, sign, 0);
+                        CHECK(proposal && proposal->block == block);
+                        if (committed) {
+                            CHECK(ProfileVoter(node, g).commit_peers(routes, encode_consensus_gossip(prepared), block, view, sign));
+                        } else {
+                            CHECK(send(prepared));
+                            Data response{0};
+                            append(response, Bytes(genesis).first(4));
+                            chunk(response, block);
+                            CHECK(remote.send_all(frame(3, 2, hello)));
+                            CHECK(remote.send_all(frame(3, 0, line("/rpc/block_by_hash/1/ssz_snappy"))));
+                            CHECK(remote.send_all(frame(3, 4, response)));
+                        }
+                        CHECK(!ProfileVoter(node, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
+                        CHECK(send(decide));
+                        unsigned signatures = 0, events = 0;
+                        auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
+                            if (current != view || leading || ++events > 2) return {};
+                            return ProfileVoter::Tick{h.time, {}, 2 * events + 1};
+                        };
+                        auto stopped = ProfileVoter(node, g).run_views(routes, view, next,
+                            [&](Bytes bytes) {
+                                ++signatures;
+                                return std::ranges::equal(bytes, *commit) ? sign(bytes) : Data{};
+                            });
+                        CHECK(stopped == 2 && signatures == (committed ? 0 : 1));
+                        CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
+                    }
                     for (auto kind : {2, 3}) {
                         for (auto sender : {1, 2}) {
                             secret = secrets[sender];
