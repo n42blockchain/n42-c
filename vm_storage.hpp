@@ -10,6 +10,8 @@ struct StorageHost : evmc::MockedHost {
 
     StorageHost(const Header& h, uint64_t chain, const Address& addr, const Account& account)
       : recipient(std::bit_cast<evmc::address>(addr)) {
+        block_hash = std::bit_cast<evmc::bytes32>(h.parent);
+        tx_context.blob_base_fee = evmc::bytes32{1};
         tx_context.block_number = h.number;
         tx_context.block_slot_number = h.number;
         tx_context.block_timestamp = h.time;

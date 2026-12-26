@@ -56,6 +56,9 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
     msg.recipient = host.recipient;
     msg.code_address = std::bit_cast<evmc::address>(call.code_address);
     msg.sender = std::bit_cast<evmc::address>(*sender);
+    host.tx_context.tx_origin = msg.sender;
+    if (cost->price) export_bits(cost->price, host.tx_context.tx_gas_price.bytes + 31 -
+                                 boost::multiprecision::msb(cost->price) / 8, 8);
     if (tx->value) export_bits(tx->value, msg.value.bytes + 31 - boost::multiprecision::msb(tx->value) / 8, 8);
     if (!create) {
         msg.input_data = tx->data.data();

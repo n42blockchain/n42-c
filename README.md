@@ -655,6 +655,8 @@ The consensus layer encodes and decodes the 112-byte SSZ `BeaconBlockHeader` and
 
 ## Optional Amsterdam VM replay
 
+The VM uses evmone for Amsterdam instruction dispatch. The host supplies the transaction origin, effective gas price, block context and the recent block hashes from the parent and the EIP-2935 history contract. Profile 1 has no blobs and uses a blob base fee of one. The `vm_chain` test includes a 37-byte constructor that returns the current block number as runtime code.
+
 Build [evmone v0.26.0](https://github.com/ipsilon/evmone/tree/ec946179872b3b9827b855e52b0840c4ea4cb165) separately with CMake 3.25+ and Ninja. Keeping the VM build separate avoids mixing its dependency versions with the node libraries.
 
 ```sh

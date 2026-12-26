@@ -114,6 +114,28 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
     return executed == txs;
 }
 
+static bool context_code() {
+    Header h{};
+    h.number = 42;
+    h.parent[31] = 17;
+    Address to{1};
+    NestedHost host(h, 1, to, {});
+    evmc_message msg{};
+    msg.recipient = msg.code_address = host.recipient;
+    msg.gas = 100000;
+    msg.kind = EVMC_CREATE;
+    // Return NUMBER as a one-byte runtime. Unreachable bytes are not instructions.
+    auto init = unhex("0x435f526001601ff3");
+    init.resize(37, 0x0c);
+    auto result = host.run(msg, init);
+    if (result.status_code != EVMC_SUCCESS || host.world[to].code != Data{42}) return false;
+    msg.kind = EVMC_CALL;
+    auto read = host.run(msg, unhex("0x6029405f5260205ff3"));
+    if (read.status_code != EVMC_SUCCESS || read.output_size != 32 || read.output_data[31] != 17) return false;
+    auto invalid = host.run(msg, Data{0x0c});
+    return invalid.status_code == EVMC_UNDEFINED_INSTRUCTION && !host.unsupported;
+}
+
 static bool empty_call() {
     Address from{1}, to{2};
     NestedHost host({}, 1, from, {});
@@ -136,7 +158,7 @@ static bool empty_call() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 || !empty_call()) return 1;
+    if (argc != 2 || !context_code() || !empty_call()) return 1;
     return !replay(argv[1], "state", 7, 10) ||
            !replay(argv[1], "logs", 8, 16) || !replay(argv[1], "edges", 5, 13) ||
            !replay(argv[1], "requests", 8, 6) || !replay(argv[1], "plain", 1, 14) ||

@@ -73,19 +73,22 @@ struct NestedHost : StorageHost {
         return created.contains(from) && destroyed.insert(from).second;
     }
 
-    // Scan the entire program, including instructions reachable only by a jump.
-    static bool supported(codec::Bytes code) {
-        for (size_t pc = 0; pc < code.size(); ++pc) {
-            auto op = code[pc];
-            if (op >= 0x60 && op <= 0x7f) pc += op - 0x5f;
-            else if (op <= 0x21 || op == 0xe6 || op == 0xe7 || op == 0xfe || op == 0x30 || op == 0x31 || (op >= 0x33 && op <= 0x39) ||
-                     (op >= 0x3d && op <= 0x3f) || op == 0xf4 || op == 0xfa ||
-                     (op >= 0x50 && op <= 0x5b) || (op >= 0x5f && op <= 0xa4) ||
-                     op == 0xf0 || op == 0xf1 || op == 0xf3 || op == 0xf5 || op == 0xfd || op == 0xff) {
-                continue;
-            } else return false;
-        }
-        return true;
+    size_t get_code_size(const evmc::address& addr) const noexcept override {
+        auto it = world.find(std::bit_cast<Address>(addr));
+        return it == world.end() ? 0 : it->second.code.size();
+    }
+
+    evmc::bytes32 get_block_hash(int64_t number) const noexcept override {
+        if (number < 0 || number >= tx_context.block_number || tx_context.block_number - number > 256) return {};
+        if (number == tx_context.block_number - 1) return block_hash;
+        // EIP-2935 records each parent before user transactions run.
+        static constexpr Address history{
+            0x00,0x00,0xf9,0x08,0x27,0xf1,0xc5,0x3a,0x10,0xcb,0x7a,0x02,0x33,0x5b,0x17,0x53,0x20,0x00,0x29,0x35};
+        auto it = world.find(history);
+        if (it == world.end()) return {};
+        auto key = std::bit_cast<codec::Hash>(evmc::bytes32{uint64_t(number % 8191)});
+        auto slot = it->second.storage.find(key);
+        return slot == it->second.storage.end() ? evmc::bytes32{} : std::bit_cast<evmc::bytes32>(slot->second);
     }
 
     evmc::Result fail() {
@@ -159,10 +162,9 @@ struct NestedHost : StorageHost {
             if (!cost || msg.gas < cost) return fail();
             return evmc::Result{EVMC_SUCCESS, msg.gas - cost};
         }
-        if (!supported(code)) return fail();
         auto result = vm.execute(*this, EVMC_AMSTERDAM, msg, code.data(), code.size());
-        if (result.status_code >= EVMC_REVERT && result.status_code <= EVMC_INVALID_MEMORY_ACCESS) return result;
-        if (result.status_code != EVMC_SUCCESS) return fail();
+        if (result.status_code < 0) return fail();
+        if (result.status_code != EVMC_SUCCESS) return result;
         if (msg.kind == EVMC_CALL) return result;
         if (result.output_size > 65536 || (result.output_size && result.output_data[0] == 0xef)) return fail();
         const int64_t deposit = result.output_size * 1530;
