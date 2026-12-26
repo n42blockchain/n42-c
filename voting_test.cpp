@@ -649,12 +649,14 @@ int main(int argc, char** argv) {
                     if (early_prepare) {
                         auto proof = packet(4, parent.hash, prior_qc);
                         proof[5] = 1;
-                        CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(proof)))));
-                        CHECK(reply(id, first_block));
                         unsigned signed_votes = 0;
-                        auto adopted = reopen().vote_peer(idle_peer, id, current, h.time,
-                            [&](Bytes bytes) { ++signed_votes; return sign(bytes); });
-                        CHECK(adopted && adopted->view == current && adopted->vote.empty() && !signed_votes);
+                        for (bool repeat : {false, true}) {
+                            CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(proof)))));
+                            if (!repeat) CHECK(reply(id, first_block));
+                            auto adopted = reopen().vote_peer(idle_peer, id, current, h.time,
+                                [&](Bytes bytes) { ++signed_votes; return sign(bytes); });
+                            CHECK(adopted && adopted->view == current && adopted->vote.empty() && !signed_votes);
+                        }
                         CHECK(reopen().recover().value().block == genesis);
                         CHECK(!reopen().handle_consensus(first_offer, first_block, 1, parent.time, sign));
                         CHECK(!reopen().reserve_commit(1, prior_qc, first_block));

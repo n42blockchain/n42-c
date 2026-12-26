@@ -333,9 +333,8 @@ std::optional<Data> RoundOne::process_prepare(uint64_t current, Bytes prepare_qc
     auto record = load(*this);
     if (!record) return {};
     if (!record->may_commit(current, *cert)) {
-        // A repeated Prepared after CommitVote needs neither a new vote nor a lock update.
-        if (allow_adoption && record->marks.committed == current &&
-            record->matches_unpublished(*cert, block)) return Data{};
+        // A matching Prepared may repeat even if we missed the proposal and only adopted its lock.
+        if (allow_adoption && record->matches_unpublished(*cert, block)) return Data{};
         // AM48 §1.2: a current Prepared can raise the lock without authorizing a vote.
         if (!allow_adoption || !raise_lock(*this, *record, *cert, prepare_qc, block) ||
             !save(*this, *record)) return {};
