@@ -1690,9 +1690,13 @@ int main(int argc, char** argv) {
                 response = {0};
                 append(response, Bytes(genesis).first(4));
                 chunk(response, block);
-                // One relay resets the lookup stream. A later copy still has a body.
+                // A relay can reset the lookup or report a missing body. A later copy succeeds.
                 CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
-                CHECK(remote.send_all(frame(7, 2, hello)) && remote.send_all(frame(7, 8, {}, 1)));
+                if (internal) {
+                    Data missing{3};
+                    chunk(missing, Data{'m','i','s','s'});
+                    CHECK(stream(7, "/rpc/block_by_hash/1/ssz_snappy", missing));
+                } else CHECK(remote.send_all(frame(7, 2, hello)) && remote.send_all(frame(7, 8, {}, 1)));
                 for (auto msg : {&offer, &prepared, &decide}) {
                     CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(*msg)))));
                     if (msg == &offer) CHECK(stream(9, "/rpc/block_by_hash/1/ssz_snappy", response));

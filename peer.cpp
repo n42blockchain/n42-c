@@ -256,7 +256,7 @@ bool PeerStream::next_frame() {
             continue;
         }
         if ((!id || stream < id) && kind == update) continue;
-        if (stream == id && flags == reset && (kind == update || !value)) reset_by_peer = true;
+        if (stream == id && flags == reset && (kind == update || !value)) unavailable = true;
         if (stream != id || (flags & (syn | reset))) return false;
         if (kind == data) {
             if (value > window - consumed) return false;
@@ -935,12 +935,12 @@ Data PeerStream::commit_proof() {
     return Data(qc.begin(), qc.end());
 }
 
-Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* reset_by_peer) {
+Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* unavailable) {
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
     PeerStream request(*this, stream);
     auto body = request.block_by_hash(*gossip_genesis, hash);
-    if (reset_by_peer) *reset_by_peer = request.reset_by_peer;
+    if (unavailable) *unavailable = request.unavailable;
     return body;
 }
 
@@ -977,8 +977,13 @@ bool PeerStream::request_range(uint64_t start, uint64_t count) {
 
 codec::Data PeerStream::read_body(const codec::Hash& genesis) {
     unsigned char code, digest[4];
-    if (!read({&code, 1}) || code || !read(digest) ||
-        !std::equal(std::begin(digest), std::end(digest), genesis.begin())) return {};
+    if (!read({&code, 1})) return {};
+    // A complete ResourceUnavailable response ends this lookup, not the connection.
+    if (code == 3 && id) {
+        unavailable = !read_chunk(*this, 256).empty() && finished();
+        return {};
+    }
+    if (code || !read(digest) || !std::equal(std::begin(digest), std::end(digest), genesis.begin())) return {};
     return read_chunk(*this, 64 << 20);
 }
 
