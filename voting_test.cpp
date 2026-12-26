@@ -56,6 +56,12 @@ int main(int argc, char** argv) {
         accounts[*tx->to].storage[Hash{}].back() = 7;
         // Require SLOAD(0) == BALANCE(0xdede), both warm. The third address stays absent.
         accounts[*tx->to].code = unhex("0x5f5461dede3114600b57fe5b00");
+        auto failed = accounts;
+        failed[*tx->to].code = unhex("0x60015f55fe"); // Write, then INVALID.
+        TransferGas spent;
+        auto reverted = execute_contract(failed, spent, h, 1144, raw);
+        CHECK(reverted && !reverted->success && reverted->logs.empty() && spent.paid == tx->gas);
+        CHECK(failed.at(*sender).nonce == 1 && failed.at(*tx->to).storage.at(Hash{}).back() == 7);
         TransferGas gas;
         auto receipt = execute_contract(accounts, gas, h, 1144, raw);
         CHECK(receipt && receipt->success && receipt->cumulative_gas == 35'858);

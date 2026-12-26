@@ -1,7 +1,11 @@
 #include "allocation.hpp"
 #include "vm_block.hpp"
 #include "checkpoint.hpp"
-#include "nested.hpp"
+#include "world.hpp"
+#include "system_calls.hpp"
+#include <test/state/system_contracts.hpp>
+#include <evmone/evmone.h>
+#include <test/state/host.hpp>
 #include <unistd.h>
 #include <fstream>
 #include <iostream>
@@ -114,51 +118,84 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
     return executed == txs;
 }
 
-static bool context_code() {
+static bool host_calls() {
     Header h{};
     h.number = 42;
     h.parent[31] = 17;
-    Address to{1};
-    NestedHost host(h, 1, to, {});
-    evmc_message msg{};
-    msg.recipient = msg.code_address = host.recipient;
-    msg.gas = 100000;
-    msg.kind = EVMC_CREATE;
+    const evmc::address from{500}, created{501}, reader{502}, invalid{503}, target{504}, empty{505};
+    Accounts accounts;
+    h.fee = 7;
+    auto history = std::bit_cast<Address>(evmone::state::HISTORY_STORAGE_ADDRESS);
+    // System calls pay zero gas price while BASEFEE stays visible.
+    accounts[history].code = unhex("0x3a5f5548600155");
+    if (!run_system_calls(accounts, h, 1) || accounts[history].storage.size() != 1 ||
+        accounts[history].storage.begin()->second.back() != 7) return false;
+    accounts[std::bit_cast<Address>(created)].balance = 11;
+    accounts[std::bit_cast<Address>(from)].balance = 10;
+    accounts[std::bit_cast<Address>(reader)].code = unhex("0x6029405f5260205ff3");
+    accounts[std::bit_cast<Address>(invalid)].code = {0x0c};
+    accounts[std::bit_cast<Address>(target)].code = unhex("0x305f5260205ff3"); // Return ADDRESS.
+    WorldView view(accounts, h);
+    evmone::state::State state(view);
+    auto block = block_info(h, 1);
+    evmone::state::Transaction tx{};
+    evmc::VM vm{evmc_create_evmone()};
+    evmone::state::Host host(EVMC_AMSTERDAM, vm, state, block, view, tx);
+
     // Return NUMBER as a one-byte runtime. Unreachable bytes are not instructions.
     auto init = unhex("0x435f526001601ff3");
     init.resize(37, 0x0c);
-    auto result = host.run(msg, init);
-    if (result.status_code != EVMC_SUCCESS || host.world[to].code != Data{42}) return false;
-    msg.kind = EVMC_CALL;
-    auto read = host.run(msg, unhex("0x6029405f5260205ff3"));
-    if (read.status_code != EVMC_SUCCESS || read.output_size != 32 || read.output_data[31] != 17) return false;
-    auto invalid = host.run(msg, Data{0x0c});
-    return invalid.status_code == EVMC_UNDEFINED_INSTRUCTION && !host.unsupported;
-}
+    evmc_message create{};
+    create.sender = from;
+    create.recipient = created;
+    create.gas = 100000;
+    create.kind = EVMC_CREATE;
+    create.input_data = init.data();
+    create.input_size = init.size();
+    if (host.call(create).status_code != EVMC_SUCCESS ||
+        state.get(created).balance != 11 || !std::ranges::equal(state.get_code(created), Data{42})) return false;
 
-static bool empty_call() {
-    Address from{1}, to{2};
-    NestedHost host({}, 1, from, {});
-    host.world[from].balance = 10;
     evmc_message msg{};
-    msg.depth = 1;
+    msg.sender = from;
     msg.gas = 5000;
-    msg.sender = host.recipient;
-    msg.recipient = msg.code_address = std::bit_cast<evmc::address>(to);
-    auto empty = host.call(msg);
-    if (empty.status_code != EVMC_SUCCESS || empty.gas_left != msg.gas ||
-        host.world.contains(to) || !host.logs.empty()) return false;
+    msg.depth = 1;
+    msg.recipient = msg.code_address = reader;
+    auto read = host.call(msg);
+    if (read.status_code != EVMC_SUCCESS || read.output_size != 32 || read.output_data[31] != 17) return false;
+    msg.recipient = msg.code_address = invalid;
+    if (host.call(msg).status_code != EVMC_UNDEFINED_INSTRUCTION) return false;
+
+    msg.recipient = msg.code_address = empty;
+    auto zero = host.call(msg);
+    if (zero.status_code != EVMC_SUCCESS || zero.gas_left != msg.gas ||
+        host.account_exists(empty) || !host.take_logs().empty()) return false;
     msg.value.bytes[31] = 3;
     auto paid = host.call(msg);
     if (paid.status_code != EVMC_SUCCESS || paid.gas_left != msg.gas ||
-        host.world.at(from).balance != 7 || host.world.at(to).balance != 3 || host.logs.size() != 1) return false;
+        state.get(from).balance != 7 || state.get(empty).balance != 3 || host.take_logs().size() != 1) return false;
     msg.value = {};
     msg.recipient = msg.code_address = evmc::address{1};
-    return host.call(msg).gas_left == msg.gas - 3000;
+    if (host.call(msg).gas_left != msg.gas - 3000) return false;
+
+    msg.recipient = msg.code_address = target;
+    auto returns_address = [&] {
+        auto result = host.call(msg);
+        return result.status_code == EVMC_SUCCESS && result.output_size == 32 &&
+               std::equal(result.output_data + 12, result.output_data + 32, msg.recipient.bytes);
+    };
+    msg.flags = EVMC_STATIC;
+    if (!returns_address()) return false;
+    msg.flags = 0;
+    msg.depth = 1024;
+    if (!returns_address()) return false;
+    msg.depth = 1;
+    msg.kind = EVMC_DELEGATECALL;
+    msg.recipient = from;
+    return returns_address();
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 || !context_code() || !empty_call()) return 1;
+    if (argc != 2 || !host_calls()) return 1;
     return !replay(argv[1], "state", 7, 10) ||
            !replay(argv[1], "logs", 8, 16) || !replay(argv[1], "edges", 5, 13) ||
            !replay(argv[1], "requests", 8, 6) || !replay(argv[1], "plain", 1, 14) ||

@@ -1,71 +1,63 @@
 #include "system_calls.hpp"
-#include "vm_storage.hpp"
+#include "world.hpp"
+#include <evmone/constants.hpp>
 #include <evmone/evmone.h>
-#include <algorithm>
-#include <openssl/sha.h>
+#include <test/state/host.hpp>
+#include <test/state/system_contracts.hpp>
+#include <bit>
 
 namespace n42 {
-// Amsterdam SLOAD and SSTORE call access_storage before reading or writing.
-// Load just the touched slots of the history and request contracts.
-struct SystemHost : StorageHost {
-    const Account& source;
-
-    SystemHost(const Header& h, uint64_t chain, const Address& addr, const Account& account)
-        : StorageHost(h, chain, addr, {}), source(account) {}
-
-    evmc_access_status access_storage(const evmc::address& addr, const evmc::bytes32& key) noexcept override {
-        if (addr == recipient && !accounts.at(addr).storage.contains(key)) {
-            auto it = source.storage.find(std::bit_cast<codec::Hash>(key));
-            if (it != source.storage.end())
-                accounts.at(addr).storage.emplace(key, std::bit_cast<evmc::bytes32>(it->second));
-        }
-        return MockedHost::access_storage(addr, key);
-    }
+// System calls have zero GASPRICE even when the block has a nonzero BASEFEE.
+struct SystemHost : evmone::state::Host {
+    using Host::Host;
+    evmc_tx_context context{};
+    evmc_tx_context get_tx_context() const noexcept override { return context; }
 };
 
 bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
                       codec::Hash* requests_hash) {
+    using namespace evmone::state;
     evmc::VM vm{evmc_create_evmone()};
     if (!vm || !vm.is_abi_compatible()) return false;
-    codec::Data hashes;
-    auto call = [&](std::string_view hex, codec::Bytes data, unsigned char kind = 0) {
-        Address address;
-        auto bytes = codec::unhex(hex);
-        if (bytes.size() != address.size()) return false;
-        std::ranges::copy(bytes, address.begin());
-        auto it = accounts.find(address);
-        if (it == accounts.end() || it->second.code.empty()) return false;
-        auto& account = it->second;
-        SystemHost host(h, chain, address, account);
+    const auto block = block_info(h, chain);
+    const WorldView world{accounts, h};
+    evmone::state::Transaction tx{};
+    tx.sender = SYSTEM_ADDRESS;
+    std::vector<Requests> requests;
+    auto call = [&](evmc::address address, codec::Bytes data, Requests::Type kind = {}) {
+        State state{world};
+        const auto code = state.get_code(address);
+        if (code.empty()) return !requests_hash;
+        SystemHost host{EVMC_AMSTERDAM, vm, state, block, world, tx};
+        host.context.tx_origin = SYSTEM_ADDRESS;
+        host.context.block_coinbase = block.coinbase;
+        host.context.block_number = h.number;
+        host.context.block_slot_number = h.number;
+        host.context.block_timestamp = h.time;
+        host.context.block_gas_limit = h.limit;
+        host.context.chain_id = evmc::bytes32{chain};
+        host.context.block_base_fee = intx::be::store<evmc::bytes32>(word(h.fee));
+        host.context.blob_base_fee = evmc::bytes32{1};
         evmc_message msg{};
-        std::ranges::fill(msg.sender.bytes, 0xff);
-        msg.sender.bytes[19] = 0xfe;
-        msg.recipient = msg.code_address = host.recipient;
+        msg.sender = SYSTEM_ADDRESS;
+        msg.recipient = msg.code_address = address;
         msg.gas = 30'000'000;
-        msg.state_gas = 16 * 64 * 1530;
+        msg.state_gas = 16 * evmone::STORAGE_SET_STATE_GAS;
         msg.input_data = data.data();
         msg.input_size = data.size();
-        host.tx_context.tx_origin = msg.sender;
-        auto result = vm.execute(host, EVMC_AMSTERDAM, msg, account.code.data(), account.code.size());
-        if (result.status_code != EVMC_SUCCESS || !host.recorded_calls.empty() ||
-            !host.recorded_logs.empty() || !host.recorded_selfdestructs.empty()) return false;
-        if (result.output_size) {
-            if (!kind || !requests_hash) return false;
-            codec::Data request{kind};
-            codec::append(request, {result.output_data, result.output_size});
-            codec::Hash digest;
-            if (!SHA256(request.data(), request.size(), digest.data())) return false;
-            codec::append(hashes, digest);
-        }
-        host.save(account);
+        auto result = vm.execute(host, EVMC_AMSTERDAM, msg, code.data(), code.size());
+        if (result.status_code != EVMC_SUCCESS) return !requests_hash && result.status_code > 0;
+        if (requests_hash && result.output_size)
+            requests.emplace_back(kind, evmc::bytes_view{result.output_data, result.output_size});
+        apply_diff(accounts, state.build_diff(EVMC_AMSTERDAM));
         return true;
     };
-    // EIP-4788 and EIP-2935 precede the transactions. EIP-7002 and EIP-7251 follow.
+    // Profile 1 ignores failed history writes and requests only withdrawals and consolidations.
     if (!requests_hash)
-        return call("0x000f3df6d732807ef1319fb7b8bb8522d0beac02", h.evidence_root) &&
-               call("0x0000f90827f1c53a10cb7a02335b175320002935", h.parent);
-    if (!call("0x00000961ef480eb55e80d19ad83579a64c007002", {}, 1) ||
-        !call("0x0000bbddc7ce488642fb579f8b00f3a590007251", {}, 2)) return false;
-    return SHA256(hashes.data(), hashes.size(), requests_hash->data());
+        return call(BEACON_ROOTS_ADDRESS, h.evidence_root) && call(HISTORY_STORAGE_ADDRESS, h.parent);
+    if (!call(WITHDRAWAL_REQUEST_ADDRESS, {}, Requests::Type::withdrawal) ||
+        !call(CONSOLIDATION_REQUEST_ADDRESS, {}, Requests::Type::consolidation)) return false;
+    *requests_hash = std::bit_cast<codec::Hash>(calculate_requests_hash(requests));
+    return true;
 }
 }

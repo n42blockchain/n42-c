@@ -395,9 +395,9 @@ To supply the timestamp, parent certificate and batch explicitly, call `voter.bu
 
 Pass `ProfileVoter::Batch::transfer_pool` after `sign` to select transfers from a caller-owned pool snapshot. The builder scans once in input order against the replayed tip. It skips malformed or unprotected transactions, invalid signatures, nonce gaps, stale nonces and duplicates. It checks the base fee and gas rules, reserves each sender's value and maximum gas cost from the parent balance and deducts declared gas from the block budget. A skipped nonce can be retried in the next snapshot. An empty selection produces an empty block.
 
-Use `ProfileVoter::Batch::contract_pool` to also select contract creations, calls to accounts with code, type 4 authorization transactions and direct calls to Amsterdam precompiles. The VM warms access list entries and limits these transactions to 2^24 gas. The selector checks code in the parent state. It does not simulate each entry during selection. An unsupported execution can still reject the entire candidate before sealing.
+Use `ProfileVoter::Batch::contract_pool` to also select contract creations, calls to accounts with code, type 4 authorization transactions and direct calls to Amsterdam precompiles. The VM warms access list entries and accounts for regular and state gas separately. The selector checks code in the parent state. It does not simulate each entry during selection. An unsupported execution can still reject the entire candidate before sealing.
 
-Transfer selection skips type 4 transactions and all precompiles. Contract selection skips type 4 calls to precompiles. For type 4, the target can acquire delegated code during execution. The selector shares the AM19 sender and authority checks with `check_inclusion`. It skips a transaction if any recoverable authority would also be a sender in the selected batch, including self-sponsorship. A skipped entry reserves neither funds nor authorities. The caller manages pool storage, ordering and removal after finality. Selection caps raw bytes at 64 MiB. If the encoded block still exceeds the limit, building fails before signing.
+Transfer selection skips type 4 transactions and all precompiles. For type 4, the target can acquire delegated code during execution. The selector shares the AM19 sender and authority checks with `check_inclusion`. It skips a transaction if any recoverable authority would also be a sender in the selected batch, including self-sponsorship. A skipped entry reserves neither funds nor authorities. The caller manages pool storage, ordering and removal after finality. Selection caps raw bytes at 64 MiB. If the encoded block still exceeds the limit, building fails before signing.
 
 The builder commits the ordered transaction trie root and encodes each envelope as an RLP byte string. It enforces the replay count and 64 MiB block limits. Before requesting a seal for a nonempty batch, it executes the candidate against the replayed tip in a temporary VM. An execution error rejects the entire selected batch. A valid transaction with a failed receipt can still be included. The next block carries the resulting state root, receipts root, bloom, gas used and requests hash.
 
@@ -657,7 +657,7 @@ The consensus layer encodes and decodes the 112-byte SSZ `BeaconBlockHeader` and
 
 The VM uses evmone for Amsterdam instruction dispatch. The host supplies the transaction origin, effective gas price, block context and the recent block hashes from the parent and the EIP-2935 history contract. Profile 1 has no blobs and uses a blob base fee of one. The `vm_chain` test includes a 37-byte constructor that returns the current block number as runtime code.
 
-The VM build compiles the precompile dispatcher from the evmone source tree, links its full precompile archive and fetches SHA-256 pinned intx v0.16.0.
+The VM build compiles the state transition, journaled host and precompile dispatcher from the evmone source tree, links its full precompile archive and fetches SHA-256 pinned intx v0.16.0.
 
 Build [evmone v0.26.0](https://github.com/ipsilon/evmone/tree/ec946179872b3b9827b855e52b0840c4ea4cb165) separately with CMake 3.25+ and Ninja. Keeping the VM build separate avoids mixing its dependency versions with the node libraries.
 
@@ -889,19 +889,13 @@ A separate case restores the old headers through height 4, corrupts `4.chk` and 
 
 ### VM test coverage
 
-With both fixture repositories, the VM build runs 32 tests. The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
+The six execution suites (`state`, `logs`, `edges`, `requests`, `plain`, `jumps`) cover 30 blocks and 211 transactions. They check each state root and all supplied receipt roots, transaction results, gas totals and request hashes. Tests also reject a malformed transaction and a wrong deferred state root, then retry from the original state.
 
 The replay test executes 174 transactions across two recorded chains. Profile 1 carries execution results in the next header. For 45 parent blocks (165 transactions), the test compares the QMDB root, receipt root, log bloom, gas used and requests hash with that header. The two final blocks have nine transactions and no child header to verify their results.
 
-The isolated EVMC test host supports selected nested calls, creation, rollback, transfer logs and nonempty withdrawal and consolidation queues. It supports child storage and failed creation, copies account maps and limits nesting to eight levels. Precompile support covers only empty inputs to ECRECOVER and MODEXP. This host is for offline verification.
+The voter passes Profile 1 transaction types 0, 1, 2 and 4 to the Amsterdam state transition for contract execution. The host reads accounts on demand. Nested calls roll back journal entries, and only the resulting changes are applied to the block. Failed execution produces a failed receipt. Invalid transactions still reject the block.
 
 The VM test runs SLOTNUM and SSTORE with EVMC ABI 19. It checks the returned slot, storage write and separate regular and state gas charges.
-
-### Empty destination call benchmark
-
-Ordinary nested calls to accounts without code skip the full account snapshot. Sending zero value to an absent destination leaves it absent. Precompiles, delegated calls and creation use their existing paths.
-
-On Apple Silicon with Clang `-O3`, median host call time fell from 26.40 to 0.051 µs for zero value and from 26.77 to 0.308 µs for one wei. The harness seeded 1,000 accounts with nonce 1 and gave the caller 10,000 wei. It called the same initially absent destination 5,000 times with zero value, then 5,000 times with one wei. Five runs alternated with [the prior host](https://github.com/n42blockchain/n42-c/blob/7d7c09e/nested.hpp). This measures direct EVMC host calls only.
 
 ## State benchmarks
 

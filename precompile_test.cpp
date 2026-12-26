@@ -1,4 +1,6 @@
-#include "nested.hpp"
+#include "world.hpp"
+#include <evmone/evmone.h>
+#include <test/state/host.hpp>
 #include <cstdio>
 #include <fstream>
 
@@ -11,8 +13,12 @@ static evmc::Result run(unsigned address, Bytes input, int64_t gas) {
     msg.input_data = input.data();
     msg.input_size = input.size();
     msg.gas = gas;
-    NestedHost host(Header{}, 7742, {}, {});
-    return host.run(msg, {});
+    Accounts accounts;
+    Header header{};
+    WorldView view(accounts, header);
+    evmone::state::State state(view);
+    evmc::VM vm{evmc_create_evmone()};
+    return evmone::state::Host(EVMC_AMSTERDAM, vm, state, block_info(header, 7742), view, {}).call(msg);
 }
 
 int main(int argc, char** argv) {
