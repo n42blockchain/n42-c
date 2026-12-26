@@ -1182,6 +1182,22 @@ std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
     return LeaderProposal{std::move(*block), std::move(*vote)};
 }
 
+std::optional<Data> ProfileVoter::lead_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
+    uint64_t current, uint64_t now, std::span<const Data> pending,
+    const std::function<Data(Bytes)>& sign, uint32_t push_stream) const {
+    auto proposal = lead_peers(peers, current, now, pending, sign, push_stream);
+    if (!proposal) return {};
+    auto result = collect_peers(peers, proposal->round.vote, proposal->block);
+    if (!result) return {};
+    auto bare = decode_consensus_gossip(*result);
+    if (bare.size() < 13) return {};
+    if (bare.front() != 4 || boost::endian::load_little_u64(bare.data() + 5) != current)
+        return result;
+    auto commit = commit_peers(peers, *result, proposal->block, current, sign);
+    if (!commit) return {};
+    return collect_peers(peers, commit->vote, proposal->block);
+}
+
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, Bytes block, uint64_t current,
     Bytes justify, uint64_t now, const std::function<Data(Bytes)>& sign, uint32_t push_stream) const {

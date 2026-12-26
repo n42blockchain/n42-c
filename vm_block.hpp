@@ -63,6 +63,10 @@ public:
     std::optional<LeaderProposal> lead_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, uint64_t now, std::span<const codec::Data> pending,
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream) const;
+    // Return the terminal gossip packet (Decide or a proof that advanced the view).
+    std::optional<codec::Data> lead_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
+        uint64_t current, uint64_t now, std::span<const codec::Data> pending,
+        const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream) const;
     std::optional<ConsensusResult> propose_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         codec::Bytes block, uint64_t current, codec::Bytes justify, uint64_t now,
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream = 0) const;

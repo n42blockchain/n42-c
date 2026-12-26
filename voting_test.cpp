@@ -450,6 +450,42 @@ int main(int argc, char** argv) {
             PeerSocket other_peer(other_pair[0], genesis), other_script(other_pair[1]);
             const bool split = view == 10 || view == 14;
             if (split) CHECK(!connect_peer(other_peer, other_script, other_pair[1]));
+            if (view <= 2) {
+                // Drive consecutive leader rounds without echoing our own Prepared.
+                auto leader = a;
+                leader.directory = dir / "leader";
+                if (view == 1) CHECK(fs::create_directory(leader.directory) && leader.initialize({}));
+                int sockets[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+                CHECK(!setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
+                PeerSocket client(sockets[0], genesis), remote(sockets[1]);
+                CHECK(!connect_peer(client, remote, sockets[1]));
+                std::array routes{std::ref(client)};
+                auto send = [&](Bytes bare) {
+                    return remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bare))));
+                };
+                if (view == 1) {
+                    for (auto kind : {2, 3}) {
+                        for (auto sender : {1, 2}) {
+                            secret = secrets[sender];
+                            auto vote = packet(kind, h.hash, {}, sign(kind == 2 ? *prepare : *commit));
+                            vote[49] = sender;
+                            CHECK(send(vote));
+                        }
+                    }
+                } else CHECK(send(decide));
+                secret = secrets[0];
+                unsigned signatures = 0;
+                auto result = ProfileVoter(leader, g).lead_round(routes, view, h.time, pending,
+                    [&](Bytes bytes) { ++signatures; return sign(bytes); }, 0);
+                CHECK(result && decode_consensus_gossip(*result) == decide);
+                CHECK(signatures == (view == 1 ? 4 : 3));
+                CHECK(ProfileVoter(leader, g).recover().value().block == h.hash);
+                CHECK(!ProfileVoter(leader, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
+                secret = secrets[2];
+                close(sockets[0]);
+                close(sockets[1]);
+            }
             int idle_pair[2];
             CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, idle_pair));
             PeerSocket idle_peer(idle_pair[0], genesis), idle_script(idle_pair[1]);
