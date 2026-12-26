@@ -1032,7 +1032,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare)
                               : enter_commit(current, qc, block);
             if (!next) return {};
-            return ConsensusResult{*next, {}};
+            return ConsensusResult{*next, {}, 0, false, learn ? 0 : view};
         }
         if (!sign) return {};
         auto voter = local;
@@ -1171,6 +1171,39 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     return block;
 }
 
+std::optional<uint64_t> ProfileVoter::run_views(
+    std::span<const std::reference_wrapper<PeerSocket>> peers, uint64_t current,
+    const std::function<std::optional<Tick>(uint64_t, bool)>& next,
+    const std::function<Data(Bytes)>& sign) const {
+    if (!next || !sign) return {};
+    auto tip = recover();
+    if (!tip) return {};
+    auto finalized = tip->view;
+    while (current > finalized && current != UINT64_MAX) {
+        auto index = leader(keys.size(), tenure, current);
+        if (!index) return {};
+        bool leading = keys[*index] == local.voter_key;
+        auto tick = next(current, leading);
+        if (!tick) return current;
+        if (leading) {
+            auto packet = lead_round(peers, current, tick->now, tick->pending, sign, tick->stream, finalized);
+            if (!packet) return {};
+            // A view-change proof can end collection without publishing a decision.
+            auto bare = decode_consensus_gossip(*packet);
+            if (bare.size() < 13 || bare.front() != 7) return {};
+            finalized = boost::endian::load_little_u64(bare.data() + 5);
+            current = finalized + 1;
+        } else {
+            auto result = vote_peers(peers, tick->stream, current, tick->now, sign, finalized);
+            if (!result) return {};
+            current = result->view;
+            // A late Decide can change the finalized tip without advancing the view.
+            if (result->finalized) finalized = result->finalized;
+        }
+    }
+    return {};
+}
+
 std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint64_t current, uint64_t now,
     std::span<const Data> pending, const std::function<Data(Bytes)>& sign, uint32_t push_stream) const {
@@ -1184,10 +1217,10 @@ std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
 
 std::optional<Data> ProfileVoter::lead_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
     uint64_t current, uint64_t now, std::span<const Data> pending,
-    const std::function<Data(Bytes)>& sign, uint32_t push_stream) const {
+    const std::function<Data(Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const {
     auto proposal = lead_peers(peers, current, now, pending, sign, push_stream);
     if (!proposal) return {};
-    auto result = collect_peers(peers, proposal->round.vote, proposal->block);
+    auto result = collect_peers(peers, proposal->round.vote, proposal->block, finalized);
     if (!result) return {};
     auto bare = decode_consensus_gossip(*result);
     if (bare.size() < 13) return {};
@@ -1195,7 +1228,7 @@ std::optional<Data> ProfileVoter::lead_round(std::span<const std::reference_wrap
         return result;
     auto commit = commit_peers(peers, *result, proposal->block, current, sign);
     if (!commit) return {};
-    return collect_peers(peers, commit->vote, proposal->block);
+    return collect_peers(peers, commit->vote, proposal->block, finalized);
 }
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(

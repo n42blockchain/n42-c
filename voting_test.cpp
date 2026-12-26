@@ -1196,6 +1196,60 @@ int main(int argc, char** argv) {
                 bare[2] = (bare.size() - 5) >> 8;
                 return bare;
             };
+            if (view <= 2 || view == 10) {
+                // Reopen seat 1 in a new process for NewView(10) and its first proposal.
+                auto node = b;
+                node.directory = dir / "rotation";
+                if (view == 1) CHECK(fs::create_directory(node.directory) && node.initialize({}));
+                int sockets[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+                CHECK(!setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
+                PeerSocket client(sockets[0], genesis), remote(sockets[1]);
+                CHECK(!connect_peer(client, remote, sockets[1]));
+                auto send = [&](Bytes bare) {
+                    return remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bare))));
+                };
+                if (view == 10) CHECK(send(announce(1, 10, network_tc)));
+                else {
+                    Data response{0};
+                    append(response, Bytes(genesis).first(4));
+                    chunk(response, block);
+                    auto reply = [&](unsigned id) {
+                        return remote.send_all(frame(id, 2, hello)) &&
+                            remote.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                            remote.send_all(frame(id, 4, response));
+                    };
+                    CHECK(send(offer) && reply(3) && send(prepared) && reply(5));
+                }
+                CHECK(send(decide));
+                secret = secrets[1];
+                auto run = [&] {
+                    std::array routes{std::ref(client)};
+                    unsigned signatures = 0, events = 0;
+                    auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
+                        if (current > view) return {};
+                        if (++events > 3 || leading != (current == 10)) return {};
+                        return ProfileVoter::Tick{h.time, pending, leading ? 0u : 2 * events + 1};
+                    };
+                    auto stopped = ProfileVoter(node, g).run_views(routes, view == 10 ? 3 : view, next,
+                        [&](Bytes bytes) { ++signatures; return sign(bytes); });
+                    CHECK(stopped == view + 1 && events == (view == 10 ? 2 : 3));
+                    CHECK(signatures == (view == 10 ? 3 : 2));
+                    return 0;
+                };
+                if (view == 10) {
+                    auto pid = fork();
+                    CHECK(pid >= 0);
+                    if (!pid) _exit(run());
+                    int status;
+                    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+                } else CHECK(!run());
+                CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
+                CHECK(!ProfileVoter(node, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
+                close(sockets[0]);
+                close(sockets[1]);
+                secret = secrets[2];
+            }
             if (view == 1) {
                 // A separate voter starts at genesis and learns block 1 from a Timeout.
                 RoundOne lagging = late;

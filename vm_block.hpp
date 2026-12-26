@@ -54,11 +54,21 @@ public:
         codec::Data vote; // Empty for state updates without a vote.
         uint64_t replay_after{}; // Proposal awaits finality of this parent view.
         bool held_for_commit{}; // Recheck the proof when B+ clears, even without a child.
+        uint64_t finalized{}; // Only set after accepting Decide.
     };
     struct LeaderProposal {
         codec::Data block;
         ConsensusResult round;
     };
+    struct Tick {
+        uint64_t now;
+        std::span<const codec::Data> pending;
+        uint32_t stream; // Fresh lookup or push stream. Zero disables leader push.
+    };
+    // Stop at the current view when next(view, leading) returns no work.
+    std::optional<uint64_t> run_views(std::span<const std::reference_wrapper<PeerSocket>> peers,
+        uint64_t current, const std::function<std::optional<Tick>(uint64_t, bool)>& next,
+        const std::function<codec::Data(codec::Bytes)>& sign) const;
     // Run the scheduled leader for the latest due slot using the journal's tip QC.
     std::optional<LeaderProposal> lead_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, uint64_t now, std::span<const codec::Data> pending,
@@ -66,7 +76,7 @@ public:
     // Return the terminal gossip packet (Decide or a proof that advanced the view).
     std::optional<codec::Data> lead_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, uint64_t now, std::span<const codec::Data> pending,
-        const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream) const;
+        const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream, uint64_t finalized = 0) const;
     std::optional<ConsensusResult> propose_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         codec::Bytes block, uint64_t current, codec::Bytes justify, uint64_t now,
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream = 0) const;
