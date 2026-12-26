@@ -1,6 +1,6 @@
 # n42-c
 
-A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-rs/blob/b94ac8de89053a770f710f728dd00b3ca14a4467/docs/MIXED_PRODUCTION_STANDARD.md).
+A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-rs/blob/3b74088129999936b14a06325e5e664a1fbfbaaa/docs/MIXED_PRODUCTION_STANDARD.md).
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
@@ -139,7 +139,7 @@ A separate local harness used n42-ra's `Connection::listen` with a disposable se
 
 ### Go libp2p interoperability
 
-From the n42-c root, run this optional test with the VM build, the n42-ra fixtures and a sibling N42-gov5 checkout. It uses the Go toolchain and dependencies from N42-gov5 (tested at `829708224e328a3f4ac0ae0d38fec8b1089585b5` with go-libp2p v0.52.0).
+From the n42-c root, run this optional test with the VM build, the n42-ra fixtures and a sibling N42-gov5 checkout. It uses the Go toolchain and dependencies from N42-gov5 (reference `368a569d1c6b4988314b1deafeb553bbcf1aa173` with go-libp2p v0.52.0).
 
 ```sh
 cmake --build build/vm --target n42-c peer_sync_test
@@ -536,15 +536,15 @@ From the repository root, run these commands with unused sibling paths. Existing
 
 ```sh
 git clone https://github.com/n42blockchain/n42-ra.git ../n42-ra
-git -C ../n42-ra checkout --detach b1a8a2cc936167fcdeef7a660ca918a8b1fb3b21
+git -C ../n42-ra checkout --detach 9818fff5b3b38f9f2f554635b2d5657519564e51
 git clone https://github.com/n42blockchain/N42-rs.git ../N42-rs
-git -C ../N42-rs checkout --detach b94ac8de89053a770f710f728dd00b3ca14a4467
+git -C ../N42-rs checkout --detach 3b74088129999936b14a06325e5e664a1fbfbaaa
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 4
 ctest --test-dir build -V
 ```
 
-With both fixture sets, CTest runs 27 tests by default. The checks cover the following cases.
+CTest checks each sibling Git checkout against its reference revision. The checks cover the following cases.
 
 | Area | Evidence |
 | --- | --- |
@@ -581,7 +581,7 @@ The six VM suites reload from disk and continue where blocks remain. A separate 
 
 The execution layer checks canonical RLP fields for a caller-selected header format from Frontier through Prague. Tests reconstruct Mainnet, Sepolia and Holesky genesis headers using the supplied state roots. Holesky matches [Geth v1.15.11](https://github.com/ethereum/go-ethereum/blob/v1.15.11/params/config.go#L29). Using the N42-rs payload fixtures, the test rebuilds transaction and withdrawal roots and verifies one Shanghai and five Prague block hashes. It rejects nonempty ommers, nonzero difficulty and nonzero nonces for these formats. Four consecutive Prague links exercise parent hash, height, timestamp, gas bounds and base fee checks. The link check assumes the same fork and does not validate blob fees. The optional `eth_cancun` test checks Gnosis Deneb block 33,081,545. It reconstructs the header from nine transactions, eight withdrawals and the parent beacon root.
 
-For this extra test, place [N42-gov5 at 829708224](https://github.com/n42blockchain/N42-gov5/tree/829708224e328a3f4ac0ae0d38fec8b1089585b5) in `../N42-gov5` and rerun CMake. With all three sibling repositories, CTest runs 29 tests by default and 34 with the VM enabled.
+For this extra test, place [N42-gov5 at 368a569d1](https://github.com/n42blockchain/N42-gov5/tree/368a569d1c6b4988314b1deafeb553bbcf1aa173) in `../N42-gov5` and rerun CMake. The fourth reference is [n42-26 at 9bf8c5db](https://github.com/n42blockchain/n42-26/tree/9bf8c5db3eda720f10882ee755684ad4a7760b81) in `../n42-26`. Run `ctest --test-dir build -R ^reference_ --output-on-failure` to check the revisions.
 
 The consensus layer encodes and decodes the 112-byte SSZ `BeaconBlockHeader` and the 208-byte `SignedBeaconBlockHeader`. It verifies the decoded signature over the message signing root. Tests reject truncated and oversized headers. Three cases check SSZ roots, proposer domains and signing roots against fastssz and N42-gov5. The verifier accepts a Go blst test signature and rejects a changed slot, wrong fork domain, altered signature and truncated inputs. Callers must supply the trusted proposer key, fork version and genesis validators root from beacon state. The withdrawal list test uses the Ethereum SSZ limit of 16, including a case with eight entries from the Gnosis fixture. It checks Ethereum encoding of those entries. Fork choice and Ethereum block execution are pending.
 
@@ -871,4 +871,4 @@ Create `.git/n42-run/STOP` to stop after the current segment. Remove it before r
 Licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
 
 External dependencies and test vectors retain their own licenses. Tests read the vectors from sibling repositories.
-See [n42-ra test data](https://github.com/n42blockchain/n42-ra/blob/b1a8a2cc936167fcdeef7a660ca918a8b1fb3b21/testdata/README.md) and [N42-rs gov5 vectors](https://github.com/n42blockchain/N42-rs/blob/b94ac8de89053a770f710f728dd00b3ca14a4467/crates/n42/h2-consensus/testdata/profile1/gov5/README.md).
+See [n42-ra test data](https://github.com/n42blockchain/n42-ra/blob/9818fff5b3b38f9f2f554635b2d5657519564e51/testdata/README.md) and [N42-rs gov5 vectors](https://github.com/n42blockchain/N42-rs/blob/3b74088129999936b14a06325e5e664a1fbfbaaa/crates/n42/h2-consensus/testdata/profile1/gov5/README.md).
