@@ -51,7 +51,7 @@ const char* describe(evmc_status_code status) {
 }
 
 void close(json::object& frame, std::optional<evmc_status_code> status, Bytes output, json::array calls) {
-    if (status == EVMC_SUCCESS || (status == EVMC_REVERT && !output.empty())) frame["output"] = hex(output);
+    if (!output.empty() && (status == EVMC_SUCCESS || status == EVMC_REVERT)) frame["output"] = hex(output);
     if (status != EVMC_SUCCESS) {
         frame["error"] = describe(status.value_or(EVMC_FAILURE));
         if (frame.at("type").get_string().starts_with("CREATE")) frame.erase("to");

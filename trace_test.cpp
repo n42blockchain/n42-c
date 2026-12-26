@@ -77,7 +77,7 @@ int main() {
     };
 
     const auto kinds = trace(0x10);
-    CHECK(same && !full && kinds.at("output") == "0x" && !kinds.contains("error"));
+    CHECK(same && !full && !kinds.contains("output") && !kinds.contains("error"));
     const auto& calls = kinds.at("calls").as_array();
     const char* types[] = {"CALL", "STATICCALL", "DELEGATECALL", "CALLCODE", "CALL", "CALL", "CALL"};
     const char* targets[] = {"02", "03", "01", "01", "04", "05", "06"};
