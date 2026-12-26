@@ -1607,6 +1607,42 @@ int main(int argc, char** argv) {
                 // A future QC alone advances the view, without a TC or a decision.
                 auto final_qc = future(VotePhase::commit, h.hash);
                 auto rival_qc = future(VotePhase::commit, other.hash);
+                // A NewView for 10 carries QC(12). The interrupted leader follows in 13.
+                for (bool committing : {false, true}) {
+                    auto node = a;
+                    node.directory = dir / (committing ? "rotate-commit" : "rotate-prepare");
+                    CHECK(fs::create_directory(node.directory) && node.initialize({}));
+                    int sockets[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+                    CHECK(!setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
+                    PeerSocket client(sockets[0], genesis), remote(sockets[1]);
+                    CHECK(!connect_peer(client, remote, sockets[1]));
+                    auto send = [&](Bytes bare) {
+                        return remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bare))));
+                    };
+                    if (committing) CHECK(send(prepared));
+                    auto carried = rotation->tc;
+                    std::ranges::copy(final12, carried.end() - final12.size());
+                    CHECK(send(announce(1, 10, carried)));
+                    CHECK(send(packet(7, h.hash, final12, {}, {}, 12)));
+                    secret = secrets[0];
+                    unsigned events = 0, signatures = 0;
+                    auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
+                        if (++events == 1 && leading && current == 1) return ProfileVoter::Tick{h.time, pending, 0};
+                        if (events == 2 && !leading && current == 13 &&
+                            ProfileVoter(node, g).recover().value().block == genesis)
+                            return ProfileVoter::Tick{h.time, {}, 3};
+                        return {};
+                    };
+                    std::array routes{std::ref(client)};
+                    auto stopped = ProfileVoter(node, g).run_views(routes, 1, next,
+                        [&](Bytes bytes) { ++signatures; return sign(bytes); });
+                    CHECK(stopped == 13 && events == 3 && signatures == (committing ? 4 : 3));
+                    CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
+                    CHECK(!ProfileVoter(node, g).enter_commit(13, rival12, conflict));
+                    close(sockets[0]);
+                    close(sockets[1]);
+                }
                 // A future QC can interrupt either round through any of these carriers.
                 enum class CollectionCarrier { NewView, Timeout, Proposal };
                 for (auto carrier : {CollectionCarrier::NewView, CollectionCarrier::Timeout, CollectionCarrier::Proposal})

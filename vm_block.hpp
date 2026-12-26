@@ -131,6 +131,16 @@ public:
     bool decide(codec::Bytes commit) const;
     std::optional<Certificate> recover() const;
 private:
+    struct RoundResult {
+        codec::Data packet;
+        uint64_t view;
+        uint64_t finalized;
+    };
+    std::optional<RoundResult> collect_phase(std::span<const std::reference_wrapper<PeerSocket>> peers,
+        codec::Bytes local_vote, codec::Bytes block, uint64_t finalized) const;
+    std::optional<RoundResult> drive_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
+        uint64_t current, uint64_t now, std::span<const codec::Data> pending,
+        const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const;
     std::optional<codec::Data> build_block(uint64_t current, codec::Bytes commit_qc, uint64_t slot_time,
         std::span<const codec::Data> transactions, const std::function<codec::Data(codec::Bytes)>& sign,
         Batch batch, codec::Data* tip_qc) const;

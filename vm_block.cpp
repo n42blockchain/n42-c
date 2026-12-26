@@ -715,6 +715,13 @@ std::optional<Data> ProfileVoter::collect_peer(PeerSocket& socket, Bytes local_v
 
 std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
     Bytes local_vote, Bytes block, uint64_t finalized) const {
+    auto result = collect_phase(peers, local_vote, block, finalized);
+    if (!result) return {};
+    return std::move(result->packet);
+}
+
+std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<const std::reference_wrapper<PeerSocket>> peers,
+    Bytes local_vote, Bytes block, uint64_t finalized) const {
     const auto quorum = quorum_size(keys.size());
     if (peers.empty() || peers.size() > std::max<size_t>(1, keys.size() - 1)) return {};
     auto first = decode_consensus_gossip(local_vote);
@@ -801,7 +808,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 if (!packet->retain()) return {};
             }
             if (next->view == view) continue;
-            return std::move(packet->packet);
+            return RoundResult{std::move(packet->packet), next->view, finalized};
         }
         auto vote = decode_consensus_gossip(packet->packet);
         if (!is_vote(vote)) return {};
@@ -818,6 +825,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     const bool from_peer = certificate.has_value();
     if (!certificate) certificate = collect_votes(votes);
     if (!certificate) return {};
+    auto active = view;
     if (from_peer || certificate->front() == 7) {
         using namespace boost::endian;
         Bytes bare = *certificate, qc;
@@ -831,11 +839,15 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         if (!cert || cert->view != load_little_u64(bare.data() + 5) ||
             !std::ranges::equal(bare.subspan(17, 32), cert->block)) return {};
         if (bare.front() == 4 && cert->view > view) {
-            if (!adopt_high(view, *cert, qc, block, VotePhase::prepare)) return {};
+            auto next = adopt_high(view, *cert, qc, block, VotePhase::prepare);
+            if (!next) return {};
+            active = *next;
         } else if (bare.front() == 7) {
             if (preparing || cert->view > view) {
                 if (!enter_commit(view, qc, block)) return {};
             } else if (!decide(qc)) return {};
+            finalized = cert->view;
+            active = finalized + 1;
         }
     }
     auto result = encode_certificate(*certificate, &decisions);
@@ -852,7 +864,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         }
     }
     if (!sent) return {};
-    return result;
+    return RoundResult{std::move(*result), active, finalized};
 }
 
 std::optional<Data> ProfileVoter::encode_certificate(Bytes certificate, Data* decisions) const {
@@ -1191,13 +1203,10 @@ std::optional<uint64_t> ProfileVoter::run_views(
             current = result->view;
             if (result->finalized) finalized = result->finalized;
         } else if (leading) {
-            auto packet = lead_round(peers, current, tick->now, tick->pending, sign, tick->stream, finalized);
-            if (!packet) return {};
-            // A view-change proof can end collection without publishing a decision.
-            auto bare = decode_consensus_gossip(*packet);
-            if (bare.size() < 13 || bare.front() != 7) return {};
-            finalized = boost::endian::load_little_u64(bare.data() + 5);
-            current = finalized + 1;
+            auto result = drive_round(peers, current, tick->now, tick->pending, sign, tick->stream, finalized);
+            if (!result || result->view <= current) return {};
+            current = result->view;
+            finalized = result->finalized;
         } else {
             auto result = vote_peers(peers, tick->stream, current, tick->now, sign, finalized);
             if (!result) return {};
@@ -1223,17 +1232,22 @@ std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
 std::optional<Data> ProfileVoter::lead_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
     uint64_t current, uint64_t now, std::span<const Data> pending,
     const std::function<Data(Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const {
+    auto result = drive_round(peers, current, now, pending, sign, push_stream, finalized);
+    if (!result) return {};
+    return std::move(result->packet);
+}
+
+std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
+    uint64_t current, uint64_t now, std::span<const Data> pending,
+    const std::function<Data(Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const {
     auto proposal = lead_peers(peers, current, now, pending, sign, push_stream);
     if (!proposal) return {};
-    auto result = collect_peers(peers, proposal->round.vote, proposal->block, finalized);
-    if (!result) return {};
-    auto bare = decode_consensus_gossip(*result);
-    if (bare.size() < 13) return {};
-    if (bare.front() != 4 || boost::endian::load_little_u64(bare.data() + 5) != current)
-        return result;
-    auto commit = commit_peers(peers, *result, proposal->block, current, sign);
+    auto result = collect_phase(peers, proposal->round.vote, proposal->block, finalized);
+    // Only a same-view Prepared leaves the leader in this view.
+    if (!result || result->view != current) return result;
+    auto commit = commit_peers(peers, result->packet, proposal->block, current, sign);
     if (!commit) return {};
-    return collect_peers(peers, commit->vote, proposal->block, finalized);
+    return collect_phase(peers, commit->vote, proposal->block, finalized);
 }
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
