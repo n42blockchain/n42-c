@@ -1426,6 +1426,12 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<con
     return collect_phase(peers, commit->vote, proposal->block, finalized);
 }
 
+void ProfileVoter::serve(PeerSocket& peer) const {
+    peer.lookup = [this](uint64_t number, const Hash* hash) {
+        return local.recent(number, hash, proposal_body);
+    };
+}
+
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, Bytes block, uint64_t current,
     Bytes justify, uint64_t now, const std::function<Data(Bytes)>& sign, uint32_t push_stream) const {
@@ -1465,6 +1471,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
     auto packet = encode_consensus_gossip(proposal);
     auto reply = encode_consensus_gossip(vote);
     if (packet.empty() || reply.empty()) return {};
+    proposal_hash = h->hash;
+    proposal_body.assign(block.begin(), block.end());
     if (push_stream) {
         for (PeerSocket& peer : peers)
             if (peer.can_publish() && !PeerStream(peer, push_stream).push_block(local.genesis, block)) return {};

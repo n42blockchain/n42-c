@@ -53,6 +53,7 @@ class ProfileVoter {
 public:
     // Throws on invalid trusted genesis or signer configuration.
     ProfileVoter(RoundOne voter, const boost::json::object& config);
+    void serve(PeerSocket& peer) const;
     // Caller-owned work on the serialized consensus path. Zero means inactive.
     uint64_t pending_commit_view{}, collecting_commit_view{};
     enum class Batch { exact, transfer_pool, contract_pool };

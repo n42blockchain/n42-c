@@ -587,6 +587,40 @@ int main(int argc, char** argv) {
                 CHECK(id == 15 && ProfileVoter(joining, g).recover().value().block == hash);
                 close(unavailable[0]);
                 close(unavailable[1]);
+                // A live peer can request a missed block on a separate inbound stream.
+                unsigned char drain[4096];
+                while (recv(link[1], drain, sizeof drain, MSG_DONTWAIT) > 0) {}
+                auto service = restart();
+                service.serve(peer);
+                auto request = [&](unsigned char stream, std::string_view method, Bytes query, Bytes expected) {
+                    auto protocol = line(method);
+                    if (!remote.send_all(frame(stream, 1, hello)) || !remote.send_all(frame(stream, 0, protocol)) ||
+                        !remote.send_all(frame(stream, 4, query)) || !remote.send_all(frame(17, 4, Data{1}))) return false;
+                    unsigned char marker;
+                    return PeerStream(peer, 17).read({&marker, 1}) && marker == 1 &&
+                        received(link[1], frame(stream, 2, {}, 1)) && received(link[1], frame(stream, 0, hello)) &&
+                        received(link[1], frame(stream, 0, protocol)) && received(link[1], frame(stream, 4, expected));
+                };
+                Data body{0};
+                append(body, Bytes(genesis).first(4));
+                chunk(body, replacement);
+                CHECK(request(4, "/rpc/block_by_hash/1/ssz_snappy", hash, body));
+                Data range(52), encoded_range;
+                range[0] = 20;
+                range[4] = range[12] = range[44] = 1;
+                chunk(encoded_range, range);
+                CHECK(request(6, "/rpc/bodies_by_range/1/ssz_snappy", encoded_range, body));
+                CHECK(service.recover().value().block == hash);
+                CHECK(peer.lookup(0, &h.hash).empty() && peer.lookup(2, nullptr).empty());
+                for (unsigned char stream = 8; stream <= 18; stream += 2)
+                    CHECK(request(stream, "/rpc/block_by_hash/1/ssz_snappy", hash, body));
+                auto protocol = line("/rpc/block_by_hash/1/ssz_snappy");
+                CHECK(remote.send_all(frame(20, 1, hello)) && remote.send_all(frame(20, 0, protocol)) &&
+                      remote.send_all(frame(20, 4, hash)) && remote.send_all(frame(19, 4, Data{1})));
+                unsigned char marker;
+                CHECK(PeerStream(peer, 19).read({&marker, 1}) && marker == 1);
+                CHECK(received(link[1], frame(20, 2, {}, 1)) && received(link[1], frame(20, 0, hello)) &&
+                      received(link[1], frame(20, 0, protocol)) && received(link[1], frame(20, 8, {}, 1)));
                 close(link[0]);
                 close(link[1]);
                 CHECK(restart().recover().value().block == hash);
@@ -1165,9 +1199,14 @@ int main(int argc, char** argv) {
                 };
                 CHECK(!lead(proposer ? a : b, h.time) && !signed_count);
                 CHECK(!lead(scheduled, h.time - 1) && !signed_count);
-                auto proposal = lead(scheduled, h.time + 3);
+                ProfileVoter active_leader(scheduled, g);
+                auto proposal = active_leader.lead_peers(selected, view, h.time + 3, pending,
+                    [&](Bytes bytes) { ++signed_count; return sign(bytes); }, 3);
                 if (proposal) {
                     CHECK(proposal->block == block);
+                    PeerSocket missed(-1, genesis);
+                    active_leader.serve(missed);
+                    CHECK(missed.lookup(0, &h.hash) == block && missed.lookup(h.number, nullptr) == block);
                     own = std::move(proposal->round);
                 }
                 if (pushing) {

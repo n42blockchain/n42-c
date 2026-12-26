@@ -50,16 +50,19 @@ class PeerSocket {
     struct Inbound {
         uint32_t id{};
         size_t matched{}, consumed{};
-        bool status{}, mesh{}, push{}, unsupported{};
+        bool status{}, mesh{}, push{}, by_hash{}, range{}, unsupported{};
         codec::Data request;
     } inbound[4]; // Identify, status, optional GossipSub and one block push.
     friend std::optional<uint64_t> peer_status(PeerSocket&, const codec::Hash&, uint64_t, bool);
+    Clock::time_point refill{};
+    unsigned requests{};
     bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes);
     friend class PeerStream;
 public:
     // The first socket owns the absolute deadline for a serialized group read.
     Clock::time_point deadline = Clock::time_point::max();
     bool expired{}, disconnected{};
+    std::function<codec::Data(uint64_t, const codec::Hash*)> lookup;
     explicit PeerSocket(int socket) : fd(socket) {}
     PeerSocket(int socket, const codec::Hash& genesis);
     bool subscribe(uint32_t stream);

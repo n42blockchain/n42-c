@@ -349,6 +349,26 @@ std::optional<uint64_t> RoundOne::lock_view() const {
     return record->lock ? record->lock->view : 0;
 }
 
+Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
+    auto tip = height();
+    if (!tip) return {};
+    if (!proposal.empty()) {
+        auto h = block_header(proposal);
+        if (h && (hash ? h->hash == *hash : h->number == number && number > *tip))
+            return {proposal.begin(), proposal.end()};
+    }
+    for (auto n = hash ? *tip : number; n && n <= *tip && *tip - n < 32; --n) {
+        auto bytes = read_checked(decision_path(*this, n));
+        if (!bytes) return {};
+        Bytes raw = *bytes;
+        if (!take(raw) || !take(raw)) return {};
+        auto h = block_header(raw);
+        if (!h || h->number != n) return {};
+        if (!hash || h->hash == *hash) return {raw.begin(), raw.end()};
+    }
+    return {};
+}
+
 // Candidate only. Callers must replay the journal before view entry or finalization.
 Data RoundOne::locked_block(const Hash& hash) const {
     DirectoryLock guard(directory);

@@ -221,6 +221,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         for (auto& route : routes) {
             if (!retry && !(route.link = open_peer(route.address, route.pin, local.height()))) return 1;
             if (!route.link) continue;
+            voter.serve(route.link->peer);
             peers.emplace_back(route.link->peer);
             sources.push_back({&route.link->peer, route.link->height});
         }

@@ -60,6 +60,7 @@ private:
         uint64_t* persisted_view = nullptr, uint64_t start = 1, codec::Data* high_qc = nullptr) const;
     std::optional<bool> may_propose(uint64_t current) const;
     std::optional<uint64_t> lock_view() const;
+    codec::Data recent(uint64_t number, const codec::Hash* hash, codec::Bytes proposal) const;
     std::optional<uint64_t> lock_time() const;
     codec::Data locked_block(const codec::Hash& hash) const;
     codec::Data locked_block(std::optional<uint64_t> view, bool require_commit_vote) const;

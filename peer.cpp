@@ -4,6 +4,7 @@
 #include <bit>
 #include <arpa/inet.h>
 #include <boost/crc.hpp>
+#include <boost/endian/conversion.hpp>
 #include <boost/algorithm/hex.hpp>
 #include <string>
 #include <cerrno>
@@ -40,6 +41,7 @@ enum : unsigned char { syn = 1, ack = 2, fin = 4, reset = 8 };
 
 bool answer_status(PeerStream& reply, Bytes request, Bytes local);
 Data read_push(Bytes request, const Hash& genesis);
+Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash);
 void put_length(Data& out, size_t n);
 
 bool send_header(PeerSocket& socket, unsigned char kind, unsigned char flags, uint32_t id, uint32_t value) {
@@ -80,6 +82,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
     constexpr std::string_view status = "\x19/rpc/status/1/ssz_snappy\n";
     constexpr std::string_view mesh = "\x0f/meshsub/1.2.0\n";
     constexpr std::string_view push = "\x1d/rpc/block_push/1/ssz_snappy\n";
+    constexpr std::string_view by_hash = "\x20/rpc/block_by_hash/1/ssz_snappy\n";
+    constexpr std::string_view range = "\x22/rpc/bodies_by_range/1/ssz_snappy\n";
     PeerStream reply(*this, stream);
     auto& matched = slot->matched;
     while (!bytes.empty()) {
@@ -88,10 +92,15 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
             if (std::ranges::any_of(slots, &Inbound::push)) return reject();
             slot->push = true;
         }
+        if (lookup && gossip_genesis && matched == hello.size()) {
+            slot->by_hash = bytes.front() == by_hash.front();
+            slot->range = bytes.front() == range.front();
+        }
         bool first = matched < hello.size();
         // Identify and meshsub share the length and leading slash.
         if (gossip_genesis && matched == hello.size() + 2 && bytes.front() == 'm') slot->mesh = true;
-        auto line = first ? hello : slot->push ? push : slot->status ? status : slot->mesh ? mesh : identify;
+        auto line = first ? hello : slot->by_hash ? by_hash : slot->range ? range :
+                    slot->push ? push : slot->status ? status : slot->mesh ? mesh : identify;
         auto pos = first ? matched : matched - hello.size();
         if (pos == line.size()) break;
         if (slot->mesh && pos == mesh.find('2') && bytes.front() == '3') slot->unsupported = true;
@@ -107,6 +116,23 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
         }
         if (pos + 1 == line.size() && !reply.write({reinterpret_cast<const unsigned char*>(line.data()), line.size()}))
             return false;
+    }
+    if (slot->by_hash || slot->range) {
+        if (matched != hello.size() + (slot->by_hash ? by_hash : range).size()) return !(flags & fin) || reject();
+        if (slot->request.size() + bytes.size() > 512) return reject();
+        append(slot->request, bytes);
+        if (!(flags & fin)) return true;
+        auto now = Clock::now();
+        if (now >= refill) {
+            refill = now + std::chrono::seconds(1);
+            requests = 8;
+        }
+        if (!requests) return reject();
+        --requests;
+        auto response = answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash);
+        if (response.empty()) return reject();
+        *slot = {};
+        return reply.write(response, true);
     }
     if (matched != hello.size() + (slot->push ? push : slot->status ? status : identify).size())
         return !(flags & fin) || reject();
@@ -159,6 +185,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
     if (gossip_genesis) {
         field(26, "/meshsub/1.2.0");
         field(26, "/rpc/block_push/1/ssz_snappy");
+        field(26, "/rpc/block_by_hash/1/ssz_snappy");
+        field(26, "/rpc/bodies_by_range/1/ssz_snappy");
     }
     field(42, "/n42/1.0.0");
     field(50, "n42-c");
@@ -439,6 +467,52 @@ Data read_push(Bytes request, const Hash& genesis) {
         if (!block.empty() && input.remaining.empty()) return block;
     }
     return {};
+}
+
+void append_body(Data& request, const Hash& genesis, Bytes block) {
+    request.push_back(0);
+    append(request, Bytes(genesis).first(4));
+    put_length(request, block.size());
+    append(request, magic);
+    while (!block.empty()) {
+        auto part = block.first(std::min<size_t>(65536, block.size()));
+        request.push_back(1);
+        for (int i = 0; i < 3; ++i) request.push_back((part.size() + 4) >> (8 * i));
+        auto sum = checksum(part);
+        for (int i = 0; i < 4; ++i) request.push_back(sum >> (8 * i));
+        append(request, part);
+        block = block.subspan(part.size());
+    }
+}
+
+Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash) {
+    Hash hash{};
+    uint64_t start = 0, count = 1;
+    if (by_hash) {
+        if (request.size() != hash.size()) return {};
+        std::ranges::copy(request, hash.begin());
+    } else {
+        using namespace boost::endian;
+        Reader input{request};
+        auto raw = read_chunk(input, 52);
+        if (raw.size() != 52 || !input.remaining.empty() || load_little_u32(raw.data()) != 20 ||
+            load_little_u64(raw.data() + 12) != 1 || std::ranges::any_of(Bytes(raw).subspan(20, 24), [](auto b) { return b != 0; })) return {};
+        count = load_little_u64(raw.data() + 4);
+        start = load_little_u64(raw.data() + 44);
+        if (!start || !count || count > 1024 || start > UINT64_MAX - (count - 1)) return {};
+    }
+    Data response;
+    for (uint64_t i = 0; i < count; ++i) {
+        auto block = socket.lookup(start + i, by_hash ? &hash : nullptr);
+        // Stay inside the initial yamux window, including negotiation.
+        if (block.empty() || response.size() + block.size() + 64 > (255 << 10)) {
+            response.push_back(3);
+            append(response, frame(Data{'m','i','s','s'}));
+            break;
+        }
+        append_body(response, genesis, block);
+    }
+    return response;
 }
 
 bool answer_status(PeerStream& reply, Bytes request, Bytes local) {
@@ -848,15 +922,8 @@ bool PeerStream::push_block(const Hash& genesis, Bytes block) {
     // One raw Snappy chunk fits the initial yamux send window.
     if (!(id & 1) || id <= socket.gossip_out || block.empty() || block.size() > 65536 ||
         !negotiate("/rpc/block_push/1/ssz_snappy") || ended || remaining) return false;
-    Data request{0}; // n42-ra expects a successful block response.
-    append(request, Bytes(genesis).first(4));
-    put_length(request, block.size());
-    append(request, magic);
-    request.push_back(1);
-    for (int i = 0; i < 3; ++i) request.push_back((block.size() + 4) >> (8 * i));
-    auto sum = checksum(block);
-    for (int i = 0; i < 4; ++i) request.push_back(sum >> (8 * i));
-    append(request, block);
+    Data request;
+    append_body(request, genesis, block);
     if (!write(request, true) || !next_frame()) return false;
     // n42-ra closes without data. A C++ receiver sends one zero byte.
     unsigned char code;
