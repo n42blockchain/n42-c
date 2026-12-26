@@ -13,6 +13,8 @@
 #include "journal.hpp"
 #include "system_calls.hpp"
 #include <algorithm>
+#include <boost/algorithm/hex.hpp>
+#include <iostream>
 #include <chrono>
 #include <ctime>
 #include <blst.h>
@@ -44,29 +46,43 @@ bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child, codec::Data* journal) {
-    auto staged = accounts;
-    if (!run_system_calls(staged, h, chain)) return {};
     BlockResult result;
+    auto fail = [&](std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
+        std::string hash = "0x";
+        boost::algorithm::hex_lower(h.hash.begin(), h.hash.end(), std::back_inserter(hash));
+        std::cerr << "Execution failed height=" << h.number << " hash=" << hash
+                  << " tx=" << (transaction ? std::to_string(result.receipts.size()) : "none")
+                  << " reason=" << reason << '\n';
+        return {};
+    };
+    auto staged = accounts;
+    if (!run_system_calls(staged, h, chain)) return fail("pre-transaction system call");
     result.receipts.reserve(raw.size());
     TransferGas gas;
     for (const auto& bytes : raw) {
         auto receipt = execute_transfer(staged, gas, h, chain, bytes);
-        if (!receipt) receipt = execute_contract(staged, gas, h, chain, bytes);
-        if (!receipt) return {};
+        if (!receipt) {
+            std::string reason;
+            receipt = execute_contract(staged, gas, h, chain, bytes, &reason);
+            if (!receipt) return fail(reason.empty() ? "transaction rejected" : reason, true);
+        }
         result.receipts.push_back(std::move(*receipt));
     }
-    if (!run_system_calls(staged, h, chain, &result.requests)) return {};
+    if (!run_system_calls(staged, h, chain, &result.requests)) return fail("post-transaction system call");
     for (const auto& reward : rewards) credit(staged[reward.address], reward.wei);
     result.used = std::max(gas.regular, gas.state);
-    if (child && (child->used != result.used || child->requests_hash != result.requests ||
-                  child->receipts_root != receipts_root(result.receipts) ||
-                  child->bloom != logs_bloom(result.receipts))) return {};
+    if (child) {
+        if (child->used != result.used) return fail("gas used mismatch");
+        if (child->requests_hash != result.requests) return fail("requests hash mismatch");
+        if (child->receipts_root != receipts_root(result.receipts)) return fail("receipts root mismatch");
+        if (child->bloom != logs_bloom(result.receipts)) return fail("logs bloom mismatch");
+    }
     auto writes = changes(accounts, staged);
     if (child) {
         auto undo = state.apply_reversible(writes);
         if (child->state_root != state.root()) {
             if (!state.rollback(std::move(undo))) throw std::logic_error("state rollback failed");
-            return {};
+            return fail("state root mismatch");
         }
         if (journal) codec::append(*journal, encode_batch(writes));
     } else state.apply(writes);
@@ -1548,7 +1564,10 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
     }
     if (!cert || !last || cert->block != last->hash || cert->view < last->view) return false;
     if (!verify_local_chain(genesis, genesis_header, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
-            return !child || vm.apply(h, child, raw, paid);
+            // The checkpoint precedes the tip. Execute the tip on a disposable fork before publishing.
+            if (child) return vm.apply(h, child, raw, paid);
+            auto probe = vm;
+            return probe.apply(h, nullptr, raw, paid);
         }, anchor ? &*anchor : nullptr)) return false;
     return local.publish_range(*height, std::span(blocks).subspan(prefix), *cert, proof) &&
            remember({last->number, 0, std::move(vm.accounts), std::move(vm.state)}) && last->number == head;

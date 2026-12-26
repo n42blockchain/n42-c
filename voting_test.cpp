@@ -25,6 +25,7 @@
 #include <csignal>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -492,6 +493,45 @@ int main(int argc, char** argv) {
                        reply(id + 2, "/rpc/view_cert/1/ssz_snappy", answer);
             };
             if (view == 1) {
+                RoundOne isolated{dir / "execution", vm.chain_id, genesis, a.voter_key};
+                CHECK(fs::create_directory(isolated.directory) && isolated.initialize({}));
+                txs.push_back(txs.front());
+                secret = secrets[0];
+                auto [bad_tip, duplicate] = build(8, false);
+                txs.pop_back();
+                auto bad_proof = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, 1, bad_tip.hash), bad_tip.hash);
+                int pair[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+                PeerSocket client(pair[0], genesis), server(pair[1]);
+                CHECK(range_reply(server, 7, duplicate, bad_proof));
+                uint32_t stream = 5;
+                CHECK(!ProfileVoter(isolated, g).catch_up(client, stream, 1));
+                CHECK(ProfileVoter(isolated, g).recover().value().block == genesis);
+                close(pair[0]);
+                close(pair[1]);
+
+                // Simulate a decision already persisted by a prior release.
+                std::vector<Data> committee;
+                for (const auto& member : members) committee.push_back(unhex(member.at("blsKey").as_string()));
+                isolated.import_block = [&](Bytes) { return bad_tip.hash; };
+                CHECK(isolated.enter_commit(1, bad_proof, duplicate, committee));
+                auto snapshot = [&] {
+                    std::map<fs::path, std::string> files;
+                    for (auto& entry : fs::recursive_directory_iterator(isolated.directory)) {
+                        if (!entry.is_regular_file()) continue;
+                        std::ifstream in(entry.path(), std::ios::binary);
+                        files[entry.path()] = std::string(std::istreambuf_iterator<char>(in), {});
+                    }
+                    return files;
+                };
+                auto before = snapshot();
+                std::ostringstream error;
+                auto previous = std::cerr.rdbuf(error.rdbuf());
+                auto recovered = ProfileVoter(isolated, g).recover();
+                std::cerr.rdbuf(previous);
+                CHECK(!recovered && snapshot() == before);
+                CHECK(error.str().find("height=1 hash=" + hex(bad_tip.hash) + " tx=1 reason=TransactionException.NONCE_MISMATCH_TOO_LOW") != std::string::npos);
+                secret = secrets[2];
                 RoundOne behind{dir / "catch-up", vm.chain_id, genesis, a.voter_key};
                 CHECK(fs::create_directory(behind.directory) && behind.initialize({}));
                 auto restart = [&] { return ProfileVoter(behind, g); };
