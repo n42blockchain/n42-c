@@ -128,6 +128,8 @@ static int websocket() {
         client.write(frame("slow") + frame("2") + frame("news") + frame("4"));
         second.write(frame("one"));
         CHECK(next(second) == "<one>");
+        second.write(frame("throw")); // At once, before a ping to it is due.
+        CHECK(next(second) == "closed" && until([&] { return alive == 1; }));
         CHECK(next(client) == "<slow>" && next(client) == "<2>" && next(client) == "<news>");
         std::multiset<std::string> rest{next(client), next(client), next(client)};
         CHECK((rest == std::multiset<std::string>{"<4>", "news1", "news2"}) && told == 2);
@@ -140,9 +142,7 @@ static int websocket() {
         client.write(frame("", 0x88));
         CHECK(static_cast<unsigned char>(client.read(1).at(0)) == 0x88);
         shutdown(client.fd, SHUT_RDWR);
-        CHECK(until([&] { return alive == 1; }));
-        second.write(frame("throw"));
-        CHECK(next(second) == "closed" && until([&] { return alive == 0; }));
+        CHECK(until([&] { return alive == 0; }));
     }
     {
         // Too long a message, a caller that stops reading and one that answers no ping lose the connection.
