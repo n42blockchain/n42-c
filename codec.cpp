@@ -64,10 +64,10 @@ void append(Data& out, Bytes bytes) {
 static Data encode(Bytes bytes, unsigned tag) {
     Data out;
     out.reserve(bytes.size() + 9);
-    if (bytes.size() <= 55) out.push_back(tag + bytes.size());
+    out.resize(1);
+    if (bytes.size() <= 55) out[0] = tag + bytes.size();
     else {
         auto n = bytes.size();
-        out.push_back(0);
         while (n) {
             out.push_back(n & 255);
             n >>= 8;

@@ -10,6 +10,8 @@ The `genesis` command rebuilds block zero from a genesis file. Use it offline to
 
 Use a POSIX system, CMake 3.24 or later, a C++20 compiler, a C compiler with assembly support, Boost.JSON and OpenSSL with `KECCAK-256`. The build downloads [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2), [blst 0.3.16](https://github.com/supranational/blst/tree/v0.3.16) and [libsecp256k1 0.8.0](https://github.com/bitcoin-core/secp256k1/tree/v0.8.0) for state hashing, certificate verification and sender recovery. CMake checks the archives against pinned SHA-256 digests.
 
+On Debian and Ubuntu releases with OpenSSL 3.2 or later, install `libboost-json-dev` and `libssl-dev` alongside the build tools. The build needs no sibling checkouts. The cross-client tests use the checkouts listed below.
+
 All 44 VM-enabled tests at `52ea433` passed on macOS arm64 and on Debian 13 x86-64 with GCC 14.2 under Docker emulation on Apple silicon.
 
 All 44 VM-enabled tests at `12422a9` passed on macOS arm64 with Apple Clang 21 and in a Debian 13 arm64 container with GCC 14.2. The Linux build used CMake 3.31, Boost.JSON 1.83, OpenSSL 3.5 and the static evmone 0.26.0 interpreter and Keccak implementation. To select GCC, prefix the CMake configuration command with `CC=gcc CXX=g++`.
