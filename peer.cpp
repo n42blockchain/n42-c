@@ -75,14 +75,16 @@ bool PeerStream::write(Bytes bytes, bool finish) {
 // Return to the shared reader at zero credit. Keep only one encoded body per request.
 bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
     while (slot.credit) {
-        if (slot.sent == slot.request.size()) {
+        if (slot.outgoing && !slot.sent && !send_header(*this, update, syn, slot.id, 0)) return false;
+        if (!slot.outgoing && slot.sent == slot.request.size()) {
             slot.request = answer_one(*this, *gossip_genesis, nullptr, slot.next_block, slot.left);
             slot.sent = 0;
         }
-        auto n = std::min<size_t>({slot.credit, slot.request.size() - slot.sent, shared ? 16384u : 262144u});
-        bool last = !slot.left && slot.sent + n == slot.request.size();
+        Bytes payload = slot.outgoing ? *slot.outgoing : slot.request;
+        auto n = std::min<size_t>({slot.credit, payload.size() - slot.sent, shared ? 16384u : 262144u});
+        bool last = !slot.left && slot.sent + n == payload.size();
         if (!send_header(*this, data, last ? fin : 0, slot.id, n) ||
-            !send_all(Bytes(slot.request).subspan(slot.sent, n))) return false;
+            !send_all(payload.subspan(slot.sent, n))) return false;
         if (last) { slot = {}; break; }
         slot.credit -= n;
         slot.sent += n;
@@ -294,6 +296,18 @@ bool PeerStream::next_frame(bool await_credit) {
             if (kind != update || flags || value > UINT32_MAX - socket.credit) return false;
             socket.credit += value;
             continue;
+        }
+        auto& push = socket.inbound[4];
+        if (stream == push.id) {
+            if (flags & (reset | fin)) push = {};
+            else if (kind == update) {
+                if (value > UINT32_MAX - push.credit) return false;
+                push.credit += value;
+                if (value) {
+                    if (++inbound_frames > 16384) return false;
+                    --i;
+                }
+            }
         }
         if (!id || stream < id) {
             // The rest of an abandoned reply can arrive after we stop reading its stream.
@@ -1038,6 +1052,21 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
     auto body = request.block_by_hash(*gossip_genesis, hash);
     if (refused) *refused = request.refused;
     return body;
+}
+
+void PeerSocket::queue_push(std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t stream,
+                            const Hash& genesis, Bytes block) {
+    // Pipeline both multistream lines and the request. The receiver may reset this optional stream.
+    constexpr std::string_view prefix = "\x13/multistream/1.0.0\n\x1d/rpc/block_push/1/ssz_snappy\n";
+    auto request = std::make_shared<Data>(prefix.begin(), prefix.end());
+    append_body(*request, genesis, block);
+    for (PeerSocket& peer : peers) {
+        auto& slot = peer.inbound[4];
+        if (!peer.can_publish() || stream <= peer.gossip_out || slot.id) continue;
+        slot.id = stream;
+        slot.outgoing = request;
+        slot.progress = Clock::now();
+    }
 }
 
 bool PeerStream::push_block(const Hash& genesis, Bytes block) {

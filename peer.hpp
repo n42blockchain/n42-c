@@ -57,7 +57,8 @@ class PeerSocket {
         size_t sent{};
         uint64_t next_block{}, left{};
         Clock::time_point progress{};
-    } inbound[4]; // Identify, status, optional GossipSub and one block push.
+        std::shared_ptr<const codec::Data> outgoing;
+    } inbound[5]; // Four inbound streams and one local block push.
     friend std::optional<uint64_t> peer_status(PeerSocket&, const codec::Hash&, uint64_t, bool);
     Clock::time_point refill{};
     unsigned requests{};
@@ -109,6 +110,8 @@ public:
         return !stalled && gossip_out && retry[decision] == Clock::time_point{};
     }
     bool publish_vote(codec::Bytes packet, bool decision = false);
+    static void queue_push(std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t stream,
+                           const codec::Hash& genesis, codec::Bytes block);
     PeerSocket(const PeerSocket&) = delete;
     PeerSocket& operator=(const PeerSocket&) = delete;
     bool noise(codec::Bytes identity, const NoiseIdentity& sender = NoiseIdentity{}, bool accept = false);

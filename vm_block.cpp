@@ -1464,8 +1464,10 @@ std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
     auto block = build_block(current, {}, now, pending, sign, Batch::contract_pool, &justify, peers);
     if (!block) return {};
     const auto at = now ? *now : uint64_t(std::time(nullptr));
-    auto vote = propose_peers(peers, *block, current, justify, at, sign, push_stream);
+    if (push_stream && !(push_stream & 1)) return {};
+    auto vote = propose_peers(peers, *block, current, justify, at, sign, now ? push_stream : 0);
     if (!vote) return {};
+    if (!now && push_stream) PeerSocket::queue_push(peers, push_stream, local.genesis, *block);
     return LeaderProposal{std::move(*block), std::move(*vote)};
 }
 

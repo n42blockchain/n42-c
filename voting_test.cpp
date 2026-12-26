@@ -840,7 +840,7 @@ int main(int argc, char** argv) {
                         if (!leading || current > 2) return {};
                         if (current == 2 && !remote.send_all(frame(0, 1, {}, 2))) return {};
                         grid += ceil<duration<int64_t, std::ratio<8>>>(system_clock::now() - grid);
-                        return ProfileVoter::Tick{std::nullopt, {}, 0};
+                        return ProfileVoter::Tick{std::nullopt, {}, uint32_t(2 * current + 1)};
                     };
                     auto stopped = ProfileVoter(live, g).run_views(routes, 0, next, [&](Bytes bytes) {
                         if (system_clock::now() < grid) return Data{};
