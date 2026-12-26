@@ -125,6 +125,28 @@
     CHECK(retry && retry == replaced.build_block(3, cert, zero.time + 24, std::span(batch).first(2), sign));
     CHECK(mempool.size() == 2 && leader.decide(quorum(*vote, hash)));
     CHECK(mempool.size() == 1 && mempool.find(keccak(batch[1])));
+    {
+        // A transaction with a malformed deposit event would make the block invalid. The leader builds with the others.
+        auto with_contract = chain;
+        with_contract.at("alloc").as_object()["0x00000000219ab540356cbb839cbe05303d7705fa"] = {{"balance", "0x0"}, {"nonce", "0x1"},
+            {"code", "0x7f649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c55f5fa1"}};
+        auto start = decode_header(block_zero(with_contract).value()).value();
+        RoundOne own{dir / "pool-deposit", 7742, start.hash, a.voter_key};
+        CHECK(fs::create_directory(own.directory) && own.initialize({}));
+        Pool waiting(7742, limits);
+        ProfileVoter builder(own, with_contract, &waiting);
+        Address deposit;
+        std::ranges::copy(unhex("0x00000000219ab540356cbb839cbe05303d7705fa"), deposit.begin());
+        const std::vector<Data> all{batch[0], transfer(deposit, 1, 100'000, 0, 0), batch[2]};
+        for (const auto& raw : all) CHECK(waiting.add(raw, state, 0) == PoolResult::added);
+        CHECK(!builder.build_block(1, {}, start.time + 8, all, sign));
+        for (int again = 0; again < 2; ++again) {
+            auto block = builder.build_block(1, {}, start.time + 8, {}, sign, ProfileVoter::Batch::contract_pool);
+            CHECK(block && block == builder.build_block(1, {}, start.time + 8, std::span(all).first(1), sign));
+            // The next one of the sender waits for its nonce.
+            CHECK(waiting.size() == 2 && !waiting.find(keccak(all[1])));
+        }
+    }
     // An Amsterdam block with 2 MB of calldata needs more than the 30M test gas limit.
     cfg.at("hotstuff").as_object()["gasLimit"] = 480000000;
     chain["gasLimit"] = "0x1c9c3800";

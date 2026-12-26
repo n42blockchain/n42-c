@@ -18,6 +18,7 @@
 #include <boost/algorithm/hex.hpp>
 #include <iostream>
 #include <chrono>
+#include <set>
 #include <blst.h>
 #include <boost/json.hpp>
 #include <boost/endian/conversion.hpp>
@@ -46,7 +47,7 @@ bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec
 
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
-    const Header* child, codec::Data* journal) {
+    const Header* child, codec::Data* journal, std::vector<size_t>* refused) {
     BlockResult result;
     auto fail = [&](const Header& offending, std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
         std::string hash = "0x";
@@ -65,6 +66,10 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         if (!receipt) {
             std::string reason;
             receipt = execute_contract(staged, gas, h, chain, bytes, &reason);
+            if (!receipt && refused) {
+                refused->push_back(&bytes - raw.data());
+                continue;
+            }
             if (!receipt) return fail(h, reason.empty() ? "transaction rejected" : reason, true);
         }
         result.receipts.push_back(std::move(*receipt));
@@ -1529,10 +1534,27 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     if (block.size() > 64 << 20) return {};
     if (!transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
-        if (!build.vm->apply(*header, nullptr, transactions, rewards)) {
+        std::vector<size_t> refused;
+        const bool valid = bool(execute_block(build.vm->accounts, build.vm->state, *header, local.chain_id, transactions,
+                                              rewards, nullptr, nullptr, &refused));
+        if (!valid || !refused.empty()) {
             if (picked.empty()) return {};
-            node_log() << "Pool block failed execution, proposing empty view=" << current << '\n';
-            return build_block(current, commit_qc, h.time, {}, sign, Batch::exact, tip_qc, peers);
+            std::vector<Data> rest;
+            std::set<Address> senders; // With a refused transaction. Those after it only lack its nonce.
+            std::unique_lock<StateLock> guard;
+            if (queries) guard = std::unique_lock(queries->lock);
+            for (size_t i = 0; valid && i < transactions.size(); ++i) {
+                if (!std::ranges::binary_search(refused, i)) {
+                    rest.push_back(transactions[i]);
+                    continue;
+                }
+                const auto tx = decode_transaction(transactions[i], local.chain_id, h.limit);
+                if (senders.insert(recover_sender(*tx).value()).second) pending_pool->erase(keccak(transactions[i]));
+            }
+            if (guard) guard.unlock();
+            node_log() << "Pool block failed execution, proposing " << rest.size() << " of " << transactions.size()
+                       << " transactions view=" << current << '\n';
+            return build_block(current, commit_qc, h.time, rest, sign, Batch::exact, tip_qc, peers);
         }
     }
     auto seal = sign(header->seal_hash);

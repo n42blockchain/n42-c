@@ -199,8 +199,9 @@ struct BlockResult {
     codec::Hash requests{};
 };
 
-// In offline replay, the next header commits this block's execution results.
+// In offline replay, the next header commits this block's execution results. With `refused` the transactions that
+// cannot be in the block are left out and named there, instead of failing it.
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
-    const Header* child = nullptr, codec::Data* journal = nullptr);
+    const Header* child = nullptr, codec::Data* journal = nullptr, std::vector<size_t>* refused = nullptr);
 }
