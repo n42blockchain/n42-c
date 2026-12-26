@@ -1041,7 +1041,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         }
         if (!load_block(requested)) return {};
         if (kind == 7 || learn) {
-            auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare)
+            // A late Prepared can repeat the unpublished lock while we wait for Decide.
+            auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare, 0, view < current)
                               : enter_commit(current, qc, block);
             if (!next) return {};
             return ConsensusResult{*next, {}, 0, false, learn ? 0 : view};

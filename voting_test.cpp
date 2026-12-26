@@ -516,19 +516,24 @@ int main(int argc, char** argv) {
                     auto reopen = [&] { return ProfileVoter(node, g); };
                     CHECK(reopen().handle_consensus(first_offer, first_block, 1, parent.time, sign));
                     CHECK(reopen().reserve_commit(1, prior_qc, first_block));
+                    auto late = packet(4, parent.hash, prior_qc);
+                    late[5] = 1;
+                    CHECK(send(late));
                     CHECK(remote.send_all(frame(2, 0, publication(decisions, old_decision))));
                     CHECK(send(decide));
                     unsigned events = 0, signatures = 0;
                     auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
                         if (current != view) return {};
                         if (++events == 1 && !leading) return ProfileVoter::Tick{h.time, {}, 3};
-                        if (events == 2 && leading && reopen().recover().value().block == parent.hash)
+                        if (events == 2 && !leading && reopen().recover().value().block == genesis)
+                            return ProfileVoter::Tick{h.time, {}, 5};
+                        if (events == 3 && leading && reopen().recover().value().block == parent.hash)
                             return ProfileVoter::Tick{h.time, pending, 0};
                         return {};
                     };
                     auto stopped = reopen().run_views(routes, view, next,
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
-                    CHECK(stopped == 3 && events == 2 && signatures == 3);
+                    CHECK(stopped == 3 && events == 3 && signatures == 3);
                     CHECK(reopen().recover().value().block == h.hash);
                     CHECK(!reopen().handle_consensus(rival_offer, conflict, view, other.time, sign));
                     CHECK(send(decide));
