@@ -180,4 +180,44 @@
     CHECK(sent && !sent->vote.empty() && stream.get() && !source.disconnected && !sink.disconnected);
     CHECK(received(fast[1], frame(1, 0, publication(wide_topic, sent->vote))));
     for (int fd : {slow[0], slow[1], fast[0], fast[1]}) close(fd);
+
+    // Only one copy arrives. Its slot is three seconds ahead of the local clock.
+    std::this_thread::sleep_until(std::chrono::ceil<std::chrono::seconds>(std::chrono::system_clock::now()));
+    chain["timestamp"] = std::time(nullptr) - 5;
+    zero = decode_header(block_zero(chain).value()).value();
+    RoundOne clock_leader{dir / "clock-maker", 7742, zero.hash, a.voter_key};
+    CHECK(fs::create_directory(clock_leader.directory) && clock_leader.initialize({}));
+    auto ahead = ProfileVoter(clock_leader, chain).build_empty_block(1, {}, zero.time + 8, sign);
+    CHECK(ahead);
+    auto ahead_hash = block_header(*ahead)->hash;
+    auto sig = sign(vote_message(VotePhase::proposal, 7742, zero.hash, 1, ahead_hash));
+    auto gossip = encode_consensus_gossip(packet(1, ahead_hash, start, sig));
+    channel = "/n42/" + hex(Bytes(zero.hash).first(4)).substr(2) + "/hotstuff_consensus/ssz_snappy";
+    Data clock_topic(channel.begin(), channel.end());
+    for (bool expire : {true, false}) {
+        RoundOne clock_node{dir / (expire ? "clock-expire" : "clock-vote"), 7742, zero.hash, wire.voter_key};
+        CHECK(fs::create_directory(clock_node.directory) && clock_node.initialize({}));
+        int fds[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        PeerSocket client(fds[0], zero.hash), sender_peer(fds[1]);
+        CHECK(join(client, sender_peer, fds[1]));
+        Data reply{0};
+        append(reply, Bytes(zero.hash).first(4));
+        chunk(reply, *ahead);
+        CHECK(sender_peer.send_all(frame(2, 1, hello)) && sender_peer.send_all(frame(2, 0, mesh)) &&
+              sender_peer.send_all(frame(2, 0, publication(clock_topic, gossip))) &&
+              sender_peer.send_all(frame(3, 2, hello)) &&
+              sender_peer.send_all(frame(3, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+              sender_peer.send_all(frame(3, 4, reply)));
+        std::array route{std::ref(client)};
+        client.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(expire ? 50 : 3000);
+        secret = secrets[2];
+        auto result = ProfileVoter(clock_node, chain).vote_peers(route, 3, 1, {}, sign);
+        secret = secrets[0];
+        CHECK(!client.disconnected);
+        if (expire) CHECK(client.expired && (!result || result->vote.empty()));
+        else CHECK(result && !result->vote.empty() && uint64_t(std::time(nullptr)) >= zero.time + 6);
+        close(fds[0]);
+        close(fds[1]);
+    }
 }

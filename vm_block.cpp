@@ -855,7 +855,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         // A PRUNE can arrive during lookup. Do not consume a vote without a route.
         if (needs_vote && !routed()) return Data{};
         return block;
-    }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
+    }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus,
+        at ? peers.first(0) : peers);
     if (!result) report(!routed() ? "no publishing peer" : retry_child ? "parent fetched, retrying child" :
                         lookup_refused ? "peer refused block lookup" : vote_failure);
     else if (result->vote.empty()) report("already voted or deferred");
@@ -903,7 +904,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::commit_peers(
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes packet,
     const std::function<Data(const Hash&)>& lookup, uint64_t current, uint64_t now,
-    const std::function<Data(Bytes)>& sign, Topic topic) const {
+    const std::function<Data(Bytes)>& sign, Topic topic,
+    std::span<const std::reference_wrapper<PeerSocket>> live) const {
     auto decoded = decode_consensus_gossip(packet);
     Bytes bare = topic == Topic::decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
     if (refuses_message(bare)) return {};
@@ -945,7 +947,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         return ConsensusResult{*next, {}};
     }
     if (!lookup) return {};
-    auto result = handle_consensus(bare, {}, current, now, sign, lookup);
+    auto result = handle_consensus(bare, {}, current, now, sign, lookup, live);
     if (result && !result->vote.empty()) result->vote = encode_consensus_gossip(result->vote);
     return result;
 }
@@ -1203,9 +1205,29 @@ std::optional<uint64_t> ProfileVoter::adopt_high(uint64_t current, const Certifi
     return current;
 }
 
+static bool wait_until_slot(std::chrono::sys_time<std::chrono::milliseconds> boundary,
+    std::span<const std::reference_wrapper<PeerSocket>> peers, const Hash& hash) {
+    using namespace std::chrono;
+    if (peers.empty()) return false;
+    auto& timer = peers.front().get();
+    const auto deadline = timer.deadline;
+    while (system_clock::now() < boundary) {
+        auto left = ceil<steady_clock::duration>(boundary - system_clock::now());
+        auto now = steady_clock::now();
+        timer.deadline = std::min(deadline, now + std::min(left, steady_clock::time_point::max() - now));
+        // Answer transport requests and leave gossip in the existing bounded queue.
+        PeerSocket::next_from(peers, hash, [](const auto&) { return false; });
+        timer.deadline = deadline;
+        if (!timer.expired || steady_clock::now() >= deadline) return false;
+        timer.expired = false;
+    }
+    return true;
+}
+
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Bytes message, Bytes block,
     uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign,
-    const std::function<Data(const Hash&)>& lookup) const {
+    const std::function<Data(const Hash&)>& lookup,
+    std::span<const std::reference_wrapper<PeerSocket>> live) const {
     using namespace boost::endian;
     if (message.size() < 13 || message.size() > 5 + 8192 ||
         load_little_u32(message.data() + 1) != message.size() - 5 ||
@@ -1296,6 +1318,24 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         auto h = block_header(block);
         if (!h || !std::ranges::equal(hash, h->hash)) return {};
         if (!std::ranges::equal(transactions, Hash{}) && !std::ranges::equal(transactions, h->tx_root)) return {};
+        if (!live.empty()) now = std::time(nullptr);
+        if (!live.empty() && !live_time_ok(h->time, now)) {
+            using namespace std::chrono;
+            // Proposals without a parent proof have not yet authenticated the leader.
+            if (qc.empty() && !attached) {
+                auto domain = vote_message(VotePhase::proposal, local.chain_id, local.genesis, view, requested);
+                if (!verify_bls_signature(keys[*proposer], domain, signature)) return {};
+            }
+            const auto due = h->time - 2;
+            if (due > uint64_t(floor<seconds>(system_clock::time_point::max()).time_since_epoch().count())) return {};
+            if (waiting_view != view) {
+                node_log() << "Waiting for proposal time view=" << view << " timestamp=" << h->time << '\n';
+                waiting_view = view;
+            }
+            if (!wait_until_slot(sys_seconds{seconds(due)}, live, local.genesis) ||
+                steady_clock::now() >= live.front().get().deadline || !std::ranges::any_of(live, publishing)) return ConsensusResult{current, {}};
+            now = std::time(nullptr);
+        }
         vote_failure = "proposal header or time rejected";
         reserved = reserve_round(*h, block, view, qc, signature, now, true);
     } else {
@@ -1360,20 +1400,7 @@ static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, 
     const auto slot = std::max(slots(parent * 1000 - start) + 1, slots(elapsed));
     if (slot > (limit - start) / interval) return {};
     const auto due = start + slot * interval;
-    const sys_time<milliseconds> boundary{milliseconds(due)};
-    if (peers.empty()) return {};
-    auto& timer = peers.front().get();
-    const auto deadline = timer.deadline;
-    while (system_clock::now() < boundary) {
-        auto left = ceil<steady_clock::duration>(boundary - system_clock::now());
-        auto now = steady_clock::now();
-        timer.deadline = std::min(deadline, now + std::min(left, steady_clock::time_point::max() - now));
-        // Answer transport requests and leave gossip in the existing bounded queue.
-        PeerSocket::next_from(peers, hash, [](const auto&) { return false; });
-        timer.deadline = deadline;
-        if (!timer.expired || steady_clock::now() >= deadline) return {};
-        timer.expired = false;
-    }
+    if (!wait_until_slot(sys_time<milliseconds>{milliseconds(due)}, peers, hash)) return {};
     return due / 1000;
 }
 
@@ -1852,7 +1879,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
     auto height = local.height();
     if (!height) return false;
     if (*height >= head) return true;
-    auto count = std::min<uint64_t>(head - *height, local.voter_key.empty() ? 64 : 1024);
+    auto count = std::min<uint64_t>(head - *height, local.voter_key.empty() ? 64 : 256);
     PeerStream range(peer, stream += 2);
     if (!range.request_range(*height + 1, count)) return false;
     std::vector<Data> blocks;

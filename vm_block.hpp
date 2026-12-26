@@ -50,6 +50,7 @@ class ProfileVoter {
     std::optional<uint64_t> adopt_timeout(uint64_t current, codec::Bytes tc,
         const std::function<codec::Data(const codec::Hash&)>& lookup, uint64_t scheduled = 0) const;
     mutable const char* vote_failure{};
+    mutable uint64_t waiting_view{};
     mutable bool refused_child{}; // Scoped to one serialized gossip delivery.
     bool remember(Confirmed&& confirmed) const;
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
@@ -144,7 +145,8 @@ public:
     std::optional<ConsensusResult> handle_gossip(codec::Bytes packet,
         const std::function<codec::Data(const codec::Hash&)>& lookup, uint64_t current,
         uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign,
-        Topic topic = Topic::hotstuff_consensus) const;
+        Topic topic = Topic::hotstuff_consensus,
+        std::span<const std::reference_wrapper<PeerSocket>> live = {}) const;
     // The optional second publication is empty unless a Decide was formed.
     std::optional<codec::Data> collect_gossip(std::span<const codec::Data> packets,
         codec::Data* decisions = nullptr) const;
@@ -153,7 +155,8 @@ public:
     // Decompressed E16 bare messages. Sign only after a durable reservation.
     std::optional<ConsensusResult> handle_consensus(codec::Bytes message, codec::Bytes block,
         uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign,
-        const std::function<codec::Data(const codec::Hash&)>& lookup = {}) const;
+        const std::function<codec::Data(const codec::Hash&)>& lookup = {},
+        std::span<const std::reference_wrapper<PeerSocket>> live = {}) const;
     std::optional<codec::Data> reserve(codec::Bytes block, uint64_t current, uint64_t view,
         codec::Bytes justify, codec::Bytes signature, uint64_t now) const;
     std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare, codec::Bytes block) const;
