@@ -3,8 +3,10 @@
 #include "codec.hpp"
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 
 namespace n42 {
+std::ostream& node_log();
 enum class VotePhase;
 std::optional<Header> block_header(codec::Bytes raw);
 

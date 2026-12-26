@@ -50,7 +50,7 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     auto fail = [&](const Header& offending, std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
         std::string hash = "0x";
         boost::algorithm::hex_lower(offending.hash.begin(), offending.hash.end(), std::back_inserter(hash));
-        std::cerr << "Execution failed height=" << offending.number << " hash=" << hash
+        node_log() << "Execution failed height=" << offending.number << " hash=" << hash
                   << " tx=" << (transaction ? std::to_string(result.receipts.size()) : "none")
                   << " reason=" << reason << '\n';
         return {};
@@ -623,7 +623,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     auto routed = [&] {
         return std::ranges::any_of(peers, [](PeerSocket& peer) { return peer.can_publish(); });
     };
-    const char* missing = nullptr;
+    unsigned vote_kind = 0;
     bool needs_vote = false, retain_share = false, retry_timeout = false;
     uint64_t proof_view = 0;
     bool decision = false;
@@ -642,7 +642,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if (is_vote(bare)) return false;
         needs_vote = !bare.empty() && (bare.front() == 1 || bare.front() == 4);
         if (needs_vote && bare.size() >= 13 && boost::endian::load_little_u64(bare.data() + 5) == current)
-            missing = bare.front() == 1 ? "Vote" : "CommitVote";
+            vote_kind = bare.front();
         return true;
     }, [&](const PeerSocket::Publication& item) {
         if (!current || pending_commit_view == current || collecting_commit_view == current) return false;
@@ -650,9 +650,12 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         return !parent.empty() || item.held_for_collection;
     }, bool(sign));
     if (!message) return {};
+    auto ballot = vote_kind == 1 ? "Vote" : "CommitVote";
     auto report = [&](const char* why) {
-        if (missing && sign) std::cerr << "No " << missing << " view=" << current << " reason=" << why << '\n';
+        if (vote_kind && sign) node_log() << "No " << ballot << " view=" << current << " reason=" << why << '\n';
     };
+    if (vote_kind && !at) node_log() << "Received " << (vote_kind == 1 ? "Proposal" : "Prepared")
+                                   << " view=" << current << '\n';
     if (needs_vote && !routed()) {
         report("no publishing peer");
         return {};
@@ -719,6 +722,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
                 report("vote publication failed");
                 return {};
             }
+        if (vote_kind && !at) node_log() << "Sent " << ballot << " view=" << current << '\n';
     }
     return result;
 }
@@ -730,7 +734,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::commit_peers(
     if (bare.size() < 13 || bare.front() != 4 ||
         boost::endian::load_little_u64(bare.data() + 5) != current) return {};
     auto refuse = [&](const char* reason) -> std::optional<ConsensusResult> {
-        std::cerr << "No CommitVote view=" << current << " reason=" << reason << '\n';
+        node_log() << "No CommitVote view=" << current << " reason=" << reason << '\n';
         return {};
     };
     if (!std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
@@ -1423,7 +1427,10 @@ std::optional<uint64_t> ProfileVoter::run_views(
             // A late Decide can change the finalized tip without advancing the view.
             if (result->finalized) finalized = result->finalized;
         }
-        if (finalized > before) pace = {0, finalized};
+        if (finalized > before) {
+            if (automatic) node_log() << "Finalized view=" << finalized << " peers=" << peers.size() << '\n';
+            pace = {0, finalized};
+        }
     }
     return {};
 }
@@ -1545,6 +1552,7 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
     Certificate lock{};
     vote_failure = "proposal replay failed";
     if (!replay(voter, block, nullptr, nullptr, nullptr, &lock)) return {};
+    if (allow_repeat) node_log() << "Proposal executed view=" << view << " height=" << h.number << '\n';
     vote_failure = "vote reservation rejected";
     return voter.reserve_round(h, view, view, parent, lock, {}, members, tenure,
                                keys[*leader(keys.size(), tenure, view)], signature, now, allow_repeat);

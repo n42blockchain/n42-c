@@ -151,7 +151,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     SigningKey key;
     auto pub = follow ? codec::Data{} : internal ? key.load(argv[4]) : codec::unhex(argv[4]);
     if (internal && !follow && pub.empty()) {
-        std::cerr << "Expected an owned mode 0600 file with a 32-byte BLS signing key\n";
+        node_log() << "Expected an owned mode 0600 file with a 32-byte BLS signing key\n";
         return 1;
     }
     RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, std::move(pub)};
@@ -162,7 +162,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     int first = named ? 8 : 6;
     if (argc <= first) return 1;
     NoiseIdentity sender = named ? NoiseIdentity(argv[7]) : NoiseIdentity();
-    if (named) std::cerr << "Peer ID " << sender.peer_id() << '\n';
+    if (named) node_log() << "Peer ID " << sender.peer_id() << '\n';
     if (fresh && !local.initialize({})) return 1;
     if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
     auto sign = [&](codec::Bytes message) {
@@ -239,10 +239,10 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     }
     if (follow && !retry) return 1;
     if (retry && !void_views && !fresh && !voter.recover()) {
-        std::cerr << "Cannot recover node journal, refusing to start\n";
+        node_log() << "Cannot recover node journal, refusing to start\n";
         return 1;
     }
-    if (retry && !fresh) std::cerr << "Recovered journal at height " << local.height().value() << '\n';
+    if (retry && !fresh) node_log() << "Recovered journal at height " << local.height().value() << '\n';
     std::map<std::string_view, Listener> listeners;
     for (auto& route : routes) {
         if (!route.address.starts_with("listen:")) continue;
@@ -338,7 +338,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     auto check_clock = [&] {
         auto now = offset();
         if (abs(now - previous) >= seconds(1))
-            std::cerr << "Wall clock stepped by " << duration_cast<milliseconds>(now - previous).count()
+            node_log() << "Wall clock stepped by " << duration_cast<milliseconds>(now - previous).count()
                       << " ms, retaining monotonic deadlines and vote history\n";
         previous = now;
     };
@@ -346,7 +346,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     uint32_t stream = 5;
     for (;;) {
         if (stopping) {
-            std::cerr << "Stopping node at a round boundary\n";
+            node_log() << "Stopping node at a round boundary\n";
             return 0;
         }
         check_clock();
@@ -400,12 +400,14 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         bool dropped = false;
         for (auto& route : routes) {
             if (route.link && route.link->peer.disconnected) {
+                node_log() << "Peer disconnected route=" << (&route - routes.data()) << '\n';
                 route.link.reset();
                 route.retry_at = steady_clock::now() + seconds(3);
                 dropped = true;
             }
         }
         if (dropped) continue;
+        node_log() << "Restarting peer connections count=" << peers.size() << '\n';
         for (auto& route : routes) route.link.reset();
         stream = 5;
         sleep(1);

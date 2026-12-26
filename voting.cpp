@@ -4,6 +4,9 @@
 #include "seal.hpp"
 #include <algorithm>
 #include <boost/endian/conversion.hpp>
+#include <chrono>
+#include <ctime>
+#include <iomanip>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
@@ -13,6 +16,18 @@
 namespace n42 {
 using namespace codec;
 using namespace boost::endian;
+
+std::ostream& node_log() {
+    using namespace std::chrono;
+    auto now = system_clock::now();
+    auto second = floor<seconds>(now);
+    auto t = system_clock::to_time_t(second);
+    std::tm utc{};
+    gmtime_r(&t, &utc);
+    auto us = duration_cast<microseconds>(now - second).count();
+    return std::cerr << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S.") << std::setfill('0')
+                     << std::setw(6) << us << std::setfill(' ') << "Z ";
+}
 
 namespace {
 bool above_floor(uint64_t view) {
@@ -83,7 +98,7 @@ auto journal(const RoundOne& voter, uint64_t prepared) {
 bool persist(const std::filesystem::path& path, Bytes bytes) {
     auto result = save_headers(path, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
     if (result == PublishResult::synced) return true;
-    std::cerr << (result == PublishResult::renamed_unsynced ? "Cannot sync " : "Cannot write ")
+    node_log() << (result == PublishResult::renamed_unsynced ? "Cannot sync " : "Cannot write ")
               << path.filename().string() << ", check free space and permissions\n";
     return false;
 }

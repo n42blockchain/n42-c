@@ -338,6 +338,8 @@ To sign inside the node, use a disposable committee and an empty voter directory
 
 Omit `--new` to resume. The voter saves and syncs each vote reservation before sending its signature. The same stop views, pinned routes and void views apply to both commands.
 
+The node writes UTC timestamps with microseconds to standard error. For live votes, compare the proposal, replay, vote and Prepared lines by view. Repeated deliveries can report an existing vote. A reported clock step leaves the vote history and monotonic deadlines intact. Use SIGINT or SIGTERM to stop `run` at a round boundary. After SIGKILL, resume the same directory without `--new`.
+
 To follow without a committee key, use a separate empty directory. Keep the Noise transport identity when peers pin it.
 
 ```sh
