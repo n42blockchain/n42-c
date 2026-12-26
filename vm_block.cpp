@@ -520,14 +520,16 @@ static std::optional<PeerSocket::Publication> next_consensus(
                 stale = item.held_view < current;
                 return stale;
             }
-            if (item.inspected_timeout) return false;
             auto decoded = decode_consensus_gossip(item.packet);
             Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
             if (bare.size() >= 13) {
                 auto view = boost::endian::load_little_u64(bare.data() + 5);
                 if (item.replay_after && view >= current &&
                     (view != current || finalized < item.replay_after)) return false;
-                if (is_vote(bare) || item.replay_after) stale = view < current;
+                // An old share cannot count again, but its HighQC can still raise the lock.
+                if (item.inspected_timeout) return stale = view < current;
+                if (bare[0] == 5) stale = view < current && !timeout_with_qc(bare, finalized + 1);
+                else if (is_vote(bare) || item.replay_after) stale = view < current;
                 else if (bare[0] == 1 || bare[0] == 4 || bare[0] == 7)
                     stale = finalized && view <= finalized;
             }

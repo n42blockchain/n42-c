@@ -1376,6 +1376,13 @@ int main(int argc, char** argv) {
                                 remote.send_all(frame(id, 4, response));
                         };
                         if (saved) {
+                            // The old view 3 shares carry Start or the finalized view 2 QC.
+                            int space = 65536;
+                            CHECK(!setsockopt(sockets[1], SOL_SOCKET, SO_SNDBUF, &space, sizeof space));
+                            Data backlog;
+                            for (int i = 0; i < 33; ++i)
+                                append(backlog, publication(topic, i % 2 ? timeout0 : timeout2));
+                            CHECK(remote.send_all(frame(2, 0, backlog)));
                             CHECK(send(decide) && reply(3));
                         } else CHECK(send(offer) && reply(3) && send(offer) && reply(5) && send(prepared) && reply(7));
                     }
