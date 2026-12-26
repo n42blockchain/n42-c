@@ -11,9 +11,16 @@ namespace vmstate = evmone::state;
 std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
                                         std::string* reason, evmc_vm* tracer) {
     auto tx = decode_transaction(raw, chain, h.limit);
-    if (!tx || h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit) return {};
-    auto sender = recover_sender(*tx);
+    auto sender = tx ? recover_sender(*tx) : std::nullopt;
     if (!sender) return {};
+    return execute_contract(accounts, gas, h, chain, Signed{std::move(*tx), *sender}, reason, tracer);
+}
+
+std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain,
+                                        const Signed& known, std::string* reason, evmc_vm* tracer) {
+    const auto* tx = &known.tx;
+    const auto* sender = &known.sender;
+    if (h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit) return {};
 
     vmstate::Transaction input{};
     input.type = static_cast<vmstate::Transaction::Type>(tx->type);

@@ -71,6 +71,8 @@ class ProfileVoter {
     std::nullopt_t drop_route(PeerSocket* peer) const;
     bool remember(Confirmed&& confirmed) const;
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
+    struct Executions;
+    std::shared_ptr<Executions> executions; // Empty unless share_executions was called.
     struct BuildContext;
     std::optional<Certificate> history(RoundOne& voter, ReplayVM& vm, std::vector<codec::Data>& blocks,
         std::optional<codec::Hash>& anchor, codec::Data* proof, uint64_t* persisted_view, codec::Data* high = nullptr) const;
@@ -83,6 +85,10 @@ public:
     ProfileVoter(RoundOne voter, const boost::json::object& config, Pool* pool = nullptr);
     // Stop all users of the returned reference before the index is discarded.
     Rpc& enable_rpc(const RpcLimits& limits, std::function<void()> stop);
+    // Experimental. Execute each block once and recover its senders on that many threads. Throws except on test chains.
+    void share_executions(unsigned threads);
+    struct ExecutionCount { size_t blocks, reused; };
+    ExecutionCount execution_count() const;
     void serve(PeerSocket& peer) const;
     std::optional<uint64_t> recover_view(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint32_t stream, uint64_t current) const;
@@ -212,8 +218,9 @@ struct BlockResult {
 };
 
 // In offline replay, the next header commits this block's execution results. With `refused` the transactions that
-// cannot be in the block are left out and named there, instead of failing it.
+// cannot be in the block are left out and named there, instead of failing it. `senders` holds them all, or none.
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
-    const Header* child = nullptr, codec::Data* journal = nullptr, std::vector<size_t>* refused = nullptr);
+    const Header* child = nullptr, codec::Data* journal = nullptr, std::vector<size_t>* refused = nullptr,
+    std::span<const Signed> senders = {});
 }

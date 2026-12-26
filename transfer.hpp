@@ -1,6 +1,7 @@
 #pragma once
 #include "accounts.hpp"
 #include "execution.hpp"
+#include "transaction.hpp"
 
 namespace n42 {
 bool precompile(const Address& to);
@@ -13,4 +14,6 @@ struct TransferGas {
 // Unsupported or invalid transactions leave both accounts and gas untouched.
 std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, const Header& h,
                                         uint64_t chain, codec::Bytes raw);
+// The same with the sender recovered before.
+std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, const Header& h, const Signed& known);
 }

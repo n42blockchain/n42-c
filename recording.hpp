@@ -1,5 +1,6 @@
 #pragma once
 #include "execution.hpp"
+#include "transaction.hpp"
 #include <boost/json/object.hpp>
 #include <functional>
 #include <istream>
@@ -22,9 +23,17 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
                                                 uint64_t* failed_row = nullptr,
                                                 std::optional<uint64_t>* unexpected_height = nullptr);
 
+// Spares a voter the second check of a body and the second recovery of its senders.
+struct SharedWork {
+    unsigned threads;
+    std::function<bool(codec::Bytes)> checked; // These exact block bytes passed before. The visitor gets no body then.
+    std::vector<Signed> senders; // Of the body that the visitor gets.
+};
+
 // With a verified checkpoint, the first body must match its certified header.
 bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const codec::Data> blocks,
-                        const codec::Hash& head, const BlockVisitor& visit, const codec::Hash* saved = nullptr);
+                        const codec::Hash& head, const BlockVisitor& visit, const codec::Hash* saved = nullptr,
+                        SharedWork* shared = nullptr);
 
 class PeerSocket;
 // Stage visitor effects privately until the complete range matches a trusted head.

@@ -15,6 +15,7 @@
 #include "journal.hpp"
 #include "system_calls.hpp"
 #include <algorithm>
+#include <atomic>
 #include <boost/algorithm/hex.hpp>
 #include <iostream>
 #include <chrono>
@@ -46,16 +47,20 @@ bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec
     return true;
 }
 
+static void log_failure(const Header& h, std::string_view transaction, std::string_view reason) {
+    std::string hash = "0x";
+    boost::algorithm::hex_lower(h.hash.begin(), h.hash.end(), std::back_inserter(hash));
+    node_log() << "Execution failed height=" << h.number << " hash=" << hash << " tx=" << transaction
+              << " reason=" << reason << '\n';
+}
+
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
-    const Header* child, codec::Data* journal, std::vector<size_t>* refused) {
+    const Header* child, codec::Data* journal, std::vector<size_t>* refused, std::span<const Signed> senders) {
+    if (!senders.empty() && senders.size() != raw.size()) throw std::logic_error("senders of another block");
     BlockResult result;
     auto fail = [&](const Header& offending, std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
-        std::string hash = "0x";
-        boost::algorithm::hex_lower(offending.hash.begin(), offending.hash.end(), std::back_inserter(hash));
-        node_log() << "Execution failed height=" << offending.number << " hash=" << hash
-                  << " tx=" << (transaction ? std::to_string(result.receipts.size()) : "none")
-                  << " reason=" << reason << '\n';
+        log_failure(offending, transaction ? std::to_string(result.receipts.size()) : "none", reason);
         return {};
     };
     auto staged = accounts;
@@ -63,10 +68,12 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     result.receipts.reserve(raw.size());
     TransferGas gas;
     for (const auto& bytes : raw) {
-        auto receipt = execute_transfer(staged, gas, h, chain, bytes);
+        const auto* known = senders.empty() ? nullptr : &senders[&bytes - raw.data()];
+        auto receipt = known ? execute_transfer(staged, gas, h, *known) : execute_transfer(staged, gas, h, chain, bytes);
         if (!receipt) {
             std::string reason;
-            receipt = execute_contract(staged, gas, h, chain, bytes, &reason);
+            receipt = known ? execute_contract(staged, gas, h, chain, *known, &reason)
+                            : execute_contract(staged, gas, h, chain, bytes, &reason);
             if (!receipt && refused) {
                 refused->push_back(&bytes - raw.data());
                 continue;
@@ -138,6 +145,13 @@ struct ProfileVoter::Confirmed {
         std::vector<Receipt> receipts;
     };
     std::optional<Applied> applied{};
+    Hash block{}; // The one that follows this state, if known.
+    uint64_t id = next_id(); // Tells the states that forks borrow apart.
+
+    static uint64_t next_id() {
+        static std::atomic<uint64_t> last;
+        return ++last;
+    }
 
     void after_execution(const Accounts& accounts, const Pool* pool) {
         if (!pool || !pool->size()) return;
@@ -145,6 +159,95 @@ struct ProfileVoter::Confirmed {
             if (pool->next_nonce(key)) senders.emplace_back(key, SenderState{account.nonce, account.balance, !account.code.empty()});
     }
 };
+
+// What the last blocks did, for the later steps of the same round. An entry belongs to the exact bytes of its block,
+// which hold the parent's hash and the state root before it. Its state borrows the confirmed one, so it ends when that leaves its branch.
+struct ProfileVoter::Executions {
+    struct One {
+        Header header; // Its state_root is the root before this block.
+        Data bytes;
+        Accounts accounts;
+        StateTree state;
+        std::vector<Receipt> receipts{};
+        Header next{}; // Only the fields that the next header repeats.
+    };
+    static constexpr size_t most = 8;
+    unsigned threads;
+    uint64_t base{}; // Id of the borrowed state. Zero when the states borrow nothing.
+    std::vector<std::shared_ptr<const One>> kept{};
+    ExecutionCount count{};
+
+    void borrow(uint64_t id) {
+        if (id != base) kept.clear();
+        base = id;
+    }
+
+    std::shared_ptr<const One> find(Bytes block) const {
+        auto it = std::ranges::find_if(kept, [&](const auto& one) { return std::ranges::equal(one->bytes, block); });
+        return it == kept.end() ? nullptr : *it;
+    }
+
+    // Empty raw data stands for a checked block.
+    std::shared_ptr<const One> run(const Header& h, Bytes bytes, const Accounts& accounts, const StateTree& state,
+        uint64_t chain, std::span<const Data> raw, std::span<const Reward> paid, std::span<const Signed> senders) {
+        if (h.state_root != state.root()) return {};
+        if (auto one = find(bytes)) {
+            ++count.reused;
+            return one;
+        }
+        auto one = std::make_shared<One>(One{h, {}, accounts, state});
+        auto result = execute_block(one->accounts, one->state, h, chain, raw, paid, nullptr, nullptr, nullptr, senders);
+        if (!result) return {};
+        one->bytes.assign(bytes.begin(), bytes.end());
+        keep(one, std::move(*result));
+        return one;
+    }
+
+    void keep(const std::shared_ptr<One>& one, BlockResult result) {
+        auto& next = one->next;
+        next.state_root = one->state.root();
+        next.used = result.used;
+        next.requests_hash = result.requests;
+        next.receipts_root = receipts_root(result.receipts);
+        next.bloom = logs_bloom(result.receipts);
+        one->receipts = std::move(result.receipts);
+        ++count.blocks;
+        if (kept.size() == most) kept.erase(kept.begin());
+        kept.push_back(one);
+    }
+
+    // Keep the decided block and what follows it.
+    void decided(const Confirmed& state) {
+        borrow(state.id);
+        std::set<Hash> line{state.block};
+        std::erase_if(kept, [&](const auto& one) {
+            if (one->header.hash != state.block && !line.contains(one->header.parent)) return true;
+            line.insert(one->header.hash);
+            return false;
+        });
+    }
+};
+
+void ProfileVoter::share_executions(unsigned threads) {
+    // No chain with real seats may depend on this.
+    const auto chain = local.chain_id;
+    if (!threads || (chain != 7742 && chain != 1220 && (chain < 1300 || chain > 1399)))
+        throw std::invalid_argument("shared executions are for test chains only");
+    executions = std::make_shared<Executions>(Executions{threads});
+}
+
+ProfileVoter::ExecutionCount ProfileVoter::execution_count() const {
+    return executions ? executions->count : ExecutionCount{};
+}
+
+static const char* mismatch(const Header& child, const Header& expected) {
+    if (child.used != expected.used) return "gas used mismatch";
+    if (child.requests_hash != expected.requests_hash) return "requests hash mismatch";
+    if (child.receipts_root != expected.receipts_root) return "receipts root mismatch";
+    if (child.bloom != expected.bloom) return "logs bloom mismatch";
+    if (child.state_root != expected.state_root) return "state root mismatch";
+    return nullptr;
+}
 
 // RPC reads the state after the last decision. The voter checkpoint precedes that block.
 struct ProfileVoter::Queries {
@@ -284,12 +387,17 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     confirmed.senders.clear();
     // Decision files are the durable suffix. A failed snapshot leaves the previous one usable.
     if (cached) {
-        if (cached.use_count() > 1) cached = std::make_shared<Confirmed>(*cached);
+        if (cached.use_count() > 1) {
+            cached = std::make_shared<Confirmed>(*cached);
+            cached->id = Confirmed::next_id();
+        }
         confirmed.accounts.commit_to(cached->accounts);
         confirmed.tree.commit_to(cached->tree);
         cached->height = confirmed.height;
+        cached->block = confirmed.block;
     } else cached = std::make_shared<Confirmed>(std::move(confirmed));
     auto& current = *cached;
+    if (executions) executions->decided(current);
     // Scale the interval with live state, bounded to limit restart work.
     const auto interval = std::clamp<size_t>(current.tree.live() / 96, 32, 256);
     if (!current.snapshot || (current.snapshot == 1 && current.height > 1) ||
@@ -381,8 +489,45 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     if (blocks.empty()) return tip;
     // Recovery may also replay an uncommitted lock above the published tip.
     const auto target = persisted_view ? tip->block : head;
+    SharedWork work{};
+    std::shared_ptr<const Executions::One> last_run; // The state after it is the current one.
+    size_t visited = 0;
+    if (executions) {
+        executions->borrow(cached ? cached->id : 0);
+        work.threads = executions->threads;
+        work.checked = [&](Bytes block) { return executions->find(block) != nullptr; };
+    }
     if (!verify_local_chain(genesis, genesis_header, blocks, head, [&](const Header& h, const Header* child,
                 std::span<const Data> raw, std::span<const Reward> paid) {
+            if (executions) {
+                const auto& accounts = last_run ? last_run->accounts : vm.accounts;
+                const auto& state = last_run ? last_run->state : vm.state;
+                if (confirmed && h.hash == target) {
+                    *confirmed = {h.number, 0, accounts, state};
+                    confirmed->block = h.hash;
+                }
+                auto run = executions->run(h, blocks[visited++], accounts, state, vm.chain_id, raw, paid, work.senders);
+                const auto* reason = run && child ? mismatch(*child, run->next) : nullptr;
+                if (reason) log_failure(*child, "none", reason);
+                if (!run || reason) {
+                    if (child && child->hash == head && !candidate.empty()) refused_child = true;
+                    return false;
+                }
+                last_run = run;
+                if (build && !child) {
+                    build->parent = h;
+                    build->child = run->next;
+                }
+                if (confirmed && h.hash == target) {
+                    if (!queries || !queries->rpc.ready) {
+                        std::unique_lock<StateLock> guard;
+                        if (queries) guard = std::unique_lock(queries->lock);
+                        confirmed->after_execution(run->accounts, pending_pool);
+                    } else if (!child && run->accounts.is_fork() && h.number == queries->height + 1)
+                        confirmed->applied.emplace(run->accounts, run->receipts);
+                }
+                return true;
+            }
             // Each header certifies the state before its own execution.
             if (confirmed && h.hash == target) *confirmed = {h.number, 0, vm.accounts, vm.state};
             if (build && !child) {
@@ -415,7 +560,11 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             }
             if (child && child->hash == head && !candidate.empty()) refused_child = true;
             return false;
-        }, anchor ? &*anchor : nullptr)) return {};
+        }, anchor ? &*anchor : nullptr, executions ? &work : nullptr)) return {};
+    if (build && last_run) {
+        vm.accounts = last_run->accounts;
+        vm.state = last_run->state;
+    }
     if (build) build->vm.emplace(std::move(vm));
     // Under the write lock accept only the revalidated lock or the exact new body.
     if (saved && saved < blocks.size()) prior = std::move(blocks[saved - 1]);
@@ -1619,6 +1768,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto rewards = block_rewards(maker, faucet, quantity(hs.at("devBlockReward")));
     auto paid = encode_rewards(rewards);
     std::vector<Data> picked, selected;
+    std::vector<Signed> senders;
     if (pending_pool && batch == Batch::contract_pool && transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
         auto state = [&](const Address& address) { return sender_state(build.vm->accounts, address); };
@@ -1635,17 +1785,23 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         InclusionState inclusion;
         uint64_t remaining = h.limit;
         size_t space = 64 << 20;
+        std::vector<std::optional<Signed>> known;
+        if (executions) known = recover_all(transactions, local.chain_id, h.limit, executions->threads);
         for (const auto& raw : transactions) {
             if (selected.size() == h.limit / minimum_tx_gas) break;
             if (raw.size() > space) continue;
-            auto tx = decode_transaction(raw, local.chain_id, h.limit);
+            auto* signed_tx = known.empty() ? nullptr : &known[&raw - transactions.data()];
+            if (signed_tx && !*signed_tx) continue;
+            std::optional<Transaction> decoded;
+            if (!signed_tx) decoded = decode_transaction(raw, local.chain_id, h.limit);
+            const auto* tx = signed_tx ? &(*signed_tx)->tx : decoded ? &*decoded : nullptr;
             if (!tx || !tx->chain || tx->gas > remaining) continue;
             const bool builtin = tx->to && precompile(*tx->to);
             auto target = tx->to ? accounts.find(*tx->to) : accounts.end();
             if (tx->type == 4 || !tx->to || builtin || (target != accounts.end() && !target->second.code.empty())) {
                 if (batch != Batch::contract_pool) continue;
             }
-            auto sender = recover_sender(*tx);
+            auto sender = signed_tx ? std::optional((*signed_tx)->sender) : recover_sender(*tx);
             if (!sender || !check_gas(*tx, *sender, h.fee)) continue;
             auto payer = accounts.find(*sender);
             if (payer == accounts.end()) continue;
@@ -1654,6 +1810,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             remaining -= tx->gas;
             space -= raw.size();
             selected.push_back(raw);
+            if (signed_tx) senders.push_back(std::move(**signed_tx));
         }
         transactions = selected;
     }
@@ -1688,11 +1845,19 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     append(body, list(paid));
     auto block = list(body);
     if (block.size() > 64 << 20) return {};
+    std::optional<BlockResult> done;
     if (!transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
         std::vector<size_t> refused;
-        const bool valid = bool(execute_block(build.vm->accounts, build.vm->state, *header, local.chain_id, transactions,
-                                              rewards, nullptr, nullptr, &refused));
+        if (executions && senders.empty()) {
+            for (auto& one : recover_all(transactions, local.chain_id, h.limit, executions->threads)) {
+                if (!one) return {};
+                senders.push_back(std::move(*one));
+            }
+        }
+        done = execute_block(build.vm->accounts, build.vm->state, *header, local.chain_id, transactions,
+                             rewards, nullptr, nullptr, &refused, senders);
+        const bool valid = done.has_value();
         if (!valid || !refused.empty()) {
             if (picked.empty()) return {};
             std::vector<Data> rest;
@@ -1716,6 +1881,13 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto seal = sign(header->seal_hash);
     if (!verify_bls_signature(local.voter_key, header->seal_hash, seal)) return {};
     std::ranges::copy(seal, block.begin() + (block.size() - body.size()) + seal_offset);
+    if (executions && done) {
+        // The seal is no input of the execution.
+        executions->borrow(cached ? cached->id : 0);
+        auto sealed = block_header(block).value();
+        executions->keep(std::make_shared<Executions::One>(Executions::One{std::move(sealed), block,
+            std::move(build.vm->accounts), std::move(build.vm->state)}), std::move(*done));
+    }
     return block;
 }
 

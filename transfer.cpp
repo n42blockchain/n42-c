@@ -35,6 +35,16 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     if (target != accounts.end() && !target->second.code.empty()) return {};
     auto from = recover_sender(*tx);
     if (!from) return {};
+    return execute_transfer(accounts, gas, h, {std::move(*tx), *from});
+}
+
+std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, const Header& h, const Signed& known) {
+    const auto* tx = &known.tx;
+    const auto* from = &known.sender;
+    if (tx->type == 4 || !tx->to || precompile(*tx->to)) return {};
+    const auto& to = *tx->to;
+    auto target = accounts.find(to);
+    if (target != accounts.end() && !target->second.code.empty()) return {};
     auto cost = check_gas(*tx, *from, h.fee);
     const auto regular = std::min<uint64_t>(tx->gas, 1 << 24);
     if (!cost || gas.regular > h.limit - regular ||

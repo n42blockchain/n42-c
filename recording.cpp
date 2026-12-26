@@ -98,7 +98,8 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 std::optional<uint64_t>* unexpected_height,
                                                 std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
                                                 std::vector<Data>* headers = nullptr, std::span<const Data> local = {},
-                                                uint64_t anchor = 0, const Hash* saved = nullptr, const Header* trusted_zero = nullptr) try {
+                                                uint64_t anchor = 0, const Hash* saved = nullptr, const Header* trusted_zero = nullptr,
+                                                SharedWork* shared = nullptr) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
@@ -131,9 +132,11 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     const auto chain_id = config.at("chainId").to_number<uint64_t>();
     std::vector<Reward> paid;
     std::vector<Data> raw;
+    bool checked = false;
     auto body_ok = [&](const Header* child) {
         const auto& h = chain.back();
         if (h.number && h.number <= headers_only) return child && (!visit || visit(h, child, {}, {}));
+        if (checked) return visit(h, child, {}, {});
         return !h.number || (check_rewards(h, block_rewards(h.maker, faucet, reward), paid) &&
                              transaction_root(raw) == h.tx_root && (!visit || visit(h, child, raw, paid)));
     };
@@ -159,6 +162,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         if (!body_ok(&h)) return false;
         raw.clear();
         paid.clear();
+        checked = false;
         chain.push_back(std::move(h));
         ++stats.blocks;
         return true;
@@ -172,6 +176,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         return true;
     };
     auto accept_body = [&](Bytes encoded) {
+        const auto block = encoded;
         auto fields = take(encoded, true).value();
         if (!encoded.empty()) return false;
         auto header = take(fields, true).value();
@@ -185,9 +190,23 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             if (stats.blocks > headers->size()) headers->push_back(std::move(encoded_header));
             else if (headers->back() != encoded_header) return false;
         }
+        if (shared && shared->checked(block)) {
+            checked = true;
+            return true;
+        }
         while (!txs.empty()) {
             auto tx = take(txs).value();
-            if (raw.size() >= chain.back().limit / minimum_tx_gas || !accept_tx(Data(tx.begin(), tx.end()))) return false;
+            if (raw.size() >= chain.back().limit / minimum_tx_gas) return false;
+            if (shared) raw.emplace_back(tx.begin(), tx.end());
+            else if (!accept_tx(Data(tx.begin(), tx.end()))) return false;
+        }
+        if (shared) {
+            shared->senders.clear();
+            for (auto& known : recover_all(raw, chain_id, chain.back().limit, shared->threads)) {
+                if (!known || !check_gas(known->tx, known->sender, chain.back().fee)) return false;
+                shared->senders.push_back(std::move(*known));
+            }
+            stats.transactions += raw.size();
         }
         while (!rewards.empty()) {
             auto entry = take(rewards, true).value();
@@ -268,9 +287,9 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
 }
 
 bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const Data> blocks,
-                        const Hash& head, const BlockVisitor& visit, const Hash* saved) {
+                        const Hash& head, const BlockVisitor& visit, const Hash* saved, SharedWork* shared) {
     return visit && verify_blocks(genesis, nullptr, head, visit, 0, nullptr, nullptr, nullptr,
-                                  {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved, &zero).has_value();
+                                  {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved, &zero, shared).has_value();
 }
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
