@@ -6,6 +6,8 @@
 namespace n42 {
 class PeerSocket;
 class Pool;
+class Rpc;
+struct RpcLimits;
 struct ReplayVM {
     explicit ReplayVM(uint64_t chain) : chain_id(chain) {}
     explicit ReplayVM(const boost::json::object& genesis, bool record = false, bool snapshots = false);
@@ -23,6 +25,8 @@ struct ReplayVM {
 class ProfileVoter {
     RoundOne local;
     Pool* pending_pool;
+    struct Queries;
+    std::shared_ptr<Queries> queries;
     boost::json::object genesis;
     Header genesis_header;
     std::vector<Address> members;
@@ -59,6 +63,7 @@ class ProfileVoter {
 public:
     // Throws on invalid trusted genesis or signer configuration.
     ProfileVoter(RoundOne voter, const boost::json::object& config, Pool* pool = nullptr);
+    Rpc& enable_rpc(const RpcLimits& limits);
     void serve(PeerSocket& peer) const;
     std::optional<uint64_t> recover_view(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint32_t stream, uint64_t current) const;

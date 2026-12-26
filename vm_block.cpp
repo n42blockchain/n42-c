@@ -8,6 +8,7 @@
 #include "checkpoint.hpp"
 #include "peer.hpp"
 #include "pool.hpp"
+#include "rpc.hpp"
 #include "recording.hpp"
 #include "seal.hpp"
 #include "contract.hpp"
@@ -127,6 +128,11 @@ struct ProfileVoter::Confirmed {
     Accounts accounts;
     StateTree tree;
     std::vector<std::pair<Address, SenderState>> senders{};
+    struct Applied {
+        Accounts after;
+        std::vector<Receipt> receipts;
+    };
+    std::optional<Applied> applied{};
 
     void after_execution(const Accounts& accounts, const Pool* pool) {
         if (!pool || !pool->size()) return;
@@ -135,9 +141,61 @@ struct ProfileVoter::Confirmed {
     }
 };
 
+// RPC reads the state after the last decision. The voter checkpoint precedes that block.
+struct ProfileVoter::Queries {
+    ReplayVM vm;
+    StateLock lock;
+    Rpc rpc;
+    uint64_t height{};
+
+    Queries(const boost::json::object& genesis, Pool* pool, const RpcLimits& limits)
+        : vm(genesis), rpc(vm.chain_id, vm.accounts, pool, limits) {
+        rpc.lock = &lock;
+    }
+
+    void advance(const RoundOne& local, Confirmed& tip, Pool* pool) {
+        while (height < tip.height) {
+            auto block = rpc_block(local.recent(height + 1, nullptr, {}));
+            if (!block || block->header.state_root != vm.state.root())
+                throw std::runtime_error("Cannot load final RPC block");
+            auto after = vm.accounts.fork();
+            if (tip.applied && height + 1 == tip.height) {
+                after = std::move(tip.applied->after);
+                vm.state.apply(changes(vm.accounts.fork(), after));
+                block->receipts = std::move(tip.applied->receipts);
+                tip.applied.reset();
+            } else {
+                // Startup and range imports must also fill the history before the tip.
+                auto result = execute_block(after, vm.state, block->header, vm.chain_id,
+                                            block->transactions, block->rewards);
+                if (!result) throw std::runtime_error("Cannot execute final RPC block");
+                block->receipts = std::move(result->receipts);
+            }
+            block->undo = undo(vm.accounts, after);
+            std::lock_guard guard(lock);
+            if (pool) {
+                Confirmed changed;
+                changed.after_execution(after, pool);
+                pool->advance(changed.senders);
+            }
+            after.commit_to(vm.accounts);
+            if (!rpc.add(std::move(*block))) throw std::runtime_error("Cannot index final RPC block");
+            ++height;
+        }
+    }
+};
+
+Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits) {
+    queries = std::make_shared<Queries>(genesis, pending_pool, limits);
+    if (!queries->rpc.add({genesis_header, block_zero(genesis)->size(), {}, {}, {}}) || !recover())
+        throw std::runtime_error("Cannot recover RPC state");
+    return queries->rpc;
+}
+
 bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!confirmed.height) return false;
-    if (pending_pool) pending_pool->advance(confirmed.senders);
+    if (queries) queries->advance(local, confirmed, pending_pool);
+    else if (pending_pool) pending_pool->advance(confirmed.senders);
     confirmed.senders.clear();
     // Decision files are the durable suffix. A failed snapshot leaves the previous one usable.
     if (cached) {
@@ -249,8 +307,16 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
                 next.bloom = logs_bloom(result->receipts);
                 return true;
             }
+            // Keep the validated working fork until the journal publishes this decision.
+            if (queries && confirmed && h.hash == target && !child && vm.accounts.is_fork() &&
+                h.number == queries->height + 1) {
+                auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, raw, paid);
+                if (!result) return false;
+                confirmed->applied.emplace(std::move(vm.accounts), std::move(result->receipts));
+                return true;
+            }
             if (vm.apply(h, child, raw, paid)) {
-                if (confirmed && h.hash == target) confirmed->after_execution(vm.accounts, pending_pool);
+                if (!queries && confirmed && h.hash == target) confirmed->after_execution(vm.accounts, pending_pool);
                 return true;
             }
             if (child && child->hash == head && !candidate.empty()) refused_child = true;
@@ -1359,6 +1425,8 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     if (pending_pool && batch == Batch::contract_pool && transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
         auto state = [&](const Address& address) { return sender_state(build.vm->accounts, address); };
+        std::unique_lock<StateLock> guard;
+        if (queries) guard = std::unique_lock(queries->lock);
         PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, h.fee); });
         picked = pending_pool->pick(state, h.number, h.fee, h.limit, (64 << 20) - 16384);
         transactions = picked;
@@ -1494,6 +1562,8 @@ std::optional<uint64_t> ProfileVoter::run_views(
             auto fee = next_fee(parent.parent.fee, parent.parent.used, parent.parent.limit);
             if (!fee) return {};
             auto state = [&](const Address& address) { return sender_state(parent.vm->accounts, address); };
+            std::unique_lock<StateLock> guard;
+            if (queries) guard = std::unique_lock(queries->lock);
             PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, *fee); });
         }
         auto before = finalized;
@@ -1808,7 +1878,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
             if (child) return vm.apply(h, child, raw, paid);
             auto probe = vm;
             if (!probe.apply(h, nullptr, raw, paid)) return false;
-            confirmed.after_execution(probe.accounts, pending_pool);
+            if (!queries) confirmed.after_execution(probe.accounts, pending_pool);
             return true;
         }, anchor ? &*anchor : nullptr)) return false;
     confirmed.height = last->number;

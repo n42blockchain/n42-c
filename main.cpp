@@ -8,6 +8,8 @@
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
 #include "pool.hpp"
+#include "rpc.hpp"
+#include "http.hpp"
 #include <blst.h>
 #include <openssl/crypto.h>
 #include <fcntl.h>
@@ -166,10 +168,20 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     ProfileVoter voter(local, genesis, follow ? nullptr : &pool);
     const bool fresh = std::string_view(argv[argc - 1]) == "--new";
     if (fresh) --argc;
-    const bool named = std::string_view(argv[6]) == "--noise-key";
-    int first = named ? 8 : 6;
+    uint16_t port{};
+    RpcLimits limits;
+    int options = 6;
+    if (internal && options < argc && std::string_view(argv[options]) == "--rpc-port") {
+        if (++options == argc || !number(argv[options++], port)) return 1;
+        if (options < argc && std::string_view(argv[options]) == "--rpc-states") {
+            if (++options == argc || !number(argv[options++], limits.states) || limits.states > limits.blocks) return 1;
+        }
+    }
+    if (options >= argc) return 1;
+    const bool named = std::string_view(argv[options]) == "--noise-key";
+    int first = options + (named ? 2 : 0);
     if (argc <= first) return 1;
-    NoiseIdentity sender = named ? NoiseIdentity(argv[7]) : NoiseIdentity();
+    NoiseIdentity sender = named ? NoiseIdentity(argv[options + 1]) : NoiseIdentity();
     if (named) node_log() << "Peer ID " << sender.peer_id() << '\n';
     if (fresh && !local.initialize({})) return 1;
     if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
@@ -247,7 +259,16 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (route.pin.size() != 32 && route.pin.size() != 33) return 1;
     }
     if (follow && !retry) return 1;
-    if (retry && !void_views && !fresh && !voter.recover()) {
+    std::optional<HttpServer> server;
+    if (port) {
+        auto& rpc = voter.enable_rpc(limits);
+        server.emplace([&rpc](std::string_view text) { return rpc.answer(text); }, port, "127.0.0.1", HttpLimits{}, [&rpc] {
+            auto session = std::make_shared<RpcSession>(rpc);
+            return HttpSession{[session](std::string_view text) { return session->answer(text); },
+                               [session] { return session->news(); }};
+        });
+        node_log() << "RPC listening on 127.0.0.1:" << server->port() << '\n';
+    } else if (retry && !void_views && !fresh && !voter.recover()) {
         node_log() << "Cannot recover node journal, refusing to start\n";
         return 1;
     }
@@ -483,8 +504,8 @@ static int run(int argc, char** argv) try {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:[IPv4:]PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
-                     "       n42-c run GENESIS DIRECTORY --follow forever [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
-                     "       n42-c run GENESIS DIRECTORY BLS_KEY_FILE (STOP_VIEW | forever) [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
+                     "       n42-c run GENESIS DIRECTORY --follow forever [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
+                     "       n42-c run GENESIS DIRECTORY BLS_KEY_FILE (STOP_VIEW | forever) [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) [--noise-key FILE] (yamux:FD | tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"

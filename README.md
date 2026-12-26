@@ -682,7 +682,15 @@ Run `ctest --test-dir build -R '^pool$' -V` for the fixed cases and 6,000 seeded
 
 ### Answer JSON-RPC queries
 
-`Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. It needs the VM build. It has no transport or threads and is not yet connected to the CLI. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it. Give each block its `undo(before, after)` from `accounts.hpp` as well, where `after` may be the working fork of `before`, to make the states before it available.
+`Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. The VM build of `run` can serve HTTP and WebSocket requests on the same loopback port. The server is off by default. Put `--rpc-port PORT` before the Noise key and peer addresses. Use `--rpc-states N` directly after the port to keep up to N earlier states (1–4096, default 128). For an explorer, start with 1024.
+
+```sh
+./build/vm/n42-c run GENESIS DIRECTORY --follow forever --rpc-port 8545 --rpc-states 1024 --noise-key NOISE_PEM tcp:PORT noise:PUBLIC_KEY
+```
+
+The listener binds to `127.0.0.1` and opens after the node rebuilds the index from committed blocks. Restart time grows with the length of the journal. A follower serves queries without a transaction pool. A voter accepts transactions into its pool. For transaction traces use `debug_traceTransaction` with `callTracer`.
+
+To use the library directly, supply your own transport. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it. Give each block its `undo(before, after)` from `accounts.hpp` as well, where `after` may be the working fork of `before`, to make the states before it available.
 
 Set `lock` to a `StateLock` to call `answer` from several threads, and hold it to change the accounts or the pool and to call `add`. Each call of a request takes the lock anew, and an estimate takes it anew for each execution. A change goes before all waiting queries, so it waits for one call or execution at most.
 

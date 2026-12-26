@@ -16,6 +16,7 @@
 #include "checkpoint.hpp"
 #include "peer.hpp"
 #include "pool.hpp"
+#include "rpc.hpp"
 #include "peer_test_chunk.hpp"
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -177,6 +178,19 @@ int main(int argc, char** argv) {
         RoundOne b{dir / "b", vm.chain_id, genesis, unhex(members[1].at("blsKey").as_string())};
         CHECK(fs::create_directory(a.directory) && a.initialize({}));
         CHECK(fs::create_directory(b.directory) && b.initialize({}));
+        Pool rpc_pool(vm.chain_id, {parent.limit});
+        ProfileVoter indexed(a, g, &rpc_pool);
+        auto& rpc = indexed.enable_rpc({});
+        auto query = [](Rpc& server, std::string method, std::string params) {
+            return boost::json::parse(server.answer(R"({"jsonrpc":"2.0","id":1,"method":")" + method +
+                R"(","params":)" + params + "}")).at("result");
+        };
+        auto balance = [&](Rpc& server, std::string height) {
+            return query(server, "eth_getBalance", "[\"" + hex(faucet) + "\",\"" + height + "\"]");
+        };
+        auto initial_balance = balance(rpc, "latest");
+        CHECK(query(rpc, "eth_sendRawTransaction", "[\"" + hex(transactions[0]) + "\"]") == boost::json::value(hex(keccak(transactions[0]))));
+        CHECK(rpc_pool.size() == 1);
         Data tc, network_tc, old_vote, old_decision, timeout0, timeout2;
         std::vector<Hash> roots;
         auto confirmed = wire.directory / "confirmed.chk";
@@ -1877,7 +1891,16 @@ int main(int argc, char** argv) {
             malformed[17] ^= 1;
             CHECK(!receive(malformed, block));
             CHECK(ProfileVoter(wire, g).recover().value().block == expected_tip);
-            CHECK(ProfileVoter(a, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
+            CHECK(indexed.handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
+            CHECK(query(rpc, "eth_getBlockByNumber", R"(["latest",false])").at("hash") == boost::json::value(hex(h.hash)));
+            CHECK(!rpc_pool.size() && balance(rpc, "0x0") == initial_balance);
+            if (view == 2) {
+                ProfileVoter restart(a, g);
+                auto& restored = restart.enable_rpc({});
+                auto request = "[\"" + hex(keccak(transactions[0])) + "\"]";
+                CHECK(query(restored, "eth_getTransactionReceipt", request).at("blockNumber") == "0x1");
+                CHECK(balance(restored, "0x1") == balance(rpc, "0x1") && balance(rpc, "0x1") != initial_balance);
+            }
             CHECK(ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
             // E17 repeats the bare decision inside a chain-bound v4 envelope.
             Data envelope{'N','4','2','H','2','V','4'};
