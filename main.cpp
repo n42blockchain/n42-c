@@ -71,6 +71,11 @@ static bool endpoint(std::string_view route, sockaddr_in& address) {
     return true;
 }
 
+static bool no_delay(int fd) {
+    int one = 1;
+    return !setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+}
+
 static bool keepalive(int fd) {
 #ifdef __APPLE__
     constexpr int idle = TCP_KEEPALIVE;
@@ -94,7 +99,7 @@ static int open_tcp(std::string_view route) {
         int reuse = 1;
         if (!setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) &&
             !bind(fd, addr, sizeof address) && !listen(fd, SOMAXCONN)) return fd;
-    } else if (deadlines(fd) && !connect(fd, addr, sizeof address)) return fd;
+    } else if (deadlines(fd) && no_delay(fd) && !connect(fd, addr, sizeof address)) return fd;
     close(fd);
     return -1;
 }
@@ -276,7 +281,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
                     pins = std::span(listener.pins), link = attempt.connection.get(), &authenticated = attempt.authenticated] {
                     void_views = range;
                     try {
-                        if (!committed || fcntl(fd, F_SETFL, 0) || !deadlines(fd) || !keepalive(fd) ||
+                        if (!committed || fcntl(fd, F_SETFL, 0) || !deadlines(fd) || !no_delay(fd) || !keepalive(fd) ||
                             !link->peer.noise(pins, sender, true)) return false;
                         authenticated = true;
                         return negotiate(*link, *committed);

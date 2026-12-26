@@ -173,8 +173,13 @@ std::string NoiseIdentity::peer_id() const {
 }
 
 bool PeerSocket::send_packet(Bytes bytes) {
-    unsigned char length[]{static_cast<unsigned char>(bytes.size() >> 8), static_cast<unsigned char>(bytes.size())};
-    return bytes.size() <= 65535 && send_raw(length) && send_raw(bytes);
+    if (bytes.size() > 65535) return false;
+    Data packet;
+    packet.reserve(2 + bytes.size());
+    packet.push_back(bytes.size() >> 8);
+    packet.push_back(bytes.size());
+    append(packet, bytes);
+    return send_raw(packet);
 }
 
 Data PeerSocket::read_packet() {
