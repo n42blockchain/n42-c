@@ -3,12 +3,12 @@
     auto ctx = std::unique_ptr<secp256k1_context, decltype(&secp256k1_context_destroy)>(
         secp256k1_context_create(SECP256K1_CONTEXT_NONE), secp256k1_context_destroy);
     auto key = keccak(Data{'n','4','2','-','7','7','4','2'});
-    auto transfer = [&](Address to, uint64_t nonce, uint64_t gas, unsigned slots, unsigned value) {
+    auto transfer = [&](Address to, uint64_t nonce, uint64_t gas, unsigned slots, unsigned value, Bytes input = {}) {
         Data fields;
         for (uint64_t n : std::array<uint64_t, 5>{7742, nonce, 1, 2'000'000'000, gas}) append(fields, rlp(n));
         append(fields, rlp(to));
         append(fields, rlp(value));
-        append(fields, rlp(0));
+        append(fields, rlp(input));
         Data access;
         if (slots) {
             Data keys;
@@ -125,4 +125,59 @@
     CHECK(retry && retry == replaced.build_block(3, cert, zero.time + 24, std::span(batch).first(2), sign));
     CHECK(mempool.size() == 2 && leader.decide(quorum(*vote, hash)));
     CHECK(mempool.size() == 1 && mempool.find(keccak(batch[1])));
+    // An Amsterdam block with 2 MB of calldata needs more than the 30M test gas limit.
+    cfg.at("hotstuff").as_object()["gasLimit"] = 480000000;
+    chain["gasLimit"] = "0x1c9c3800";
+    chain["extraData"] = hex(config_digest(cfg).value());
+    zero = decode_header(block_zero(chain).value()).value();
+    RoundOne maker_node{dir / "wide-maker", 7742, zero.hash, a.voter_key};
+    CHECK(fs::create_directory(maker_node.directory) && maker_node.initialize({}));
+    std::vector<Data> wide;
+    for (unsigned i = 0; i < 8; ++i) wide.push_back(transfer(sender, i, 16'500'000, 0, 0, Data(250000)));
+    auto body = ProfileVoter(maker_node, chain).build_block(1, {}, zero.time + 8, wide, sign);
+    CHECK(body && body->size() > 2'000'000);
+    auto wide_hash = block_header(*body)->hash;
+    auto offer_sig = sign(vote_message(VotePhase::proposal, 7742, zero.hash, 1, wide_hash));
+    auto message = encode_consensus_gossip(packet(1, wide_hash, start, offer_sig));
+    auto channel = "/n42/" + hex(Bytes(zero.hash).first(4)).substr(2) + "/hotstuff_consensus/ssz_snappy";
+    Data wide_topic(channel.begin(), channel.end());
+    int slow[2], fast[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, slow) && !socketpair(AF_UNIX, SOCK_STREAM, 0, fast));
+    PeerSocket source(slow[0], zero.hash), remote(slow[1]), sink(fast[0], zero.hash), reader(fast[1]);
+    auto join = [&](PeerSocket& client, PeerSocket& peer, int fd) {
+        unsigned char scratch[2048];
+        return peer.send_all(frame(1, 2, hello)) && peer.send_all(frame(1, 0, mesh)) &&
+               client.subscribe(1) && recv(fd, scratch, sizeof scratch, MSG_DONTWAIT) > 0;
+    };
+    CHECK(join(source, remote, slow[1]) && join(sink, reader, fast[1]));
+    std::array routes{std::ref(source), std::ref(sink)};
+    CHECK(remote.send_all(frame(2, 1, hello)) && remote.send_all(frame(2, 0, mesh)) &&
+          remote.send_all(frame(2, 0, publication(wide_topic, message))));
+    Data answer{0};
+    append(answer, Bytes(zero.hash).first(4));
+    chunk(answer, *body);
+    CHECK(!setsockopt(slow[1], SOL_SOCKET, SO_SNDTIMEO, &deadline, sizeof deadline));
+    auto stream = std::async(std::launch::async, [&] {
+        using namespace std::chrono;
+        if (!remote.send_all(frame(3, 2, hello)) ||
+            !remote.send_all(frame(3, 0, line("/rpc/block_by_hash/1/ssz_snappy")))) return false;
+        auto begin = steady_clock::now();
+        for (size_t pos = 0; pos < answer.size();) {
+            auto n = std::min<size_t>(32768, answer.size() - pos);
+            // 50 Mbit/s, including the last frame.
+            std::this_thread::sleep_until(begin + microseconds((pos + n) * 8 / 50));
+            if (!remote.send_all(frame(3, pos + n == answer.size() ? 4 : 0, Bytes(answer).subspan(pos, n)))) return false;
+            pos += n;
+        }
+        return true;
+    });
+    RoundOne member{dir / "wide-vote", 7742, zero.hash, wire.voter_key};
+    CHECK(fs::create_directory(member.directory) && member.initialize({}));
+    source.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    secret = secrets[2];
+    auto sent = ProfileVoter(member, chain).vote_peers(routes, 3, 1, zero.time + 8, sign);
+    secret = secrets[0];
+    CHECK(sent && !sent->vote.empty() && stream.get() && !source.disconnected && !sink.disconnected);
+    CHECK(received(fast[1], frame(1, 0, publication(wide_topic, sent->vote))));
+    for (int fd : {slow[0], slow[1], fast[0], fast[1]}) close(fd);
 }

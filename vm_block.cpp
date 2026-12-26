@@ -759,7 +759,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         const bool relay = vote_kind == 1 && peers.size() > 1;
         auto lookup = [&](PeerSocket& peer) {
             using namespace std::chrono;
-            auto until = relay ? std::min(peers.front().get().deadline, steady_clock::now() + milliseconds(120))
+            auto until = relay ? std::min(peers.front().get().deadline, steady_clock::now() + seconds(1))
                                : steady_clock::time_point::max();
             bool refused = false;
             auto body = peer.proposal_block(lookup_stream, hash, &refused, until);
