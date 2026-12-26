@@ -868,12 +868,22 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     // A relay may refuse just this RPC. Keep the other routes and wait for another copy.
     if (!result && (lookup_refused || refused_child) && needs_vote) return ConsensusResult{current, {}};
     // Give up only the route that delivered an unusable message.
-    if (!result) message->source.get().drop("vote");
+    if (!result) {
+        auto decoded = decode_consensus_gossip(message->packet);
+        Bytes bare = message->decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
+        auto sender = std::ranges::find_if(peers, [&](PeerSocket& p) { return &p == &message->source.get(); });
+        message->source.get().drop("vote kind=" + std::to_string(bare.empty() ? 0 : bare.front()) +
+            " view=" + std::to_string(bare.size() < 13 ? 0 : boost::endian::load_little_u64(bare.data() + 5)) +
+            " sender=" + std::to_string(sender - peers.begin()));
+    }
+    if (result && retain_share && !message->inspected_timeout && !message->retain_timeout()) return {};
     if (result && (result->replay_after || result->held_for_commit)) {
         message->replay_after = result->replay_after;
         message->held_view = result->held_for_commit ? current : 0;
         message->held_for_collection = result->held_for_commit && collecting_commit_view == current;
         if (!message->retain()) return {};
+        if (result->replay_after && !result->held_for_commit && result->view == current && !used_stream)
+            if (auto next = recover_view(peers, lookup_stream, current)) result->view = *next;
     }
     if (result && !result->vote.empty()) {
         if (!publish_to_peers(peers, result->vote)) {
@@ -929,6 +939,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         VotePhase phase;
         auto cert = verify_high(qc, phase);
         if (!cert) return {};
+        if (cert->view < current && local.lock_view() >= cert->view) return ConsensusResult{current, {}};
         auto next = adopt_high(current, *cert, qc, lookup(cert->block), phase, view);
         // Only a B+ hold returns the current view without adopting the proof.
         if (!next || (view > current && *next == current && cert->view == current)) return {};
@@ -1292,12 +1303,14 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 phase = VotePhase::prepare;
             }
             // A current proposal may extend a prepared parent without a separate Decide.
-            if (view == current && cert->view < current) {
+            if (cert->view < current) {
                 auto voter = local;
                 Certificate lock{};
                 auto tip = replay(voter, {}, nullptr, nullptr, nullptr, &lock);
                 if (!tip) return {};
-                if (cert->view <= (sign ? lock.view : tip->view)) cert.reset();
+                if (view != current && cert->view <= lock.view)
+                    return ConsensusResult{current, {}, view > current ? cert->view : 0};
+                if (view == current && cert->view <= (sign ? lock.view : tip->view)) cert.reset();
             }
             if (cert) {
                 // A restarted voter may already hold the certified body even if the peer dropped it.
@@ -1721,6 +1734,8 @@ std::optional<uint64_t> ProfileVoter::adopt_timeout(uint64_t current, Bytes tc,
     auto tip = replay(voter, {}, nullptr, nullptr, nullptr, &lock);
     if (!tip) return {};
     Data block;
+    if (scheduled && scheduled <= current && (!timeout->high || timeout->high->view <= std::min(current, lock.view)))
+        return current;
     if (timeout->high && timeout->high->view >= lock.view && timeout->high->block != tip->block) {
         // Replay checked the outstanding body. A later HighQC can certify it again.
         block = local.locked_block(timeout->high->block);

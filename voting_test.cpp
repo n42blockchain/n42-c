@@ -820,6 +820,9 @@ int main(int argc, char** argv) {
                     if (taken.size() >= many.size()) source.deadline = {};
                     return true;
                 };
+                // Queue the first 1,000 transactions and the vote before starting the reader.
+                int space = 256 << 10;
+                CHECK(!setsockopt(b[1], SOL_SOCKET, SO_SNDBUF, &space, sizeof space));
                 offer(0, 1000);
                 CHECK(reader.send_all(frame(2, 0, publication(topic, vote))));
                 source.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -2076,12 +2079,12 @@ int main(int argc, char** argv) {
                 chunk(miss, Data{'m', 'i', 's', 's'});
                 auto relay = [&] { return remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))); };
                 CHECK(relay() && stream(7, "/rpc/block_by_hash/1/ssz_snappy", miss));
-                CHECK(relay() && stream(9, "/rpc/block_by_hash/1/ssz_snappy", {}));
-                CHECK(remote.send_all(frame(9, 0, Data{3})) && remote.send_all(frame(9, 4, Bytes(miss).subspan(1))));
-                CHECK(relay() && remote.send_all(frame(11, 2, hello)) && remote.send_all(frame(11, 8, {}, 1)));
+                CHECK(relay() && stream(11, "/rpc/block_by_hash/1/ssz_snappy", {}));
+                CHECK(remote.send_all(frame(11, 0, Data{3})) && remote.send_all(frame(11, 4, Bytes(miss).subspan(1))));
+                CHECK(relay() && remote.send_all(frame(15, 2, hello)) && remote.send_all(frame(15, 8, {}, 1)));
                 for (auto msg : {&offer, &prepared, &decide}) {
                     CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(*msg)))));
-                    if (msg == &offer) CHECK(stream(13, "/rpc/block_by_hash/1/ssz_snappy", response));
+                    if (msg == &offer) CHECK(stream(19, "/rpc/block_by_hash/1/ssz_snappy", response));
                 }
                 secret = secrets[1];
                 auto replies = hex(sign(*prepare)) + "\n" + hex(sign(*commit)) + "\n";
@@ -2119,6 +2122,37 @@ int main(int argc, char** argv) {
                 close(route[1]);
                 CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
                 CHECK(!ProfileVoter(node, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
+            }
+            if (view == 10) {
+                auto behind = wire;
+                behind.directory = dir / "behind";
+                ProfileVoter voter(behind, g);
+                auto previous = secret;
+                secret = secrets[2];
+                for (int i = 0; i < 6; ++i) {
+                    int link[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                    PeerSocket client(link[0], genesis), remote(link[1]);
+                    CHECK(!connect_peer(client, remote, link[1]));
+                    CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
+                    CHECK(tc_reply(remote, i == 5 ? network_tc : Data{}));
+                    unsigned calls = 0;
+                    auto count = [&](Bytes bytes) { ++calls; return sign(bytes); };
+                    auto result = voter.vote_peer(client, 7, 3, h.time, count, 2);
+                    CHECK(result && result->view == (i == 5 ? 10u : 3u) && !client.disconnected && !calls);
+                    if (i == 5) {
+                        Data response{0};
+                        append(response, Bytes(genesis).first(4));
+                        chunk(response, block);
+                        CHECK(remote.send_all(frame(11, 2, hello)) && remote.send_all(frame(11, 0, line("/rpc/block_by_hash/1/ssz_snappy"))));
+                        CHECK(remote.send_all(frame(11, 4, response)));
+                        auto voted = voter.vote_peer(client, 11, 10, h.time, count, 2);
+                        CHECK(voted && !voted->vote.empty() && calls == 1 && !client.disconnected);
+                    }
+                    close(link[0]);
+                    close(link[1]);
+                }
+                secret = previous;
             }
             enum class Rotation { notice, timeout, saved };
             for (auto mode : {Rotation::notice, Rotation::timeout, Rotation::saved}) {
@@ -3150,6 +3184,7 @@ int main(int argc, char** argv) {
                     sender_voter.serve(server);
                     auto proof = server.view_proof(3);
                     CHECK(proof.kind == 3 && proof.bytes == network_tc && !server.view_proof(10).kind);
+                    fs::copy(missed.directory, dir / "behind", fs::copy_options::recursive);
                     ProfileVoter stuck(missed, g);
                     CHECK(stuck.reserve_timeout(3));
                     auto relayed = missed;
@@ -3215,6 +3250,10 @@ int main(int argc, char** argv) {
                 CHECK(script.send_all(frame(2, 0, publication(topic, notice))));
                 auto entered = ProfileVoter(a, g).vote_peer(client_peer, stream, 3, h.time, {});
                 CHECK(entered && entered->view == 10 && entered->vote.empty());
+                for (auto& late : {right_timeout, notice}) {
+                    auto ignored = ProfileVoter(a, g).handle_gossip(late, [](const Hash&) { return Data{}; }, 10, h.time, {});
+                    CHECK(ignored && ignored->view == 10 && ignored->vote.empty());
+                }
             }
             close(other_pair[0]);
             close(other_pair[1]);
