@@ -385,6 +385,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         }
         auto next = [&](uint64_t view, bool) -> std::optional<ProfileVoter::Tick> {
             check_clock();
+            if (retry && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
             if (stopping || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
             stream += 2;
             return ProfileVoter::Tick{std::nullopt, {}, stream};
@@ -406,7 +407,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         } else if (!retry || voter.catch_up(sources, stream)) {
             auto stopped = voter.run_views(peers, 0, next, sign, !stop, &clock);
             if (!retry) return stop && stopped && *stopped >= stop ? 0 : 1;
-            if (stopped && stream != UINT32_MAX) continue;
+            if (stopped && stream != UINT32_MAX &&
+                std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
         }
         if ((void_views && void_views->wrong) || !voter.recover()) return 1;
         bool dropped = false;

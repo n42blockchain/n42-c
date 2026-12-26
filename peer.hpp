@@ -46,6 +46,7 @@ class PeerSocket {
     bool scan_controls();
     unsigned controls{}, pushes{}, fields{};
     uint32_t gossip_in{}, gossip_out{}, credit{};
+    bool stalled{};
     bool send_gossip(codec::Bytes rpc);
     struct Inbound {
         uint32_t id{};
@@ -55,12 +56,13 @@ class PeerSocket {
         uint32_t credit{256 << 10};
         size_t sent{};
         uint64_t next_block{}, left{};
+        Clock::time_point progress{};
     } inbound[4]; // Identify, status, optional GossipSub and one block push.
     friend std::optional<uint64_t> peer_status(PeerSocket&, const codec::Hash&, uint64_t, bool);
     Clock::time_point refill{};
     unsigned requests{};
-    bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes, uint32_t increase);
-    bool flush_blocks(Inbound& slot);
+    bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes, uint32_t increase, bool shared);
+    bool flush_blocks(Inbound& slot, bool shared);
     friend class PeerStream;
 public:
     // The first socket owns the absolute deadline for a serialized group read.
@@ -104,7 +106,7 @@ public:
         return gossip_out && gossip_genesis == genesis;
     }
     bool can_publish(bool decision = false) const {
-        return gossip_out && retry[decision] == Clock::time_point{};
+        return !stalled && gossip_out && retry[decision] == Clock::time_point{};
     }
     bool publish_vote(codec::Bytes packet, bool decision = false);
     PeerSocket(const PeerSocket&) = delete;

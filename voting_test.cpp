@@ -737,6 +737,36 @@ int main(int argc, char** argv) {
                 CHECK(received(fd, frame(1, 0, join_rpc)));
                 return 0;
             };
+            if (view == 1) {
+                // A full send buffer on one body reply must not delay another socket's vote.
+                int stalled[2], ready[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, stalled));
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, ready));
+                PeerSocket slow(stalled[0], genesis), reader(stalled[1]);
+                PeerSocket live(ready[0], genesis), writer(ready[1]);
+                int capacity = 8192;
+                timeval timeout{2, 0};
+                CHECK(!setsockopt(stalled[0], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof capacity));
+                CHECK(!setsockopt(stalled[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout));
+                CHECK(!connect_peer(slow, reader, stalled[1]) && !connect_peer(live, writer, ready[1]));
+                slow.lookup = [](uint64_t, const Hash*) { return Data(1 << 20, 42); };
+                CHECK(reader.send_all(frame(4, 1, hello)));
+                CHECK(reader.send_all(frame(4, 0, line("/rpc/block_by_hash/1/ssz_snappy"))));
+                CHECK(reader.send_all(frame(4, 4, h.hash)));
+                std::array group{std::ref(slow), std::ref(live)};
+                using namespace std::chrono;
+                auto start = steady_clock::now();
+                slow.deadline = start + seconds(1);
+                auto vote = encode_consensus_gossip(packet(2, h.hash, {}, sign(*prepare)));
+                auto sent = std::async(std::launch::async, [&] {
+                    std::this_thread::sleep_for(milliseconds(50));
+                    return writer.send_all(frame(2, 0, publication(topic, vote)));
+                });
+                auto result = PeerSocket::next_from(group, genesis, {});
+                CHECK(sent.get() && result && result->packet == vote && !live.disconnected);
+                CHECK(steady_clock::now() - start < milliseconds(500));
+                for (int fd : {stalled[0], stalled[1], ready[0], ready[1]}) close(fd);
+            }
             CHECK(!connect_peer(client_peer, script, pair[1]));
             client_peer.deadline = std::chrono::steady_clock::now();
             CHECK(!client_peer.next_publication(genesis) && client_peer.expired);

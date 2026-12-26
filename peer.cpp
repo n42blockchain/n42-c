@@ -16,8 +16,13 @@ namespace n42 {
 using namespace codec;
 
 bool PeerSocket::send_raw(Bytes bytes) {
+    auto until = Clock::now() + std::chrono::milliseconds(20);
     while (!bytes.empty()) {
         auto n = send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+        if (gossip_out && n < ssize_t(bytes.size()) && Clock::now() >= until) {
+            disconnected = true;
+            return false;
+        }
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { disconnected = true; return false; }
         bytes = bytes.subspan(n);
@@ -68,24 +73,26 @@ bool PeerStream::write(Bytes bytes, bool finish) {
 }
 
 // Return to the shared reader at zero credit. Keep only one encoded body per request.
-bool PeerSocket::flush_blocks(Inbound& slot) {
+bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
     while (slot.credit) {
         if (slot.sent == slot.request.size()) {
             slot.request = answer_one(*this, *gossip_genesis, nullptr, slot.next_block, slot.left);
             slot.sent = 0;
         }
-        auto n = std::min<size_t>({slot.credit, slot.request.size() - slot.sent, 256 << 10});
+        auto n = std::min<size_t>({slot.credit, slot.request.size() - slot.sent, shared ? 16384u : 262144u});
         bool last = !slot.left && slot.sent + n == slot.request.size();
         if (!send_header(*this, data, last ? fin : 0, slot.id, n) ||
             !send_all(Bytes(slot.request).subspan(slot.sent, n))) return false;
         if (last) { slot = {}; break; }
         slot.credit -= n;
         slot.sent += n;
+        slot.progress = Clock::now();
+        if (shared) break;
     }
     return true;
 }
 
-bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t increase) {
+bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t increase, bool shared) {
     auto slots = std::span(inbound).first(gossip_genesis ? 4 : 2);
     auto slot = std::ranges::find(slots, stream, &Inbound::id);
     if (stream == gossip_in && (flags & (reset | fin))) return false;
@@ -107,7 +114,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     };
     if (increase > UINT32_MAX - slot->credit) return reject();
     slot->credit += increase;
-    if (slot->sent) return bytes.empty() && !flags ? flush_blocks(*slot) : reject();
+    if (slot->progress != Clock::time_point{})
+        return bytes.empty() && !flags ? shared || flush_blocks(*slot, false) : reject();
     constexpr std::string_view hello = "\x13/multistream/1.0.0\n";
     constexpr std::string_view identify = "\x0f/ipfs/id/1.0.0\n";
     constexpr std::string_view status = "\x19/rpc/status/1/ssz_snappy\n";
@@ -167,7 +175,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         if (response.empty()) return reject();
         slot->credit -= matched;
         slot->request = std::move(response);
-        return flush_blocks(*slot);
+        slot->progress = now;
+        return shared || flush_blocks(*slot, false);
     }
     if (matched != hello.size() + (slot->push ? push : slot->status ? status : identify).size())
         return !(flags & fin) || reject();
@@ -266,7 +275,7 @@ bool PeerStream::next_frame(bool await_credit) {
             if (kind == data && value > window) return false;
             Data payload(kind == data ? value : 0);
             auto before = socket.incoming.size();
-            if (!socket.receive(payload) || !socket.respond(stream, flags, payload, kind == update ? value : 0)) return false;
+            if (!socket.receive(payload) || !socket.respond(stream, flags, payload, kind == update ? value : 0, !id)) return false;
             if (!id && socket.incoming.size() > before) {
                 socket.controls = socket.pushes = 0;
                 return true;
@@ -744,6 +753,9 @@ bool PeerSocket::send_gossip(Bytes rpc) {
 bool PeerSocket::subscribe(uint32_t stream) {
     if (!gossip_genesis || gossip_out || !(stream & 1) ||
         !PeerStream(*this, stream).negotiate("/meshsub/1.2.0")) return false;
+    // On macOS MSG_DONTWAIT alone can still wait for SO_SNDTIMEO on a short write.
+    timeval limit{0, 20000};
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit)) return false;
     gossip_out = stream;
     credit = (256 << 10) - 36; // Both multistream lines.
     return graft(true, Clock::now());
@@ -822,16 +834,33 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             return {};
         }
         auto wake = Clock::time_point::max();
-        for (PeerSocket& peer : peers) {
+        bool active = false;
+        for (size_t i = 0; i < peers.size(); ++i) {
+            PeerSocket& peer = peers[i];
+            sockets[i].events = POLLIN;
+            for (auto& slot : peer.inbound) {
+                if (slot.progress == Clock::time_point{}) continue;
+                auto due = slot.progress + std::chrono::seconds(2);
+                if (now >= due) { peer.stalled = peer.disconnected = true; break; }
+                if (slot.credit) sockets[i].events |= POLLOUT;
+                wake = std::min(wake, due);
+            }
+            if (peer.stalled) {
+                sockets[i].fd = -1;
+                continue;
+            }
+            active = true;
             for (auto due : peer.retry) {
                 if (due == Clock::time_point{}) continue;
                 if (due > now) wake = std::min(wake, due);
                 else if (!peer.graft(false, now)) return fail(peer);
             }
         }
+        if (!active) return {};
         if (check_queue) {
             check_queue = false;
             for (PeerSocket& peer : peers) {
+                if (peer.stalled) continue;
                 auto& queue = peer.deferred;
                 for (auto it = queue.begin(); it != queue.end(); ++it) {
                     if (accept && !accept(*it)) continue;
@@ -843,6 +872,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         }
         bool buffered = false;
         for (PeerSocket& peer : peers) {
+            if (peer.stalled) continue;
             while (peer.cursor < peer.incoming.size()) {
                 bool incomplete = false;
                 auto packet = peer.read_publication(incomplete);
@@ -867,11 +897,23 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             if (wake == limit && timer.deadline == Clock::time_point::max()) return {};
             continue;
         }
+        // Drain incoming votes before writing one ready body fragment.
+        bool reading = buffered || std::ranges::any_of(sockets, [](const pollfd& p) { return p.revents & ~POLLOUT; });
         for (size_t i = 0; i < peers.size(); ++i) {
             auto index = (start + i) % peers.size();
             PeerSocket& peer = peers[index];
-            if (!sockets[index].revents && peer.offset == peer.pending.size()) continue;
-            if (!PeerStream(peer).next_frame()) return fail(peer);
+            if (peer.stalled) continue;
+            if (reading) {
+                if (!(sockets[index].revents & ~POLLOUT) && peer.offset == peer.pending.size()) continue;
+                if (!PeerStream(peer).next_frame()) return fail(peer);
+            } else {
+                if (!(sockets[index].revents & POLLOUT)) continue;
+                for (auto& slot : peer.inbound) {
+                    if (slot.progress == Clock::time_point{} || !slot.credit) continue;
+                    if (!peer.flush_blocks(slot, true)) peer.stalled = peer.disconnected = true;
+                    break;
+                }
+            }
             idle = Clock::now();
             start = (index + 1) % peers.size();
             break;
