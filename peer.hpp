@@ -101,9 +101,11 @@ public:
     bool subscribe(uint32_t stream, bool enable_transactions = false);
     // Runs while no message waits and a peer has transactions left, until it returns false. Set on the first socket.
     std::function<bool()> background;
+    std::function<void()> local_transactions;
     bool has_transactions() const { return !tx_in.empty() || !tx_left.empty(); }
-    // Offers a local transaction to this peer. It is dropped if the topic is off or the queue is full.
-    void queue_transaction(codec::Bytes raw);
+    // Encode once for all subscribed peers with room in their queues.
+    static void publish_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
+                                     std::span<const codec::Data> batch);
     // Takes some of the transactions of each peer. The others wait.
     static void relay_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
                                    const std::function<PoolResult(codec::Bytes)>& add);

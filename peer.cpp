@@ -1016,10 +1016,12 @@ void PeerSocket::queue_transactions(Bytes frame) {
         append(tx_out, frame);
 }
 
-void PeerSocket::queue_transaction(Bytes raw) {
-    const Data one(raw.begin(), raw.end());
-    auto packet = encode_tx_gossip({&one, 1});
-    if (!packet.empty()) queue_transactions(publication(tx_topic, packet));
+void PeerSocket::publish_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
+                                      std::span<const Data> batch) {
+    auto packet = encode_tx_gossip(batch);
+    if (packet.empty() || peers.empty()) return;
+    auto frame = publication(peers.front().get().tx_topic, packet);
+    for (PeerSocket& peer : peers) peer.queue_transactions(frame);
 }
 
 bool PeerSocket::publish_vote(Bytes packet, bool decision) {
@@ -1070,6 +1072,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
     };
     auto ready_slot = [](const Inbound& slot) { return slot.progress != Clock::time_point{} && slot.credit; };
     auto idle = Clock::now();
+    auto relay_at = idle + std::chrono::milliseconds(100);
     for (;;) {
         auto now = Clock::now();
         if (now >= timer.deadline) {
@@ -1077,6 +1080,13 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             return {};
         }
         auto wake = Clock::time_point::max();
+        if (timer.local_transactions) {
+            if (now >= relay_at) {
+                timer.local_transactions();
+                relay_at = now + std::chrono::milliseconds(100);
+            }
+            wake = relay_at;
+        }
         bool active = false;
         for (size_t i = 0; i < peers.size(); ++i) {
             PeerSocket& peer = peers[i];

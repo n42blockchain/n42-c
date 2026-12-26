@@ -170,20 +170,27 @@ static int lost_route() {
     return 0;
 }
 
-// The loop sends a local transaction on its topic. The queue is bounded and closed without a subscription.
+// The idle loop sends a local batch on its topic. The queue is bounded and closed without a subscription.
 static int local_transaction() {
     Link on(true), off;
     const Data raw{2, 1, 2, 3};
-    on.node->queue_transaction(raw);
-    on.node->queue_transaction({});
-    off.node->queue_transaction(raw);
-    on.run(50ms);
+    std::array peers{std::ref(*on.node), std::ref(*off.node)};
+    std::vector<Data> batch(256, raw);
+    bool sent = false;
+    on.node->local_transactions = [&] {
+        if (!sent) PeerSocket::publish_transactions(peers, batch);
+        sent = true;
+    };
+    PeerSocket::publish_transactions(peers, {});
+    on.run(300ms);
+    on.node->local_transactions = {};
+    CHECK(sent);
     off.run(50ms);
     auto got = on.next();
-    CHECK(got && got->stream == 1 && got->body == publication(transactions, encode_tx_gossip({&raw, 1})));
+    CHECK(got && got->stream == 1 && got->body == publication(transactions, encode_tx_gossip(batch)));
     unsigned char extra;
     CHECK(recv(on.fd[1], &extra, 1, MSG_DONTWAIT) < 0 && recv(off.fd[1], &extra, 1, MSG_DONTWAIT) < 0);
-    for (int i = 0; i < 100'000; ++i) on.node->queue_transaction(raw);
+    for (int i = 0; i < 100'000; ++i) PeerSocket::publish_transactions(peers, {&raw, 1});
     const auto details = on.node->drop_details();
     const auto queued = std::stoul(details.substr(details.find("waiting_bytes=") + 14));
     CHECK(queued > 319 << 10 && queued <= 320 << 10);
