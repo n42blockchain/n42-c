@@ -230,9 +230,10 @@ json::object block_json(const RpcBlock& block, uint64_t chain, bool full) {
         if (full) transactions.push_back(transaction_json(raw, chain, &block, i));
         else transactions.push_back(hex(keccak(raw)));
     }
+    // Explorers want an index once in the chain and amounts in gwei. A block has at most two rewards.
     for (const auto& reward : block.rewards)
-        rewards.push_back({{"index", number(rewards.size())}, {"validatorIndex", "0x0"},
-                           {"address", hex(reward.address)}, {"amount", number(reward.wei)}});
+        rewards.push_back({{"index", number(2 * block.header.number + rewards.size())}, {"validatorIndex", "0x0"},
+                           {"address", hex(reward.address)}, {"amount", number(reward.wei / 1'000'000'000)}});
     auto out = header_json(block.header);
     out["size"] = number(block.size);
     out["uncles"] = json::array();

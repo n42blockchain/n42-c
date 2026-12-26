@@ -387,13 +387,21 @@ int main(int argc, char** argv) {
         }
     }
 
-    size_t found = 0;
+    size_t found = 0, rewarded = 0;
     for (const auto& block : added) {
         const auto id = json::value(hex(block.header.hash));
         const auto whole = result(rpc, "eth_getBlockByHash", "[" + json::serialize(id) + ",true]");
         CHECK(whole == result(rpc, "eth_getBlockByNumber", "[" + json::serialize(whole.at("number")) + ",true]"));
         CHECK(whole.at("hash") == id && whole.at("transactions").as_array().size() == block.transactions.size());
-        CHECK(whole.at("withdrawals").as_array().size() == block.rewards.size());
+        // No index occurs twice in the chain, and the amounts are in gwei.
+        const auto& paid = whole.at("withdrawals").as_array();
+        CHECK(paid.size() == block.rewards.size());
+        for (size_t i = 0; i < paid.size(); ++i) {
+            CHECK(integer(paid[i].at("index")) == 2 * block.header.number + i && paid[i].at("validatorIndex") == "0x0");
+            CHECK(paid[i].at("address") == json::value(hex(block.rewards[i].address)));
+            CHECK(block.rewards[i].wei && Fee(integer(paid[i].at("amount"))) * 1'000'000'000 == block.rewards[i].wei);
+        }
+        rewarded += paid.size();
         for (const auto& [method, name] : {std::pair{"eth_getBlockTransactionCountByHash", id}, {"eth_getBlockTransactionCountByNumber", whole.at("number")}})
             CHECK(integer(result(rpc, method, quoted(name))) == block.transactions.size());
         const auto receipts = result(rpc, "eth_getBlockReceipts", quoted(id)).as_array();
@@ -416,7 +424,7 @@ int main(int argc, char** argv) {
         CHECK(in_block == expected);
         for (size_t i = 0; i < in_block.size(); ++i) CHECK(integer(in_block[i].at("logIndex")) == i);
     }
-    CHECK(found == logs);
+    CHECK(found == logs && rewarded == 2 * added.size());
     const auto all = result(rpc, "eth_getLogs", R"([{"fromBlock":"earliest"}])").as_array();
     CHECK(all.size() == logs && result(rpc, "eth_getLogs", "[{}]").as_array().size() <= logs);
     // Filters select what a scan of all logs selects.
