@@ -276,7 +276,9 @@ std::optional<bool> RoundOne::may_propose(uint64_t current) const {
     if (!guard.acquire()) return {};
     auto record = load(*this, true);
     if (!record) return {};
-    return record->marks.may_vote(current, current) && (!record->lock || current > record->lock->view);
+    // The leader builds on the published tip. Wait for Decide if the lock is ahead.
+    return record->marks.may_vote(current, current) &&
+           (!record->lock || (current > record->lock->view && record->lock->block == record->tip));
 }
 
 // Routing hint only. Adoption rechecks the lock under the directory lock.
