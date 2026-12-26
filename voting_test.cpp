@@ -2148,6 +2148,23 @@ int main(int argc, char** argv) {
                         chunk(response, block);
                         CHECK(remote.send_all(frame(11, 2, hello)) && remote.send_all(frame(11, 0, line("/rpc/block_by_hash/1/ssz_snappy"))));
                         CHECK(remote.send_all(frame(11, 4, response)));
+                        // One that gave up on this view signs nothing for its late proposal and keeps the route.
+                        auto late = wire;
+                        late.directory = dir / "timed-out";
+                        fs::copy(behind.directory, late.directory, fs::copy_options::recursive);
+                        ProfileVoter timed_out(late, g);
+                        CHECK(timed_out.reserve_timeout(10));
+                        int other[2];
+                        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, other));
+                        PeerSocket bearer(other[0], genesis), sender(other[1]);
+                        CHECK(!connect_peer(bearer, sender, other[1]));
+                        CHECK(sender.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
+                        CHECK(sender.send_all(frame(7, 2, hello)) && sender.send_all(frame(7, 0, line("/rpc/block_by_hash/1/ssz_snappy"))));
+                        CHECK(sender.send_all(frame(7, 4, response)));
+                        auto refused = timed_out.vote_peer(bearer, 7, 10, h.time, count, 2);
+                        CHECK(refused && refused->view == 10 && refused->vote.empty() && !calls && !bearer.disconnected);
+                        close(other[0]);
+                        close(other[1]);
                         auto voted = voter.vote_peer(client, 11, 10, h.time, count, 2);
                         CHECK(voted && !voted->vote.empty() && calls == 1 && !client.disconnected);
                     }

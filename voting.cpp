@@ -358,6 +358,8 @@ std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, u
     // Several peers can relay one proposal. Never sign it twice.
     if (allow_repeat && record && record->marks.voted == view && record->voted_block == h.hash)
         return Data{};
+    // A proposal can also come late, after the Timeout for its view. Neither is a fault of the peer that brings it.
+    if (allow_repeat && record && record->marks.timed_out >= view) return Data{};
     if (!record || !record->marks.may_vote(current, view) ||
         !record->follows(genesis, h) ||
         (record->lock && (view <= record->lock->view ||
