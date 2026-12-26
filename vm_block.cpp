@@ -707,6 +707,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     if (retry_child && message->retain()) return ConsensusResult{current, {}};
     // A relay may refuse just this RPC. Keep the other routes and wait for another copy.
     if (!result && (lookup_refused || refused_child) && needs_vote) return ConsensusResult{current, {}};
+    // Give up only the route that delivered an unusable message.
+    if (!result) message->source.get().disconnected = true;
     if (result && (result->replay_after || result->held_for_commit)) {
         message->replay_after = result->replay_after;
         message->held_view = result->held_for_commit ? current : 0;

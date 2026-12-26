@@ -1512,6 +1512,23 @@ int main(int argc, char** argv) {
                             [&](Bytes bytes) { ++calls; return sign(bytes); }));
                         unsigned char extra;
                         CHECK(calls == 1 && recv(other_pair[1], &extra, 1, MSG_DONTWAIT) < 0);
+                        // An unusable message or frame costs only the route that delivered it.
+                        int bad_pair[2];
+                        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, bad_pair));
+                        CHECK(!setsockopt(bad_pair[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
+                        PeerSocket bad_peer(bad_pair[0], genesis), bad_script(bad_pair[1]);
+                        CHECK(!connect_peer(bad_peer, bad_script, bad_pair[1]));
+                        std::array mixed{std::ref(client_peer), std::ref(bad_peer)};
+                        auto forged = prepared;
+                        forged[17] ^= 1;
+                        for (auto& bytes : {frame(2, 0, publication(topic, encode_consensus_gossip(forged))), frame(0, 0, {}, 9)}) {
+                            client_peer.disconnected = bad_peer.disconnected = false;
+                            CHECK(bad_script.send_all(bytes));
+                            CHECK(!ProfileVoter(wire, g).vote_peers(mixed, first_stream, view, h.time, sign));
+                            CHECK(bad_peer.disconnected && !client_peer.disconnected);
+                        }
+                        close(bad_pair[0]);
+                        close(bad_pair[1]);
                     }
                     // The collector already has Prepared and the body. No peer echoes either.
                     const bool local = view == 1 || view == 2 || view == 14;

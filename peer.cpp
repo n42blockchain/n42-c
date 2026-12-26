@@ -769,6 +769,11 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
     timer.expired = false;
     bool check_queue = true;
     size_t start = 0;
+    // The caller drops only the failed route.
+    auto fail = [](PeerSocket& peer) {
+        peer.disconnected = true;
+        return std::nullopt;
+    };
     auto idle = Clock::now();
     for (;;) {
         auto now = Clock::now();
@@ -781,7 +786,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             for (auto due : peer.retry) {
                 if (due == Clock::time_point{}) continue;
                 if (due > now) wake = std::min(wake, due);
-                else if (!peer.graft(false, now)) return {};
+                else if (!peer.graft(false, now)) return fail(peer);
             }
         }
         if (check_queue) {
@@ -802,8 +807,9 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                 bool incomplete = false;
                 auto packet = peer.read_publication(incomplete);
                 if (incomplete) break;
-                if (!packet || !accept || accept(*packet)) return packet;
-                if (peer.deferred.size() == 32) return {};
+                if (!packet) return fail(peer);
+                if (!accept || accept(*packet)) return packet;
+                if (peer.deferred.size() == 32) return fail(peer);
                 peer.deferred.push_back(std::move(*packet));
             }
             buffered |= peer.offset < peer.pending.size();
@@ -825,7 +831,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             auto index = (start + i) % peers.size();
             PeerSocket& peer = peers[index];
             if (!sockets[index].revents && peer.offset == peer.pending.size()) continue;
-            if (!PeerStream(peer).next_frame()) return {};
+            if (!PeerStream(peer).next_frame()) return fail(peer);
             idle = Clock::now();
             start = (index + 1) % peers.size();
             break;
