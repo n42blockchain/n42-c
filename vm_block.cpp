@@ -13,7 +13,9 @@
 #include "journal.hpp"
 #include "system_calls.hpp"
 #include <algorithm>
+#include <chrono>
 #include <ctime>
+#include <thread>
 #include <blst.h>
 #include <boost/json.hpp>
 #include <boost/endian/conversion.hpp>
@@ -1070,7 +1072,25 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     return build_block(current, commit_qc, slot_time, transactions, sign, batch, nullptr);
 }
 
-std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc, uint64_t slot_time,
+// A17: pick the first genesis boundary at or after entry and beyond the parent.
+static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, uint64_t interval) {
+    using namespace std::chrono;
+    const uint64_t limit = floor<milliseconds>(system_clock::time_point::max()).time_since_epoch().count();
+    if (!interval || parent < genesis || parent > limit / 1000) return {};
+    const auto entry = ceil<milliseconds>(system_clock::now().time_since_epoch()).count();
+    if (entry < 0) return {};
+    const auto start = genesis * 1000;
+    auto slots = [interval](uint64_t ms) { return ms / interval + (ms % interval != 0); };
+    const auto elapsed = std::max<uint64_t>(entry, start) - start;
+    const auto slot = std::max(slots(parent * 1000 - start) + 1, slots(elapsed));
+    if (slot > (limit - start) / interval) return {};
+    const auto due = start + slot * interval;
+    const sys_time<milliseconds> boundary{milliseconds(due)};
+    while (system_clock::now() < boundary) std::this_thread::sleep_until(boundary);
+    return due / 1000;
+}
+
+std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc, std::optional<uint64_t> slot_time,
     std::span<const Data> transactions, const std::function<Data(Bytes)>& sign, Batch batch, Data* tip_qc) const {
     auto index = leader(keys.size(), tenure, current);
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
@@ -1098,9 +1118,13 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     h.limit = parent.limit;
     h.fee = *fee;
     auto interval = hs.at("blockIntervalMs").to_number<uint64_t>();
-    if (tip_qc && interval && interval % 1000 == 0 && slot_time >= zero.time)
-        slot_time -= (slot_time - zero.time) % (interval / 1000);
-    h.time = slot_time;
+    if (!slot_time) {
+        slot_time = wait_for_slot(zero.time, parent.time, interval);
+        if (!slot_time) return {};
+    } else if (tip_qc && interval && interval % 1000 == 0 && *slot_time >= zero.time) {
+        *slot_time -= (*slot_time - zero.time) % (interval / 1000);
+    }
+    h.time = *slot_time;
     h.view = current;
     if (!links(h, parent, zero.time, interval)) return {};
 
@@ -1215,8 +1239,7 @@ std::optional<uint64_t> ProfileVoter::run_views(
             current = result->view;
             if (result->finalized) finalized = result->finalized;
         } else if (leading) {
-            const auto now = tick->now ? *tick->now : uint64_t(std::time(nullptr));
-            auto result = drive_round(peers, current, now, tick->pending, sign, tick->stream, finalized);
+            auto result = drive_round(peers, current, tick->now, tick->pending, sign, tick->stream, finalized);
             if (!result || result->view <= current) return {};
             current = result->view;
             finalized = result->finalized;
@@ -1232,12 +1255,13 @@ std::optional<uint64_t> ProfileVoter::run_views(
 }
 
 std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
-    std::span<const std::reference_wrapper<PeerSocket>> peers, uint64_t current, uint64_t now,
+    std::span<const std::reference_wrapper<PeerSocket>> peers, uint64_t current, std::optional<uint64_t> now,
     std::span<const Data> pending, const std::function<Data(Bytes)>& sign, uint32_t push_stream) const {
     Data justify;
     auto block = build_block(current, {}, now, pending, sign, Batch::contract_pool, &justify);
     if (!block) return {};
-    auto vote = propose_peers(peers, *block, current, justify, now, sign, push_stream);
+    const auto at = now ? *now : uint64_t(std::time(nullptr));
+    auto vote = propose_peers(peers, *block, current, justify, at, sign, push_stream);
     if (!vote) return {};
     return LeaderProposal{std::move(*block), std::move(*vote)};
 }
@@ -1251,7 +1275,7 @@ std::optional<Data> ProfileVoter::lead_round(std::span<const std::reference_wrap
 }
 
 std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
-    uint64_t current, uint64_t now, std::span<const Data> pending,
+    uint64_t current, std::optional<uint64_t> now, std::span<const Data> pending,
     const std::function<Data(Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const {
     auto proposal = lead_peers(peers, current, now, pending, sign, push_stream);
     if (!proposal) return {};

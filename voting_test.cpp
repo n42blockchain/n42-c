@@ -501,6 +501,36 @@ int main(int argc, char** argv) {
                         CHECK(stopped == 2 && events == 2 && signatures == (committed ? 0 : 1));
                         CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
                     }
+                    // Two live leader ticks on one connection, with no caller pacing.
+                    auto live = leader;
+                    live.directory = dir / "live-leader";
+                    CHECK(fs::create_directory(live.directory) && live.initialize({}));
+                    using namespace std::chrono;
+                    auto grid = sys_seconds{seconds(parent.time)};
+                    unsigned signatures = 0;
+                    Hash last{};
+                    auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
+                        if (!leading || current > 2) return {};
+                        grid += ceil<duration<int64_t, std::ratio<8>>>(system_clock::now() - grid);
+                        return ProfileVoter::Tick{std::nullopt, {}, 0};
+                    };
+                    auto stopped = ProfileVoter(live, g).run_views(routes, 0, next, [&](Bytes bytes) {
+                        if (system_clock::now() < grid) return Data{};
+                        ++signatures;
+                        if (bytes.size() == 32 || bytes[7] == 1) return sign(bytes);
+                        std::ranges::copy(bytes.subspan(56, 32), last.begin());
+                        for (auto sender : {1, 2}) {
+                            secret = secrets[sender];
+                            auto vote = packet(bytes[7], last, {}, sign(bytes), {}, bytes[48]);
+                            vote[49] = sender;
+                            if (!send(vote)) return Data{};
+                        }
+                        secret = secrets[0];
+                        return sign(bytes);
+                    });
+                    CHECK(stopped == 3 && signatures == 8);
+                    CHECK(ProfileVoter(live, g).recover().value().block == last);
+                    CHECK(!ProfileVoter(live, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
                     for (auto kind : {2, 3}) {
                         for (auto sender : {1, 2}) {
                             secret = secrets[sender];

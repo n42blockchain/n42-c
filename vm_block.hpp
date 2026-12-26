@@ -62,7 +62,7 @@ public:
         ConsensusResult round;
     };
     struct Tick {
-        std::optional<uint64_t> now; // Use nullopt to read the clock at proposal or receipt.
+        std::optional<uint64_t> now; // With nullopt, wait for a leader slot or sample time at receipt.
         std::span<const codec::Data> pending;
         uint32_t stream; // Fresh lookup or push stream. Zero disables leader push.
         bool timeout{}; // Collect timeouts instead of leading or following.
@@ -71,9 +71,9 @@ public:
     std::optional<uint64_t> run_views(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, const std::function<std::optional<Tick>(uint64_t, bool)>& next,
         const std::function<codec::Data(codec::Bytes)>& sign) const;
-    // Run the scheduled leader for the latest due slot using the journal's tip QC.
+    // Use the latest due slot at a fixed time, or wait for the next live slot.
     std::optional<LeaderProposal> lead_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
-        uint64_t current, uint64_t now, std::span<const codec::Data> pending,
+        uint64_t current, std::optional<uint64_t> now, std::span<const codec::Data> pending,
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream) const;
     // Return the terminal gossip packet (Decide or a proof that advanced the view).
     std::optional<codec::Data> lead_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
@@ -140,9 +140,9 @@ private:
     std::optional<RoundResult> collect_phase(std::span<const std::reference_wrapper<PeerSocket>> peers,
         codec::Bytes local_vote, codec::Bytes block, uint64_t finalized) const;
     std::optional<RoundResult> drive_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
-        uint64_t current, uint64_t now, std::span<const codec::Data> pending,
+        uint64_t current, std::optional<uint64_t> now, std::span<const codec::Data> pending,
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const;
-    std::optional<codec::Data> build_block(uint64_t current, codec::Bytes commit_qc, uint64_t slot_time,
+    std::optional<codec::Data> build_block(uint64_t current, codec::Bytes commit_qc, std::optional<uint64_t> slot_time,
         std::span<const codec::Data> transactions, const std::function<codec::Data(codec::Bytes)>& sign,
         Batch batch, codec::Data* tip_qc) const;
 };
