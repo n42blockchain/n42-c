@@ -130,7 +130,10 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (route.link) continue;
             if (!route.pending.valid()) {
                 if (steady_clock::now() >= route.retry_at)
-                    route.pending = std::async(std::launch::async, open_peer, route.address, route.pin);
+                    route.pending = std::async(std::launch::async, [&, range = void_views] {
+                        void_views = range;
+                        return open_peer(route.address, route.pin);
+                    });
             } else if (route.pending.wait_for(seconds(0)) == std::future_status::ready) {
                 route.link = route.pending.get();
                 if (route.link) added = true;
