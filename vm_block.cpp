@@ -755,7 +755,27 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
             return Data{};
         }
         used_stream = true;
-        auto block = message->source.get().proposal_block(lookup_stream, hash, &lookup_refused);
+        auto& source = message->source.get();
+        const bool relay = vote_kind == 1 && peers.size() > 1;
+        auto lookup = [&](PeerSocket& peer) {
+            using namespace std::chrono;
+            auto until = relay ? std::min(peers.front().get().deadline, steady_clock::now() + milliseconds(120))
+                               : steady_clock::time_point::max();
+            bool refused = false;
+            auto body = peer.proposal_block(lookup_stream, hash, &refused, until);
+            lookup_refused = body.empty() && (lookup_refused || refused);
+            return body;
+        };
+        auto block = lookup(source);
+        if (relay && block.empty()) {
+            // A stream number is local to the connection. Ask each route at most once.
+            for (PeerSocket& peer : peers) {
+                if (&peer == &source || peer.disconnected) continue;
+                if (std::chrono::steady_clock::now() >= peers.front().get().deadline) break;
+                block = lookup(peer);
+                if (!block.empty()) break;
+            }
+        }
         // A PRUNE can arrive during lookup. Do not consume a vote without a route.
         if (needs_vote && !routed()) return Data{};
         return block;

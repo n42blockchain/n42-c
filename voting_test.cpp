@@ -1372,6 +1372,7 @@ int main(int argc, char** argv) {
             }
             if (view == 1) {
 #include "publish_test.hpp"
+#include "lookup_test.hpp"
             }
             const bool pushing = view == 1 || view == 10 || view == 17;
             unsigned char first_stream = pushing ? 5 : 3, stream = first_stream;
