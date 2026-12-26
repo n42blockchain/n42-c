@@ -3,6 +3,7 @@
 #include "execution.hpp"
 #include "pool.hpp"
 #include <boost/json/value.hpp>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -77,6 +78,7 @@ public:
     // Held for each call of a request, but while the EVM runs a call or a trace only for each read of the state. With
     // it, several threads may call `answer`. Hold it to change the accounts or the pool and to call `add`.
     StateLock* lock{};
+    std::atomic<bool> ready{true};
     // Called with each transaction that the pool took from a caller, under the lock.
     std::function<void(codec::Bytes)> publish;
 

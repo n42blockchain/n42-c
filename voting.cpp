@@ -401,6 +401,15 @@ Data RoundOne::highest_qc() const {
     return proof ? Data(proof->begin(), proof->end()) : Data{};
 }
 
+// The caller already knows this height is final. Its decision file is immutable.
+Data RoundOne::decision_block(uint64_t number) const {
+    auto bytes = read_checked(decision_path(*this, number));
+    if (!bytes) return {};
+    Bytes raw = *bytes;
+    if (!take(raw) || !take(raw)) return {};
+    return {raw.begin(), raw.end()};
+}
+
 Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
     auto tip = height();
     if (!tip) return {};
@@ -410,13 +419,10 @@ Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
             return {proposal.begin(), proposal.end()};
     }
     for (auto n = hash ? *tip : number; n && n <= *tip && (!hash || *tip - n < 32); --n) {
-        auto bytes = read_checked(decision_path(*this, n));
-        if (!bytes) return {};
-        Bytes raw = *bytes;
-        if (!take(raw) || !take(raw)) return {};
+        auto raw = decision_block(n);
         auto h = block_header(raw);
         if (!h || h->number != n) return {};
-        if (!hash || h->hash == *hash) return {raw.begin(), raw.end()};
+        if (!hash || h->hash == *hash) return raw;
     }
     // The QC returned by view_cert may refer to an unpublished block.
     return hash ? locked_block(*hash) : Data{};

@@ -18,6 +18,7 @@
 #include <boost/algorithm/hex.hpp>
 #include <iostream>
 #include <chrono>
+#include <thread>
 #include <blst.h>
 #include <boost/json.hpp>
 #include <boost/endian/conversion.hpp>
@@ -146,17 +147,59 @@ struct ProfileVoter::Queries {
     StateLock lock;
     Rpc rpc;
     std::function<void()> stop;
-    uint64_t height{};
+    uint64_t height{}, target{};
+    const size_t window;
+    std::exception_ptr failure;
+    std::jthread worker;
 
     Queries(const boost::json::object& genesis, Pool* pool, const RpcLimits& limits)
-        : vm(genesis), rpc(vm.chain_id, vm.accounts, pool, limits) {
+        : vm(genesis, false, true), rpc(vm.chain_id, vm.accounts, pool, limits), window(limits.blocks) {
         rpc.lock = &lock;
     }
 
-    void advance(const RoundOne& local, Confirmed& tip, Pool* pool) {
-        while (height < tip.height) {
-            auto block = rpc_block(local.recent(height + 1, nullptr, {}));
-            if (!block || block->header.state_root != vm.state.root())
+    auto snapshot(const RoundOne& local, uint64_t generation) const {
+        return local.directory / (generation % 2 ? "rpc-1.chk" : "rpc-0.chk");
+    }
+
+    void rebuild(const RoundOne& local, RpcBlock zero, std::stop_token cancel) {
+        try {
+            Confirmed tip;
+            { std::lock_guard guard(lock); tip.height = target; }
+            // Keep at least one full window after the checkpoint. The next header binds its root.
+            if (window && tip.height / window >= 2) {
+                const auto generation = tip.height / window - 1;
+                uint64_t saved{};
+                bool compact{};
+                auto state = read_validator_state(snapshot(local, generation), saved, compact);
+                if (state && compact && saved == generation * window) {
+                    auto next = block_header(local.decision_block(saved + 1));
+                    if (next && next->number == saved + 1 && next->state_root == state->tree.root()) {
+                        height = saved;
+                        vm.accounts = std::move(state->accounts);
+                        vm.state = std::move(state->tree);
+                    }
+                }
+            }
+            if (!height && !rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
+            while (!cancel.stop_requested()) {
+                advance(local, tip, nullptr, cancel);
+                std::lock_guard guard(lock);
+                if (height == target) {
+                    rpc.ready = true;
+                    return;
+                }
+                tip.height = target;
+            }
+        } catch (...) {
+            std::lock_guard guard(lock);
+            failure = std::current_exception();
+        }
+    }
+
+    void advance(const RoundOne& local, Confirmed& tip, Pool* pool, std::stop_token cancel = {}) {
+        while (height < tip.height && !cancel.stop_requested()) {
+            auto block = rpc_block(local.decision_block(height + 1));
+            if (!block || block->header.number != height + 1 || block->header.state_root != vm.state.root())
                 throw std::runtime_error("Cannot load final RPC block");
             auto after = vm.accounts.fork();
             if (tip.applied && height + 1 == tip.height) {
@@ -172,7 +215,8 @@ struct ProfileVoter::Queries {
                 block->receipts = std::move(result->receipts);
             }
             block->undo = undo(vm.accounts, after);
-            std::lock_guard guard(lock);
+            std::unique_lock guard(lock, std::defer_lock);
+            if (rpc.ready) guard.lock();
             if (pool) {
                 Confirmed changed;
                 changed.after_execution(after, pool);
@@ -181,15 +225,39 @@ struct ProfileVoter::Queries {
             after.commit_to(vm.accounts);
             if (!rpc.add(std::move(*block))) throw std::runtime_error("Cannot index final RPC block");
             ++height;
+            if (guard.owns_lock()) guard.unlock();
+            if (window && height % window == 0 &&
+                !save_validator_state(snapshot(local, height / window), height, vm.accounts, vm.state))
+                node_log() << "Cannot save RPC checkpoint at height " << height << '\n';
         }
+    }
+
+    void publish(const RoundOne& local, Confirmed& tip, Pool* pool) {
+        if (!rpc.ready) {
+            std::lock_guard guard(lock);
+            if (failure) std::rethrow_exception(failure);
+            if (!rpc.ready) {
+                target = tip.height;
+                if (pool) pool->advance(tip.senders);
+                return;
+            }
+        }
+        advance(local, tip, pool);
     }
 };
 
 Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> stop) {
+    if (!recover()) throw std::runtime_error("Cannot recover RPC state");
     queries = std::make_shared<Queries>(genesis, pending_pool, limits);
-    if (!queries->rpc.add({genesis_header, block_zero(genesis)->size(), {}, {}, {}}) || !recover())
-        throw std::runtime_error("Cannot recover RPC state");
     queries->stop = std::move(stop);
+    RpcBlock zero{genesis_header, block_zero(genesis)->size(), {}, {}, {}};
+    if (cached && cached->height) {
+        queries->rpc.ready = false;
+        queries->target = cached->height;
+        queries->worker = std::jthread([q = queries.get(), voter = local, zero = std::move(zero)](std::stop_token stop) mutable {
+            q->rebuild(voter, std::move(zero), stop);
+        });
+    } else if (!queries->rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
     return queries->rpc;
 }
 
@@ -197,7 +265,7 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!confirmed.height) return false;
     if (queries) {
         try {
-            queries->advance(local, confirmed, pending_pool);
+            queries->publish(local, confirmed, pending_pool);
         } catch (const std::exception& error) {
             if (!queries->stop) throw; // Startup has not exposed the server yet.
             node_log() << "Stopping RPC at height " << confirmed.height << " reason=" << error.what() << '\n';
@@ -317,7 +385,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
                 return true;
             }
             // Keep the validated working fork until the journal publishes this decision.
-            if (queries && confirmed && h.hash == target && !child && vm.accounts.is_fork() &&
+            if (queries && queries->rpc.ready && confirmed && h.hash == target && !child && vm.accounts.is_fork() &&
                 h.number == queries->height + 1) {
                 auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, raw, paid);
                 if (!result) return false;
@@ -325,7 +393,11 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
                 return true;
             }
             if (vm.apply(h, child, raw, paid)) {
-                if (!queries && confirmed && h.hash == target) confirmed->after_execution(vm.accounts, pending_pool);
+                if (confirmed && h.hash == target && (!queries || !queries->rpc.ready)) {
+                    std::unique_lock<StateLock> guard;
+                    if (queries) guard = std::unique_lock(queries->lock);
+                    confirmed->after_execution(vm.accounts, pending_pool);
+                }
                 return true;
             }
             if (child && child->hash == head && !candidate.empty()) refused_child = true;
@@ -1914,7 +1986,11 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
             if (child) return vm.apply(h, child, raw, paid);
             auto probe = vm;
             if (!probe.apply(h, nullptr, raw, paid)) return false;
-            if (!queries) confirmed.after_execution(probe.accounts, pending_pool);
+            if (!queries || !queries->rpc.ready) {
+                std::unique_lock<StateLock> guard;
+                if (queries) guard = std::unique_lock(queries->lock);
+                confirmed.after_execution(probe.accounts, pending_pool);
+            }
             return true;
         }, anchor ? &*anchor : nullptr)) return false;
     confirmed.height = last->number;

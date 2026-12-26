@@ -191,6 +191,11 @@ int main(int argc, char** argv) {
         auto balance = [&](Rpc& server, std::string height) {
             return query(server, "eth_getBalance", "[\"" + hex(faucet) + "\",\"" + height + "\"]");
         };
+        auto ready = [](Rpc& server) {
+            for (int i = 0; i < 5000 && !server.ready; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return server.ready.load();
+        };
         auto initial_balance = balance(rpc, "latest");
         CHECK(query(rpc, "eth_sendRawTransaction", "[\"" + hex(transactions[0]) + "\"]") == boost::json::value(hex(keccak(transactions[0]))));
         CHECK(rpc_pool.size() == 1);
@@ -1903,9 +1908,30 @@ int main(int argc, char** argv) {
             if (view == 2) {
                 ProfileVoter restart(a, g);
                 auto& restored = restart.enable_rpc({}, [] {});
+                CHECK(ready(restored));
                 auto request = "[\"" + hex(keccak(transactions[0])) + "\"]";
                 CHECK(query(restored, "eth_getTransactionReceipt", request).at("blockNumber") == "0x1");
                 CHECK(balance(restored, "0x1") == balance(rpc, "0x1") && balance(rpc, "0x1") != initial_balance);
+            }
+            if (h.number == 5) {
+                // Two windows of two blocks. A valid checkpoint skips the first window.
+                auto first = a.directory / "decision-1";
+                auto backup = a.directory / "saved-first";
+                for (int pass = 0; pass < 3; ++pass) {
+                    if (pass == 1) fs::rename(first, backup);
+                    if (pass == 2) {
+                        fs::rename(backup, first);
+                        std::ofstream(a.directory / "rpc-1.chk") << "invalid";
+                    }
+                    ProfileVoter restart(a, g);
+                    auto& restored = restart.enable_rpc({2, 1}, [] {});
+                    CHECK(ready(restored));
+                    CHECK(query(restored, "eth_blockNumber", "[]") == "0x5");
+                    CHECK(balance(restored, "latest") == balance(rpc, "latest"));
+                    auto pruned = restored.answer(R"({"id":1,"method":"eth_getBlockByNumber","params":["0x3",false]})");
+                    CHECK(boost::json::parse(pruned).at("error").at("code") == 4444);
+                    CHECK(fs::exists(a.directory / "rpc-0.chk") && fs::exists(a.directory / "rpc-1.chk"));
+                }
             }
             CHECK(ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
             // E17 repeats the bare decision inside a chain-bound v4 envelope.

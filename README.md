@@ -688,7 +688,11 @@ Run `ctest --test-dir build -R '^pool$' -V` for the fixed cases and 6,000 seeded
 ./build/vm/n42-c run GENESIS DIRECTORY --follow forever --rpc-port 8545 --rpc-states 1024 --noise-key NOISE_PEM tcp:PORT noise:PUBLIC_KEY
 ```
 
-The listener binds to `127.0.0.1` and opens after the node rebuilds the index from committed blocks. Startup replays the entire journal and keeps a second copy of the state in memory. If indexing fails after startup, the node stops the RPC listener and continues voting or following. A follower serves queries without a transaction pool. A voter accepts transactions into its pool and offers them to connected peers on the next consensus tick. Relay is best effort and uses a bounded queue. For transaction traces use `debug_traceTransaction` with `callTracer`.
+The listener binds to `127.0.0.1`. Voting or following can start while RPC rebuilds its index in a separate copy of the state. Until the index catches up, requests return JSON-RPC error `-32000` with the message `not ready`. Retry after a delay.
+
+The index alternates between `rpc-0.chk` and `rpc-1.chk` every 4,096 committed blocks. Startup uses the checkpoint before the retained history and checks its state root against the next committed header. If that checkpoint is missing or invalid, RPC replays from genesis. The voter uses its own `confirmed.chk`.
+
+A follower serves queries without a transaction pool. A voter accepts transactions into its pool and offers them to connected peers on the next consensus tick. Relay is best effort and uses a bounded queue. For transaction traces use `debug_traceTransaction` with `callTracer`.
 
 To use the library directly, supply your own transport. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it. Give each block its `undo(before, after)` from `accounts.hpp` as well, where `after` may be the working fork of `before`, to make the states before it available.
 

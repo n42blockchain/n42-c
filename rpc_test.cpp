@@ -55,6 +55,9 @@ static int calls() {
     head.fee = 1'000'000'000;
     Rpc rpc(7742, accounts);
     CHECK(code(rpc, "eth_blockNumber") == -32000 && rpc.add({head, 0, {}, {}, {}}));
+    rpc.ready = false;
+    CHECK(json::parse(rpc.answer(R"({"id":7,"method":"eth_blockNumber"})")).at("error").at("message") == "not ready");
+    rpc.ready = true;
     const std::string one = "0xaa00000000000000000000000000000000000001", two = "0xaa00000000000000000000000000000000000002",
                       three = "0xaa00000000000000000000000000000000000003";
     auto params = [](std::string fields) { return "[{" + fields + R"(},"latest"])"; };

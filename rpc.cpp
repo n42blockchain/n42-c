@@ -532,6 +532,7 @@ json::value Rpc::answer_one(const json::value& request, Budget& left, RpcSession
         if (!method || !method->is_string() || (params && !params->is_array()))
             throw Error{-32600, "expected a method and a parameter list"};
         const Turn turn(lock);
+        if (!ready) failed("not ready");
         if (blocks.empty()) failed("no final block yet");
         out["result"] = call(method->get_string(), params ? params->get_array() : json::array(), left, session);
     } catch (const Error& e) {
