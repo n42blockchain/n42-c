@@ -122,6 +122,20 @@ static int calls() {
     const auto answers = json::parse(rpc.answer(loops + "]")).as_array();
     CHECK(answers.front().at("error").at("message") == "execution failed or ran out of gas");
     CHECK(answers.back().at("error").at("message") == "the calls of this request use too much gas");
+    // A precompile runs twice and needs twice its gas limit, which the first of these calls no longer leaves.
+    RpcLimits tight;
+    tight.gas = 100'000;
+    tight.request_gas = 205'000;
+    Rpc small(7742, accounts, nullptr, tight);
+    CHECK(small.add({head, 0, {}, {}, {}}));
+    auto twice = [&](std::string_view to) {
+        const auto call = R"({"id":1,"method":"eth_call","params":[{"to":")" + std::string(to) + R"("}]})";
+        return json::parse(small.answer("[" + call + "," + call + "]")).as_array();
+    };
+    CHECK(twice(two)[1].as_object().contains("result"));
+    const auto precompiles = twice("0x0000000000000000000000000000000000000004");
+    CHECK(precompiles[0].as_object().contains("result"));
+    CHECK(precompiles[1].at("error").at("message") == "the calls of this request use too much gas");
     return 0;
 }
 
@@ -216,6 +230,21 @@ int main(int argc, char** argv) {
     CHECK(filtered(R"("topics":[)" + topic + "]") == same && filtered(R"("topics":[[)" + topic + "," + topic + "]]") == same);
     CHECK(filtered(R"("topics":[null])") == count([](auto& l) { return !l.at("topics").as_array().empty(); }));
     CHECK(filtered(R"("address":"0x1111111111111111111111111111111111111111")") == 0);
+    // The log searches of one request share one bound on what they look at, whether it matches or not.
+    size_t looked = added.size() + 1 + logs;
+    for (const auto& block : added) looked += block.receipts.size();
+    for (size_t spare : {0, 1}) {
+        RpcLimits bound;
+        bound.searched = 2 * looked - spare;
+        Rpc searched(chain, vm.accounts, nullptr, bound);
+        CHECK(searched.add({first, zero.size(), {}, {}, {}}));
+        for (const auto& block : added) CHECK(searched.add(block));
+        const std::string call = R"({"id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x0","address":"0x1111111111111111111111111111111111111111"}]})";
+        for (int again = 0; again < 2; ++again) { // Each request starts anew.
+            const auto both = json::parse(searched.answer("[" + call + "," + call + "]")).as_array();
+            CHECK(both[0].as_object().contains("result") && both[1].as_object().contains("result") == !spare);
+        }
+    }
     CHECK(code(rpc, "eth_getLogs", R"([{"blockHash":)" + json::serialize(sample.at("blockHash")) + R"(,"toBlock":"0x1"}])") == -32602);
     CHECK(result(rpc, "eth_getBlockByNumber", R"(["0xffff",false])").is_null());
     CHECK(code(rpc, "eth_getBlockByNumber", quoted(sample.at("blockHash"))) == -32602);

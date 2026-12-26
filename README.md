@@ -687,7 +687,7 @@ Refusals that depend on the state or the pool cost one signature recovery each t
 - State and calls are only available after the newest block. Older heights return error 4444, as do blocks older than the newest 4,096.
 - The `stateRoot`, `gasUsed`, `receiptsRoot`, `logsBloom` and `requestsHash` of a block are its Profile 1 header fields, which describe the parent's execution. Receipts describe the block itself.
 - `eth_call` runs in the context of the newest block with at most 30 million gas and pays nothing without a price. A revert returns error 3 with its data. State overrides, block overrides, authorizations and blobs are refused. `eth_estimateGas` returns at most 1/64 of the gas cap above the least sufficient gas.
-- One request holds at most 100 calls and runs at most 240 million gas. One log query returns at most 10,000 logs.
+- One request holds at most 100 calls and runs at most 240 million gas, where a call to a precompile counts twice. Its log queries look at most at one million blocks, receipts and logs together. One log query returns at most 10,000 logs.
 
 Run `ctest --test-dir build -R '^rpc$' -V`. The test replays 40 recorded blocks, sends their transactions through the pool before each block and checks every block, receipt and log query.
 

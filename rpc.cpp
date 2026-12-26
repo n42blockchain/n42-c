@@ -8,6 +8,7 @@
 #include <boost/json.hpp>
 #include <charconv>
 #include <evmone/evmone.h>
+#include <set>
 #include <test/state/host.hpp>
 #include <test/state/state.hpp>
 
@@ -305,20 +306,20 @@ std::string Rpc::answer(std::string_view request) {
     boost::system::error_code failure;
     const auto parsed = json::parse(request, failure);
     if (failure) return error(-32700, "invalid JSON");
-    gas_left = limits.request_gas;
-    if (!parsed.is_array()) return json::serialize(answer_one(parsed));
+    Budget left{limits.request_gas, limits.searched};
+    if (!parsed.is_array()) return json::serialize(answer_one(parsed, left));
     const auto& all = parsed.get_array();
     if (all.empty() || all.size() > limits.batch) return error(-32600, "empty batch or too many calls");
     std::string out = "[";
     for (const auto& one : all) {
         if (out.size() > limits.answer) return error(-32000, "answer too large");
         if (out.size() > 1) out += ',';
-        out += json::serialize(answer_one(one));
+        out += json::serialize(answer_one(one, left));
     }
     return out + ']';
 }
 
-json::value Rpc::answer_one(const json::value& request) {
+json::value Rpc::answer_one(const json::value& request, Budget& left) {
     json::object out{{"jsonrpc", "2.0"}, {"id", nullptr}};
     try {
         const auto* fields = request.if_object();
@@ -329,7 +330,7 @@ json::value Rpc::answer_one(const json::value& request) {
         if (!method || !method->is_string() || (params && !params->is_array()))
             throw Error{-32600, "expected a method and a parameter list"};
         if (blocks.empty()) failed("no final block yet");
-        out["result"] = call(method->get_string(), params ? params->get_array() : json::array());
+        out["result"] = call(method->get_string(), params ? params->get_array() : json::array(), left);
     } catch (const Error& e) {
         auto& error = out["error"].emplace_object();
         error = {{"code", e.code}, {"message", e.message}};
@@ -375,7 +376,7 @@ const Account& Rpc::account(const json::array& params, size_t block) const {
     return it == accounts.end() ? empty : it->second;
 }
 
-json::value Rpc::call(std::string_view method, const json::array& params) {
+json::value Rpc::call(std::string_view method, const json::array& params, Budget& left) {
     const auto& head = blocks.back().header;
     if (method == "eth_chainId") return number(chain);
     if (method == "net_version") return json::value(std::to_string(chain));
@@ -429,7 +430,7 @@ json::value Rpc::call(std::string_view method, const json::array& params) {
         if (method == "eth_getRawTransactionByHash") return hex(*raw);
         return transaction_json(*raw, chain, block, block ? it->second.index : 0);
     }
-    if (method == "eth_getLogs") return logs(param(params, 0));
+    if (method == "eth_getLogs") return logs(param(params, 0), left);
     if (method == "eth_call" || method == "eth_estimateGas") {
         const auto& wanted = object(param(params, 0));
         if (params.size() > 2) bad("state and block overrides are not supported");
@@ -437,8 +438,8 @@ json::value Rpc::call(std::string_view method, const json::array& params) {
         if (!height || *height > head.number) failed("unknown block");
         if (*height != head.number)
             throw Error{4444, "state is only available after block " + std::to_string(head.number)};
-        if (method == "eth_estimateGas") return number(estimate(wanted, head));
-        const auto result = execute(wanted, head, limits.gas);
+        if (method == "eth_estimateGas") return number(estimate(wanted, head, left));
+        const auto result = execute(wanted, head, limits.gas, left);
         if (result.no_gas) failed("intrinsic gas too low");
         if (result.reverted) throw Error{3, "execution reverted", hex(result.output)};
         if (!result.success) failed("execution failed or ran out of gas");
@@ -466,20 +467,20 @@ json::value Rpc::call(std::string_view method, const json::array& params) {
     throw Error{-32601, "unknown method"};
 }
 
-json::value Rpc::logs(const json::value& value) const {
+json::value Rpc::logs(const json::value& value, Budget& left) const {
     const auto& filter = object(value);
-    std::vector<Address> addresses;
+    std::set<Address> addresses;
     if (const auto* wanted = optional(filter, "address")) {
-        if (wanted->is_array()) for (const auto& one : wanted->get_array()) addresses.push_back(fixed<20>(one));
-        else addresses.push_back(fixed<20>(*wanted));
+        if (wanted->is_array()) for (const auto& one : wanted->get_array()) addresses.insert(fixed<20>(one));
+        else addresses.insert(fixed<20>(*wanted));
     }
-    std::vector<std::vector<Hash>> topics; // An empty place matches anything.
+    std::vector<std::set<Hash>> topics; // An empty place matches anything.
     if (const auto* wanted = optional(filter, "topics")) {
         if (!wanted->is_array() || wanted->get_array().size() > 4) bad("expected at most four topics");
         for (const auto& place : wanted->get_array()) {
             auto& choices = topics.emplace_back();
-            if (place.is_array()) for (const auto& one : place.get_array()) choices.push_back(fixed<32>(one));
-            else if (!place.is_null()) choices.push_back(fixed<32>(place));
+            if (place.is_array()) for (const auto& one : place.get_array()) choices.insert(fixed<32>(one));
+            else if (!place.is_null()) choices.insert(fixed<32>(place));
         }
     }
     size_t choices = addresses.size();
@@ -494,22 +495,31 @@ json::value Rpc::logs(const json::value& value) const {
 
     json::array found;
     size_t size = 0;
+    auto look = [&] {
+        if (!left.searched) failed("too many logs to search, ask for fewer blocks");
+        --left.searched;
+    };
     const auto start = blocks.front().header.number;
     for (auto n = first->header.number; n <= std::min(*last, blocks.back().header.number); ++n) {
+        look();
         const auto& block = blocks[n - start];
         size_t log_index = 0;
         for (size_t i = 0; i < block.receipts.size(); ++i) {
+            look();
+            std::optional<Hash> transaction;
             for (const auto& log : block.receipts[i].logs) {
+                look();
                 const auto index = log_index++;
-                if (!addresses.empty() && std::ranges::find(addresses, log.address) == addresses.end()) continue;
+                if (!addresses.empty() && !addresses.contains(log.address)) continue;
                 if (topics.size() > log.topics.size()) continue;
                 bool match = true;
                 for (size_t t = 0; t < topics.size() && match; ++t)
-                    match = topics[t].empty() || std::ranges::find(topics[t], log.topics[t]) != topics[t].end();
+                    match = topics[t].empty() || topics[t].contains(log.topics[t]);
                 if (!match) continue;
                 size += 800 + 2 * log.data.size();
                 if (found.size() == limits.logs || size > limits.answer) failed("too many logs, ask for fewer blocks");
-                found.push_back(log_json(block, keccak(block.transactions[i]), i, index, log));
+                if (!transaction) transaction = keccak(block.transactions[i]);
+                found.push_back(log_json(block, *transaction, i, index, log));
             }
         }
     }
@@ -517,7 +527,7 @@ json::value Rpc::logs(const json::value& value) const {
 }
 
 // Runs an unsigned call in the context of the newest block, on the state after it. Nothing is kept.
-Rpc::Execution Rpc::execute(const json::object& call, const Header& head, uint64_t gas) {
+Rpc::Execution Rpc::execute(const json::object& call, const Header& head, uint64_t gas, Budget& left) {
     for (auto name : {"authorizationList", "blobVersionedHashes"})
         if (optional(call, name)) bad(std::string(name) + " is not supported");
     auto amount = [&](std::string_view name) {
@@ -577,14 +587,15 @@ Rpc::Execution Rpc::execute(const json::object& call, const Header& head, uint64
         failed(why->message());
     }
     const auto& props = std::get<vmstate::TransactionProperties>(check);
-    if (uint64_t(input.gas_limit) > gas_left) failed("the calls of this request use too much gas");
+    // Precompiles run outside the VM, so a second run gets their output.
+    const bool twice = input.to && precompile(std::bit_cast<Address>(*input.to));
+    if (uint64_t(input.gas_limit) * (1 + twice) > left.gas) failed("the calls of this request use too much gas");
 
     OutputVM capture;
     evmc::VM vm{&capture};
     const auto receipt = vmstate::transition(view, block, view, input, EVMC_AMSTERDAM, vm, props);
-    gas_left -= receipt.gas_used;
-    if (input.to && precompile(std::bit_cast<Address>(*input.to)) && receipt.status == EVMC_SUCCESS) {
-        // Precompiles run outside the VM.
+    left.gas -= receipt.gas_used * (1 + twice);
+    if (twice && receipt.status == EVMC_SUCCESS) {
         vmstate::State state{view};
         vmstate::Host host{EVMC_AMSTERDAM, vm, state, block, view, input};
         evmc_message message{};
@@ -602,19 +613,19 @@ Rpc::Execution Rpc::execute(const json::object& call, const Header& head, uint64
 }
 
 // The least gas that succeeds, or at most 1/64 more.
-uint64_t Rpc::estimate(const json::object& call, const Header& head) {
+uint64_t Rpc::estimate(const json::object& call, const Header& head, Budget& left) {
     auto most = std::min(limits.gas, head.limit);
     if (const auto* gas = optional(call, "gas")) most = std::min(most, quantity64(*gas));
-    const auto result = execute(call, head, most);
+    const auto result = execute(call, head, most, left);
     if (result.no_gas) failed("intrinsic gas too low");
     if (result.reverted) throw Error{3, "execution reverted", hex(result.output)};
     if (!result.success) failed("execution failed or ran out of gas");
     // Most calls need what they pay. Others need more on the way, or get a refund.
     auto few = result.used;
-    if (execute(call, head, few).success) return few;
+    if (execute(call, head, few, left).success) return few;
     while (most - few > most / 64) {
         const auto middle = few + (most - few) / 2;
-        (execute(call, head, middle).success ? most : few) = middle;
+        (execute(call, head, middle, left).success ? most : few) = middle;
     }
     return most;
 }

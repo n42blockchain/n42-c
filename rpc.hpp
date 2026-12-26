@@ -18,6 +18,7 @@ struct RpcLimits {
     size_t blocks = 4096; // Kept for queries, the newest ones.
     size_t batch = 100;   // Calls in one request.
     size_t logs = 10'000, answer = 16 << 20;
+    size_t searched = 1'000'000; // Blocks, receipts and logs that the log searches of one request look at.
     // Gas of one execution, and of all executions in one request together.
     uint64_t gas = 30'000'000, request_gas = 240'000'000;
 };
@@ -39,6 +40,7 @@ public:
 
 private:
     struct Execution;
+    struct Budget { uint64_t gas; size_t searched; }; // Left for one request.
     struct Place { uint64_t number; size_t index; };
 
     uint64_t chain;
@@ -48,16 +50,15 @@ private:
     std::deque<RpcBlock> blocks;
     std::map<codec::Hash, uint64_t> numbers;
     std::map<codec::Hash, Place> places;
-    uint64_t gas_left{}; // Of the current request.
 
-    boost::json::value answer_one(const boost::json::value& request);
-    boost::json::value call(std::string_view method, const boost::json::array& params);
+    boost::json::value answer_one(const boost::json::value& request, Budget& left);
+    boost::json::value call(std::string_view method, const boost::json::array& params, Budget& left);
     std::optional<uint64_t> height_of(const boost::json::value* block) const;
     const RpcBlock* find(const boost::json::value* block) const;
     const Account& account(const boost::json::array& params, size_t block) const;
-    boost::json::value logs(const boost::json::value& filter) const;
-    Execution execute(const boost::json::object& call, const Header& head, uint64_t gas);
-    uint64_t estimate(const boost::json::object& call, const Header& head);
+    boost::json::value logs(const boost::json::value& filter, Budget& left) const;
+    Execution execute(const boost::json::object& call, const Header& head, uint64_t gas, Budget& left);
+    uint64_t estimate(const boost::json::object& call, const Header& head, Budget& left);
 };
 
 // Decode a block without checking it against its header.
