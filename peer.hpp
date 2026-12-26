@@ -181,7 +181,9 @@ public:
     bool read(std::span<unsigned char> bytes);
     bool finished();
     std::optional<uint64_t> status();
-    ViewProof view_proof(uint64_t view);
+    // Ask several peers first and read the answers later, each on its own stream.
+    bool ask_view_proof(uint64_t view);
+    ViewProof view_proof(std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
     codec::Data commit_proof();
     bool identify();
     bool push_block(const codec::Hash& genesis, codec::Bytes block);

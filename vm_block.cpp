@@ -1753,10 +1753,18 @@ std::optional<uint64_t> ProfileVoter::adopt_timeout(uint64_t current, Bytes tc,
 std::optional<uint64_t> ProfileVoter::recover_view(std::span<const std::reference_wrapper<PeerSocket>> peers,
     uint32_t stream, uint64_t current) const {
     if (!(stream & 1) || stream > UINT32_MAX - 2) return {};
-    for (PeerSocket& peer : peers) {
-        if (peer.disconnected) continue;
-        auto proof = PeerStream(peer, stream).view_proof(current);
-        auto lookup = [&](const Hash& hash) { return peer.proposal_block(stream + 2, hash); };
+    using namespace std::chrono;
+    // Ask all peers at once, so that silent ones share one second. The whole recovery ends after three.
+    const auto start = steady_clock::now(), answers = start + seconds(1), end = start + seconds(3);
+    std::vector<std::pair<PeerSocket*, PeerStream>> asked;
+    for (PeerSocket& peer : peers)
+        if (PeerStream request(peer, stream); !peer.disconnected && request.ask_view_proof(current))
+            asked.emplace_back(&peer, request);
+    for (auto& [peer, request] : asked) {
+        if (steady_clock::now() >= end) break;
+        // An answer that came in time may still wait behind a silent peer.
+        auto proof = request.view_proof(std::max(answers, steady_clock::now() + milliseconds(20)));
+        auto lookup = [&](const Hash& hash) { return peer->proposal_block(stream + 2, hash, nullptr, end); };
         std::optional<uint64_t> next;
         if (proof.kind == 3) next = adopt_timeout(current, proof.bytes, lookup);
         else if (proof.kind) {

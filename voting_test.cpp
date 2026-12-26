@@ -9,7 +9,9 @@
 #include <secp256k1_recovery.h>
 #include <random>
 #include <atomic>
+#include <deque>
 #include <future>
+#include <list>
 #include <thread>
 #include "recording.hpp"
 #include "transaction.hpp"
@@ -3195,12 +3197,23 @@ int main(int argc, char** argv) {
                     PeerSocket slow(silent[0], genesis), wrong(invalid[0], genesis), bad_server(invalid[1], genesis);
                     auto damaged = proof.bytes;
                     damaged[12] ^= 1;
-                    std::array ask{std::ref(slow), std::ref(wrong), std::ref(client)};
+                    // Silent peers share one second.
+                    int mute[4][2];
+                    std::list<PeerSocket> silents;
+                    std::vector<std::reference_wrapper<PeerSocket>> ask{slow};
+                    for (auto& pair : mute) {
+                        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+                        ask.push_back(silents.emplace_back(pair[0], genesis));
+                    }
+                    ask.insert(ask.end(), {std::ref(wrong), std::ref(client)});
                     CHECK(tc_reply(bad_server, damaged) && tc_reply(server, proof.bytes));
+                    const auto begun = std::chrono::steady_clock::now();
                     CHECK(stuck.recover_view(ask, 7, 3) == 10 && !slow.disconnected);
+                    CHECK(std::chrono::steady_clock::now() - begun < std::chrono::milliseconds(1500));
                     auto stop = [](uint64_t, bool) { return std::optional<ProfileVoter::Tick>{}; };
                     CHECK(ProfileVoter(missed, g).run_views(ask, 0, stop, sign) == 10);
                     for (int fd : {silent[0], silent[1], invalid[0], invalid[1]}) close(fd);
+                    for (auto& pair : mute) for (int fd : pair) close(fd);
                     // The same TC can arrive on a later Timeout with only a Start QC.
                     auto carrier = decode_consensus_gossip(left_timeout);
                     carrier[5] = 10;

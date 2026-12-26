@@ -433,12 +433,17 @@ bool PeerStream::read(std::span<unsigned char> bytes) {
     return true;
 }
 
+static Data protocol_line(std::string_view name) {
+    Data message{static_cast<unsigned char>(name.size() + 1)};
+    message.insert(message.end(), name.begin(), name.end());
+    message.push_back('\n');
+    return message;
+}
+
 bool PeerStream::negotiate(std::string_view protocol) {
     if (id && !send_header(socket, update, syn, id, 0)) return false;
     for (auto line : {std::string_view("/multistream/1.0.0"), protocol}) {
-        Data message{static_cast<unsigned char>(line.size() + 1)};
-        message.insert(message.end(), line.begin(), line.end());
-        message.push_back('\n');
+        const auto message = protocol_line(line);
         unsigned char length;
         bool echo_only = !id && socket.responder;
         if ((!echo_only && !write(message)) || !read({&length, 1}) || length != message.front()) return false;
@@ -1314,13 +1319,23 @@ std::optional<uint64_t> PeerStream::status() {
     return head;
 }
 
-ViewProof PeerStream::view_proof(uint64_t view) {
-    if (id && view) deadline = PeerSocket::Clock::now() + std::chrono::milliseconds(200);
+bool PeerStream::ask_view_proof(uint64_t view) {
+    // Do not wait for the echoes, so that the answer takes one round trip.
     Data query(8);
     boost::endian::store_little_u64(query.data(), view);
+    return (!id || send_header(socket, update, syn, id, 0)) && write(protocol_line("/multistream/1.0.0")) &&
+           write(protocol_line("/rpc/view_cert/1/ssz_snappy")) && write(frame(query), true);
+}
+
+ViewProof PeerStream::view_proof(std::chrono::steady_clock::time_point until) {
+    deadline = until;
+    for (auto line : {"/multistream/1.0.0", "/rpc/view_cert/1/ssz_snappy"}) {
+        const auto message = protocol_line(line);
+        Data echo(message.size());
+        if (!read(echo) || echo != message) return {};
+    }
     unsigned char code;
-    if (!negotiate("/rpc/view_cert/1/ssz_snappy") || !write(frame(query), true) ||
-        !read({&code, 1})) return {};
+    if (!read({&code, 1})) return {};
     if (code) {
         Data reason(remaining);
         if (!reason.empty()) read(reason);
@@ -1335,7 +1350,7 @@ ViewProof PeerStream::view_proof(uint64_t view) {
 }
 
 Data PeerStream::commit_proof() {
-    auto proof = view_proof(0);
+    auto proof = ask_view_proof(0) ? view_proof() : ViewProof{};
     return proof.kind == 2 ? std::move(proof.bytes) : Data{};
 }
 

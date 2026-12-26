@@ -183,8 +183,28 @@
     auto delayed = live(3).handle_gossip(new_view(20, tc), [&](const Hash&) { return first; }, 10, zero.time + 16, {});
     CHECK(delayed && delayed->view == 20 && delayed->vote.empty());
     {
-        int link[2];
-        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+        // The peer is far away: each byte takes 150 ms.
+        int link[2], near[2], far[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, near) && !socketpair(AF_UNIX, SOCK_STREAM, 0, far));
+        link[0] = near[0], link[1] = far[0];
+        auto carry = [](int from, int to) {
+            using Clock = std::chrono::steady_clock;
+            std::deque<std::pair<Clock::time_point, Data>> held;
+            for (bool open = true; open || !held.empty();) {
+                pollfd in{open ? from : -1, POLLIN, 0};
+                poll(&in, 1, 1);
+                if (in.revents) {
+                    Data bytes(65536);
+                    const auto size = recv(from, bytes.data(), bytes.size(), 0);
+                    open = size > 0;
+                    bytes.resize(open ? size : 0);
+                    if (open) held.emplace_back(Clock::now() + std::chrono::milliseconds(150), std::move(bytes));
+                }
+                for (; !held.empty() && held.front().first <= Clock::now(); held.pop_front())
+                    if (send(to, held.front().second.data(), held.front().second.size(), MSG_NOSIGNAL) < 0) open = false;
+            }
+        };
+        std::jthread out(carry, near[1], far[1]), back(carry, far[1], near[1]);
         PeerSocket client(link[0], zero.hash), server(link[1], zero.hash);
         relay.serve(server);
         timeval limit{3, 0};
@@ -206,9 +226,11 @@
         secret = keys[2];
         auto recovered = live(2).run_views(routes, 10, tick, sign, true);
         CHECK(PeerStream(client, 2).write(Data{1}, true) && serving.get());
+        for (int fd : {near[0], far[0]}) shutdown(fd, SHUT_RDWR);
+        out.join();
+        back.join();
+        for (int fd : {near[0], near[1], far[0], far[1]}) close(fd);
         CHECK(recovered == 20);
-        close(link[0]);
-        close(link[1]);
     }
     auto proof = low;
     for (unsigned at : {20, 21}) {
