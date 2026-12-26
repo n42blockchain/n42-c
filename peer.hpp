@@ -123,6 +123,7 @@ public:
     bool read(std::span<unsigned char> bytes);
     bool finished();
     std::optional<uint64_t> status();
+    codec::Data commit_proof();
     bool identify();
     bool push_block(const codec::Hash& genesis, codec::Bytes block);
     codec::Data block_by_hash(const codec::Hash& genesis, const codec::Hash& hash);

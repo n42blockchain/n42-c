@@ -179,9 +179,9 @@ bool PeerSocket::send_packet(Bytes bytes) {
 
 Data PeerSocket::read_packet() {
     unsigned char length[2];
-    require(read_raw(length));
+    if (!read_raw(length)) return {};
     Data packet(length[0] * 256 + length[1]);
-    require(read_raw(packet));
+    if (!read_raw(packet)) return {};
     return packet;
 }
 
@@ -250,7 +250,9 @@ bool PeerSocket::receive(std::span<unsigned char> bytes) {
     if (!encrypted) return read_raw(bytes);
     while (!bytes.empty()) {
         if (offset == pending.size()) {
-            pending = crypt(false, receiving, received++, {}, read_packet());
+            auto packet = read_packet();
+            if (packet.empty()) return false;
+            pending = crypt(false, receiving, received++, {}, packet);
             if (pending.empty()) return false;
             offset = 0;
         }

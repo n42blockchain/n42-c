@@ -1454,6 +1454,51 @@ bool ProfileVoter::decide(Bytes commit) const {
     return replay(voter, {}, &confirmed) && voter.decide(commit, keys) && confirmed.save(voter);
 }
 
+bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) const {
+    auto height = local.height();
+    if (!height) return false;
+    if (*height >= head) return true;
+    auto count = std::min<uint64_t>(head - *height, 1024);
+    PeerStream range(peer, stream += 2);
+    if (!range.request_range(*height + 1, count)) return false;
+    std::vector<Data> blocks;
+    auto voter = local;
+    voter.import_block = [&](Bytes raw) -> std::optional<Hash> {
+        auto h = block_header(raw);
+        if (!h) return {};
+        blocks.emplace_back(raw.begin(), raw.end());
+        return h->hash;
+    };
+    auto tip = voter.recover(keys);
+    if (!tip || blocks.size() < *height) return false;
+    for (uint64_t i = 0; i < count; ++i) {
+        auto block = range.read_body(local.genesis);
+        auto h = block_header(block);
+        if (!h || h->number != *height + i + 1 || h->view <= tip->view) return false;
+        if (blocks.size() > *height + i) {
+            if (blocks.back() != block) return false;
+        } else blocks.push_back(std::move(block));
+    }
+    if (!range.finished()) return false;
+    auto proof = count == head - *height ? PeerStream(peer, stream += 2).commit_proof() : Data{};
+    auto cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
+    auto last = block_header(blocks.back());
+    if (!last || !cert || cert->block != last->hash) {
+        // The peer may have moved on during the download. Use its last embedded parent proof.
+        if (!last || count < 2 || !last->qc || last->qc->block != last->parent || last->extra.size() < 108) return false;
+        proof.assign(last->extra.begin() + 12, last->extra.end() - 96);
+        cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
+        blocks.pop_back();
+        last = block_header(blocks.back());
+    }
+    if (!cert || !last || cert->block != last->hash || cert->view < last->view) return false;
+    ReplayVM vm(genesis);
+    if (!verify_local_chain(genesis, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
+            return !child || vm.apply(h, child, raw, paid);
+        })) return false;
+    return local.publish_range(*height, std::span(blocks).subspan(*height), *cert, proof) && last->number == head;
+}
+
 std::optional<Certificate> ProfileVoter::recover() const {
     uint64_t persisted_view;
     return recover_tip(persisted_view);

@@ -220,16 +220,21 @@ auto decision_path(const RoundOne& voter, uint64_t height) {
     return voter.directory / ("decision-" + std::to_string(height));
 }
 
+bool write_decision(const RoundOne& voter, uint64_t number, Bytes block, Bytes prepare, Bytes commit) {
+    auto bytes = rlp(prepare);
+    append(bytes, rlp(commit));
+    append(bytes, block);
+    append(bytes, keccak(bytes));
+    return save_headers(decision_path(voter, number),
+        {reinterpret_cast<const char*>(bytes.data()), bytes.size()}) == PublishResult::synced;
+}
+
 bool publish(const RoundOne& voter, Record& record, const Header& h, Bytes commit_qc) {
     bool retry = h.number == record.height && h.hash == record.tip;
     if (!retry && (h.number != record.height + 1 ||
         h.parent != (record.height ? record.tip : voter.genesis))) return false;
-    Data bytes = rlp(record.phase == VotePhase::prepare ? Bytes(record.lock_qc) : Bytes{});
-    append(bytes, rlp(commit_qc));
-    append(bytes, record.block);
-    append(bytes, keccak(bytes));
-    if (save_headers(decision_path(voter, h.number),
-        {reinterpret_cast<const char*>(bytes.data()), bytes.size()}) != PublishResult::synced) return false;
+    if (!write_decision(voter, h.number, record.block,
+                        record.phase == VotePhase::prepare ? Bytes(record.lock_qc) : Bytes{}, commit_qc)) return false;
     record.height = h.number;
     record.tip = h.hash;
     return save(voter, record);
@@ -316,6 +321,34 @@ Data RoundOne::locked_block(const Hash& hash) const {
     auto record = load(*this, true);
     if (!record || !record->lock || record->lock->block != hash || record->tip == hash) return {};
     return std::move(record->block);
+}
+
+// Only the final block needs a CommitQC. Its hash commits the entire replayed ancestry.
+bool RoundOne::publish_range(uint64_t height, std::span<const Data> blocks, const Certificate& cert, Bytes proof) const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire() || blocks.empty()) return false;
+    auto record = load(*this, true);
+    auto first = block_header(blocks.front());
+    if (!record || record->height != height || !first ||
+        first->parent != (height ? record->tip : genesis) ||
+        (record->lock && (cert.view < record->lock->view ||
+            (record->lock->block != record->tip && record->lock->block != first->hash) ||
+            (record->lock->view == cert.view && record->lock->block != cert.block)))) return false;
+    for (size_t i = 0; i < blocks.size(); ++i)
+        if (!write_decision(*this, ++height, blocks[i], {}, i + 1 == blocks.size() ? proof : Bytes{})) return false;
+    record->set_lock(cert, proof, blocks.back(), VotePhase::commit);
+    record->height = height;
+    record->tip = cert.block;
+    record->marks.floor = std::max(record->marks.floor, cert.view);
+    return save(*this, *record);
+}
+
+std::optional<uint64_t> RoundOne::height() const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return {};
+    auto record = load(*this, true);
+    if (!record) return {};
+    return record->height;
 }
 
 std::optional<uint64_t> RoundOne::lock_time() const {
@@ -488,6 +521,7 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* t
     auto record = load(*this, true);
     if (!record || (record->lock && !import_block)) return {};
     Certificate tip{0, genesis, 0};
+    Hash parent = genesis;
     for (uint64_t n = 1; n <= record->height; ++n) {
         auto bytes = read_checked(decision_path(*this, n));
         if (!bytes) return {};
@@ -495,10 +529,16 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* t
         auto prepare = take(raw);
         auto commit = take(raw);
         if (!prepare || !commit || raw.size() > max_block) return {};
+        auto h = block_header(raw);
+        if (!h || h->number != n || h->parent != parent) return {};
+        parent = h->hash;
+        if (commit->empty()) {
+            if (!prepare->empty() || n == record->height || import_block(raw) != h->hash) return {};
+            continue;
+        }
         auto cert = prepare->empty() ? verify_qc(*commit, keys, chain_id, genesis, VotePhase::commit)
                                      : paired(*this, *prepare, *commit, keys);
-        auto h = block_header(raw);
-        if (!cert || !h || h->number != n || h->hash != cert->block || h->parent != tip.block ||
+        if (!cert || h->hash != cert->block ||
             h->view > cert->view || cert->view <= tip.view || cert->view > record->lock->view ||
             import_block(raw) != cert->block) return {};
         if (tip_qc && n == record->height) tip_qc->assign(commit->begin(), commit->end());

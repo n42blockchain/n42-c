@@ -810,6 +810,19 @@ std::optional<uint64_t> PeerStream::status() {
     return head;
 }
 
+Data PeerStream::commit_proof() {
+    // Ask for a way out of view zero. Only a commit proof can publish a decision.
+    unsigned char code;
+    if (!negotiate("/rpc/view_cert/1/ssz_snappy") || !write(frame(Data(8)), true) ||
+        !read({&code, 1}) || code) return {};
+    auto answer = read_chunk(*this, 1329);
+    if (!finished() || answer.size() < 37 || answer[0] != 2 ||
+        !std::ranges::all_of(Bytes(answer).subspan(1, 32), [](auto b) { return !b; })) return {};
+    Bytes input = Bytes(answer).subspan(33), qc;
+    if (!read_field(input, qc) || !input.empty()) return {};
+    return Data(qc.begin(), qc.end());
+}
+
 Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash) {
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return std::move(pushed);

@@ -131,6 +131,7 @@ public:
     bool adopt_prepare(uint64_t current, codec::Bytes prepare, codec::Bytes block) const;
     std::optional<TimeoutVote> reserve_timeout(uint64_t current) const;
     bool decide(codec::Bytes commit) const;
+    bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) const;
     std::optional<Certificate> recover() const;
 private:
     struct RoundResult {

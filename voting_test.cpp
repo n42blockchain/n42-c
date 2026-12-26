@@ -2900,6 +2900,18 @@ int main(int argc, char** argv) {
     void_views = VoidViews{1, first.hash, 6, 7};
     CHECK(!voter.recover(keys)); // The first durable decision is in the range.
     void_views.reset();
+    auto ancestor = [&](unsigned n, Bytes raw) {
+        Data row{0x80, 0x80};
+        append(row, raw);
+        append(row, keccak(row));
+        std::ofstream out(dir / ("decision-" + std::to_string(n)), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(row.data()), row.size());
+        return out.good();
+    };
+    CHECK(ancestor(1, block));
+    CHECK(voter.recover(keys).value().block == second.hash);
+    CHECK(ancestor(2, second_block));
+    CHECK(!voter.recover(keys)); // The last block still needs a verified CommitQC.
     fs::remove(dir / "decision-1");
     CHECK(!voter.recover(keys));
     std::fstream file(dir / "round1", std::ios::in | std::ios::out | std::ios::binary);

@@ -271,6 +271,28 @@ int main(int argc, char** argv) {
     };
     if (!genesis || !verify_recording(*genesis, rows, unhex(head), encode)) return 1;
     if (emit) return std::fwrite(answer.data(), 1, answer.size(), stdout) != answer.size();
+    // The final catch-up block needs a commit proof. Vote and timeout replies cannot replace it.
+    for (unsigned kind : {1, 2, 3}) {
+        Data proof(37);
+        proof[0] = kind;
+        proof[33] = 3;
+        Data payload{1, 2, 3}, reply{0};
+        append(proof, payload);
+        chunk(reply, proof);
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 1;
+        auto pid = fork();
+        if (!pid) {
+            close(pair[0]);
+            _exit(!serve(pair[1], "/rpc/view_cert/1/ssz_snappy\n", reply));
+        }
+        close(pair[1]);
+        PeerSocket socket(pair[0]);
+        auto result = PeerStream(socket).commit_proof();
+        close(pair[0]);
+        int status;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || status || result != (kind == 2 ? payload : Data{})) return 1;
+    }
     auto extension = [&](Data anchor, bool expected) {
         int pair[2];
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;

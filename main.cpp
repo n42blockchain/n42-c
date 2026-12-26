@@ -74,38 +74,83 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     if (named) std::cerr << "Peer ID " << sender.peer_id() << '\n';
     if (fresh && !local.initialize({})) return 1;
     if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
-    std::deque<PeerSocket> sockets;
-    std::vector<std::reference_wrapper<PeerSocket>> peers;
-    for (int i = first; i < argc; ++i) {
-        std::string_view route = argv[i];
-        int fd;
-        if (route.starts_with("tcp:")) {
-            if (++i == argc || !std::string_view(argv[i]).starts_with("noise:")) return 1;
-            fd = dial(route.substr(4));
-            if (fd < 0 || !sockets.emplace_back(fd, hash).noise(codec::unhex(std::string_view(argv[i]).substr(6)), sender))
-                return 1;
-        } else {
-            if (!route.starts_with("yamux:") || !number(route.substr(6), fd) || fd < 3 || !deadlines(fd)) return 1;
-            sockets.emplace_back(fd, hash);
-        }
-        auto& peer = sockets.back();
-        if (!peer_status(peer, hash, 0, true) || !PeerStream(peer, 3).identify() || !peer.subscribe(5)) return 1;
-        peers.emplace_back(peer);
-    }
-    uint32_t stream = 5;
-    auto next = [&](uint64_t view, bool) -> std::optional<ProfileVoter::Tick> {
-        if ((stop && view >= stop) || stream == UINT32_MAX) return {};
-        stream += 2;
-        return ProfileVoter::Tick{std::nullopt, {}, stream};
-    };
     auto sign = [](codec::Bytes message) {
         std::cout << hex(message) << std::endl;
         std::string signature;
-        if (!std::cout || !std::getline(std::cin, signature) || signature.size() != 194) return codec::Data{};
+        if (!std::cout || !std::getline(std::cin, signature) || signature.size() != 194)
+            throw std::runtime_error("signer disconnected");
         return codec::unhex(signature);
     };
-    auto stopped = voter.run_views(peers, 0, next, sign, !stop);
-    return stop && stopped && *stopped >= stop ? 0 : 1;
+    bool retry = !stop;
+    for (int i = first; i < argc; ++i) {
+        std::string_view route = argv[i];
+        if (route.starts_with("yamux:")) { retry = false; continue; }
+        uint16_t port{};
+        if (!route.starts_with("tcp:") || !number(route.substr(4), port) || ++i >= argc ||
+            !std::string_view(argv[i]).starts_with("noise:")) return 1;
+        auto key = codec::unhex(std::string_view(argv[i]).substr(6));
+        if (key.size() != 32 && key.size() != 33) return 1;
+    }
+    if (retry && !void_views && !fresh && !voter.recover()) return 1;
+    for (bool again = false;; again = true) {
+        if (again) sleep(1);
+        struct Connections {
+            std::vector<int> owned;
+            ~Connections() { for (int fd : owned) close(fd); }
+        } connections;
+        std::deque<PeerSocket> sockets;
+        std::vector<std::reference_wrapper<PeerSocket>> peers;
+        std::vector<std::string_view> missing;
+        PeerSocket* source = nullptr;
+        uint64_t head = 0;
+        uint32_t stream = 5;
+        for (int i = first; i < argc; ++i) {
+            std::string_view route = argv[i];
+            int fd;
+            if (route.starts_with("tcp:")) {
+                auto pin = codec::unhex(std::string_view(argv[++i]).substr(6));
+                fd = dial(route.substr(4));
+                if (fd >= 0) connections.owned.push_back(fd);
+                if (fd < 0 || !sockets.emplace_back(fd, hash).noise(pin, sender)) {
+                    if (!retry) return 1;
+                    missing.push_back(route.substr(4));
+                    continue;
+                }
+            } else {
+                if (!number(route.substr(6), fd) || fd < 3 || !deadlines(fd)) return 1;
+                sockets.emplace_back(fd, hash);
+            }
+            auto& peer = sockets.back();
+            auto height = peer_status(peer, hash, 0, true);
+            if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5)) {
+                if (!retry) return 1;
+                missing.push_back(route.substr(4));
+                continue;
+            }
+            peers.emplace_back(peer);
+            if (*height > head) { head = *height; source = &peer; }
+        }
+        if (retry && (peers.empty() || (source && !voter.catch_up(*source, stream, head)))) {
+            if (void_views && void_views->wrong) return 1;
+            continue;
+        }
+        auto check = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        auto next = [&](uint64_t view, bool) -> std::optional<ProfileVoter::Tick> {
+            if ((stop && view >= stop) || stream == UINT32_MAX) return {};
+            if (!missing.empty() && std::chrono::steady_clock::now() >= check) {
+                check = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                for (auto port : missing) {
+                    int fd = dial(port);
+                    if (fd >= 0) { close(fd); return {}; }
+                }
+            }
+            stream += 2;
+            return ProfileVoter::Tick{std::nullopt, {}, stream};
+        };
+        auto stopped = voter.run_views(peers, 0, next, sign, !stop);
+        if (!retry) return stop && stopped && *stopped >= stop ? 0 : 1;
+        if ((void_views && void_views->wrong) || !voter.recover()) return 1;
+    }
 }
 #endif
 
