@@ -208,6 +208,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     };
     struct Attempt {
         Link connection;
+        std::atomic_bool authenticated{};
         std::future<bool> ready;
         ~Attempt() { if (connection) shutdown(connection->owned, SHUT_RDWR); }
     };
@@ -264,15 +265,21 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
                 int fd = accept(listener.fd, nullptr, nullptr);
                 if (fd < 0) continue;
                 std::lock_guard guard(listener.mutex);
-                if (listener.pending.size() >= 32) { close(fd); continue; }
+                if (listener.pending.size() >= 32) {
+                    auto oldest = std::ranges::find_if(listener.pending, [](auto& a) { return !a.authenticated; });
+                    if (oldest == listener.pending.end()) { close(fd); continue; }
+                    listener.pending.erase(oldest);
+                }
                 auto& attempt = listener.pending.emplace_back();
                 attempt.connection.reset(new Connection{fd, PeerSocket(fd, hash)});
                 attempt.ready = std::async(std::launch::async, [&, fd, range, committed = listener.height,
-                    pins = std::span(listener.pins), link = attempt.connection.get()] {
+                    pins = std::span(listener.pins), link = attempt.connection.get(), &authenticated = attempt.authenticated] {
                     void_views = range;
                     try {
-                        return committed && fcntl(fd, F_SETFL, 0) == 0 && deadlines(fd) && keepalive(fd) &&
-                               link->peer.noise(pins, sender, true) && negotiate(*link, *committed);
+                        if (!committed || fcntl(fd, F_SETFL, 0) || !deadlines(fd) || !keepalive(fd) ||
+                            !link->peer.noise(pins, sender, true)) return false;
+                        authenticated = true;
+                        return negotiate(*link, *committed);
                     } catch (const std::runtime_error&) { return false; }
                 });
             }
