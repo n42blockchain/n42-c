@@ -1,3 +1,4 @@
+#include "void_views.hpp"
 #include "header.hpp"
 #include <algorithm>
 #include <bit>
@@ -101,6 +102,7 @@ std::optional<Header> decode_header(Bytes encoded) {
     h.time = number(fields[11]);
     for (auto b : fields[15]) h.fee = (h.fee << 8) | b;
     h.hash = codec::keccak(encoded);
+    if (void_views && !void_views->accepts(h)) return {};
     return h;
 }
 

@@ -1,4 +1,5 @@
 #include "voting.hpp"
+#include "void_views.hpp"
 #include "checkpoint.hpp"
 #include "seal.hpp"
 #include <algorithm>
@@ -13,6 +14,10 @@ using namespace codec;
 using namespace boost::endian;
 
 namespace {
+bool above_floor(uint64_t view) {
+    return !void_views || view > void_views->through;
+}
+
 // Lock the stable directory inode across read, check and replacement.
 struct DirectoryLock {
     int fd;
@@ -41,7 +46,8 @@ struct Record {
     Hash tip{};
 
     bool may_commit(uint64_t current, const Certificate& cert) const {
-        return marks.may_commit(current, cert.view) && marks.voted == current && voted_block == cert.block &&
+        return above_floor(current) && marks.may_commit(current, cert.view) &&
+            marks.voted == current && voted_block == cert.block &&
             (!lock || current > lock->view || (current == lock->view && cert.block == lock->block));
     }
 
@@ -113,6 +119,8 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false) {
     auto p = bytes.data() + prefix.size();
     Record record{{load_little_u64(p), load_little_u64(p + 8),
                    load_little_u64(p + 16), load_little_u64(p + 24)}};
+    if (void_views && (void_views->contains(record.marks.voted) ||
+                       void_views->contains(record.marks.committed))) return {};
     std::copy_n(p + 32, 32, record.voted_block.begin());
     Bytes tail = bytes.subspan(base);
     // A learned PrepareQC can be newer than our last CommitVote.
@@ -133,6 +141,7 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false) {
         }
         if (tail.empty() || tail.size() > max_block) return {};
         record.lock = decode_qc(*qc);
+        if (void_views && (!record.lock || void_views->contains(record.lock->view) || !block_header(tail))) return {};
         if (record.phase == VotePhase::commit) {
             if (!record.lock || record.marks.floor < record.lock->view) return {};
             // A TC can lock the next block before its decision is published.
@@ -253,6 +262,8 @@ std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, u
     const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
     std::span<const Address> validators, uint64_t tenure, Bytes leader_key,
     std::optional<Bytes> proposal_signature, uint64_t now, bool allow_repeat) const {
+    if (!above_floor(view) || (void_views && (!void_views->accepts(h) ||
+        void_views->contains(justify.view) || void_views->contains(lock.view)))) return {};
     if (lock.view > current || !proposal_header_ok(h, view, justify, validators, tenure) ||
         !deferred_lock_ok(h, justify, lock, ancestors) || !live_time_ok(h.time, now) ||
         !verify_seal(h, leader_key)) return {};
@@ -285,7 +296,7 @@ std::optional<bool> RoundOne::may_propose(uint64_t current) const {
     auto record = load(*this, true);
     if (!record) return {};
     // The leader builds on the published tip. Wait for Decide if the lock is ahead.
-    return record->marks.may_vote(current, current) &&
+    return above_floor(current) && record->marks.may_vote(current, current) &&
            (!record->lock || (current > record->lock->view && record->lock->block == record->tip));
 }
 
@@ -340,7 +351,7 @@ std::optional<Data> RoundOne::process_prepare(uint64_t current, Bytes prepare_qc
             !save(*this, *record)) return {};
         return Data{};
     }
-    if (import_block(block) != cert->block) return {};
+    if ((void_views && !block_header(block)) || import_block(block) != cert->block) return {};
     record->marks.committed = current;
     record->set_lock(*cert, prepare_qc, block);
     if (!save(*this, *record)) return {};

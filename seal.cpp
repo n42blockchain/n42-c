@@ -1,3 +1,4 @@
+#include "void_views.hpp"
 #include "seal.hpp"
 #include <algorithm>
 #include <blst.h>
@@ -112,10 +113,12 @@ std::optional<VerifiedTimeout> verify_timeout(Bytes tc, std::span<const codec::D
 std::optional<Certificate> verify_qc(Bytes qc, std::span<const codec::Data> keys,
     uint64_t chain_id, const codec::Hash& genesis_hash, VotePhase phase) {
     auto cert = decode_qc(qc);
+    if (void_views && cert && void_views->contains(cert->view)) return {};
     if (!cert || cert->members != keys.size() ||
         (phase != VotePhase::prepare && phase != VotePhase::commit)) return {};
     auto message = vote_message(phase, chain_id, genesis_hash, cert->view, cert->block);
     if (!verify_joined(qc.subspan(44), keys, message)) return {};
+    if (void_views && phase == VotePhase::commit && !void_views->accepts(*cert)) return {};
     return cert;
 }
 }

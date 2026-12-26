@@ -1,10 +1,20 @@
 #include "codec.hpp"
 #include <algorithm>
 #include <boost/algorithm/hex.hpp>
+#include <boost/endian/conversion.hpp>
 #include <openssl/evp.h>
 #include <stdexcept>
 
 namespace n42::codec {
+bool read_field(Bytes& input, Bytes& field) {
+    if (input.size() < 4) return false;
+    auto length = boost::endian::load_little_u32(input.data());
+    if (length > input.size() - 4) return false;
+    field = input.subspan(4, length);
+    input = input.subspan(size_t{4} + length);
+    return true;
+}
+
 std::optional<Bytes> take(Bytes& in, bool list) {
     if (in.empty()) return {};
     const unsigned tag = in.front();

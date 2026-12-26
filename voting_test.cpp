@@ -1,4 +1,5 @@
 #include "voting.hpp"
+#include "void_views.hpp"
 #include "seal.hpp"
 #include "trie.hpp"
 #include "execution.hpp"
@@ -2759,6 +2760,16 @@ int main(int argc, char** argv) {
     CHECK(!commit());
     block.back() ^= 1;
     CHECK(!voter.reserve_commit(7, qc, block, keys));
+    // The signer floor applies even to a valid vote at L. A Timeout is not a vote.
+    void_views = VoidViews{1, first.hash, 7, 9};
+    CHECK(!commit() && !vote(7, first) && !vote(9, first));
+    auto other = voter;
+    other.directory = dir / "timeout-only";
+    CHECK(fs::create_directory(other.directory) && other.initialize({}));
+    CHECK(other.reserve_timeout(8, keys) && other.recover(keys));
+    void_views = VoidViews{1, first.hash, 5, 6};
+    CHECK(!voter.recover(keys)); // The saved first vote was at view 6.
+    void_views.reset();
     child = fork();
     CHECK(child >= 0);
     if (!child) {
@@ -2826,6 +2837,9 @@ int main(int argc, char** argv) {
 #endif
     make_second();
     CHECK(voter.import_block(second_block) == second.hash);
+    void_views = VoidViews{1, first.hash, 7, 9};
+    CHECK(voter.recover(keys) && !vote(10, second)); // The block itself is of view 8.
+    void_views.reset();
     prepared = vote(8, second);
     CHECK(prepared && !vote(8, conflict));
     qc[0] = 8;
@@ -2843,6 +2857,9 @@ int main(int argc, char** argv) {
     auto tip = voter.recover(keys);
     CHECK(tip && tip->view == 8 && tip->block == second.hash);
     CHECK((history == std::vector<Hash>{first.hash, second.hash}));
+    void_views = VoidViews{1, first.hash, 6, 7};
+    CHECK(!voter.recover(keys)); // The first durable decision is in the range.
+    void_views.reset();
     fs::remove(dir / "decision-1");
     CHECK(!voter.recover(keys));
     std::fstream file(dir / "round1", std::ios::in | std::ios::out | std::ios::binary);

@@ -1,4 +1,5 @@
 #include "vm_block.hpp"
+#include "void_views.hpp"
 #include "block_zero.hpp"
 #include "allocation.hpp"
 #include "trie.hpp"
@@ -176,15 +177,6 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     return tip;
 }
 
-static bool read_field(Bytes& input, Bytes& field) {
-    if (input.size() < 4) return false;
-    auto length = boost::endian::load_little_u32(input.data());
-    if (length > input.size() - 4) return false;
-    field = input.subspan(4, length);
-    input = input.subspan(4 + length);
-    return true;
-}
-
 // Profile 1 fixes changesHash to zero. The following field holds the entire bare message.
 static Data decision_prefix(const RoundOne& local) {
     Data prefix{'N','4','2','H','2','V','4'};
@@ -346,6 +338,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             auto decoded = decode_consensus_gossip(pub.packet);
             Bytes bare = pub.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
             if (bare.size() < 13) return false;
+            if (refuses_message(bare)) return true;
             if (bare[0] == 1) {
                 // Route by either proof's view. The handler verifies both proofs and the leader.
                 if (pub.replay_after) return false;
@@ -373,6 +366,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         if (item->held_view == current && block.empty()) block = local.locked_block(current, true);
         auto decoded = decode_consensus_gossip(item->packet);
         Bytes bare = item->decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
+        if (refuses_message(bare)) continue;
         auto view = load_little_u64(bare.data() + 5);
         if (bare[0] == 6) {
             auto input = bare.subspan(13);
@@ -523,6 +517,7 @@ static std::optional<PeerSocket::Publication> next_consensus(
             }
             auto decoded = decode_consensus_gossip(item.packet);
             Bytes bare = item.decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
+            if (refuses_message(bare)) return stale = true;
             if (bare.size() >= 13) {
                 auto view = boost::endian::load_little_u64(bare.data() + 5);
                 if (item.replay_after && view >= current &&
@@ -646,6 +641,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
     const std::function<Data(Bytes)>& sign, Topic topic) const {
     auto decoded = decode_consensus_gossip(packet);
     Bytes bare = topic == Topic::decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
+    if (refuses_message(bare)) return {};
     if (timeout_with_qc(bare, 1)) {
         auto view = boost::endian::load_little_u64(bare.data() + 5);
         Bytes qc, sig;
@@ -729,7 +725,7 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
     const auto quorum = quorum_size(keys.size());
     if (peers.empty() || peers.size() > std::max<size_t>(1, keys.size() - 1)) return {};
     auto first = decode_consensus_gossip(local_vote);
-    if (!is_vote(first)) return {};
+    if (!is_vote(first) || refuses_message(first)) return {};
     auto index = boost::endian::load_little_u32(first.data() + 49);
     if (index >= keys.size() || keys[index] != local.voter_key) return {};
 
@@ -905,7 +901,7 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) con
     store_little_u16(qc.data() + 148, keys.size());
     blst_p2 aggregate{};
     for (Bytes vote : votes) {
-        if (!is_vote(vote) || !same_round(first, vote)) return {};
+        if (!is_vote(vote) || !same_round(first, vote) || refuses_message(vote)) return {};
         auto index = load_little_u32(vote.data() + 49);
         auto input = vote.subspan(53);
         Bytes signature, tc;
@@ -952,6 +948,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
     if (message.size() < 13 || message.size() > 5 + 8192 ||
         load_little_u32(message.data() + 1) != message.size() - 5 ||
         (block.empty() && !lookup) || block.size() > 64 << 20) return {};
+    if (refuses_message(message)) return {};
     auto kind = message[0];
     auto view = load_little_u64(message.data() + 5);
     auto input = message.subspan(13);
@@ -1077,6 +1074,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     std::span<const Data> transactions, const std::function<Data(Bytes)>& sign, Batch batch, Data* tip_qc) const {
     auto index = leader(keys.size(), tenure, current);
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
+    if (void_views && current <= void_views->through) return {};
     auto zero = decode_header(block_zero(genesis).value()).value();
     BuildContext build{zero, zero, {}, tip_qc}; // Block 1 carries genesis results.
     auto voter = local;

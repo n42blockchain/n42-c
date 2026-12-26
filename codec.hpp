@@ -9,6 +9,7 @@
 namespace n42::codec {
 using Bytes = std::span<const unsigned char>;
 std::optional<Bytes> take(Bytes& in, bool list = false);
+bool read_field(Bytes& input, Bytes& field);
 using Data = std::vector<unsigned char>;
 using Hash = std::array<unsigned char, 32>;
 Hash keccak(std::span<const unsigned char> bytes);

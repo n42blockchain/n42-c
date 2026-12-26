@@ -180,6 +180,14 @@ After block 1 we stopped one n42-ra member in the four-seat run and two in the s
 
 N42-gov5, N42-rs, n42-26 and the remaining n42-ra nodes agreed on block and parent hashes and state, transaction and receipt roots at heights 0–3. After removing the test checkpoint, a fresh C++ process recovered the same block 3 hash and rebuilt a byte-identical `confirmed.chk`. This run did not exercise C++ proposal production or autonomous view changes on timeout.
 
+## Void views
+
+Pass `--consensus.void-views NUMBER:0xHASH:L:F` to `peer-vote` or `peer-sync`. Use the same value for every member and follower. NUMBER and HASH name the last block before the range. Its commit certificate has view L. Views L+1 through F cannot certify blocks. The voter can sign proposals and votes only above F. Timeout and NewView messages can cross the range when their highest QC is outside it.
+
+The voter directory and sync `--store` keep the canonical value and Keccak checksum in `void-views`. The node checks the stored value and available history before dialing. Restart without the flag to reuse it. Conflicting settings or inconsistent stored history stop startup. A later verified commit that contradicts the configured view exits with status 3 and `void_views_wrong`. A sync session without a store keeps its setting only in memory.
+
+Run `ctest --test-dir build/vm -R 'void_|profile_voting|peer_sync' --output-on-failure`. The shared cases use the sibling N42-rs and n42-ra test vectors. These checks cover the supported Profile 1 network paths. There is no phone packet server or snapshot import command.
+
 ## Reserve HotStuff-2 votes
 
 The C++ library exposes `RoundOne` in `voting.hpp`. For a new disposable validator, provision a dedicated, durable empty directory and call `initialize` once with the trusted vote watermarks and a zero CommitVote watermark. Existing Round-1 records with a nonzero CommitVote watermark but no lock fail closed. Use the same directory, chain ID, genesis hash and voter public key on every restart. Never initialize on recovery, restore an older copy or use a second directory for that signer. The checksum detects corruption but cannot detect rollback.

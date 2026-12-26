@@ -7,6 +7,8 @@
 #include <unistd.h>
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "void_views.hpp"
+#include "seal.hpp"
 #include "checkpoint.hpp"
 #include <algorithm>
 #include <charconv>
@@ -61,6 +63,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     if (std::string_view(argv[argc - 1]) == "--new") {
         if (--argc == 6 || !local.initialize({})) return 1;
     }
+    if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
     NoiseIdentity sender;
     std::deque<PeerSocket> sockets;
     std::vector<std::reference_wrapper<PeerSocket>> peers;
@@ -97,12 +100,21 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
 }
 #endif
 
-int main(int argc, char** argv) try {
+static int run(int argc, char** argv) try {
     const std::string_view command = argc > 1 ? argv[1] : "";
     bool sync = false, voting = false;
     bool recording = argc == 5 && command == "verify-recording";
     bool from_stdin = false;
 #ifdef N42_WITH_VM
+    std::optional<std::string_view> range;
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) != "--consensus.void-views") continue;
+        if (range || i + 1 == argc) return 1;
+        range = argv[i + 1];
+        std::move(argv + i + 2, argv + argc, argv + i);
+        argc -= 2;
+        --i;
+    }
     voting = argc >= 7 && command == "peer-vote";
     sync = argc >= 5 && command == "peer-sync";
     std::filesystem::path store;
@@ -110,6 +122,16 @@ int main(int argc, char** argv) try {
         store = argv[argc - 1];
         if (!std::filesystem::is_directory(store)) return 1;
         argc -= 2;
+    }
+    if (range && !sync && !voting) return 1;
+    if (sync || voting) {
+        if (!n42::load_void_views(voting ? std::filesystem::path(argv[3]) : store, range)) {
+            std::cerr << "Invalid or conflicting void views\n";
+            return 1;
+        }
+        if (auto& v = n42::void_views)
+            std::cerr << "void views " << v->after + 1 << " to " << v->through << " after head "
+                      << v->number << ":" << hex(v->hash) << '\n';
     }
     const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
     const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
@@ -124,8 +146,8 @@ int main(int argc, char** argv) try {
     if (!voting && !sync && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) [follow:][HEIGHT:]HEAD_HASH [--store DIRECTORY]\n"
-                     "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY STOP_VIEW (yamux:FD | tcp:PORT noise:PUBLIC_KEY)... [--new]\n"
+        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) [follow:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
+                     "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY STOP_VIEW (yamux:FD | tcp:PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
@@ -376,6 +398,31 @@ int main(int argc, char** argv) try {
     }
 #ifdef N42_WITH_VM
     if (voting) return vote(argc, argv, *genesis, header->hash);
+    std::vector<n42::codec::Data> headers;
+    auto history = store / "peer.headers";
+    if (sync && !store.empty()) {
+        if (std::filesystem::exists(history)) {
+            std::ifstream input(history);
+            std::vector<n42::codec::Data> keys;
+            const auto& config = genesis->at("config");
+            if (n42::void_views)
+                for (auto& v : config.at("hotstuff").at("validators").as_array())
+                    keys.push_back(n42::codec::unhex(v.at("blsKey").as_string()));
+            for (std::string line; std::getline(input, line);) {
+                if (input.eof()) return 1;
+                headers.push_back(n42::codec::unhex(line));
+                if (!n42::void_views) continue;
+                auto h = n42::decode_header(headers.back());
+                if (!h || h->number != headers.size()) return 1;
+                if (h->qc && h->qc->block == n42::void_views->hash &&
+                    !n42::verify_commit_qc(*h, keys, config.at("chainId").to_number<uint64_t>(), header->hash)) return 1;
+            }
+            if (!input.eof() || input.bad() || headers.empty()) return 1;
+            if (n42::void_views && headers.size() >= n42::void_views->number && !n42::void_views->certified &&
+                !std::filesystem::exists(store / "void-views")) return 1;
+        }
+    }
+    if (sync && !n42::save_void_views(store)) return 1;
 #endif
     if (sync || command == "peer-status") {
         int fd = STDIN_FILENO;
@@ -419,20 +466,8 @@ int main(int argc, char** argv) try {
                 target_arg.remove_prefix(colon + 1);
             } else if (follow) return 1;
             auto target = n42::codec::unhex(target_arg);
-            std::vector<n42::codec::Data> headers;
+            if (!store.empty() && !yamux) return 1;
             std::vector<n42::codec::Hash> roots;
-            auto history = store / "peer.headers";
-            if (!store.empty()) {
-                if (!yamux) return 1;
-                if (std::filesystem::exists(history)) {
-                    std::ifstream input(history);
-                    for (std::string line; std::getline(input, line);) {
-                        if (input.eof()) return 1;
-                        headers.push_back(n42::codec::unhex(line));
-                    }
-                    if (!input.eof() || input.bad() || headers.empty()) return 1;
-                }
-            }
             auto resumed = headers.empty() ? 0 : headers.size() - 1;
             auto checkpoint = [&](size_t height) { return store / ("peer-" + std::to_string(height) + ".chk"); };
             n42::ReplayVM vm(*genesis, !store.empty());
@@ -474,4 +509,15 @@ int main(int argc, char** argv) try {
 } catch (const std::exception&) {
     std::cerr << "Cannot process input\n";
     return 1;
+}
+
+int main(int argc, char** argv) {
+    int status = run(argc, argv);
+#ifdef N42_WITH_VM
+    if (n42::void_views && n42::void_views->live && n42::void_views->wrong) {
+        std::cerr << "void_views_wrong\n";
+        return 3;
+    }
+#endif
+    return status;
 }

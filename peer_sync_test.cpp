@@ -273,6 +273,7 @@ int main(int argc, char** argv) {
     if (emit) return std::fwrite(answer.data(), 1, answer.size(), stdout) != answer.size();
     Bytes refresh, stored_reply;
     const char* store = nullptr;
+    const char* range = nullptr;
     const std::string_view full_report = "{\"importedHeight\":6,\"checkedTransactions\":3}\n";
     auto success = full_report;
     auto run = [&](int expected, size_t split = 0, bool mux = false, bool noise = false, Bytes reverse = {}, bool duplicate_key = false) {
@@ -287,7 +288,7 @@ int main(int argc, char** argv) {
             if (mux)
                 execl(argv[2], argv[2], "peer-sync", path.c_str(), noise ?
                       "noise:0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" :
-                      "yamux", head, store ? "--store" : nullptr, store, nullptr);
+                      "yamux", head, store ? "--store" : nullptr, store, range ? "--consensus.void-views" : nullptr, range, nullptr);
             else if (split)
                 execl(argv[2], argv[2], "peer-sync", path.c_str(), std::to_string(b[0]).c_str(),
                       std::to_string(c[0]).c_str(), head, nullptr);
@@ -342,10 +343,13 @@ int main(int argc, char** argv) {
     head = trusted;
     // Restart from the confirmed state at 5. Re-fetch block 6 for execution.
     auto restart = [&] {
+        range = "8:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:100000:100001";
         stored_reply = Bytes(answer).first(last);
         head = "6:0x1bc690862bb9e7ef6662157371ecb02e951ce443301f9835a6849795f8e3924b";
         success = "{\"importedHeight\":5,\"checkedTransactions\":2}\n";
         if (!run(0, 0, true)) return false;
+        range = nullptr;
+        if (!std::filesystem::exists(std::filesystem::path(store) / "void-views")) return false;
         stored_reply = Bytes(answer).subspan(sixth);
         head = "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a97";
         if (!run(1, 0, true)) return false;
