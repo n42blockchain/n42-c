@@ -55,9 +55,9 @@ int main() {
     std::array<Hash, 1> trusted{original.root()};
     auto bytes = encode_batch(genesis);
     if (!restore_tree(bytes, trusted, &accounts)) return 1;
-    contract.code[1] = 2;
+    contract.code = {0x60, 2, 0};
     if (restore_tree(bytes, trusted, &accounts)) return 1;
-    contract.code[1] = 1;
+    contract.code = {0x60, 1, 0};
     contract.storage.clear();
     if (restore_tree(bytes, trusted, &accounts)) return 1;
     std::cout << "Restored three QMDB batches and continued across a twig boundary\n";

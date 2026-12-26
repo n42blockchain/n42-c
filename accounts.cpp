@@ -38,7 +38,7 @@ static Data encode(const Account& a) {
     }
     if (!a.code.empty()) {
         account[0] |= 8;
-        append(account, keccak(a.code));
+        append(account, a.code.hash());
     }
     return account;
 }

@@ -95,6 +95,14 @@ int main(int argc, char** argv) {
     if (changes(old, Accounts{{{}, Account{}}}) != deleted) return 1;
     cleared[{}].storage[{}] = {};
     if (!changes(cleared, Accounts{{{}, Account{1, {}, {}, {}}}}).empty()) return 1;
+    // The hash follows the code, also of a moved one.
+    Code code{1, 2}, copy = code;
+    const auto first = code.hash();
+    if (first != keccak(Data{1, 2}) || copy != code || Code{}.hash() != keccak({}) || Code(Data{}) != Code{}) return 1;
+    code = Data{3};
+    if (code.hash() != keccak(Data{3}) || code == copy || copy.hash() != first) return 1;
+    const Code taken = std::move(copy);
+    if (taken.hash() != first || copy.hash() != keccak(copy)) return 1;
     Accounts edge;
     auto& a = edge[{}];
     a.nonce = UINT64_MAX;
