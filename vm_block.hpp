@@ -36,6 +36,8 @@ class ProfileVoter {
     struct Confirmed;
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct BuildContext;
+    std::optional<Certificate> history(RoundOne& voter, ReplayVM& vm, std::vector<codec::Data>& blocks,
+        std::optional<codec::Hash>& anchor, codec::Data* proof, uint64_t* persisted_view) const;
     std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {},
         Confirmed* confirmed = nullptr, uint64_t* persisted_view = nullptr, BuildContext* build = nullptr) const;
 

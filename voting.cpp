@@ -516,14 +516,14 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {
 }
 
 std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* tip_qc,
-    uint64_t* persisted_view) const {
+    uint64_t* persisted_view, uint64_t start) const {
     DirectoryLock guard(directory);
     if (!guard.acquire() || std::ranges::find(keys, voter_key) == keys.end()) return {};
     auto record = load(*this, true);
     if (!record || (record->lock && !import_block)) return {};
     Certificate tip{0, genesis, 0};
     Hash parent = genesis;
-    for (uint64_t n = 1; n <= record->height; ++n) {
+    for (uint64_t n = start; n <= record->height; ++n) {
         auto bytes = read_checked(decision_path(*this, n));
         if (!bytes) return {};
         Bytes raw = *bytes;
@@ -531,9 +531,10 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* t
         auto commit = take(raw);
         if (!prepare || !commit || raw.size() > max_block) return {};
         auto h = block_header(raw);
-        if (!h || h->number != n || h->parent != parent) return {};
+        if (!h || h->number != n || ((n > start || start == 1) && h->parent != parent)) return {};
         parent = h->hash;
         if (commit->empty()) {
+            if (n == start && start > 1) return {};
             if (!prepare->empty() || n == record->height || import_block(raw) != h->hash) return {};
             continue;
         }

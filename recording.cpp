@@ -98,7 +98,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 std::optional<uint64_t>* unexpected_height,
                                                 std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
                                                 std::vector<Data>* headers = nullptr, std::span<const Data> local = {},
-                                                uint64_t anchor = 0) try {
+                                                uint64_t anchor = 0, const Hash* saved = nullptr) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
@@ -139,11 +139,14 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             ? parent.tx_root == transaction_root({}) : raw.empty());
         if (unexpected_height && history && stats.blocks < headers_only && h.number != stats.blocks + 1)
             *unexpected_height = h.number;
-        if ((empty && h.receipts_root != receipts_root({})) ||
-            !links(h, chain.back(), chain.front().time, interval) ||
-            !check_evidence(h, chain.back(), pool) ||
-            !check_committee(h, members, tenure, chain) ||
-            !verify_seal(h, keys.at(*leader(keys.size(), tenure, h.view)))) return false;
+        if (saved && !stats.blocks) {
+            if (h.hash != *saved) return false;
+        } else if ((empty && h.receipts_root != receipts_root({})) ||
+                   !links(h, parent, chain.front().time, interval) ||
+                   !check_evidence(h, parent, pool) ||
+                   !check_committee(h, members, tenure, chain)) return false;
+        auto proposer = leader(keys.size(), tenure, h.view);
+        if (!proposer || h.maker != members[*proposer] || !verify_seal(h, keys[*proposer])) return false;
         if (h.qc) {
             if (!verify_commit_qc(h, keys, chain_id, chain.front().hash))
                 return false;
@@ -261,9 +264,9 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
 }
 
 bool verify_local_chain(const boost::json::object& genesis, std::span<const Data> blocks,
-                        const Hash& head, const BlockVisitor& visit) {
+                        const Hash& head, const BlockVisitor& visit, const Hash* saved) {
     return visit && verify_blocks(genesis, nullptr, head, visit, 0, nullptr, nullptr, nullptr,
-                                  {}, blocks.size(), nullptr, 0, nullptr, blocks).has_value();
+                                  {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved).has_value();
 }
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,

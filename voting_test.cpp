@@ -434,6 +434,21 @@ int main(int argc, char** argv) {
                        std::ranges::equal(got, expected);
             };
             auto hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
+            auto range_reply = [&](PeerSocket& remote, unsigned char id, Bytes body, Bytes proof) {
+                Data bodies{0}, answer{0}, cert(37);
+                append(bodies, Bytes(genesis).first(4));
+                chunk(bodies, body);
+                cert[0] = 2;
+                cert[33] = proof.size();
+                append(cert, proof);
+                chunk(answer, cert);
+                auto reply = [&](unsigned char id, std::string_view method, Bytes data) {
+                    return remote.send_all(frame(id, 2, hello)) && remote.send_all(frame(id, 0, line(method))) &&
+                           remote.send_all(frame(id, 4, data));
+                };
+                return reply(id, "/rpc/bodies_by_range/1/ssz_snappy", bodies) &&
+                       reply(id + 2, "/rpc/view_cert/1/ssz_snappy", answer);
+            };
             if (view == 1) {
                 RoundOne behind{dir / "catch-up", vm.chain_id, genesis, a.voter_key};
                 CHECK(fs::create_directory(behind.directory) && behind.initialize({}));
@@ -447,22 +462,10 @@ int main(int argc, char** argv) {
                 CHECK(hash != h.hash);
                 auto proof = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, 2, hash), hash);
                 proof[0] = 2;
-                Data bodies{0}, answer{0}, cert(37);
-                append(bodies, Bytes(genesis).first(4));
-                chunk(bodies, replacement);
-                cert[0] = 2;
-                cert[33] = proof.size();
-                append(cert, proof);
-                chunk(answer, cert);
                 int link[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
                 PeerSocket peer(link[0], genesis), remote(link[1]);
-                auto reply = [&](unsigned char id, std::string_view method, Bytes data) {
-                    return remote.send_all(frame(id, 2, hello)) && remote.send_all(frame(id, 0, line(method))) &&
-                           remote.send_all(frame(id, 4, data));
-                };
-                CHECK(reply(7, "/rpc/bodies_by_range/1/ssz_snappy", bodies));
-                CHECK(reply(9, "/rpc/view_cert/1/ssz_snappy", answer));
+                CHECK(range_reply(remote, 7, replacement, proof));
                 uint32_t id = 5;
                 CHECK(restart().catch_up(peer, id, 1));
                 // The highest peer refuses the range. The next one has a certified block.
@@ -474,8 +477,7 @@ int main(int argc, char** argv) {
                 CHECK(refused.send_all(frame(11, 2, hello)));
                 CHECK(refused.send_all(frame(11, 0, line("/rpc/bodies_by_range/1/ssz_snappy"))));
                 CHECK(refused.send_all(frame(11, 4, Data{1})));
-                CHECK(reply(13, "/rpc/bodies_by_range/1/ssz_snappy", bodies));
-                CHECK(reply(15, "/rpc/view_cert/1/ssz_snappy", answer));
+                CHECK(range_reply(remote, 13, replacement, proof));
                 ProfileVoter::Source sources[]{{&peer, 1}, {&high, 2}};
                 CHECK(ProfileVoter(joining, g).catch_up(sources, id));
                 CHECK(id == 15 && ProfileVoter(joining, g).recover().value().block == hash);
@@ -491,6 +493,29 @@ int main(int argc, char** argv) {
                 CHECK(restart().reserve(child, 3, 3, proof, sig, other.time + 8) ==
                       vote_message(VotePhase::prepare, vm.chain_id, genesis, 3, child_hash));
                 secret = secrets[2];
+            }
+            if (view == 10) {
+                // Start with only the checkpoint, round state and last decision from height 2.
+                auto joining = local;
+                joining.directory = dir / "suffix";
+                CHECK(fs::create_directory(joining.directory));
+                for (auto name : {"round1", "decision-2", "confirmed.chk"})
+                    CHECK(fs::copy_file(dir / name, joining.directory / name));
+                CHECK(fs::copy_file(dir / "confirmed.chk", joining.directory / "older"));
+                int pair[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+                PeerSocket peer(pair[0], genesis), source(pair[1]);
+                CHECK(range_reply(source, 7, block, decision));
+                uint32_t id = 5;
+                CHECK(ProfileVoter(joining, g).catch_up(peer, id, h.number));
+                close(pair[0]);
+                close(pair[1]);
+                CHECK(ProfileVoter(joining, g).recover().value().block == h.hash);
+                fs::rename(joining.directory / "older", joining.directory / "confirmed.chk");
+                auto recovered = ProfileVoter(joining, g).recover();
+                CHECK(recovered && recovered->block == h.hash);
+                fs::resize_file(joining.directory / "confirmed.chk", 1);
+                CHECK(!ProfileVoter(joining, g).recover());
             }
             auto connect_peer = [&](PeerSocket& client, PeerSocket& remote, int fd) {
                 CHECK(remote.send_all(frame(2, 1, hello)) && remote.send_all(frame(2, 0, mesh)));
@@ -2716,6 +2741,12 @@ int main(int argc, char** argv) {
             } else CHECK(voter().decide(justify));
             CHECK(voter().recover().value().block == h.hash);
             CHECK(load_checkpoint(dir / "confirmed.chk", roots));
+            if (view == 2) {
+                fs::rename(dir / "decision-1", dir / "archived");
+                auto restored = voter().recover();
+                fs::rename(dir / "archived", dir / "decision-1");
+                CHECK(restored && restored->block == h.hash);
+            }
             auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, txs, rewards);
             CHECK(result);
             if (view <= 2) {

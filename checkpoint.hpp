@@ -20,6 +20,9 @@ inline bool save_checkpoint(const std::filesystem::path& path, codec::Bytes jour
                             std::span<const codec::Hash> roots, const Accounts& accounts) {
     return publish_checkpoint(path, journal, roots, accounts) == PublishResult::synced;
 }
+bool extend_checkpoint(const std::filesystem::path& path, codec::Bytes suffix, const Accounts& accounts);
+// The caller must match the resulting state root to the certified header at height.
+std::optional<Checkpoint> read_validator_state(const std::filesystem::path& path, uint64_t& height);
 std::optional<Checkpoint> load_checkpoint(const std::filesystem::path& path,
                                           std::span<const codec::Hash> roots);
 }

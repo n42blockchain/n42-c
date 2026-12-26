@@ -20,15 +20,23 @@ static bool write_all(int fd, Bytes bytes) {
     return true;
 }
 
-static PublishResult publish(const fs::path& path, std::string_view text, Bytes journal) {
+static PublishResult publish(const fs::path& path, std::string_view text, Bytes journal, std::istream* prefix = nullptr) {
     auto temp = path.string() + ".XXXXXX";
     int dir = open(path.has_parent_path() ? path.parent_path().c_str() : ".", O_RDONLY | O_DIRECTORY);
     if (dir < 0) return PublishResult::failed;
     int fd = mkstemp(temp.data());
     auto result = PublishResult::failed;
     if (fd >= 0) {
-        bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()}) &&
-                  write_all(fd, journal) && fsync(fd) == 0;
+        bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()});
+        if (prefix) {
+            unsigned char buffer[65536];
+            while (ok && *prefix) {
+                prefix->read(reinterpret_cast<char*>(buffer), sizeof buffer);
+                ok = write_all(fd, Bytes(buffer, prefix->gcount()));
+            }
+            ok = ok && prefix->eof() && !prefix->bad();
+        }
+        ok = ok && write_all(fd, journal) && fsync(fd) == 0;
         if (close(fd) != 0) ok = false;
         if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
         if (!ok) unlink(temp.c_str());
@@ -56,17 +64,36 @@ PublishResult publish_checkpoint(const fs::path& path, Bytes journal, std::span<
     return publish(path, json, journal);
 }
 
+bool extend_checkpoint(const fs::path& path, Bytes suffix, const Accounts& accounts) {
+    std::ifstream file(path, std::ios::binary);
+    std::string line;
+    if (!std::getline(file, line)) return false;
+    return publish(path, boost::json::serialize(write_accounts(accounts)) + '\n', suffix, &file) == PublishResult::synced;
+}
+
+static std::optional<Accounts> snapshot(std::istream& file) {
+    std::string json;
+    if (!std::getline(file, json)) return {};
+    auto alloc = parse_genesis_json(json);
+    if (!alloc) return {};
+    return read_accounts(*alloc);
+}
+
+std::optional<Checkpoint> read_validator_state(const fs::path& path, uint64_t& height) {
+    std::ifstream file(path, std::ios::binary);
+    auto accounts = snapshot(file);
+    if (!accounts) return {};
+    auto tree = read_tree(file, height, *accounts);
+    if (!tree) return {};
+    return Checkpoint{std::move(*accounts), std::move(*tree), {}};
+}
+
 std::optional<Checkpoint> load_checkpoint(const fs::path& path, std::span<const Hash> roots) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto end = file.tellg();
-    std::string json;
-    if (roots.empty() || !std::getline(file.seekg(0), json)) return {};
+    auto accounts = snapshot(file.seekg(0));
     const auto start = file.tellg();
-    if (start < 0 || start >= end) return {};
-    auto alloc = parse_genesis_json(json);
-    if (!alloc) return {};
-    auto accounts = read_accounts(*alloc);
-    if (!accounts) return {};
+    if (roots.empty() || !accounts || start < 0 || start >= end) return {};
     Data journal(end - start);
     if (!file.read(reinterpret_cast<char*>(journal.data()), journal.size())) return {};
     auto tree = restore_tree(journal, roots, &*accounts);
