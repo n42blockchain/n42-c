@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <set>
 
 namespace n42 {
 struct RpcBlock {
@@ -19,6 +20,7 @@ struct RpcBlock {
 struct RpcLimits {
     size_t blocks = 4096; // Kept for queries, the newest ones.
     size_t batch = 100;   // Calls in one request.
+    size_t filters = 256; // The one asked longest ago makes room.
     size_t logs = 10'000, answer = 16 << 20;
     size_t searched = 1'000'000; // Blocks, receipts and logs that the searches of one request look at.
     // Gas of one execution, and of all executions in one request together.
@@ -72,6 +74,15 @@ public:
 
 private:
     struct Execution;
+    struct Query { // An empty place matches anything.
+        std::set<Address> addresses;
+        std::vector<std::set<codec::Hash>> topics;
+    };
+    struct Filter {
+        Query query;
+        uint64_t next, last; // Blocks still to search.
+        uint64_t asked;
+    };
     struct Budget { // Left for one request.
         uint64_t gas;
         size_t searched;
@@ -86,13 +97,18 @@ private:
     std::deque<RpcBlock> blocks;
     std::map<codec::Hash, uint64_t> numbers;
     std::map<codec::Hash, Place> places;
+    std::map<std::string, Filter, std::less<>> filters; // By id.
+    uint64_t asked{};
 
     boost::json::value answer_one(const boost::json::value& request, Budget& left);
     boost::json::value call(std::string_view method, const boost::json::array& params, Budget& left);
     std::optional<uint64_t> height_of(const boost::json::value* block) const;
     const RpcBlock* find(const boost::json::value* block) const;
     const Account& account(const boost::json::array& params, size_t block) const;
-    boost::json::value logs(const boost::json::value& filter, Budget& left) const;
+    static Query query(const boost::json::object& filter);
+    // The last block may be above the newest one.
+    boost::json::value logs(const Query& query, uint64_t first, uint64_t last, Budget& left) const;
+    boost::json::value new_filter(const boost::json::object& wanted);
     boost::json::value fees(const boost::json::array& params, Budget& left) const;
     Execution execute(const boost::json::object& call, uint64_t gas, Budget& left);
     uint64_t estimate(const boost::json::object& call, Budget& left);

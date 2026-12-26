@@ -9,6 +9,7 @@
 #include <boost/endian/conversion.hpp>
 #include <boost/json.hpp>
 #include <charconv>
+#include <random>
 #include <set>
 #include <test/state/host.hpp>
 #include <test/state/state.hpp>
@@ -484,7 +485,29 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         if (method == "eth_getRawTransactionByHash") return hex(*raw);
         return transaction_json(*raw, chain, block, block ? it->second.index : 0);
     }
-    if (method == "eth_getLogs") return logs(param(params, 0), left);
+    if (method == "eth_getLogs") {
+        const auto& filter = object(param(params, 0));
+        const auto *hash = optional(filter, "blockHash"), *from = optional(filter, "fromBlock"), *to = optional(filter, "toBlock");
+        if (hash && (from || to)) bad("expected a block hash or a range");
+        const auto wanted = query(filter);
+        const auto* first = find(hash ? hash : from);
+        const auto last = height_of(hash ? hash : to);
+        if (!first || !last) failed("unknown block");
+        return logs(wanted, first->header.number, *last, left);
+    }
+    if (method == "eth_newFilter") return new_filter(object(param(params, 0)));
+    if (method == "eth_uninstallFilter") return filters.erase(std::string(text(param(params, 0)))) > 0;
+    if (method == "eth_getFilterChanges") {
+        const auto it = filters.find(text(param(params, 0)));
+        if (it == filters.end()) failed("filter not found");
+        auto& filter = it->second;
+        filter.asked = ++asked;
+        const auto first = blocks.front().header.number;
+        if (filter.next < first) throw Error{4444, "pruned history unavailable before block " + std::to_string(first)};
+        auto found = logs(filter.query, filter.next, filter.last, left);
+        filter.next = std::max(filter.next, head.number + 1);
+        return found;
+    }
     if (method == "eth_call" || method == "eth_estimateGas") {
         const auto& wanted = object(param(params, 0));
         if (params.size() > 2) bad("state and block overrides are not supported");
@@ -522,36 +545,51 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
     throw Error{-32601, "unknown method"};
 }
 
-json::value Rpc::logs(const json::value& value, Budget& left) const {
-    const auto& filter = object(value);
-    std::set<Address> addresses;
+Rpc::Query Rpc::query(const json::object& filter) {
+    Query out;
     if (const auto* wanted = optional(filter, "address")) {
-        if (wanted->is_array()) for (const auto& one : wanted->get_array()) addresses.insert(fixed<20>(one));
-        else addresses.insert(fixed<20>(*wanted));
+        if (wanted->is_array()) for (const auto& one : wanted->get_array()) out.addresses.insert(fixed<20>(one));
+        else out.addresses.insert(fixed<20>(*wanted));
     }
-    std::vector<std::set<Hash>> topics; // An empty place matches anything.
     if (const auto* wanted = optional(filter, "topics")) {
         if (!wanted->is_array() || wanted->get_array().size() > 4) bad("expected at most four topics");
         for (const auto& place : wanted->get_array()) {
-            auto& choices = topics.emplace_back();
+            auto& choices = out.topics.emplace_back();
             if (place.is_array()) for (const auto& one : place.get_array()) choices.insert(fixed<32>(one));
             else if (!place.is_null()) choices.insert(fixed<32>(place));
         }
     }
-    size_t choices = addresses.size();
-    for (const auto& place : topics) choices += place.size();
+    size_t choices = out.addresses.size();
+    for (const auto& place : out.topics) choices += place.size();
     if (choices > 1000) bad("too many addresses and topics");
-    const auto *hash = optional(filter, "blockHash"), *from = optional(filter, "fromBlock"), *to = optional(filter, "toBlock");
-    if (hash && (from || to)) bad("expected a block hash or a range");
-    const auto* first = find(hash ? hash : from);
-    if (!first) failed("unknown block");
-    const auto last = height_of(hash ? hash : to);
-    if (!last) failed("unknown block");
+    return out;
+}
 
+json::value Rpc::new_filter(const json::object& wanted) {
+    if (optional(wanted, "blockHash")) bad("a filter takes no block hash");
+    auto numbered = [&](std::string_view name) {
+        const auto* block = optional(wanted, name);
+        return block && text(*block).starts_with("0x") ? std::optional(quantity64(*block)) : std::nullopt;
+    };
+    const auto next = std::max(blocks.back().header.number + 1, numbered("fromBlock").value_or(0));
+    Filter filter{query(wanted), next, numbered("toBlock").value_or(UINT64_MAX), ++asked};
+    if (filters.size() >= limits.filters)
+        filters.erase(std::ranges::min_element(filters, {}, [](const auto& one) { return one.second.asked; }));
+    // Not to be guessed, since anybody with the id may remove it.
+    Hash id;
+    std::random_device random;
+    for (auto& byte : id) byte = static_cast<unsigned char>(random());
+    const auto name = hex(id);
+    filters.emplace(name, std::move(filter));
+    return json::value(name);
+}
+
+json::value Rpc::logs(const Query& query, uint64_t first, uint64_t last, Budget& left) const {
+    const auto& [addresses, topics] = query;
     json::array found;
     size_t size = 0;
     const auto start = blocks.front().header.number;
-    for (auto n = first->header.number; n <= std::min(*last, blocks.back().header.number); ++n) {
+    for (auto n = first; n <= std::min(last, blocks.back().header.number); ++n) {
         left.look();
         const auto& block = blocks[n - start];
         size_t log_index = 0;

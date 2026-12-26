@@ -286,6 +286,69 @@ int main(int argc, char** argv) {
     CHECK(result(rpc, "eth_getBlockByNumber", R"(["0xffff",false])").is_null());
     CHECK(code(rpc, "eth_getBlockByNumber", quoted(sample.at("blockHash"))) == -32602);
 
+    // A filter gives the logs of each block after it was made once, whatever the block it names first.
+    {
+        RpcLimits two;
+        two.filters = 2;
+        Rpc live(chain, vm.accounts, nullptr, two);
+        CHECK(live.add({first, zero.size(), {}, {}, {}}));
+        const size_t half = added.size() / 2;
+        std::string every;
+        auto changes = [&](const std::string& id) { return result(live, "eth_getFilterChanges", quoted(json::value(id))).as_array(); };
+        json::array seen;
+        auto take = [](json::array& to, const json::array& from) { to.insert(to.end(), from.begin(), from.end()); };
+        for (size_t i = 0; i < added.size(); ++i) {
+            if (i == half) {
+                every = result(live, "eth_newFilter", R"([{"fromBlock":"0x0"}])").as_string();
+                CHECK(changes(every).empty());
+                CHECK(code(live, "eth_getFilterChanges", R"(["0x1"])") == -32000);
+            }
+            if (i > half && i % 3 == 0) take(seen, changes(every));
+            CHECK(live.add(added[i]));
+        }
+        take(seen, changes(every));
+        CHECK(changes(every).empty());
+        json::array later;
+        for (const auto& log : all) if (integer(log.at("blockNumber")) > half) later.push_back(log);
+        CHECK(seen == later && !later.empty() && later.size() < all.size());
+
+        // The filter that was asked last stays when there are too many. Ids do not repeat.
+        const auto second = result(live, "eth_newFilter", "[{}]"), kept = json::value(every);
+        CHECK(second != kept && changes(every).empty());
+        const auto third = result(live, "eth_newFilter", "[{}]");
+        CHECK(code(live, "eth_getFilterChanges", quoted(second)) == -32000 && changes(every).empty());
+        CHECK(result(live, "eth_uninstallFilter", quoted(kept)) == true && result(live, "eth_uninstallFilter", quoted(kept)) == false);
+        CHECK(code(live, "eth_getFilterChanges", quoted(kept)) == -32000 && result(live, "eth_getFilterChanges", quoted(third)).as_array().empty());
+        CHECK(code(live, "eth_newFilter", R"([{"blockHash":)" + json::serialize(sample.at("blockHash")) + "}]") == -32602);
+        CHECK(code(live, "eth_newFilter", R"([{"address":"0x12"}])") == -32602 && code(live, "eth_newFilter") == -32602);
+        CHECK(code(live, "eth_getFilterChanges", "[5]") == -32602);
+
+        // Address, topics and the last block count. A filter behind the kept blocks says so.
+        const auto at = integer(sample.at("blockNumber"));
+        std::ostringstream end;
+        end << "0x" << std::hex << at - 1;
+        RpcLimits recent;
+        recent.blocks = 3;
+        Rpc again(chain, vm.accounts, nullptr, recent);
+        CHECK(again.add({first, zero.size(), {}, {}, {}}));
+        auto filter = [&](const std::string& fields) { return result(again, "eth_newFilter", "[{" + fields + "}]"); };
+        const auto one = filter(R"("address":)" + address + R"(,"topics":[)" + topic + "]"),
+                   ended = filter(R"("toBlock":")" + end.str() + "\""), old = filter("");
+        json::array seen_one, seen_ended, wanted, before;
+        for (const auto& block : added) {
+            CHECK(again.add(block));
+            take(seen_one, result(again, "eth_getFilterChanges", quoted(one)).as_array());
+            take(seen_ended, result(again, "eth_getFilterChanges", quoted(ended)).as_array());
+        }
+        for (const auto& log : all) {
+            if (log.at("address") == sample.at("address") && !log.at("topics").as_array().empty() &&
+                log.at("topics").at(0) == sample.at("topics").at(0)) wanted.push_back(log);
+            if (integer(log.at("blockNumber")) < at) before.push_back(log);
+        }
+        CHECK(seen_one == wanted && !wanted.empty() && seen_ended == before && !before.empty());
+        CHECK(code(again, "eth_getFilterChanges", quoted(old)) == 4444);
+    }
+
     // The fees are those of the headers, and the tips those that were paid.
     const auto fees = result(rpc, "eth_feeHistory", R"(["0x400","latest",[0,50.5,100]])").as_object();
     CHECK(fees.at("oldestBlock") == "0x0" && fees.at("baseFeePerGas").as_array().size() == added.size() + 2);

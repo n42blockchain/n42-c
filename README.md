@@ -689,7 +689,7 @@ Set `lock` to a `StateLock` to call `answer` from several threads, and hold it t
 | Transactions | `eth_getTransactionByHash`, `eth_getRawTransactionByHash`, `eth_getTransactionReceipt`, `eth_sendRawTransaction` |
 | State | `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` |
 | Execution | `eth_call`, `eth_estimateGas` |
-| Logs | `eth_getLogs` by range or block hash, address and topics |
+| Logs | `eth_getLogs` by range or block hash, address and topics; `eth_newFilter`, `eth_getFilterChanges`, `eth_uninstallFilter` |
 
 - The tags `latest`, `safe`, `finalized` and `pending` all name the newest final block. `eth_getTransactionCount` with `pending` also counts pooled transactions.
 - `eth_syncing` is always false, since the caller has not yet a way to say otherwise. `eth_feeHistory` covers at most 1,024 blocks and takes the gas used from the headers, as the base fee does.
@@ -697,6 +697,7 @@ Set `lock` to a `StateLock` to call `answer` from several threads, and hold it t
 - The `stateRoot`, `gasUsed`, `receiptsRoot`, `logsBloom` and `requestsHash` of a block are its Profile 1 header fields, which describe the parent's execution. Receipts describe the block itself.
 - `eth_call` runs in the context of the newest block with at most 30 million gas and pays nothing without a price. A revert returns error 3 with its data and, for `Error(string)`, its text. State overrides, block overrides, authorizations and blobs are refused. `eth_estimateGas` returns at most 1/64 of the gas cap above the least sufficient gas.
 - One request holds at most 100 calls and runs at most 240 million gas, where a call to a precompile counts twice. Its log and fee queries look at most at one million blocks, receipts and logs together, where a transaction whose tip is asked for counts 16 times. One log query returns at most 10,000 logs.
+- A filter returns each log once, from the blocks added after its creation and within its `fromBlock` and `toBlock`. At most 256 filters are kept, and the one asked longest ago makes room for a new one. A filter whose next block is no longer kept returns error 4444. A refused query leaves the filter where it was.
 
 `HttpServer` in `http.hpp` is the transport: `HttpServer server([&](std::string_view text) { return rpc.answer(text); }, 8545);`. It listens on 127.0.0.1 unless given another address.
 
