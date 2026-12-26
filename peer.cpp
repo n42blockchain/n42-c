@@ -723,6 +723,7 @@ static Data raw_snappy(Bytes bare) {
 }
 
 static constexpr size_t batch_bytes = 256 << 10, batch_count = 256;
+static constexpr size_t most_transactions = 1 << 20, packet_cost = 64; // Waiting from one peer, in bytes.
 
 Data encode_tx_gossip(std::span<const Data> transactions) {
     if (transactions.empty() || transactions.size() > batch_count) return {};
@@ -956,40 +957,57 @@ static Data publication(Bytes topic, Bytes packet) {
     return frame;
 }
 
-// Called between views. Do not recover transaction signers in the gossip reader.
+static constexpr size_t relay_step = 64, relay_rate = 4096; // At once from all peers, and from one in a second.
+
+// Do not recover transaction signers in the gossip reader.
 void PeerSocket::relay_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
                                     const std::function<PoolResult(Bytes)>& add) {
-    size_t budget = batch_count;
-    auto now = Clock::now();
+    const auto now = Clock::now();
+    const size_t waiting = std::ranges::count_if(peers, [](PeerSocket& p) { return p.has_transactions(); });
     for (PeerSocket& source : peers) {
-        if (source.tx_in.empty()) continue;
+        if (!source.has_transactions()) continue;
         if (now >= source.tx_reset) {
             source.tx_reset = now + std::chrono::seconds(1);
             source.attempts = source.refused = 0;
         }
-        for (const auto& packet : source.tx_in) {
-            if (!budget || source.refused >= 16 || source.attempts >= batch_count) break;
-            auto decoded = decode_tx_gossip(packet);
-            if (decoded.empty()) { ++source.refused; --budget; continue; }
-            std::vector<Data> accepted;
-            for (auto& tx : decoded) {
-                if (!budget || source.refused >= 16 || source.attempts >= batch_count) break;
-                --budget;
-                ++source.attempts;
-                auto result = add(tx);
-                if (result == PoolResult::added) accepted.push_back(std::move(tx));
-                else if (result != PoolResult::known) ++source.refused;
+        std::vector<Data> accepted;
+        size_t bytes = 0;
+        auto pass_on = [&] {
+            const auto encoded = encode_tx_gossip(accepted);
+            if (!encoded.empty()) {
+                const auto frame = publication(source.tx_topic, encoded);
+                for (PeerSocket& peer : peers)
+                    if (&peer != &source) peer.queue_transactions(frame);
             }
-            if (accepted.empty()) continue;
-            auto encoded = encode_tx_gossip(accepted);
-            if (encoded.empty()) continue;
-            auto frame = publication(source.tx_topic, encoded);
-            for (PeerSocket& peer : peers) {
-                if (&peer != &source) peer.queue_transactions(frame);
+            accepted.clear();
+            bytes = 0;
+        };
+        for (size_t budget = std::max<size_t>(1, relay_step / waiting); budget && source.attempts < relay_rate; --budget) {
+            if (source.tx_left.empty()) {
+                if (source.tx_in.empty()) break;
+                std::ranges::move(decode_tx_gossip(source.tx_in.front()), std::back_inserter(source.tx_left));
+                source.tx_bytes -= source.tx_in.front().size() + packet_cost;
+                source.tx_in.pop_front();
             }
+            // An empty one stands for a packet that no honest peer sends.
+            auto tx = source.tx_left.empty() ? Data{} : std::move(source.tx_left.front());
+            if (!source.tx_left.empty()) source.tx_left.pop_front();
+            ++source.attempts;
+            const auto result = tx.empty() ? PoolResult::invalid : add(tx);
+            if (result == PoolResult::added) {
+                if (bytes + tx.size() > batch_bytes / 2) pass_on();
+                bytes += tx.size();
+                accepted.push_back(std::move(tx));
+            }
+            // Used nonces and low prices come from honest peers too.
+            else if (result == PoolResult::invalid && ++source.refused == 16) break;
         }
-        source.tx_in.clear();
-        source.tx_bytes = 0;
+        if (source.refused >= 16) {
+            source.tx_in.clear();
+            source.tx_left.clear();
+            source.tx_bytes = 0;
+        }
+        pass_on();
     }
 }
 
@@ -1135,13 +1153,23 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         auto limit = timeout < 0 ? Clock::time_point::max() : idle + std::chrono::milliseconds(timeout);
         if (timer.deadline != Clock::time_point::max()) limit = timer.deadline;
         wake = std::min(wake, limit);
+        bool work = false;
+        if (timer.background) for (PeerSocket& peer : peers) {
+            if (peer.disconnected || !peer.has_transactions()) continue;
+            if (peer.attempts < relay_rate || now >= peer.tx_reset) work = true;
+            else wake = std::min(wake, peer.tx_reset);
+        }
         int wait = -1;
         if (wake != Clock::time_point::max())
             wait = std::clamp<int64_t>(std::chrono::ceil<std::chrono::milliseconds>(wake - Clock::now()).count(), 0, INT_MAX);
-        int ready = poll(sockets.data(), sockets.size(), buffered ? 0 : wait);
+        int ready = poll(sockets.data(), sockets.size(), buffered || work ? 0 : wait);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) return {};
         if (!ready && !buffered) {
+            if (work) {
+                if (!timer.background()) timer.background = {};
+                continue;
+            }
             if (wake == limit && timer.deadline == Clock::time_point::max()) return {};
             continue;
         }
@@ -1206,9 +1234,10 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
         }
         if (transactions && std::ranges::equal(topic, tx_topic)) {
             fields = 0;
-            if (tx_in.size() < batch_count && packet.size() <= (320 << 10) - tx_bytes) {
+            const auto cost = packet.size() + packet_cost;
+            if (cost <= most_transactions - tx_bytes && (refused < 16 || Clock::now() >= tx_reset)) {
                 tx_in.emplace_back(packet.begin(), packet.end());
-                tx_bytes += packet.size();
+                tx_bytes += cost;
             }
             continue;
         }

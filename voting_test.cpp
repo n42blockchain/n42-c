@@ -804,6 +804,32 @@ int main(int argc, char** argv) {
                 CHECK(received(b[1], frame(1, 0, publication(tx_topic, encode_tx_gossip(batch)))));
                 unsigned char extra;
                 CHECK(recv(a[1], &extra, 1, MSG_DONTWAIT) < 0 && recv(b[1], &extra, 1, MSG_DONTWAIT) < 0);
+                // Refusals that an honest peer can cause take nothing else away. More than a second's share waits.
+                std::vector<Data> many(5000);
+                for (size_t i = 0; i < many.size(); ++i) many[i] = Data(110, i), many[i][0] = 3 + i % 2, many[i][1] = i >> 8;
+                auto offer = [&](size_t from, size_t to) {
+                    for (size_t i = from; i < to; i += 250)
+                        reader.send_all(frame(2, 0, publication(tx_topic, encode_tx_gossip(std::span(many).subspan(i, 250)))));
+                };
+                std::vector<Data> taken;
+                source.background = [&] {
+                    PeerSocket::relay_transactions(routes, [&](Bytes raw) {
+                        taken.emplace_back(raw.begin(), raw.end());
+                        return raw.front() == 3 ? PoolResult::used_nonce : PoolResult::added;
+                    });
+                    if (taken.size() >= many.size()) source.deadline = {};
+                    return true;
+                };
+                offer(0, 1000);
+                CHECK(reader.send_all(frame(2, 0, publication(topic, vote))));
+                source.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                result = PeerSocket::next_from(routes, genesis, {});
+                CHECK(result && result->packet == vote && taken.empty()); // The vote goes first.
+                std::thread writer(offer, 1000, many.size());
+                result = PeerSocket::next_from(routes, genesis, {});
+                writer.join();
+                CHECK(!result && source.expired && taken == many);
+                source.background = {};
                 for (int fd : {a[0], a[1], b[0], b[1]}) close(fd);
             }
             if (view == 1) {

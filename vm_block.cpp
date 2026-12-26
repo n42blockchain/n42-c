@@ -1463,7 +1463,8 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         auto state = [&](const Address& address) { return sender_state(build.vm->accounts, address); };
         std::unique_lock<StateLock> guard;
         if (queries) guard = std::unique_lock(queries->lock);
-        PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, h.fee); });
+        for (int step = 0; step < 4; ++step)
+            PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, h.fee); });
         picked = pending_pool->pick(state, h.number, h.fee, h.limit, (64 << 20) - 16384);
         transactions = picked;
     }
@@ -1589,19 +1590,31 @@ std::optional<uint64_t> ProfileVoter::run_views(
             arm(timing.wait_ms(timeouts, *parent, now));
             timed_view = current;
         }
-        if (pending_pool && !leading && !tick->timeout &&
-            std::ranges::any_of(peers, [](PeerSocket& p) { return p.has_transactions(); })) {
-            auto voter = local;
-            BuildContext parent{genesis_header, genesis_header, {}, {}, {}};
-            if (!replay(voter, {}, nullptr, nullptr, &parent)) return {};
-            if (!parent.vm) parent.vm.emplace(genesis);
-            auto fee = next_fee(parent.parent.fee, parent.parent.used, parent.parent.limit);
-            if (!fee) return {};
-            auto state = [&](const Address& address) { return sender_state(parent.vm->accounts, address); };
+        // Between the messages of this view. The state is a fork of the cached one and ends when that changes.
+        std::optional<BuildContext> parent;
+        std::weak_ptr<Confirmed> base; // A shared one would make each decision copy the whole state.
+        uint64_t base_height = 0;
+        if (pending_pool) peers.front().get().background = [&] {
+            if (!parent || base.lock() != cached || (cached && cached->height != base_height)) {
+                auto voter = local;
+                parent = BuildContext{genesis_header, genesis_header, {}, {}, {}};
+                if (!replay(voter, {}, nullptr, nullptr, &*parent)) return false;
+                if (!parent->vm) parent->vm.emplace(genesis);
+                base = cached;
+                base_height = cached ? cached->height : 0;
+            }
+            auto fee = next_fee(parent->parent.fee, parent->parent.used, parent->parent.limit);
+            if (!fee) return false;
+            auto state = [&](const Address& address) { return sender_state(parent->vm->accounts, address); };
             std::unique_lock<StateLock> guard;
             if (queries) guard = std::unique_lock(queries->lock);
             PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, *fee); });
-        }
+            return true;
+        };
+        struct Reset {
+            PeerSocket& peer;
+            ~Reset() { peer.background = {}; }
+        } reset{peers.front()};
         auto before = finalized;
         if (tick->timeout || (automatic && timer.expired)) {
             if (automatic) arm(timing.base);

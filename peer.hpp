@@ -1,6 +1,7 @@
 #pragma once
 #include "codec.hpp"
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -57,7 +58,7 @@ class PeerSocket {
     unsigned controls{}, pushes{}, fields{};
     uint32_t gossip_in{}, gossip_out{};
     bool wants_blocks{}, transactions{};
-    std::vector<codec::Data> tx_in;
+    std::deque<codec::Data> tx_in, tx_left; // Packets, and the transactions of the first one.
     codec::Data tx_out;
     void queue_transactions(codec::Bytes frame);
     Clock::time_point tx_reset{};
@@ -98,9 +99,12 @@ public:
     explicit PeerSocket(int socket) : fd(socket) {}
     PeerSocket(int socket, const codec::Hash& genesis);
     bool subscribe(uint32_t stream, bool enable_transactions = false);
-    bool has_transactions() const { return !tx_in.empty(); }
+    // Runs while no message waits and a peer has transactions left, until it returns false. Set on the first socket.
+    std::function<bool()> background;
+    bool has_transactions() const { return !tx_in.empty() || !tx_left.empty(); }
     // Offers a local transaction to this peer. It is dropped if the topic is off or the queue is full.
     void queue_transaction(codec::Bytes raw);
+    // Takes some of the transactions of each peer. The others wait.
     static void relay_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
                                    const std::function<PoolResult(codec::Bytes)>& add);
     struct Publication {
