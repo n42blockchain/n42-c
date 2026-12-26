@@ -90,7 +90,7 @@ public:
         const std::function<bool(const Publication&)>& accept = {});
     static std::optional<Publication> next_from(std::span<const std::reference_wrapper<PeerSocket>> peers,
         const codec::Hash& genesis, const std::function<bool(const Publication&)>& accept);
-    codec::Data proposal_block(uint32_t stream, const codec::Hash& hash);
+    codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* reset_by_peer = nullptr);
     bool subscribed_to(const codec::Hash& genesis) const {
         return gossip_out && gossip_genesis == genesis;
     }
@@ -118,7 +118,7 @@ class PeerStream {
     PeerSocket& socket;
     uint32_t id;
     uint32_t remaining{}, consumed{};
-    bool ended{}, failed{};
+    bool ended{}, failed{}, reset_by_peer{};
     friend class PeerSocket;
     bool next_frame();
 public:

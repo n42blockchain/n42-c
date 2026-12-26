@@ -219,6 +219,7 @@ bool PeerStream::next_frame() {
             continue;
         }
         if ((!id || stream < id) && kind == update) continue;
+        if (stream == id && flags == reset && (kind == update || !value)) reset_by_peer = true;
         if (stream != id || (flags & (syn | reset))) return false;
         if (kind == data) {
             if (value > window - consumed) return false;
@@ -834,10 +835,13 @@ Data PeerStream::commit_proof() {
     return Data(qc.begin(), qc.end());
 }
 
-Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash) {
+Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* reset_by_peer) {
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
-    return PeerStream(*this, stream).block_by_hash(*gossip_genesis, hash);
+    PeerStream request(*this, stream);
+    auto body = request.block_by_hash(*gossip_genesis, hash);
+    if (reset_by_peer) *reset_by_peer = request.reset_by_peer;
+    return body;
 }
 
 bool PeerStream::push_block(const Hash& genesis, Bytes block) {

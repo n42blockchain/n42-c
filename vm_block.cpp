@@ -656,6 +656,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if ((message->held_view || message->replay_after) && !message->retain()) return {};
         return result;
     }
+    bool lookup_reset = false;
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         // Only verified Timeout shares may stay queued for their own view.
         if (retain_share) {
@@ -667,11 +668,13 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
             auto locked = local.locked_block(hash);
             if (!locked.empty()) return locked;
         }
-        auto block = message->source.get().proposal_block(lookup_stream, hash);
+        auto block = message->source.get().proposal_block(lookup_stream, hash, &lookup_reset);
         // A PRUNE can arrive during lookup. Do not consume a vote without a route.
         if (needs_vote && !routed()) return Data{};
         return block;
     }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
+    // A relay may refuse just this RPC. Keep the other routes and wait for another copy.
+    if (!result && lookup_reset && needs_vote) return ConsensusResult{current, {}};
     if (result && (result->replay_after || result->held_for_commit)) {
         message->replay_after = result->replay_after;
         message->held_view = result->held_for_commit ? current : 0;
