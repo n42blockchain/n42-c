@@ -4,13 +4,15 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can dial a local TCP peer and import consecutive ranges and save confirmed state for restart. The VM library handles bare and raw Snappy Profile 1 consensus messages and reserves votes durably before calling an external signer. It can aggregate batches of signed votes into Prepared and Decide messages. It replays committed blocks and outstanding locks from disk. The VM voter can vote and collect votes across direct GossipSub connections. The VM CLI can run a bounded voting session with an external signer. Continuous sync, general EVM execution, an autonomous validator CLI and an RPC server are pending. Keep real keys and funds out of tests.
+**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can follow several pinned loopback peers and save confirmed state for restart. The VM library handles bare and raw Snappy Profile 1 consensus messages and reserves votes durably before calling an external signer. It can aggregate batches of signed votes into Prepared and Decide messages. It replays committed blocks and outstanding locks from disk. The VM voter can vote and collect votes across direct GossipSub connections. The VM CLI can vote with an external signer up to a view limit or until interrupted. General EVM execution, autonomous validator recovery and an RPC server are pending. Keep real keys and funds out of tests.
 
 ## Build
 
 Use a POSIX system, CMake 3.24 or later, a C++20 compiler, a C compiler with assembly support, Boost.JSON and OpenSSL with `KECCAK-256`. The build downloads [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2), [blst 0.3.16](https://github.com/supranational/blst/tree/v0.3.16) and [libsecp256k1 0.8.0](https://github.com/bitcoin-core/secp256k1/tree/v0.8.0) for state hashing, certificate verification and sender recovery. CMake checks the archives against pinned SHA-256 digests.
 
-Tested on Apple Silicon with Apple Clang. Run these commands from the repository root.
+All 44 VM-enabled tests at `12422a9` passed on macOS arm64 with Apple Clang 21 and in a Debian 13 arm64 container with GCC 14.2. The Linux build used CMake 3.31, Boost.JSON 1.83, OpenSSL 3.5 and the static evmone 0.26.0 interpreter and Keccak implementation. To select GCC, prefix the CMake configuration command with `CC=gcc CXX=g++`.
+
+Run these commands from the repository root.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -18,7 +20,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-A standalone checkout runs six local tests. For the full suite, add the sibling repositories below and rerun CMake.
+A standalone checkout runs eight local tests. For all 44 tests, add the four sibling checkouts below, enable the VM and rerun CMake.
 
 ## Check a genesis file
 
