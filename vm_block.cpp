@@ -1025,6 +1025,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
     std::ranges::copy(hash, requested.begin());
     Data fetched;
     auto load_block = [&](const Hash& id) {
+        if (block.empty() && id == proposal_hash) block = proposal_body;
         if (block.empty()) {
             fetched = lookup(id);
             block = fetched;
@@ -1120,6 +1121,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         reserved = voter.process_prepare(current, qc, block, keys, true);
     }
     if (!reserved) return {};
+    if (kind == 1 && !fetched.empty()) {
+        proposal_hash = requested;
+        proposal_body = std::move(fetched);
+    }
     if (reserved->empty()) return ConsensusResult{current, {}};
     // Both votes carry the validated view and hash, signer index, signature and empty TC.
     Data vote{static_cast<unsigned char>(kind == 1 ? 2 : 3)};

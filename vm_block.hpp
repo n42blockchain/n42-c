@@ -37,6 +37,9 @@ class ProfileVoter {
         codec::Bytes block, VotePhase phase, uint64_t carrier = 0, bool allow_locked_parent = false) const;
     struct Confirmed;
     mutable std::shared_ptr<Confirmed> cached;
+    // A relay of the same proposal or its PrepareQC may not serve the body.
+    mutable codec::Hash proposal_hash{};
+    mutable codec::Data proposal_body;
     bool remember(Confirmed&& confirmed) const;
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct BuildContext;

@@ -532,6 +532,23 @@ int main(int argc, char** argv) {
                 CHECK(!recovered && snapshot() == before);
                 CHECK(error.str().find("height=1 hash=" + hex(bad_tip.hash) + " tx=1 reason=TransactionException.NONCE_MISMATCH_TOO_LOW") != std::string::npos);
                 secret = secrets[2];
+                // Only the first relay can supply the proposal body.
+                RoundOne relay{dir / "relay", vm.chain_id, genesis, wire.voter_key};
+                CHECK(fs::create_directory(relay.directory) && relay.initialize({}));
+                ProfileVoter receiver(relay, g);
+                unsigned reads = 0;
+                auto deliver = [&](Bytes packet) {
+                    return receiver.handle_gossip(encode_consensus_gossip(packet), [&](const Hash& id) {
+                        return ++reads == 1 && id == h.hash ? block : Data{};
+                    }, view, h.time, sign);
+                };
+                auto vote = deliver(offer);
+                CHECK(vote && !vote->vote.empty());
+                auto repeat = deliver(offer);
+                CHECK(repeat && repeat->vote.empty() && reads == 1);
+                auto commit_vote = deliver(prepared);
+                CHECK(commit_vote && !commit_vote->vote.empty() && reads == 1);
+
                 RoundOne behind{dir / "catch-up", vm.chain_id, genesis, a.voter_key};
                 CHECK(fs::create_directory(behind.directory) && behind.initialize({}));
                 auto restart = [&] { return ProfileVoter(behind, g); };
@@ -1568,11 +1585,9 @@ int main(int argc, char** argv) {
                 response = {0};
                 append(response, Bytes(genesis).first(4));
                 chunk(response, block);
-                unsigned id = 7;
                 for (auto msg : {&offer, &prepared, &decide}) {
                     CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(*msg)))));
-                    CHECK(stream(id, "/rpc/block_by_hash/1/ssz_snappy", response));
-                    id += 2;
+                    if (msg == &offer) CHECK(stream(7, "/rpc/block_by_hash/1/ssz_snappy", response));
                 }
                 secret = secrets[1];
                 auto replies = hex(sign(*prepare)) + "\n" + hex(sign(*commit)) + "\n";
@@ -1645,7 +1660,7 @@ int main(int argc, char** argv) {
                                 append(backlog, publication(topic, i % 2 ? timeout0 : timeout2));
                             CHECK(remote.send_all(frame(2, 0, backlog)));
                             CHECK(send(decide) && reply(3));
-                        } else CHECK(send(offer) && reply(3) && send(offer) && reply(5) && send(prepared) && reply(7));
+                        } else CHECK(send(offer) && reply(3) && send(offer) && send(prepared));
                     }
                     if (!saved) CHECK(send(decide));
                     secret = secrets[1];
