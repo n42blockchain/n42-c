@@ -51,18 +51,17 @@ static bool serve(int fd, std::string_view protocol, Bytes reply, bool resumed =
         if (recv(fd, msg.data(), msg.size(), MSG_WAITALL) != ssize_t(msg.size()) || msg != expected ||
             send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) != ssize_t(msg.size())) return false;
     }
-    Data request(512);
-    // The request ends at the peer's write shutdown, not at the buffer capacity.
-    size_t n = 0;
-    while (n < request.size()) {
-        auto received = recv(fd, request.data() + n, request.size() - n, 0);
-        if (received < 0) return false;
-        if (!received) break;
-        n += received;
-    }
+    // Each fixture sends one Snappy chunk with a one-byte uncompressed size.
+    // Waiting for EOF here can leave both ends waiting for the other on macOS.
+    Data request(15);
+    if (recv(fd, request.data(), 15, MSG_WAITALL) != 15) return false;
+    auto n = request[12] | (request[13] << 8) | (request[14] << 16);
+    if (n < 4 || n > 497) return false;
+    request.resize(15 + n);
+    if (recv(fd, request.data() + 15, n, MSG_WAITALL) != n) return false;
     // n42-ra's masked CRC for (start, count) = (1, 7) or (7, 1), step 1.
-    if (n < 19 || (protocol.starts_with("/rpc/bodies") && (request[0] != 52 ||
-        Data(request.begin() + 15, request.begin() + 19) != unhex(resumed ? "0x9b3c46f3" : "0xbd9137df")))) return false;
+    if (protocol.starts_with("/rpc/bodies") && (request[0] != 52 ||
+        Data(request.begin() + 15, request.begin() + 19) != unhex(resumed ? "0x9b3c46f3" : "0xbd9137df"))) return false;
     return send(fd, reply.data(), reply.size(), MSG_NOSIGNAL) == ssize_t(reply.size()) && !shutdown(fd, SHUT_WR);
 }
 
