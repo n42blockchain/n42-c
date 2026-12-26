@@ -172,7 +172,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
             slot->push = true;
         }
         if (lookup && gossip_genesis && matched == hello.size()) {
-            slot->cert = commit_proof && bytes.front() == cert.front();
+            slot->cert = view_proof && bytes.front() == cert.front();
             slot->by_hash = bytes.front() == by_hash.front();
             slot->range = bytes.front() == range.front();
         }
@@ -207,7 +207,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
             refill = now + std::chrono::seconds(1);
             requests = 8;
         }
-        if (!requests) return reject();
+        if (!requests || (slot->cert && now < proof_refill)) return reject();
+        if (slot->cert) proof_refill = now + std::chrono::seconds(1);
         --requests;
         auto response = slot->cert ? answer_proof(*this, slot->request) :
                                      answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left);
@@ -308,6 +309,15 @@ bool PeerStream::next_frame(bool await_credit) {
             if (socket.pushes > 16384) return socket.drop("yamux-data-limit");
             if (socket.controls >= 128) return socket.drop("yamux-control-limit");
             return true;
+        }
+        // Abandon only the proof stream between frames if this route is silent.
+        if (proof_deadline != PeerSocket::Clock::time_point{} && socket.offset == socket.pending.size()) {
+            auto left = std::chrono::ceil<std::chrono::milliseconds>(proof_deadline - PeerSocket::Clock::now()).count();
+            pollfd input{socket.fd, POLLIN, 0};
+            if (left <= 0 || poll(&input, 1, left) <= 0) {
+                send_header(socket, update, reset, id, 0);
+                return false;
+            }
         }
         uint32_t words[3];
         if (!socket.receive({reinterpret_cast<unsigned char*>(words), sizeof words})) return false;
@@ -622,13 +632,15 @@ void append_body(Data& request, const Hash& genesis, Bytes block) {
 
 Data answer_proof(PeerSocket& socket, Bytes request) {
     Reader input{request};
-    if (read_chunk(input, 8) != Data(8) || !input.remaining.empty()) return {};
-    auto proof = socket.commit_proof();
-    if (proof.empty() || proof.size() > 1329 - 37) return {};
+    auto query = read_chunk(input, 8);
+    if (query.size() != 8 || !input.remaining.empty()) return {};
+    auto proof = socket.view_proof(boost::endian::load_little_u64(query.data()));
+    if (!proof.kind) return Data{3}; // RESOURCE_UNAVAILABLE
+    if (proof.bytes.empty() || proof.bytes.size() > 1329 - 37) return {};
     Data answer(37), response{0};
-    answer[0] = 2;
-    boost::endian::store_little_u32(answer.data() + 33, proof.size());
-    append(answer, proof);
+    answer[0] = proof.kind;
+    boost::endian::store_little_u32(answer.data() + 33, proof.bytes.size());
+    append(answer, proof.bytes);
     append_chunk(response, answer);
     return response;
 }
@@ -1236,17 +1248,29 @@ std::optional<uint64_t> PeerStream::status() {
     return head;
 }
 
-Data PeerStream::commit_proof() {
-    // Ask for a way out of view zero. Only a commit proof can publish a decision.
+ViewProof PeerStream::view_proof(uint64_t view) {
+    if (id && view) proof_deadline = PeerSocket::Clock::now() + std::chrono::milliseconds(200);
+    Data query(8);
+    boost::endian::store_little_u64(query.data(), view);
     unsigned char code;
-    if (!negotiate("/rpc/view_cert/1/ssz_snappy") || !write(frame(Data(8)), true) ||
-        !read({&code, 1}) || code) return {};
+    if (!negotiate("/rpc/view_cert/1/ssz_snappy") || !write(frame(query), true) ||
+        !read({&code, 1})) return {};
+    if (code) {
+        Data reason(remaining);
+        if (!reason.empty()) read(reason);
+        return {};
+    }
     auto answer = read_chunk(*this, 1329);
-    if (!finished() || answer.size() < 37 || answer[0] != 2 ||
+    if (!finished() || answer.size() <= 37 || answer[0] < 1 || answer[0] > 3 ||
         !std::ranges::all_of(Bytes(answer).subspan(1, 32), [](auto b) { return !b; })) return {};
     Bytes input = Bytes(answer).subspan(33), qc;
     if (!read_field(input, qc) || !input.empty()) return {};
-    return Data(qc.begin(), qc.end());
+    return {answer[0], Data(qc.begin(), qc.end())};
+}
+
+Data PeerStream::commit_proof() {
+    auto proof = view_proof(0);
+    return proof.kind == 2 ? std::move(proof.bytes) : Data{};
 }
 
 Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused) {

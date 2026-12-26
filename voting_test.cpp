@@ -535,6 +535,17 @@ int main(int argc, char** argv) {
                        std::ranges::equal(got, expected);
             };
             auto hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
+            auto tc_reply = [&](PeerSocket& route, Data tc) {
+                Data encoded(37), answer{0};
+                encoded[0] = 3;
+                encoded[33] = tc.size();
+                encoded[34] = tc.size() >> 8;
+                append(encoded, tc);
+                chunk(answer, encoded);
+                return route.send_all(frame(7, 2, hello)) &&
+                       route.send_all(frame(7, 0, line("/rpc/view_cert/1/ssz_snappy"))) &&
+                       route.send_all(frame(7, 4, answer));
+            };
             auto range_reply = [&](PeerSocket& remote, unsigned char id, Bytes body, Bytes proof) {
                 Data bodies{0}, answer{0}, cert(37);
                 append(bodies, Bytes(genesis).first(4));
@@ -674,7 +685,9 @@ int main(int argc, char** argv) {
                 CHECK(service.recover().value().block == hash);
                 CHECK(peer.lookup(0, &h.hash).empty() && peer.lookup(2, nullptr).empty());
                 Data query, answer{0}, cert(37);
-                chunk(query, Data(8));
+                Data ask(8);
+                ask[0] = 1; // A peer stuck above genesis still needs the newest proof.
+                chunk(query, ask);
                 cert[0] = 2;
                 cert[33] = proof.size();
                 append(cert, proof);
@@ -3017,8 +3030,12 @@ int main(int argc, char** argv) {
             if (view == 2) {
                 // The third view stalls after Decide. The next leader starts at view 10.
                 std::array routes{std::ref(client_peer)};
+                auto missed = wire;
+                missed.directory = dir / "missed-tc";
+                fs::copy(wire.directory, missed.directory, fs::copy_options::recursive);
+                ProfileVoter sender_voter(wire, g);
                 auto run = [&] {
-                    return ProfileVoter(wire, g).timeout_peers(routes, stream, 3,
+                    return sender_voter.timeout_peers(routes, stream, 3,
                         [&](Bytes bytes) { ++calls; return sign(bytes); });
                 };
                 auto before = calls;
@@ -3041,6 +3058,47 @@ int main(int argc, char** argv) {
                         CHECK(next && next->view == 10);
                         network_tc = next->tc;
                     }
+                }
+                // The TC announcement was lost. Ask a non-leader after timing out locally.
+                {
+                    int link[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                    PeerSocket client(link[0], genesis), server(link[1], genesis);
+                    sender_voter.serve(server);
+                    auto proof = server.view_proof(3);
+                    CHECK(proof.kind == 3 && proof.bytes == network_tc && !server.view_proof(10).kind);
+                    ProfileVoter stuck(missed, g);
+                    CHECK(stuck.reserve_timeout(3));
+                    auto relayed = missed;
+                    relayed.directory = dir / "relayed-tc";
+                    fs::copy(missed.directory, relayed.directory, fs::copy_options::recursive);
+                    int silent[2], invalid[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, silent) && !socketpair(AF_UNIX, SOCK_STREAM, 0, invalid));
+                    PeerSocket slow(silent[0], genesis), wrong(invalid[0], genesis), bad_server(invalid[1], genesis);
+                    auto damaged = proof.bytes;
+                    damaged[12] ^= 1;
+                    std::array ask{std::ref(slow), std::ref(wrong), std::ref(client)};
+                    CHECK(tc_reply(bad_server, damaged) && tc_reply(server, proof.bytes));
+                    CHECK(stuck.recover_view(ask, 7, 3) == 10 && !slow.disconnected);
+                    auto stop = [](uint64_t, bool) { return std::optional<ProfileVoter::Tick>{}; };
+                    CHECK(ProfileVoter(missed, g).run_views(ask, 0, stop, sign) == 10);
+                    for (int fd : {silent[0], silent[1], invalid[0], invalid[1]}) close(fd);
+                    // The same TC can arrive on a later Timeout with only a Start QC.
+                    auto carrier = decode_consensus_gossip(left_timeout);
+                    carrier[5] = 10;
+                    secret = secrets[0];
+                    auto signature = sign(vote_message(VotePhase::timeout, vm.chain_id, genesis, 10, {}));
+                    secret = secrets[3];
+                    std::ranges::copy(signature, carrier.end() - 100);
+                    carrier[carrier.size() - 4] = network_tc.size();
+                    carrier[carrier.size() - 3] = network_tc.size() >> 8;
+                    append(carrier, network_tc);
+                    carrier[1] = carrier.size() - 5;
+                    carrier[2] = (carrier.size() - 5) >> 8;
+                    auto advanced = ProfileVoter(relayed, g).handle_gossip(encode_consensus_gossip(carrier), lookup, 3, h.time, {});
+                    CHECK(advanced && advanced->view == 10 && advanced->vote.empty());
+                    close(link[0]);
+                    close(link[1]);
                 }
                 CHECK(calls == before + 3);
 

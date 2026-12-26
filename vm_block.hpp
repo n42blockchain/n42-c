@@ -42,6 +42,9 @@ class ProfileVoter {
     // A relay of the same proposal or its PrepareQC may not serve the body.
     mutable codec::Hash proposal_hash{};
     mutable codec::Data proposal_body;
+    mutable codec::Data latest_tc;
+    std::optional<uint64_t> adopt_timeout(uint64_t current, codec::Bytes tc,
+        const std::function<codec::Data(const codec::Hash&)>& lookup, uint64_t scheduled = 0) const;
     mutable const char* vote_failure{};
     mutable bool refused_child{}; // Scoped to one serialized gossip delivery.
     bool remember(Confirmed&& confirmed) const;
@@ -57,6 +60,8 @@ public:
     // Throws on invalid trusted genesis or signer configuration.
     ProfileVoter(RoundOne voter, const boost::json::object& config, Pool* pool = nullptr);
     void serve(PeerSocket& peer) const;
+    std::optional<uint64_t> recover_view(std::span<const std::reference_wrapper<PeerSocket>> peers,
+        uint32_t stream, uint64_t current) const;
     // Caller-owned work on the serialized consensus path. Zero means inactive.
     uint64_t pending_commit_view{}, collecting_commit_view{};
     enum class Batch { exact, transfer_pool, contract_pool };

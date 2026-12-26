@@ -390,8 +390,10 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             check_clock();
             if (retry && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
             if (stopping || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
-            stream += 2;
-            return ProfileVoter::Tick{std::nullopt, {}, stream};
+            // A timeout may also request a view proof and its block.
+            auto first = stream + 2;
+            stream += !stop && peers.front().get().expired ? std::min(6u, UINT32_MAX - stream) : 2;
+            return ProfileVoter::Tick{std::nullopt, {}, first};
         };
         if (follow) {
             // Poll only committed heads. Drain gossip and serve inbound RPCs between polls.

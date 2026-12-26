@@ -387,10 +387,13 @@ std::optional<uint64_t> RoundOne::lock_view() const {
     return record->lock ? record->lock->view : 0;
 }
 
-Data RoundOne::tip_proof() const {
-    auto tip = height();
-    if (!tip || !*tip) return {};
-    auto bytes = read_checked(decision_path(*this, *tip));
+Data RoundOne::highest_qc() const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return {};
+    auto record = load(*this, true);
+    if (!record || !record->lock) return {};
+    if (record->lock->block != record->tip) return std::move(record->lock_qc);
+    auto bytes = read_checked(decision_path(*this, record->height));
     if (!bytes) return {};
     Bytes raw = *bytes;
     if (!take(raw)) return {};
@@ -415,7 +418,8 @@ Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
         if (!h || h->number != n) return {};
         if (!hash || h->hash == *hash) return {raw.begin(), raw.end()};
     }
-    return {};
+    // The QC returned by view_cert may refer to an unpublished block.
+    return hash ? locked_block(*hash) : Data{};
 }
 
 // Candidate only. Callers must replay the journal before view entry or finalization.

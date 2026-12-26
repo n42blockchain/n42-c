@@ -8,6 +8,10 @@
 
 namespace n42 {
 enum class PoolResult;
+struct ViewProof {
+    uint8_t kind{}; // 1 PrepareQC, 2 CommitQC, 3 Timeout certificate.
+    codec::Data bytes;
+};
 // E16 hotstuff_consensus payloads. Empty means invalid.
 codec::Data encode_consensus_gossip(codec::Bytes bare);
 codec::Data decode_consensus_gossip(codec::Bytes packet);
@@ -77,7 +81,7 @@ class PeerSocket {
     Inbound& gossip_writer() { return inbound[4]; }
     Inbound& push_writer() { return inbound[5]; }
     friend std::optional<uint64_t> peer_status(PeerSocket&, const codec::Hash&, uint64_t, bool);
-    Clock::time_point refill{};
+    Clock::time_point refill{}, proof_refill{};
     unsigned requests{};
     bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes, uint32_t increase, bool shared);
     bool flush_blocks(Inbound& slot, bool shared);
@@ -89,7 +93,7 @@ public:
     bool drop(std::string reason);
     std::string drop_details() const;
     std::function<codec::Data(uint64_t, const codec::Hash*)> lookup;
-    std::function<codec::Data()> commit_proof;
+    std::function<ViewProof(uint64_t)> view_proof;
     std::function<std::optional<uint64_t>()> committed_height;
     explicit PeerSocket(int socket) : fd(socket) {}
     PeerSocket(int socket, const codec::Hash& genesis);
@@ -157,6 +161,7 @@ class PeerStream {
     uint32_t id;
     uint32_t remaining{}, consumed{}, credit{256 << 10};
     bool ended{}, failed{}, refused{};
+    std::chrono::steady_clock::time_point proof_deadline{};
     friend class PeerSocket;
     bool next_frame(bool await_credit = false);
 public:
@@ -166,6 +171,7 @@ public:
     bool read(std::span<unsigned char> bytes);
     bool finished();
     std::optional<uint64_t> status();
+    ViewProof view_proof(uint64_t view);
     codec::Data commit_proof();
     bool identify();
     bool push_block(const codec::Hash& genesis, codec::Bytes block);

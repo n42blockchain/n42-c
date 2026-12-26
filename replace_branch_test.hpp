@@ -3,6 +3,7 @@
     auto chain = g;
     auto& config = chain.at("config").as_object();
     config["chainId"] = 7742;
+    config.at("hotstuff").as_object()["baseTimeoutMs"] = 300;
     auto& validators = config.at("hotstuff").at("validators").as_array();
     std::array<blst_scalar, 7> keys;
     std::ranges::copy(secrets, keys.begin());
@@ -175,7 +176,40 @@
         CHECK(share.high_qc == (i == 4 ? low : Data{}));
     }
     auto tc = timeout(10, low);
-    for (unsigned i = 0; i < 5; ++i) CHECK(live(i).enter_timeout(10, tc, first) == 20);
+    // Seats 5 and 6 are down. Seat 3 gets a delayed NewView. The next leader misses it entirely.
+    auto relay = live(0);
+    CHECK(relay.enter_timeout(10, tc, first) == 20);
+    for (unsigned i : {1, 4}) CHECK(live(i).enter_timeout(10, tc, first) == 20);
+    auto delayed = live(3).handle_gossip(new_view(20, tc), [&](const Hash&) { return first; }, 10, zero.time + 16, {});
+    CHECK(delayed && delayed->view == 20 && delayed->vote.empty());
+    {
+        int link[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+        PeerSocket client(link[0], zero.hash), server(link[1], zero.hash);
+        relay.serve(server);
+        timeval limit{3, 0};
+        for (auto fd : link) CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit));
+        NoiseIdentity caller, receiver;
+        auto serving = std::async(std::launch::async, [&] {
+            unsigned char marker;
+            return server.noise(caller.public_key(), receiver, true) &&
+                   PeerStream(server, 1).read({&marker, 1}) && marker == 1;
+        });
+        CHECK(client.noise(receiver.public_key(), caller) && client.subscribe(1));
+        std::array routes{std::ref(client)};
+        bool asked = false;
+        auto tick = [&](uint64_t at, bool) -> std::optional<ProfileVoter::Tick> {
+            if (at != 10 || asked) return {};
+            asked = true;
+            return ProfileVoter::Tick{zero.time + 16, {}, 3, true};
+        };
+        secret = keys[2];
+        auto recovered = live(2).run_views(routes, 10, tick, sign, true);
+        CHECK(PeerStream(client, 2).write(Data{1}, true) && serving.get());
+        CHECK(recovered == 20);
+        close(link[0]);
+        close(link[1]);
+    }
     auto proof = low;
     for (unsigned at : {20, 21}) {
         secret = keys[2];
