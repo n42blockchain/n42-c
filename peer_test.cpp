@@ -81,7 +81,27 @@ static bool inbound(bool wrong_pin, bool shared) {
     return remote && ok != wrong_pin;
 }
 
+static bool transactions() {
+    using namespace n42;
+    std::vector<Data> batch{{2, 0xc0}, {0xc1, 1}};
+    Data packet{8, 28, 0x7e, 0xc6, 0x82, 2, 0xc0, 0x82, 0xc1, 1};
+    if (encode_tx_gossip(batch) != packet || decode_tx_gossip(packet) != batch ||
+        decode_tx_gossip(Data{2, 4, 2, 0xc0}) != std::vector<Data>{{2, 0xc0}}) return false;
+    for (Data invalid : {Data{}, Data{2, 4, 0x7e, 0xc0}, Data{3, 8, 0x7e, 0xc1, 0xc0},
+                         Data{4, 12, 0x7e, 0xc1, 1, 2}, Data{3, 8, 0x7e, 0xc1}})
+        if (!decode_tx_gossip(invalid).empty()) return false;
+    batch.assign(256, Data{2});
+    if (decode_tx_gossip(encode_tx_gossip(batch)) != batch) return false;
+    batch.push_back({2});
+    if (!encode_tx_gossip(batch).empty()) return false;
+    batch.assign(1, Data((256 << 10) - 9, 42));
+    if (decode_tx_gossip(encode_tx_gossip(batch)) != batch) return false;
+    batch[0].push_back(0);
+    return encode_tx_gossip(batch).empty();
+}
+
 int main(int argc, char** argv) {
+    if (!transactions()) return 1;
     for (bool shared : {false, true}) if (!inbound(false, shared) || !inbound(true, shared)) return 1;
     if (argc != 2) return 1;
     std::ifstream input(argv[1]);

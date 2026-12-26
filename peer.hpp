@@ -11,6 +11,10 @@ namespace n42 {
 codec::Data encode_consensus_gossip(codec::Bytes bare);
 codec::Data decode_consensus_gossip(codec::Bytes packet);
 
+// transaction_v2 accepts a single EIP-2718 envelope or a marked RLP batch.
+codec::Data encode_tx_gossip(std::span<const codec::Data> transactions);
+std::vector<codec::Data> decode_tx_gossip(codec::Bytes packet);
+
 // Share one disposable libp2p identity across a validator's connections.
 class NoiseIdentity {
     std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key;

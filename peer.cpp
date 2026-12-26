@@ -655,6 +655,40 @@ static Data raw_snappy(Bytes bare) {
     return packet;
 }
 
+static constexpr size_t batch_bytes = 256 << 10, batch_count = 256;
+
+Data encode_tx_gossip(std::span<const Data> transactions) {
+    if (transactions.empty() || transactions.size() > batch_count) return {};
+    Data fields;
+    for (const auto& tx : transactions) {
+        if (tx.empty() || tx.size() > batch_bytes - fields.size()) return {};
+        append(fields, rlp(tx));
+        if (fields.size() >= batch_bytes) return {};
+    }
+    Data body{0x7e};
+    append(body, list(fields));
+    return body.size() <= batch_bytes ? raw_snappy(body) : Data{};
+}
+
+std::vector<Data> decode_tx_gossip(Bytes packet) {
+    Data body;
+    if (!decompress(packet, body, batch_bytes) || body.empty()) return {};
+    std::vector<Data> txs;
+    if (body.front() != 0x7e) {
+        txs.push_back(std::move(body));
+        return txs;
+    }
+    Bytes input = Bytes(body).subspan(1);
+    auto fields = take(input, true);
+    if (!fields || !input.empty()) return {};
+    while (!fields->empty()) {
+        auto tx = take(*fields);
+        if (!tx || tx->empty() || txs.size() == batch_count) return {};
+        txs.emplace_back(tx->begin(), tx->end());
+    }
+    return txs;
+}
+
 Data encode_consensus_gossip(Bytes bare) {
     if (bare.empty() || bare.size() > consensus_limit) return {};
     return raw_snappy(bare);
