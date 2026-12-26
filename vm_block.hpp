@@ -64,6 +64,7 @@ public:
         uint64_t now;
         std::span<const codec::Data> pending;
         uint32_t stream; // Fresh lookup or push stream. Zero disables leader push.
+        bool timeout{}; // Collect timeouts instead of leading or following.
     };
     // Stop at the current view when next(view, leading) returns no work.
     std::optional<uint64_t> run_views(std::span<const std::reference_wrapper<PeerSocket>> peers,
@@ -94,6 +95,7 @@ public:
     struct TimeoutResult {
         uint64_t view;
         codec::Data tc; // Empty without a TC. A late Decide returns the current view.
+        uint64_t finalized{}; // Only set after accepting Decide.
     };
     std::optional<TimeoutResult> timeout_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint32_t lookup_stream, uint64_t current, const std::function<codec::Data(codec::Bytes)>& sign) const;

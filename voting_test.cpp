@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
         RoundOne b{dir / "b", vm.chain_id, genesis, unhex(members[1].at("blsKey").as_string())};
         CHECK(fs::create_directory(a.directory) && a.initialize({}));
         CHECK(fs::create_directory(b.directory) && b.initialize({}));
-        Data tc, network_tc, old_vote, old_decision;
+        Data tc, network_tc, old_vote, old_decision, timeout0, timeout2;
         std::vector<Hash> roots;
         auto confirmed = wire.directory / "confirmed.chk";
         Hash requests = parent.requests_hash;
@@ -1196,10 +1196,15 @@ int main(int argc, char** argv) {
                 bare[2] = (bare.size() - 5) >> 8;
                 return bare;
             };
-            if (view <= 2 || view == 10) {
-                // Reopen seat 1 in a new process for NewView(10) and its first proposal.
+            if (view == 2) {
+                timeout0 = left_timeout;
+                timeout2 = own_timeout;
+            }
+            for (bool expire : {false, true}) {
+                if (view > 2 && view != 10) break;
+                // Reopen seat 1 at view 3 and rotate via NewView or local timeout.
                 auto node = b;
-                node.directory = dir / "rotation";
+                node.directory = dir / (expire ? "timeout-rotation" : "rotation");
                 if (view == 1) CHECK(fs::create_directory(node.directory) && node.initialize({}));
                 int sockets[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
@@ -1209,8 +1214,12 @@ int main(int argc, char** argv) {
                 auto send = [&](Bytes bare) {
                     return remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bare))));
                 };
-                if (view == 10) CHECK(send(announce(1, 10, network_tc)));
-                else {
+                if (view == 10 && expire) {
+                    for (auto& packet : {timeout0, timeout2})
+                        CHECK(remote.send_all(frame(2, 0, publication(topic, packet))));
+                } else if (view == 10) {
+                    CHECK(send(announce(1, 10, network_tc)));
+                } else {
                     Data response{0};
                     append(response, Bytes(genesis).first(4));
                     chunk(response, block);
@@ -1229,12 +1238,12 @@ int main(int argc, char** argv) {
                     auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
                         if (current > view) return {};
                         if (++events > 3 || leading != (current == 10)) return {};
-                        return ProfileVoter::Tick{h.time, pending, leading ? 0u : 2 * events + 1};
+                        return ProfileVoter::Tick{h.time, pending, leading ? 0u : 2 * events + 1, expire && current == 3};
                     };
                     auto stopped = ProfileVoter(node, g).run_views(routes, view == 10 ? 3 : view, next,
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
                     CHECK(stopped == view + 1 && events == (view == 10 ? 2 : 3));
-                    CHECK(signatures == (view == 10 ? 3 : 2));
+                    CHECK(signatures == (view == 10 ? (expire ? 5 : 3) : 2));
                     return 0;
                 };
                 if (view == 10) {

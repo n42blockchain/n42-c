@@ -421,7 +421,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 return block;
             });
             if (!jump) return {};
-            if (bare[0] == 7) return TimeoutResult{jump->view, {}};
+            if (bare[0] == 7) return TimeoutResult{jump->view, {}, jump->finalized};
             if (jump->view == current && !proposal_qc.empty()) {
                 // AM48 §1.2: the handler persisted the highest proof. Keep collecting Timeout shares.
                 highest = load_little_u64(proposal_qc.data());
@@ -1185,7 +1185,12 @@ std::optional<uint64_t> ProfileVoter::run_views(
         bool leading = keys[*index] == local.voter_key;
         auto tick = next(current, leading);
         if (!tick) return current;
-        if (leading) {
+        if (tick->timeout) {
+            auto result = timeout_peers(peers, tick->stream, current, sign);
+            if (!result) return {};
+            current = result->view;
+            if (result->finalized) finalized = result->finalized;
+        } else if (leading) {
             auto packet = lead_round(peers, current, tick->now, tick->pending, sign, tick->stream, finalized);
             if (!packet) return {};
             // A view-change proof can end collection without publishing a decision.
