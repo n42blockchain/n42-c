@@ -20,7 +20,8 @@ struct RpcBlock {
 
 struct RpcLimits {
     size_t blocks = 4096; // Kept for queries, the newest ones.
-    size_t states = 128;  // Before the newest one.
+    size_t states = 128;  // Before the newest one, at most as many as blocks.
+    size_t memory = size_t(2) << 30; // About, of the kept blocks with their undo data. The oldest ones leave first.
     size_t batch = 100;   // Calls in one request.
     size_t filters = 256; // The one asked longest ago makes room.
     size_t pooled = 1000, pooled_bytes = 4 << 20; // Listed from the pool at once, and their encoded size.
@@ -98,6 +99,7 @@ private:
     Pool* pool;
     RpcLimits limits;
     std::deque<RpcBlock> blocks;
+    size_t memory{}; // About, of all blocks.
     std::map<codec::Hash, uint64_t> numbers;
     std::map<codec::Hash, Place> places;
     std::map<std::string, Filter, std::less<>> filters; // By id.

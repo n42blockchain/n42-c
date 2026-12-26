@@ -567,7 +567,31 @@ int main(int argc, char** argv) {
     CHECK(refusal(rpc, legacy(chain * 2 + 36)) == "intrinsic gas too low" && refusal(rpc, legacy(chain * 2 + 37)) == "invalid chain id");
     CHECK(refusal(rpc, legacy(27)) == "transaction names no chain" && refusal(rpc, legacy(29)) == "invalid transaction");
 
-    // Older blocks leave together with their transactions.
+    // The oldest blocks leave when all take too much memory, but the newest one stays.
+    {
+        auto oldest = [&](RpcLimits limits) {
+            Rpc bounded(chain, vm.accounts, nullptr, limits);
+            for (const auto& block : added) if (!bounded.add(block)) return uint64_t(0);
+            uint64_t height = 1;
+            for (;; ++height) {
+                std::ostringstream at;
+                at << "[\"0x" << std::hex << height << "\",false]";
+                if (code(bounded, "eth_getBlockByNumber", at.str()) != 4444) break;
+            }
+            return height;
+        };
+        RpcLimits half, none, all_states;
+        half.memory = 60'000;
+        none.memory = 0;
+        all_states.states = all_states.blocks;
+        CHECK(oldest({}) == 1 && oldest(all_states) == 1 && oldest(none) == added.size());
+        const auto some = oldest(half);
+        CHECK(some > 1 && some < added.size());
+        half.states = 0; // Without undo data, more blocks fit.
+        CHECK(oldest(half) < some);
+    }
+
+    // Blocks leave together with their transactions.
     RpcLimits few;
     few.blocks = 2;
     Rpc recent(chain, vm.accounts, nullptr, few);

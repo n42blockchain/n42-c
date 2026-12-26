@@ -326,6 +326,24 @@ std::optional<RpcBlock> rpc_block(Bytes encoded) {
     return block;
 }
 
+namespace {
+// With what the maps and the allocator take, measured on 64 bits.
+size_t footprint(const std::optional<Undo>& undo) {
+    size_t size = 0;
+    if (undo) for (const auto& [address, old] : *undo) size += 200 + 112 * old.storage.size();
+    return size;
+}
+size_t footprint(const RpcBlock& block) {
+    size_t size = sizeof(RpcBlock) + 100 + 50 * block.rewards.size() + footprint(block.undo);
+    for (const auto& raw : block.transactions) size += 150 + raw.size();
+    for (const auto& receipt : block.receipts) {
+        size += 50;
+        for (const auto& log : receipt.logs) size += 110 + 32 * log.topics.size() + log.data.size();
+    }
+    return size;
+}
+}
+
 bool Rpc::add(RpcBlock block) {
     if (block.receipts.size() != block.transactions.size() ||
         (!blocks.empty() && (block.header.number != blocks.back().header.number + 1 ||
@@ -333,13 +351,19 @@ bool Rpc::add(RpcBlock block) {
     const auto height = block.header.number;
     numbers[block.header.hash] = height;
     for (size_t i = 0; i < block.transactions.size(); ++i) places[keccak(block.transactions[i])] = {height, i};
+    memory += footprint(block);
     blocks.push_back(std::move(block));
-    if (blocks.size() > limits.blocks) {
+    if (blocks.size() > limits.states) {
+        auto& old = blocks[blocks.size() - 1 - limits.states].undo;
+        memory -= footprint(old);
+        old.reset();
+    }
+    while (blocks.size() > 1 && (blocks.size() > limits.blocks || memory > limits.memory)) {
+        memory -= footprint(blocks.front());
         numbers.erase(blocks.front().header.hash);
         for (const auto& raw : blocks.front().transactions) places.erase(keccak(raw));
         blocks.pop_front();
     }
-    if (blocks.size() > limits.states) blocks[blocks.size() - 1 - limits.states].undo.reset();
     return true;
 }
 
