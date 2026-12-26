@@ -201,6 +201,16 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         }
         return added;
     };
+    // A fresh voter can spend the entire first view on its first ready link.
+    // Allow one dial retry before starting with a partial set of peers.
+    if (retry && fresh) {
+        auto until = steady_clock::now() + seconds(4);
+        while (steady_clock::now() < until) {
+            refresh();
+            if (std::ranges::all_of(routes, [](const Route& r) { return bool(r.link); })) break;
+            std::this_thread::sleep_for(milliseconds(10));
+        }
+    }
     ProfileVoter::ViewClock clock;
     uint32_t stream = 5;
     for (;;) {
