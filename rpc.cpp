@@ -343,6 +343,7 @@ bool Rpc::add(RpcBlock block) {
         for (const auto& raw : blocks.front().transactions) places.erase(keccak(raw));
         blocks.pop_front();
     }
+    if (blocks.size() > limits.states) blocks[blocks.size() - 1 - limits.states].undo.reset();
     return true;
 }
 
@@ -414,19 +415,32 @@ const RpcBlock* Rpc::find(const json::value* block) const {
     return &blocks[*height - first];
 }
 
-const Account& Rpc::account(const json::array& params, size_t block) const {
-    static const Account empty{};
-    const auto address = fixed<20>(param(params, 0));
-    const auto height = height_of(optional(params, block));
-    if (!height || *height > blocks.back().header.number) failed("unknown block");
-    if (*height != blocks.back().header.number)
-        throw Error{4444, "state is only available after block " + std::to_string(blocks.back().header.number)};
-    const auto it = accounts.find(address);
-    return it == accounts.end() ? empty : it->second;
+std::pair<const Header&, const Accounts&> Rpc::state(const json::value* name, Accounts& past) const {
+    const auto height = height_of(name);
+    const auto latest = blocks.back().header.number;
+    if (!height || *height > latest) failed("unknown block");
+    if (*height == latest) return {blocks.back().header, accounts};
+    std::vector<const Undo*> undone;
+    auto block = blocks.rbegin();
+    for (; block->header.number > *height; ++block) {
+        if (!block->undo || block + 1 == blocks.rend())
+            throw Error{4444, "state is only available after blocks " + std::to_string(block->header.number) + " to " + std::to_string(latest)};
+        undone.push_back(&*block->undo);
+    }
+    past = accounts.before(std::move(undone));
+    return {block->header, past};
 }
 
 json::value Rpc::call(std::string_view method, const json::array& params, Budget& left) {
     const auto& head = blocks.back().header;
+    Accounts past;
+    auto account = [&](size_t block) -> const Account& {
+        static const Account empty{};
+        const auto address = fixed<20>(param(params, 0));
+        const auto& then = state(optional(params, block), past).second;
+        const auto it = then.find(address);
+        return it == then.end() ? empty : it->second;
+    };
     if (method == "eth_chainId") return number(chain);
     if (method == "net_version") return json::value(std::to_string(chain));
     if (method == "web3_clientVersion") return "n42-c";
@@ -440,16 +454,16 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
     }
     if (method == "eth_syncing") return false;
     if (method == "eth_feeHistory") return fees(params, left);
-    if (method == "eth_getBalance") return number(account(params, 1).balance);
-    if (method == "eth_getCode") return hex(account(params, 1).code);
+    if (method == "eth_getBalance") return number(account(1).balance);
+    if (method == "eth_getCode") return hex(account(1).code);
     if (method == "eth_getTransactionCount") {
-        const auto nonce = account(params, 1).nonce;
+        const auto nonce = account(1).nonce;
         const auto* block = optional(params, 1);
         const auto next = pool && block && block->is_string() && text(*block) == "pending" ? pool->next_nonce(fixed<20>(params[0])) : std::nullopt;
         return number(std::max(nonce, next.value_or(0)));
     }
     if (method == "eth_getStorageAt") {
-        const auto& storage = account(params, 2).storage;
+        const auto& storage = account(2).storage;
         const auto it = storage.find(word32(param(params, 1)));
         return hex(it == storage.end() ? Hash{} : it->second);
     }
@@ -511,12 +525,9 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
     if (method == "eth_call" || method == "eth_estimateGas") {
         const auto& wanted = object(param(params, 0));
         if (params.size() > 2) bad("state and block overrides are not supported");
-        const auto height = height_of(optional(params, 1));
-        if (!height || *height > head.number) failed("unknown block");
-        if (*height != head.number)
-            throw Error{4444, "state is only available after block " + std::to_string(head.number)};
-        if (method == "eth_estimateGas") return number(estimate(wanted, left));
-        const auto result = execute(wanted, limits.gas, left);
+        const auto* block = optional(params, 1);
+        if (method == "eth_estimateGas") return number(estimate(wanted, block, left));
+        const auto result = execute(wanted, block, limits.gas, left);
         if (result.no_gas) failed("intrinsic gas too low");
         if (result.reverted) reverted(result.output);
         if (!result.success) failed("execution failed or ran out of gas");
@@ -674,8 +685,9 @@ json::value Rpc::fees(const json::array& params, Budget& left) const {
 }
 
 // Runs an unsigned call in the context of the newest block, on the state after it. Nothing is kept.
-Rpc::Execution Rpc::execute(const json::object& call, uint64_t gas, Budget& left) {
-    const auto& head = blocks.back().header;
+Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, uint64_t gas, Budget& left) {
+    Accounts past;
+    const auto [head, accounts] = state(name, past);
     for (auto name : {"authorizationList", "blobVersionedHashes"})
         if (optional(call, name)) bad(std::string(name) + " is not supported");
     auto amount = [&](std::string_view name) {
@@ -761,19 +773,19 @@ Rpc::Execution Rpc::execute(const json::object& call, uint64_t gas, Budget& left
 }
 
 // The least gas that succeeds, or at most 1/64 more.
-uint64_t Rpc::estimate(const json::object& call, Budget& left) {
+uint64_t Rpc::estimate(const json::object& call, const json::value* block, Budget& left) {
     auto most = std::min(limits.gas, blocks.back().header.limit);
     if (const auto* gas = optional(call, "gas")) most = std::min(most, quantity64(*gas));
-    const auto result = execute(call, most, left);
+    const auto result = execute(call, block, most, left);
     if (result.no_gas) failed("intrinsic gas too low");
     if (result.reverted) reverted(result.output);
     if (!result.success) failed("execution failed or ran out of gas");
     // Most calls need what they pay. Others need more on the way, or get a refund.
     auto few = result.used;
     auto enough = [&](uint64_t gas) {
-        // Let a change in between. The call then goes on after the new block.
+        // Let a change in between. A call after the newest block then goes on after the new one.
         if (lock) lock->unlock(), lock->lock_query();
-        return execute(call, gas, left).success;
+        return execute(call, block, gas, left).success;
     };
     if (enough(few)) return few;
     while (most - few > most / 64) {

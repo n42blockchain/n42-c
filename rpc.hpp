@@ -15,10 +15,12 @@ struct RpcBlock {
     std::vector<codec::Data> transactions;
     std::vector<Reward> rewards;
     std::vector<Receipt> receipts;
+    std::optional<Undo> undo{}; // Of the accounts. Without it, no state before this block is available.
 };
 
 struct RpcLimits {
     size_t blocks = 4096; // Kept for queries, the newest ones.
+    size_t states = 128;  // Before the newest one.
     size_t batch = 100;   // Calls in one request.
     size_t filters = 256; // The one asked longest ago makes room.
     size_t logs = 10'000, answer = 16 << 20;
@@ -55,7 +57,7 @@ public:
     }
 };
 
-// JSON-RPC over final blocks. The state is the one after the newest block. The caller supplies the transport.
+// JSON-RPC over final blocks. The accounts are those after the newest block. The caller supplies the transport.
 class Rpc {
 public:
     // The accounts outlive this object. Without a pool, transactions are refused.
@@ -104,14 +106,15 @@ private:
     boost::json::value call(std::string_view method, const boost::json::array& params, Budget& left);
     std::optional<uint64_t> height_of(const boost::json::value* block) const;
     const RpcBlock* find(const boost::json::value* block) const;
-    const Account& account(const boost::json::array& params, size_t block) const;
+    // The header of a block and the accounts after it, which are in `past` unless it is the newest one.
+    std::pair<const Header&, const Accounts&> state(const boost::json::value* block, Accounts& past) const;
     static Query query(const boost::json::object& filter);
     // The last block may be above the newest one.
     boost::json::value logs(const Query& query, uint64_t first, uint64_t last, Budget& left) const;
     boost::json::value new_filter(const boost::json::object& wanted);
     boost::json::value fees(const boost::json::array& params, Budget& left) const;
-    Execution execute(const boost::json::object& call, uint64_t gas, Budget& left);
-    uint64_t estimate(const boost::json::object& call, Budget& left);
+    Execution execute(const boost::json::object& call, const boost::json::value* block, uint64_t gas, Budget& left);
+    uint64_t estimate(const boost::json::object& call, const boost::json::value* block, Budget& left);
 };
 
 // Decode a block without checking it against its header.

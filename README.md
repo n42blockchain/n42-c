@@ -678,7 +678,7 @@ Run `ctest --test-dir build -R '^pool$' -V` for the fixed cases and 6,000 seeded
 
 ### Answer JSON-RPC queries
 
-`Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. It needs the VM build. It has no transport or threads and is not yet connected to the CLI. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it.
+`Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. It needs the VM build. It has no transport or threads and is not yet connected to the CLI. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it. Give each block its `undo(before, after)` from `accounts.hpp` as well, where the accounts of a fork are enough, to make the states before it available.
 
 Set `lock` to a `StateLock` to call `answer` from several threads, and hold it to change the accounts or the pool and to call `add`. Each call of a request takes the lock anew, and an estimate takes it anew for each execution. A change goes before all waiting queries, so it waits for one call or execution at most.
 
@@ -693,9 +693,9 @@ Set `lock` to a `StateLock` to call `answer` from several threads, and hold it t
 
 - The tags `latest`, `safe`, `finalized` and `pending` all name the newest final block. `eth_getTransactionCount` with `pending` also counts pooled transactions.
 - `eth_syncing` is always false, since the caller has not yet a way to say otherwise. `eth_feeHistory` covers at most 1,024 blocks and takes the gas used from the headers, as the base fee does.
-- State and calls are only available after the newest block. Older heights return error 4444, as do blocks older than the newest 4,096.
+- State and calls are available after the newest block and the 128 before it, as far as the blocks came with their undo data. Older heights return error 4444, as do blocks older than the newest 4,096.
 - The `stateRoot`, `gasUsed`, `receiptsRoot`, `logsBloom` and `requestsHash` of a block are its Profile 1 header fields, which describe the parent's execution. Receipts describe the block itself.
-- `eth_call` runs in the context of the newest block with at most 30 million gas and pays nothing without a price. A revert returns error 3 with its data and, for `Error(string)`, its text. State overrides, block overrides, authorizations and blobs are refused. `eth_estimateGas` returns at most 1/64 of the gas cap above the least sufficient gas.
+- `eth_call` runs in the context of the named block with at most 30 million gas and pays nothing without a price. A revert returns error 3 with its data and, for `Error(string)`, its text. State overrides, block overrides, authorizations and blobs are refused. `eth_estimateGas` returns at most 1/64 of the gas cap above the least sufficient gas.
 - One request holds at most 100 calls and runs at most 240 million gas, where a call to a precompile counts twice. Its log and fee queries look at most at one million blocks, receipts and logs together, where a transaction whose tip is asked for counts 16 times. One log query returns at most 10,000 logs.
 - A filter returns each log once, from the blocks added after its creation and within its `fromBlock` and `toBlock`. At most 256 filters are kept, and the one asked longest ago makes room for a new one. A filter whose next block is no longer kept returns error 4444. A refused query leaves the filter where it was.
 

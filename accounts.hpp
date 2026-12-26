@@ -46,18 +46,41 @@ struct Account {
     bool empty() const { return !nonce && !balance && code.empty(); }
 };
 
+// What an account was before a block changed it, with the old values of the changed slots. Zero means absent.
+struct AccountUndo {
+    uint64_t nonce{};
+    Fee balance{};
+    Code code;
+    std::map<codec::Hash, codec::Hash> storage;
+};
+using Undo = std::map<Address, AccountUndo>;
+
 // A voter fork borrows the confirmed map. Lookups materialize only the
 // accounts used by execution, so copying a fork copies just its working set.
 class Accounts {
     using Map = std::map<Address, Account>;
     mutable Map entries;
     const Map* base{};
+    std::vector<const Undo*> undone;
 
     auto lookup(const Address& key) const {
         auto it = entries.find(key);
         if (it == entries.end() && base) {
             auto saved = base->find(key);
             if (saved != base->end()) it = entries.insert(*saved).first;
+            for (const auto* block : undone) {
+                const auto old = block->find(key);
+                if (old == block->end()) continue;
+                it = entries.try_emplace(key).first;
+                auto& account = it->second;
+                account.nonce = old->second.nonce;
+                account.balance = old->second.balance;
+                account.code = old->second.code;
+                for (const auto& [slot, value] : old->second.storage) {
+                    if (value == codec::Hash{}) account.storage.erase(slot);
+                    else account.storage[slot] = value;
+                }
+            }
         }
         return it;
     }
@@ -68,6 +91,12 @@ public:
     Accounts fork() const & {
         Accounts result;
         result.base = &entries;
+        return result;
+    }
+    // A fork of the state before the given blocks, newest first, which must outlive it.
+    Accounts before(std::vector<const Undo*> blocks) const & {
+        auto result = fork();
+        result.undone = std::move(blocks);
         return result;
     }
     void commit_to(Accounts& target) {
@@ -92,4 +121,6 @@ public:
 std::optional<Accounts> read_accounts(const boost::json::object& alloc);
 boost::json::object write_accounts(const Accounts& accounts);
 StateTree::Batch changes(const Accounts& before, const Accounts& after);
+// Like `changes`, the accounts of a fork are enough.
+Undo undo(const Accounts& before, const Accounts& after);
 }

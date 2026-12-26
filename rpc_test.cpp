@@ -150,6 +150,32 @@ static int calls() {
     CHECK(precompiles[0].as_object().contains("result"));
     CHECK(precompiles[1].at("error").at("message") == "the calls of this request use too much gas");
 
+    // A call in the past sees the state and the header of its block, and an estimate the same.
+    {
+        Accounts now;
+        now[at(1)].code = unhex("0x4360005260005460205260406000f3"); // The block number and slot 0.
+        now[at(2)].code = unhex("0x60005415600857005b600160015500"); // Writes slot 1 when slot 0 is empty.
+        Rpc past(7742, now);
+        Header h = head;
+        CHECK(past.add({h, 0, {}, {}, {}}));
+        for (unsigned char n = 1; n <= 3; ++n) {
+            const auto before = now;
+            for (unsigned char a : {1, 2}) now[at(a)].storage[Hash{}] = [&] { Hash v{}; v.back() = n; return v; }();
+            h.parent = h.hash;
+            h.hash[0] = n;
+            ++h.number;
+            CHECK(past.add({h, 0, {}, {}, {}, undo(before, now)}));
+        }
+        for (int n = 0; n <= 3; ++n) {
+            const auto height = json::serialize(json::value("0x2" + std::string(1, "89ab"[n])));
+            CHECK(result(past, "eth_call", R"([{"to":")" + one + "\"}," + height + "]") ==
+                  json::value("0x" + std::string(62, '0') + "2" + "89ab"[n] + std::string(63, '0') + char('0' + n)));
+            const auto gas = integer(result(past, "eth_estimateGas", R"([{"to":")" + two + "\"}," + height + "]"));
+            CHECK((gas > 100'000) == !n);
+        }
+        CHECK(now.at(at(2)).storage.at(Hash{}).back() == 3 && !now.at(at(2)).storage.contains([] { Hash v{}; v.back() = 1; return v; }()));
+    }
+
     // A change waits for one execution, not for the batch or the estimate it is in.
     StateLock lock;
     rpc.lock = &lock;
@@ -201,6 +227,7 @@ int main(int argc, char** argv) {
     if (!rpc.add({first, zero.size(), {}, {}, {}})) return 1;
     std::vector<uint64_t> used{0};
     std::vector<RpcBlock> added;
+    std::vector<Accounts> states{vm.accounts}; // After each height.
     auto visit = [&](const Header& h, const Header* child, std::span<const Data> raw, std::span<const Reward> paid) {
         // Before the block, its transactions are valid for the pool.
         for (const auto& tx : raw) {
@@ -216,12 +243,63 @@ int main(int argc, char** argv) {
         if (!done) return false;
         for (const auto& receipt : done->receipts) logs += receipt.logs.size();
         used.push_back(done->used);
-        added.push_back({h, 0, {raw.begin(), raw.end()}, {paid.begin(), paid.end()}, done->receipts});
+        added.push_back({h, 0, {raw.begin(), raw.end()}, {paid.begin(), paid.end()}, done->receipts, undo(states.back(), vm.accounts)});
+        states.push_back(vm.accounts);
         return rpc.add(added.back());
     };
     CHECK(verify_recording(genesis, rows, unhex("0x" + head), visit));
     CHECK(sent > 10 && published == sent && logs > 0);
     CHECK(!rpc.add(added.front())); // Not a child of the newest block.
+
+    // The state after each kept block is what it was then, for all accounts and slots of any time.
+    {
+        std::map<Address, std::set<Hash>> known;
+        for (const auto& state : states)
+            for (const auto& [address, account] : state) {
+                auto& slots = known[address];
+                for (const auto& [slot, value] : account.storage) slots.insert(slot);
+            }
+        size_t differ = 0;
+        for (size_t height = 0; height < states.size(); ++height) {
+            const auto at = "\"0x" + [&] { std::ostringstream out; out << std::hex << height; return out.str(); }() + "\"]";
+            for (const auto& [address, slots] : known) {
+                static const Account none;
+                const auto find = [&](const Accounts& state) -> const Account& {
+                    const auto it = state.find(address);
+                    return it == state.end() ? none : it->second;
+                };
+                const auto &then = find(states[height]), &now = find(states.back());
+                const auto params = "[\"" + hex(address) + "\"," + at;
+                CHECK(integer(result(rpc, "eth_getTransactionCount", params)) == then.nonce);
+                CHECK(Fee(std::string(result(rpc, "eth_getBalance", params).as_string())) == then.balance);
+                CHECK(result(rpc, "eth_getCode", params) == json::value(hex(then.code)));
+                differ += then.nonce != now.nonce || then.balance != now.balance || then.code != now.code;
+                for (const auto& slot : slots) {
+                    const auto it = then.storage.find(slot);
+                    const auto value = it == then.storage.end() ? Hash{} : it->second;
+                    CHECK(result(rpc, "eth_getStorageAt", "[\"" + hex(address) + "\",\"" + hex(slot) + "\"," + at) == json::value(hex(value)));
+                }
+            }
+        }
+        CHECK(differ > states.size());
+        // Only the newest blocks keep what they changed, and a block that came without it hides the states before.
+        RpcLimits short_past;
+        short_past.states = 2;
+        Rpc kept(chain, vm.accounts, nullptr, short_past), gap(chain, vm.accounts);
+        CHECK(kept.add({first, zero.size(), {}, {}, {}}) && gap.add({first, zero.size(), {}, {}, {}}));
+        for (const auto& block : added) {
+            CHECK(kept.add(block));
+            auto same = block;
+            if (block.header.number + 1 == added.size()) same.undo.reset();
+            CHECK(gap.add(std::move(same)));
+        }
+        for (size_t back = 0; back < 4; ++back) {
+            std::ostringstream at;
+            at << R"(["0x1111111111111111111111111111111111111111","0x)" << std::hex << added.size() - back << "\"]";
+            CHECK(code(kept, "eth_getBalance", at.str()) == (back > 2 ? 4444 : 0));
+            CHECK(code(gap, "eth_getBalance", at.str()) == (back > 1 ? 4444 : 0));
+        }
+    }
 
     size_t found = 0;
     for (const auto& block : added) {

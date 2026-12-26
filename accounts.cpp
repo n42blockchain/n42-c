@@ -81,4 +81,27 @@ StateTree::Batch changes(const Accounts& before, const Accounts& after) {
         if (!after.contains(address)) diff(address, account, empty);
     return batch;
 }
+
+Undo undo(const Accounts& before, const Accounts& after) {
+    Undo out;
+    const Account empty;
+    auto diff = [&](const Address& address, const Account& old, const Account& now) {
+        std::map<Hash, Hash> slots;
+        for (const auto& [slot, value] : old.storage) {
+            const auto it = now.storage.find(slot);
+            if (it == now.storage.end() || it->second != value) slots.emplace(slot, value);
+        }
+        for (const auto& [slot, value] : now.storage)
+            if (!old.storage.contains(slot)) slots.emplace(slot, Hash{});
+        if (!slots.empty() || old.nonce != now.nonce || old.balance != now.balance || old.code != now.code)
+            out.emplace(address, AccountUndo{old.nonce, old.balance, old.code, std::move(slots)});
+    };
+    for (const auto& [address, account] : after) {
+        const auto it = before.find(address);
+        diff(address, it == before.end() ? empty : it->second, account);
+    }
+    for (const auto& [address, account] : before)
+        if (!after.contains(address)) diff(address, account, empty);
+    return out;
+}
 }

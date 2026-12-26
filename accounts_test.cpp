@@ -86,6 +86,20 @@ int main(int argc, char** argv) {
     auto merged = old;
     staged.commit_to(merged);
     if (merged.at({}).nonce != 2 || merged.at(Address{1}).balance != 3 || merged.at({}).storage != old.at({}).storage) return 1;
+    // Undone changes give the state before them, for an account of its own block and for one that was new.
+    {
+        const auto first = undo(old, staged);
+        auto later = merged;
+        later[{}].storage[{}] = Hash{7};
+        later[Address{2}].code = {1};
+        const auto second = undo(merged, later);
+        for (const auto& [undone, wanted] : {std::pair{std::vector{&second, &first}, &old}, {std::vector{&second}, &merged}}) {
+            const auto past = later.before(undone);
+            for (unsigned char i = 0; i < 4; ++i) past.contains(Address{i}); // Loads what it asks for.
+            if (!changes(*wanted, past).empty()) return 1;
+        }
+        if (first.size() != 2 || second.size() != 2 || !undo(later, later).empty() || undo(old, {}).size() != 1) return 1;
+    }
     auto cleared = old;
     cleared[{}].storage.clear();
     if (changes(old, cleared).size() != 2) return 1;
