@@ -56,6 +56,9 @@ class PeerSocket {
     bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes);
     friend class PeerStream;
 public:
+    // The first socket owns the absolute deadline for a serialized group read.
+    Clock::time_point deadline = Clock::time_point::max();
+    bool expired{};
     explicit PeerSocket(int socket) : fd(socket) {}
     PeerSocket(int socket, const codec::Hash& genesis);
     bool subscribe(uint32_t stream);

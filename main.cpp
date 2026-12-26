@@ -100,7 +100,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (!std::cout || !std::getline(std::cin, signature) || signature.size() != 194) return codec::Data{};
         return codec::unhex(signature);
     };
-    auto stopped = voter.run_views(peers, 0, next, sign);
+    auto stopped = voter.run_views(peers, 0, next, sign, !stop);
     return stop && stopped && *stopped >= stop ? 0 : 1;
 }
 #endif

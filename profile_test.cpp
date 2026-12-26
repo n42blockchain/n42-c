@@ -7,6 +7,16 @@ using namespace n42;
 #define CHECK(expr) do { if (!(expr)) { std::cerr << "failed: " #expr "\n"; return 1; } } while (0)
 
 int main(int argc, char** argv) {
+    ViewTiming t{7, 6000, 30000, 500, 0};
+    CHECK(t.wait_ms(0, 0, 0) == 6000);
+    CHECK(t.wait_ms(2, 0, 0) == 6000);
+    CHECK(t.wait_ms(3, 0, 0) == 12000);
+    CHECK(t.wait_ms(6, 0, 0) == 24000);
+    CHECK(t.wait_ms(9, 0, 0) == 30000);
+    t = {4, 100, 200, 1000, 1};
+    CHECK(t.wait_ms(0, 1, 1000) == 1100);
+    CHECK(t.wait_ms(2, 1, 1500) == 700);
+    CHECK(t.wait_ms(UINT64_MAX, 1, 1500) == 1000);
     if (argc == 2) {
         std::ifstream file(argv[1]);
         unsigned count = 0, votes = 0, merges = 0;

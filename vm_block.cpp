@@ -83,6 +83,9 @@ ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config)
         genesis.at("config").at("chainId").to_number<uint64_t>() != local.chain_id)
         throw std::invalid_argument("voter genesis mismatch");
     const auto& hs = genesis.at("config").at("hotstuff");
+    timing = {hs.at("validators").as_array().size(), hs.at("baseTimeoutMs").to_number<uint64_t>(),
+              hs.at("maxTimeoutMs").to_number<uint64_t>(), hs.at("blockIntervalMs").to_number<uint64_t>(),
+              decode_header(*zero).value().time};
     tenure = hs.at("leaderTenure").to_number<uint64_t>();
     epoch_length = hs.at("epochLength").to_number<uint64_t>();
     for (const auto& v : hs.at("validators").as_array()) {
@@ -504,7 +507,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
 // does not finalize a view, so late decisions above the confirmed tip still matter.
 static std::optional<PeerSocket::Publication> next_consensus(
     std::span<const std::reference_wrapper<PeerSocket>> peers, const RoundOne& local,
-    uint64_t current, uint64_t finalized, auto accept,
+    uint64_t current, uint64_t finalized, size_t members, auto accept,
     const std::function<bool(const PeerSocket::Publication&)>& retry_held = {}) {
     if (finalized && finalized >= current) return {};
     for (;;) {
@@ -527,6 +530,7 @@ static std::optional<PeerSocket::Publication> next_consensus(
                 // An old share cannot count again, but its HighQC can still raise the lock.
                 if (item.inspected_timeout) return stale = view < current;
                 if (bare[0] == 5) stale = view < current && !timeout_with_qc(bare, finalized + 1);
+                else if (bare[0] == 6) stale = !relevant_new_view(bare, current, finalized, members);
                 else if (is_vote(bare) || item.replay_after) stale = view < current;
                 else if (bare[0] == 1 || bare[0] == 4 || bare[0] == 7)
                     stale = finalized && view <= finalized;
@@ -554,7 +558,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     uint64_t proof_view = 0;
     bool decision = false;
     Data parent;
-    auto message = next_consensus(peers, local, current, finalized, [&](Bytes bare, bool decisions) {
+    auto message = next_consensus(peers, local, current, finalized, keys.size(), [&](Bytes bare, bool decisions) {
         decision = decisions || (!bare.empty() && bare[0] == 7);
         if (decision) return true;
         if (timeout_with_qc(bare, finalized + 1)) {
@@ -743,7 +747,7 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
     while (votes.size() < quorum) {
         bool proof_packet = false;
         uint64_t timeout_view = 0;
-        auto packet = next_consensus(peers, local, view, finalized, [&](Bytes bare, bool) {
+        auto packet = next_consensus(peers, local, view, finalized, keys.size(), [&](Bytes bare, bool) {
             // Proposal and Timeout carry the same AM48 lock and B+ entry rules.
             if (bare.size() >= 13 && (bare[0] == 1 || timeout_with_qc(bare, finalized + 1))) {
                 Bytes proof;
@@ -1213,8 +1217,15 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
 std::optional<uint64_t> ProfileVoter::run_views(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint64_t current,
     const std::function<std::optional<Tick>(uint64_t, bool)>& next,
-    const std::function<Data(Bytes)>& sign) const {
-    if (!next || !sign) return {};
+    const std::function<Data(Bytes)>& sign, bool automatic) const {
+    using namespace std::chrono;
+    if (!next || !sign || peers.empty()) return {};
+    auto& timer = peers.front().get();
+    struct Reset {
+        PeerSocket& peer;
+        ~Reset() { peer.deadline = steady_clock::time_point::max(); peer.expired = false; }
+    } reset{timer};
+    uint64_t timed_view = 0, timeouts = 0;
     uint64_t persisted_view;
     auto tip = recover_tip(persisted_view);
     if (!tip || tip->view == UINT64_MAX) return {};
@@ -1233,23 +1244,45 @@ std::optional<uint64_t> ProfileVoter::run_views(
         }
         auto tick = next(current, leading);
         if (!tick) return current;
-        if (tick->timeout) {
+        auto arm = [&](uint64_t wait) {
+            auto now = steady_clock::now();
+            timer.deadline = now + milliseconds(std::min<uint64_t>(wait,
+                duration_cast<milliseconds>(steady_clock::time_point::max() - now).count()));
+            timer.expired = false;
+        };
+        if (automatic && timed_view != current) {
+            auto parent = local.lock_time();
+            if (!parent) return {};
+            auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+            arm(timing.wait_ms(timeouts, *parent, now));
+            timed_view = current;
+        }
+        auto before = finalized;
+        if (tick->timeout || (automatic && timer.expired)) {
+            if (automatic) arm(timing.base);
             auto result = timeout_peers(peers, tick->stream, current, sign);
-            if (!result) return {};
+            if (!result) {
+                if (automatic && timer.expired) continue;
+                return {};
+            }
+            if (result->view > current) ++timeouts;
             current = result->view;
             if (result->finalized) finalized = result->finalized;
         } else if (leading) {
             auto result = drive_round(peers, current, tick->now, tick->pending, sign, tick->stream, finalized);
+            if (!result && automatic && timer.expired) continue;
             if (!result || result->view <= current) return {};
             current = result->view;
             finalized = result->finalized;
         } else {
             auto result = vote_peers(peers, tick->stream, current, tick->now, sign, finalized);
+            if (!result && automatic && timer.expired) continue;
             if (!result) return {};
             current = result->view;
             // A late Decide can change the finalized tip without advancing the view.
             if (result->finalized) finalized = result->finalized;
         }
+        if (finalized > before) timeouts = 0;
     }
     return {};
 }

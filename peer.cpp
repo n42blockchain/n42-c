@@ -645,11 +645,17 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             timeout = std::min<int64_t>(timeout < 0 ? INT_MAX : timeout, ms);
         }
     }
+    auto& timer = peers.front().get();
+    timer.expired = false;
     bool check_queue = true;
     size_t start = 0;
     auto idle = Clock::now();
     for (;;) {
         auto now = Clock::now();
+        if (now >= timer.deadline) {
+            timer.expired = true;
+            return {};
+        }
         auto wake = Clock::time_point::max();
         for (PeerSocket& peer : peers) {
             for (auto due : peer.retry) {
@@ -683,15 +689,16 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             buffered |= peer.offset < peer.pending.size();
         }
         auto limit = timeout < 0 ? Clock::time_point::max() : idle + std::chrono::milliseconds(timeout);
+        if (timer.deadline != Clock::time_point::max()) limit = timer.deadline;
         wake = std::min(wake, limit);
         int wait = -1;
         if (wake != Clock::time_point::max())
-            wait = std::max<int64_t>(0, std::chrono::ceil<std::chrono::milliseconds>(wake - Clock::now()).count());
+            wait = std::clamp<int64_t>(std::chrono::ceil<std::chrono::milliseconds>(wake - Clock::now()).count(), 0, INT_MAX);
         int ready = poll(sockets.data(), sockets.size(), buffered ? 0 : wait);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) return {};
         if (!ready && !buffered) {
-            if (wake == limit) return {};
+            if (wake == limit && timer.deadline == Clock::time_point::max()) return {};
             continue;
         }
         for (size_t i = 0; i < peers.size(); ++i) {

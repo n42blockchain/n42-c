@@ -5,6 +5,11 @@
 
 namespace n42 {
 using Fee = boost::multiprecision::uint256_t;
+struct ViewTiming {
+    uint64_t members, base, maximum, interval, genesis;
+    uint64_t wait_ms(uint64_t timeouts, uint64_t parent, uint64_t now_ms) const;
+};
+
 struct Epoch {
     uint64_t index;
     bool boundary;

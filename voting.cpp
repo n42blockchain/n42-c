@@ -318,6 +318,17 @@ Data RoundOne::locked_block(const Hash& hash) const {
     return std::move(record->block);
 }
 
+std::optional<uint64_t> RoundOne::lock_time() const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return {};
+    auto record = load(*this, true);
+    if (!record) return {};
+    if (!record->lock) return 0;
+    auto h = block_header(record->block);
+    if (!h) return {};
+    return h->time;
+}
+
 Data RoundOne::locked_block(std::optional<uint64_t> view, bool require_commit_vote) const {
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};

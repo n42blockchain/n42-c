@@ -444,6 +444,9 @@ int main(int argc, char** argv) {
                 return 0;
             };
             CHECK(!connect_peer(client_peer, script, pair[1]));
+            client_peer.deadline = std::chrono::steady_clock::now();
+            CHECK(!client_peer.next_publication(genesis) && client_peer.expired);
+            client_peer.deadline = std::chrono::steady_clock::time_point::max();
             auto expect = [&](Bytes expected) { return received(pair[1], expected); };
             int other_pair[2];
             CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, other_pair));

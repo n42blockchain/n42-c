@@ -3,6 +3,22 @@
 #include <limits>
 
 namespace n42 {
+uint64_t ViewTiming::wait_ms(uint64_t timeouts, uint64_t parent, uint64_t now_ms) const {
+    using Wide = __uint128_t;
+    const auto steps = timeouts / std::min<uint64_t>((members - 1) / 3 + 1, 3);
+    const auto cap = std::min<Wide>(UINT64_MAX, std::max<Wide>(maximum, Wide(base) * 5));
+    const auto wait = steps >= 64 ? cap : std::min(cap, Wide(base) << steps);
+    const auto twice = Wide(base) * 2;
+    const auto margin = std::min(wait, (interval * wait + twice - 1) / twice);
+    const Wide start = Wide(genesis) * 1000;
+    const Wide earliest = Wide(now_ms) + std::min<uint64_t>(interval / 4, 1000);
+    auto slots = [&](Wide ms) { return (ms + interval - 1) / interval; };
+    auto slot = std::max(slots(Wide(std::max(parent, genesis)) * 1000 - start) + 1,
+                         slots(std::max(earliest, start) - start));
+    const auto delay = std::min<Wide>(interval, start + slot * interval - now_ms);
+    return std::min<Wide>(UINT64_MAX, std::max(wait, delay + margin));
+}
+
 bool VoteWatermarks::may_vote(uint64_t current, uint64_t view) const {
     return view > voted && may_commit(current, view);
 }

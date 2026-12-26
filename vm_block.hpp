@@ -23,6 +23,7 @@ class ProfileVoter {
     std::vector<Address> members;
     std::vector<codec::Data> keys;
     uint64_t tenure, epoch_length;
+    ViewTiming timing;
 
     std::optional<codec::Data> encode_certificate(codec::Bytes certificate, codec::Data* decisions) const;
     std::optional<codec::Data> reserve_round(const Header& h, codec::Bytes block, uint64_t view,
@@ -70,7 +71,7 @@ public:
     // Pass zero to resume from disk. Stop at the current view when next(view, leading) returns no work.
     std::optional<uint64_t> run_views(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, const std::function<std::optional<Tick>(uint64_t, bool)>& next,
-        const std::function<codec::Data(codec::Bytes)>& sign) const;
+        const std::function<codec::Data(codec::Bytes)>& sign, bool automatic = false) const;
     // Use the latest due slot at a fixed time, or wait for the next live slot.
     std::optional<LeaderProposal> lead_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, std::optional<uint64_t> now, std::span<const codec::Data> pending,
