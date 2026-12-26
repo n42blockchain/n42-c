@@ -8,7 +8,7 @@ The `genesis` command rebuilds block zero from a genesis file. Use it offline to
 
 ## Build
 
-Use a POSIX system, CMake 3.24 or later, a C++20 compiler, a C compiler with assembly support, Boost.JSON and OpenSSL with `KECCAK-256`. The build downloads [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2), [blst 0.3.16](https://github.com/supranational/blst/tree/v0.3.16) and [libsecp256k1 0.8.0](https://github.com/bitcoin-core/secp256k1/tree/v0.8.0) for state hashing, certificate verification and sender recovery. CMake checks the archives against pinned SHA-256 digests.
+Use a POSIX system, CMake 3.24 or later, a C++20 compiler, a C compiler with assembly support, Boost.JSON, the Boost.Asio and Boost.Beast headers for the VM build, and OpenSSL with `KECCAK-256`. The build downloads [BLAKE3 1.8.2](https://github.com/BLAKE3-team/BLAKE3/tree/1.8.2), [blst 0.3.16](https://github.com/supranational/blst/tree/v0.3.16) and [libsecp256k1 0.8.0](https://github.com/bitcoin-core/secp256k1/tree/v0.8.0) for state hashing, certificate verification and sender recovery. CMake checks the archives against pinned SHA-256 digests.
 
 On Debian and Ubuntu releases with OpenSSL 3.2 or later, install `libboost-json-dev` and `libssl-dev` alongside the build tools. The build needs no sibling checkouts. The cross-client tests use the checkouts listed below.
 
@@ -691,7 +691,13 @@ Set `lock` to a `StateLock` to call `answer` from several threads, and hold it t
 - `eth_call` runs in the context of the newest block with at most 30 million gas and pays nothing without a price. A revert returns error 3 with its data. State overrides, block overrides, authorizations and blobs are refused. `eth_estimateGas` returns at most 1/64 of the gas cap above the least sufficient gas.
 - One request holds at most 100 calls and runs at most 240 million gas, where a call to a precompile counts twice. Its log queries look at most at one million blocks, receipts and logs together. One log query returns at most 10,000 logs.
 
-Run `ctest --test-dir build -R '^rpc$' -V`. The test replays 40 recorded blocks, sends their transactions through the pool before each block and checks every block, receipt and log query.
+`HttpServer` in `http.hpp` is the transport: `HttpServer server([&](std::string_view text) { return rpc.answer(text); }, 8545);`. It listens on 127.0.0.1 unless given another address.
+
+- It takes `POST` with `Content-Type: application/json` only and sends no CORS header, so a web page can neither ask nor read. A `Host` that is a name must be listed in `HttpLimits::hosts`, by default only `localhost`.
+- The defaults are 64 connections, 4 threads that answer, 8 KiB of header and 2 MiB of body. A whole request, with the wait for it, has 10 seconds and an answer 30. A slow caller loses its own connection and does not hold up the others. Connections above the bound are closed at once.
+- It has no authentication and no TLS. Put a proxy in front to serve other machines.
+
+Run `ctest --test-dir build -R '^rpc$' -V`. The test replays 40 recorded blocks, sends their transactions through the pool before each block and checks every block, receipt and log query. The `http` test needs no sibling repository.
 
 ### Restore the QMDB tree
 
