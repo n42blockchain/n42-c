@@ -99,7 +99,7 @@ asio::awaitable<void> HttpServer::State::talk(beast::tcp_stream stream, http::re
     };
     auto read = [&]() -> asio::awaitable<void> {
         boost::system::error_code wrong;
-        const auto wait = asio::redirect_error(asio::use_awaitable, wrong);
+        auto wait = asio::redirect_error(asio::use_awaitable, wrong);
         for (beast::flat_buffer buffer; open;) {
             co_await socket.async_read(buffer, wait);
             if (wrong) break;
@@ -117,7 +117,7 @@ asio::awaitable<void> HttpServer::State::talk(beast::tcp_stream stream, http::re
     };
     auto write = [&]() -> asio::awaitable<void> {
         boost::system::error_code wrong;
-        const auto wait = asio::redirect_error(asio::use_awaitable, wrong);
+        auto wait = asio::redirect_error(asio::use_awaitable, wrong);
         auto sent = Clock::now();
         while (open) {
             std::vector<std::string> messages;
@@ -175,7 +175,7 @@ asio::awaitable<void> HttpServer::State::serve(tcp::socket socket) {
     beast::tcp_stream stream(std::move(socket));
     beast::flat_buffer buffer;
     boost::system::error_code failure;
-    const auto wait = asio::redirect_error(asio::use_awaitable, failure);
+    auto wait = asio::redirect_error(asio::use_awaitable, failure);
     for (bool more = true; more;) {
         http::request_parser<http::string_body> parser;
         parser.header_limit(static_cast<uint32_t>(limits.header));
