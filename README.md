@@ -659,6 +659,17 @@ The in-memory account map stores balances, nonces, code and storage. Its change 
 
 The first linked block must carry the genesis state root, gas used, receipt root, bloom and requests hash, with a zero evidence root. An application must supply trusted committee keys, linked ancestors, a clock and independently computed execution results. For live proposals, `proposal_header_ok` checks that the parent matches the supplied justify certificate, the header view is after the justify view and at most the proposal view, and the same leader owns both views. The caller must verify the proposal and justify signatures separately. Vote watermarks check the current view against previous votes, commits, timeouts and the restart floor. A signer must persist advances before signing. Before a deferred vote, `deferred_lock_ok` checks the current lock against the justify view or a linked ancestor path. These checks do not persist votes or establish full block validity.
 
+### Hold pending transactions
+
+`Pool` in `pool.hpp` keeps signed transactions for later blocks. It has no network, clock or threads and is not yet connected to the CLI. Construct it with the chain ID and `PoolLimits{gas_limit}`. The other defaults follow n42-ra.
+
+- `add(raw, state, base_fee)` checks the envelope, chain ID, signature, gas and lowest accepted prices. The sender must have no code and a balance covering its whole queue. A replacement for the same nonce must raise both the tip and the fee cap by 10%. A refusal returns its reason and changes nothing.
+- One sender may hold 64 pending entries within 64 nonces. The pool holds 65,536 entries and about 256 MiB. When full it drops the highest nonce of the sender that owns the lowest-paying entry. Entries behind a nonce gap may use half of the pool.
+- `pick(state, base_fee, gas, bytes)` returns the best tips first in nonce order. The sum of declared gas stays within the limit, which bounds regular and state gas. The result passes the AM19 pre-vote rule. An authority that already sends in the block excludes the transaction that carries it, and the reverse. Unlike n42-ra, it does not rotate priority between two such transactions across blocks.
+- Call `advance(changed)` for final blocks only. It removes used nonces, entries that the balance no longer covers and all entries of a sender with code. Entries of a block that is not final stay, so they can be picked again if another branch replaces it.
+
+Refusals that depend on the state or the pool cost one signature recovery each time. The network layer must limit what each peer sends. Run `ctest --test-dir build -R '^pool$' -V` for the fixed cases and 6,000 seeded additions under tight limits, where each selection is checked with `check_inclusion`.
+
 ### Restore the QMDB tree
 
 Append the bytes from `encode_batch` for each final write set, starting with genesis. Each RLP batch holds sorted entries of the form `[key, value]` for a write or `[key]` for a deletion. Keep an empty batch for a block with no writes.
