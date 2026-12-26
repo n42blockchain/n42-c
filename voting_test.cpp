@@ -180,7 +180,10 @@ int main(int argc, char** argv) {
         CHECK(fs::create_directory(b.directory) && b.initialize({}));
         Pool rpc_pool(vm.chain_id, {parent.limit});
         ProfileVoter indexed(a, g, &rpc_pool);
-        auto& rpc = indexed.enable_rpc({});
+        auto& rpc = indexed.enable_rpc({}, [] {});
+        ProfileVoter faulty(a, g);
+        unsigned stops = 0;
+        auto& ahead = faulty.enable_rpc({}, [&] { ++stops; });
         auto query = [](Rpc& server, std::string method, std::string params) {
             return boost::json::parse(server.answer(R"({"jsonrpc":"2.0","id":1,"method":")" + method +
                 R"(","params":)" + params + "}")).at("result");
@@ -1891,12 +1894,15 @@ int main(int argc, char** argv) {
             malformed[17] ^= 1;
             CHECK(!receive(malformed, block));
             CHECK(ProfileVoter(wire, g).recover().value().block == expected_tip);
+            // A conflicting RPC index entry cannot undo or interrupt durable decisions.
+            if (view == 1) CHECK(ahead.add({h, 0, {}, {}, {}}));
             CHECK(indexed.handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
+            CHECK(faulty.recover().value().block == h.hash && stops == 1);
             CHECK(query(rpc, "eth_getBlockByNumber", R"(["latest",false])").at("hash") == boost::json::value(hex(h.hash)));
             CHECK(!rpc_pool.size() && balance(rpc, "0x0") == initial_balance);
             if (view == 2) {
                 ProfileVoter restart(a, g);
-                auto& restored = restart.enable_rpc({});
+                auto& restored = restart.enable_rpc({}, [] {});
                 auto request = "[\"" + hex(keccak(transactions[0])) + "\"]";
                 CHECK(query(restored, "eth_getTransactionReceipt", request).at("blockNumber") == "0x1");
                 CHECK(balance(restored, "0x1") == balance(rpc, "0x1") && balance(rpc, "0x1") != initial_balance);

@@ -26,7 +26,7 @@ class ProfileVoter {
     RoundOne local;
     Pool* pending_pool;
     struct Queries;
-    std::shared_ptr<Queries> queries;
+    mutable std::shared_ptr<Queries> queries;
     boost::json::object genesis;
     Header genesis_header;
     std::vector<Address> members;
@@ -63,7 +63,8 @@ class ProfileVoter {
 public:
     // Throws on invalid trusted genesis or signer configuration.
     ProfileVoter(RoundOne voter, const boost::json::object& config, Pool* pool = nullptr);
-    Rpc& enable_rpc(const RpcLimits& limits);
+    // Stop all users of the returned reference before the index is discarded.
+    Rpc& enable_rpc(const RpcLimits& limits, std::function<void()> stop);
     void serve(PeerSocket& peer) const;
     std::optional<uint64_t> recover_view(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint32_t stream, uint64_t current) const;

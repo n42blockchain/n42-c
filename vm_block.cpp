@@ -146,6 +146,7 @@ struct ProfileVoter::Queries {
     ReplayVM vm;
     StateLock lock;
     Rpc rpc;
+    std::function<void()> stop;
     uint64_t height{};
 
     Queries(const boost::json::object& genesis, Pool* pool, const RpcLimits& limits)
@@ -185,17 +186,26 @@ struct ProfileVoter::Queries {
     }
 };
 
-Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits) {
+Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> stop) {
     queries = std::make_shared<Queries>(genesis, pending_pool, limits);
     if (!queries->rpc.add({genesis_header, block_zero(genesis)->size(), {}, {}, {}}) || !recover())
         throw std::runtime_error("Cannot recover RPC state");
+    queries->stop = std::move(stop);
     return queries->rpc;
 }
 
 bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!confirmed.height) return false;
-    if (queries) queries->advance(local, confirmed, pending_pool);
-    else if (pending_pool) pending_pool->advance(confirmed.senders);
+    if (queries) {
+        try {
+            queries->advance(local, confirmed, pending_pool);
+        } catch (const std::exception& error) {
+            if (!queries->stop) throw; // Startup has not exposed the server yet.
+            node_log() << "Stopping RPC at height " << confirmed.height << " reason=" << error.what() << '\n';
+            queries->stop();
+            queries.reset();
+        }
+    } else if (pending_pool) pending_pool->advance(confirmed.senders);
     confirmed.senders.clear();
     // Decision files are the durable suffix. A failed snapshot leaves the previous one usable.
     if (cached) {

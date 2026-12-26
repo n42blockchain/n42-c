@@ -261,7 +261,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     if (follow && !retry) return 1;
     std::optional<HttpServer> server;
     if (port) {
-        auto& rpc = voter.enable_rpc(limits);
+        auto& rpc = voter.enable_rpc(limits, [&] { server.reset(); });
         server.emplace([&rpc](std::string_view text) { return rpc.answer(text); }, port, "127.0.0.1", HttpLimits{}, [&rpc] {
             auto session = std::make_shared<RpcSession>(rpc);
             return HttpSession{[session](std::string_view text) { return session->answer(text); },
