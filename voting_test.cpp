@@ -8,6 +8,9 @@
 #include "contract.hpp"
 #include <secp256k1_recovery.h>
 #include <random>
+#include <atomic>
+#include <future>
+#include <thread>
 #include "recording.hpp"
 #include "transaction.hpp"
 #include "checkpoint.hpp"
@@ -248,6 +251,47 @@ int main(int argc, char** argv) {
                 return std::pair{h, list(header)};
             };
             auto [h, block] = build(8, false);
+            if (view == 1) {
+                // Transport only. Pad the transaction list without changing the requested header.
+                Bytes raw = block;
+                auto fields = take(raw, true).value();
+                auto header = list(take(fields, true).value());
+                append(header, list(rlp(Data(1 << 20, 42))));
+                append(header, Data{0xc0, 0xc0});
+                auto large = list(header);
+                int fd[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+                timeval limit{5, 0};
+                for (int s : fd) {
+                    CHECK(!setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit));
+                    CHECK(!setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit));
+                }
+                NoiseIdentity caller, receiver;
+                PeerSocket client(fd[0], genesis), server(fd[1], genesis);
+                std::atomic_uint served{};
+                server.lookup = [&](uint64_t number, const Hash* hash) {
+                    if (!hash) ++served;
+                    return (hash ? *hash == h.hash : number == 1 || number == 2) ? large : Data{};
+                };
+                auto serving = std::async(std::launch::async, [&] {
+                    unsigned char marker;
+                    return server.noise(caller.public_key(), receiver, true) &&
+                           PeerStream(server, 1).read({&marker, 1}) && marker == 1 &&
+                           server.proposal_block(9, h.hash) == large;
+                });
+                CHECK(client.noise(receiver.public_key(), caller));
+                CHECK(PeerStream(client, 3).block_by_hash(genesis, h.hash) == large);
+                PeerStream range(client, 5);
+                CHECK(range.request_range(1, 2));
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                CHECK(served <= 1);
+                CHECK(range.read_body(genesis) == large && range.read_body(genesis) == large && range.finished());
+                CHECK(served == 2);
+                CHECK(PeerStream(client, 7).push_block(genesis, large));
+                CHECK(PeerStream(client, 2).write(Data{1}, true) && serving.get());
+                close(fd[0]);
+                close(fd[1]);
+            }
             auto reserve = [&](const Header& candidate, Bytes raw) {
                 auto signature = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, view, candidate.hash));
                 return voter().reserve(raw, view, view, justify, signature, parent.time + 16);

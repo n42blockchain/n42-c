@@ -1504,7 +1504,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
     using namespace boost::endian;
     auto index = leader(keys.size(), tenure, current);
     // Hash, justify, signer, signature, empty PrepareQC and zero transaction hint.
-    if (push_stream && (!(push_stream & 1) || block.size() > 65536)) return {};
+    if (push_stream && (!(push_stream & 1) || block.size() > 64 << 20)) return {};
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key ||
         block.empty() || block.size() > 64 << 20 || justify.size() > 8192 - (8 + 36 + 4 + 4 + 100 + 4 + 36) ||
         !std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||

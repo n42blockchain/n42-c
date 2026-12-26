@@ -52,11 +52,15 @@ class PeerSocket {
         size_t matched{}, consumed{};
         bool status{}, mesh{}, push{}, by_hash{}, range{}, cert{}, unsupported{};
         codec::Data request;
+        uint32_t credit{256 << 10};
+        size_t sent{};
+        uint64_t next_block{}, left{};
     } inbound[4]; // Identify, status, optional GossipSub and one block push.
     friend std::optional<uint64_t> peer_status(PeerSocket&, const codec::Hash&, uint64_t, bool);
     Clock::time_point refill{};
     unsigned requests{};
-    bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes);
+    bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes, uint32_t increase);
+    bool flush_blocks(Inbound& slot);
     friend class PeerStream;
 public:
     // The first socket owns the absolute deadline for a serialized group read.
@@ -124,10 +128,10 @@ std::optional<uint64_t> peer_status(PeerSocket& socket, const codec::Hash& genes
 class PeerStream {
     PeerSocket& socket;
     uint32_t id;
-    uint32_t remaining{}, consumed{};
+    uint32_t remaining{}, consumed{}, credit{256 << 10};
     bool ended{}, failed{}, refused{};
     friend class PeerSocket;
-    bool next_frame();
+    bool next_frame(bool await_credit = false);
 public:
     PeerStream(PeerSocket& connection, uint32_t stream = 0) : socket(connection), id(stream) {}
     bool negotiate(std::string_view protocol);

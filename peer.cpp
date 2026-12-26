@@ -41,7 +41,9 @@ enum : unsigned char { syn = 1, ack = 2, fin = 4, reset = 8 };
 
 bool answer_status(PeerStream& reply, Bytes request, Bytes local);
 Data read_push(Bytes request, const Hash& genesis);
-Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash);
+Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash,
+                   uint64_t& next, uint64_t& left);
+Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint64_t& next, uint64_t& left);
 Data answer_proof(PeerSocket& socket, Bytes request);
 void put_length(Data& out, size_t n);
 
@@ -53,12 +55,37 @@ bool send_header(PeerSocket& socket, unsigned char kind, unsigned char flags, ui
 }
 
 bool PeerStream::write(Bytes bytes, bool finish) {
-    // Negotiation and our single request fit in the initial send window.
-    if (id && !send_header(socket, data, finish ? fin : 0, id, bytes.size())) return false;
-    return socket.send_all(bytes) && (id || !finish || !shutdown(socket.fd, SHUT_WR));
+    if (!id) return socket.send_all(bytes) && (!finish || !shutdown(socket.fd, SHUT_WR));
+    do {
+        if (!credit && !bytes.empty() && !next_frame(true)) return false;
+        auto part = bytes.first(std::min<size_t>({credit, bytes.size(), 256 << 10}));
+        bytes = bytes.subspan(part.size());
+        if (!send_header(socket, data, finish && bytes.empty() ? fin : 0, id, part.size()) ||
+            !socket.send_all(part)) return false;
+        credit -= part.size();
+    } while (!bytes.empty());
+    return true;
 }
 
-bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
+// Return to the shared reader at zero credit. Keep only one encoded body per request.
+bool PeerSocket::flush_blocks(Inbound& slot) {
+    while (slot.credit) {
+        if (slot.sent == slot.request.size()) {
+            slot.request = answer_one(*this, *gossip_genesis, nullptr, slot.next_block, slot.left);
+            slot.sent = 0;
+        }
+        auto n = std::min<size_t>({slot.credit, slot.request.size() - slot.sent, 256 << 10});
+        bool last = !slot.left && slot.sent + n == slot.request.size();
+        if (!send_header(*this, data, last ? fin : 0, slot.id, n) ||
+            !send_all(Bytes(slot.request).subspan(slot.sent, n))) return false;
+        if (last) { slot = {}; break; }
+        slot.credit -= n;
+        slot.sent += n;
+    }
+    return true;
+}
+
+bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t increase) {
     auto slots = std::span(inbound).first(gossip_genesis ? 4 : 2);
     auto slot = std::ranges::find(slots, stream, &Inbound::id);
     if (stream == gossip_in && (flags & (reset | fin))) return false;
@@ -78,6 +105,9 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
         *slot = {};
         return send_header(*this, update, reset, stream, 0);
     };
+    if (increase > UINT32_MAX - slot->credit) return reject();
+    slot->credit += increase;
+    if (slot->sent) return bytes.empty() && !flags ? flush_blocks(*slot) : reject();
     constexpr std::string_view hello = "\x13/multistream/1.0.0\n";
     constexpr std::string_view identify = "\x0f/ipfs/id/1.0.0\n";
     constexpr std::string_view status = "\x19/rpc/status/1/ssz_snappy\n";
@@ -133,10 +163,11 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
         if (!requests) return reject();
         --requests;
         auto response = slot->cert ? answer_proof(*this, slot->request) :
-                                     answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash);
+                                     answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left);
         if (response.empty()) return reject();
-        *slot = {};
-        return reply.write(response, true);
+        slot->credit -= matched;
+        slot->request = std::move(response);
+        return flush_blocks(*slot);
     }
     if (matched != hello.size() + (slot->push ? push : slot->status ? status : identify).size())
         return !(flags & fin) || reject();
@@ -205,9 +236,9 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
     return reply.write(message, true);
 }
 
-bool PeerStream::next_frame() {
+bool PeerStream::next_frame(bool await_credit) {
     constexpr uint32_t window = 256 << 10;
-    if (remaining || ended || failed) return !failed;
+    if (remaining || ended || failed) return !await_credit && !failed;
     failed = true;
     if (consumed >= window / 2) {
         if (!send_header(socket, update, 0, id, consumed)) return false;
@@ -235,13 +266,13 @@ bool PeerStream::next_frame() {
             if (kind == data && value > window) return false;
             Data payload(kind == data ? value : 0);
             auto before = socket.incoming.size();
-            if (!socket.receive(payload) || !socket.respond(stream, flags, payload)) return false;
+            if (!socket.receive(payload) || !socket.respond(stream, flags, payload, kind == update ? value : 0)) return false;
             if (!id && socket.incoming.size() > before) {
                 socket.controls = socket.pushes = 0;
                 return true;
             }
             // Interleaved gossip and block bodies share a data frame budget, separate from controls.
-            if (socket.incoming.size() > before ||
+            if ((kind == update && value) || socket.incoming.size() > before ||
                 (!payload.empty() && std::ranges::any_of(socket.inbound, [&](const auto& slot) {
                     return slot.id == stream && slot.push;
                 }))) {
@@ -266,13 +297,18 @@ bool PeerStream::next_frame() {
         }
         if (stream == id && flags == reset && (kind == update || !value)) refused = true;
         if (stream != id || (flags & (syn | reset))) return false;
-        if (kind == data) {
+        if (kind == update) {
+            if (value > UINT32_MAX - credit) return false;
+            credit += value;
+            if (await_credit && credit && !(flags & fin)) { failed = false; return true; }
+        } else {
             if (value > window - consumed) return false;
             remaining = value;
             consumed += value;
         }
         ended = flags & fin;
         if (remaining || ended) {
+            if (await_credit) return false;
             failed = false;
             return true;
         }
@@ -519,7 +555,8 @@ Data answer_proof(PeerSocket& socket, Bytes request) {
     return response;
 }
 
-Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash) {
+Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash,
+                   uint64_t& next, uint64_t& left) {
     Hash hash{};
     uint64_t start = 0, count = 1;
     if (by_hash) {
@@ -535,17 +572,20 @@ Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool 
         start = load_little_u64(raw.data() + 44);
         if (!start || !count || count > 1024 || start > UINT64_MAX - (count - 1)) return {};
     }
+    next = start;
+    left = count;
+    return answer_one(socket, genesis, by_hash ? &hash : nullptr, next, left);
+}
+
+Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint64_t& next, uint64_t& left) {
+    auto block = socket.lookup(next++, hash);
+    --left;
     Data response;
-    for (uint64_t i = 0; i < count; ++i) {
-        auto block = socket.lookup(start + i, by_hash ? &hash : nullptr);
-        // Stay inside the initial yamux window, including negotiation.
-        if (block.empty() || response.size() + block.size() + 64 > (255 << 10)) {
-            response.push_back(3);
-            append(response, frame(Data{'m','i','s','s'}));
-            break;
-        }
-        append_body(response, genesis, block);
-    }
+    if (block.empty() || block.size() > 64 << 20) {
+        left = 0;
+        response.push_back(3);
+        append(response, frame(Data{'m','i','s','s'}));
+    } else append_body(response, genesis, block);
     return response;
 }
 
@@ -959,8 +999,7 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
 }
 
 bool PeerStream::push_block(const Hash& genesis, Bytes block) {
-    // One raw Snappy chunk fits the initial yamux send window.
-    if (!(id & 1) || id <= socket.gossip_out || block.empty() || block.size() > 65536 ||
+    if (!(id & 1) || id <= socket.gossip_out || block.empty() || block.size() > 64 << 20 ||
         !negotiate("/rpc/block_push/1/ssz_snappy") || ended || remaining) return false;
     Data request;
     append_body(request, genesis, block);
