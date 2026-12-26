@@ -134,29 +134,27 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
         return h->hash;
     };
     // The checkpoint stores state before its header. Only a certified decision can anchor it.
-    if (!void_views || void_views->certified) {
-        if (!cached) {
-            uint64_t start{};
-            bool compact{};
-            if (auto state = read_validator_state(voter.directory / "confirmed.chk", start, compact))
-                cached = std::make_shared<Confirmed>(Confirmed{start, compact ? start : 0,
-                    std::move(state->accounts), std::move(state->tree)});
-        }
-        if (cached) {
-            auto tip = voter.recover(keys, proof, persisted_view, cached->height);
-            if (tip && !blocks.empty()) {
-                auto h = block_header(blocks.front());
-                if (h && h->number == cached->height && h->state_root == cached->tree.root()) {
-                    vm.accounts = cached->accounts;
-                    vm.state = cached->tree;
-                    anchor = h->hash;
-                    voter.import_block = {};
-                    return tip;
-                }
+    if (!cached) {
+        uint64_t start{};
+        bool compact{};
+        if (auto state = read_validator_state(voter.directory / "confirmed.chk", start, compact))
+            cached = std::make_shared<Confirmed>(Confirmed{start, compact ? start : 0,
+                std::move(state->accounts), std::move(state->tree)});
+    }
+    if (cached) {
+        auto tip = voter.recover(keys, proof, persisted_view, cached->height);
+        if (tip && !blocks.empty()) {
+            auto h = block_header(blocks.front());
+            if (h && h->number == cached->height && h->state_root == cached->tree.root()) {
+                vm.accounts = cached->accounts;
+                vm.state = cached->tree;
+                anchor = h->hash;
+                voter.import_block = {};
+                return tip;
             }
-            cached.reset();
-            blocks.clear();
         }
+        cached.reset();
+        blocks.clear();
     }
     auto tip = voter.recover(keys, proof, persisted_view);
     voter.import_block = {};

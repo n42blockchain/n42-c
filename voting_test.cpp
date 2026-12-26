@@ -2759,6 +2759,24 @@ int main(int argc, char** argv) {
                 fs::rename(dir / "archived", dir / "decision-1");
                 CHECK(restored && restored->block == h.hash);
             }
+            if (view == 10) {
+                // Build a checkpoint above the range anchor, then archive the prefix.
+                CHECK(fs::remove(dir / "confirmed.chk") && voter().recover());
+                fs::rename(dir / "decision-1", dir / "archived");
+                void_views = VoidViews{2, parent.hash, 2, 9};
+                auto restored = voter().recover();
+                CHECK(restored && restored->block == h.hash && void_views->certified);
+                void_views = VoidViews{2, parent.hash, 3, 9};
+                CHECK(!voter().recover());
+                void_views = VoidViews{2, h.hash, 2, 9};
+                CHECK(!voter().recover());
+                void_views = VoidViews{2, parent.hash, 2, 9};
+                fs::rename(dir / "decision-2", dir / "anchor");
+                CHECK(!voter().recover());
+                fs::rename(dir / "anchor", dir / "decision-2");
+                fs::rename(dir / "archived", dir / "decision-1");
+                void_views.reset();
+            }
             auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, txs, rewards);
             CHECK(result);
             if (view <= 2) {
