@@ -7,6 +7,10 @@
 #include <unistd.h>
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include <blst.h>
+#include <openssl/crypto.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include "void_views.hpp"
 #include "seal.hpp"
 #include "checkpoint.hpp"
@@ -77,11 +81,52 @@ static int open_tcp(std::string_view route) {
     return -1;
 }
 
+struct SigningKey {
+    blst_scalar secret{};
+    ~SigningKey() { OPENSSL_cleanse(&secret, sizeof(secret)); }
+
+    n42::codec::Data load(const char* path) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) return {};
+        struct stat st{};
+        unsigned char bytes[32];
+        bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+                     (st.st_mode & 07777) == 0600 && st.st_size == sizeof(bytes) &&
+                     read(fd, bytes, sizeof(bytes)) == sizeof(bytes);
+        close(fd);
+        if (valid) blst_scalar_from_bendian(&secret, bytes);
+        OPENSSL_cleanse(bytes, sizeof(bytes));
+        if (!valid || !blst_sk_check(&secret)) return {};
+        blst_p1 pk;
+        blst_sk_to_pk_in_g1(&pk, &secret);
+        n42::codec::Data pub(48);
+        blst_p1_compress(pub.data(), &pk);
+        return pub;
+    }
+
+    n42::codec::Data sign(n42::codec::Bytes message) const {
+        static constexpr unsigned char dst[] = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+        blst_p2 point, signature;
+        blst_hash_to_g2(&point, message.data(), message.size(), dst, sizeof(dst) - 1, nullptr, 0);
+        blst_sign_pk_in_g1(&signature, &point, &secret);
+        n42::codec::Data out(96);
+        blst_p2_compress(out.data(), &signature);
+        return out;
+    }
+};
+
 static int vote(int argc, char** argv, const boost::json::object& genesis, const n42::codec::Hash& hash) {
     using namespace n42;
     uint64_t stop{};
     if (std::string_view(argv[5]) != "forever" && !number(argv[5], stop)) return 1;
-    RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, codec::unhex(argv[4])};
+    bool internal = std::string_view(argv[1]) == "run";
+    SigningKey key;
+    auto pub = internal ? key.load(argv[4]) : codec::unhex(argv[4]);
+    if (internal && pub.empty()) {
+        std::cerr << "Expected an owned mode 0600 file with a 32-byte BLS signing key\n";
+        return 1;
+    }
+    RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, std::move(pub)};
     ProfileVoter voter(local, genesis);
     const bool fresh = std::string_view(argv[argc - 1]) == "--new";
     if (fresh) --argc;
@@ -92,7 +137,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     if (named) std::cerr << "Peer ID " << sender.peer_id() << '\n';
     if (fresh && !local.initialize({})) return 1;
     if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
-    auto sign = [](codec::Bytes message) {
+    auto sign = [&](codec::Bytes message) {
+        if (internal) return key.sign(message);
         std::cout << hex(message) << std::endl;
         std::string signature;
         if (!std::cout || !std::getline(std::cin, signature) || signature.size() != 194)
@@ -271,7 +317,7 @@ static int run(int argc, char** argv) try {
         argc -= 2;
         --i;
     }
-    voting = argc >= 7 && command == "peer-vote";
+    voting = argc >= 7 && (command == "peer-vote" || command == "run");
     sync = argc >= 5 && command == "peer-sync";
     std::filesystem::path store;
     if (sync && argc >= 7 && std::string_view(argv[argc - 2]) == "--store") {
@@ -303,6 +349,7 @@ static int run(int argc, char** argv) try {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:[IPv4:]PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
+                     "       n42-c run GENESIS DIRECTORY BLS_KEY_FILE (STOP_VIEW | forever) [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) [--noise-key FILE] (yamux:FD | tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"

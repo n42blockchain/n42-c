@@ -1589,12 +1589,12 @@ int main(int argc, char** argv) {
                 timeout0 = left_timeout;
                 timeout2 = own_timeout;
             }
-            if (argc == 3 && view <= 2) {
+            if (argc == 3 && view <= 2) for (bool internal : {false, true}) {
                 // Restart the actual CLI with fresh transport and the same seat.
                 auto node = b;
-                node.directory = dir / "cli";
+                node.directory = dir / (internal ? "run" : "cli");
                 auto config_path = dir / "genesis.json";
-                if (view == 1) {
+                if (!internal && view == 1) {
                     CHECK(fs::create_directory(node.directory));
                     CHECK(std::ofstream(config_path) << boost::json::serialize(g));
                     // Both routes must start before the first unresponsive handshake times out.
@@ -1628,6 +1628,25 @@ int main(int argc, char** argv) {
                     close(listener);
                     CHECK(parallel);
                 }
+                auto key_path = dir / "test.bls";
+                if (internal && view == 1) {
+                    CHECK(fs::create_directory(node.directory));
+                    Hash bytes;
+                    blst_bendian_from_scalar(bytes.data(), &secrets[1]);
+                    CHECK(std::ofstream(key_path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+                    fs::permissions(key_path, fs::perms::owner_all);
+                    auto child = fork();
+                    CHECK(child >= 0);
+                    if (!child) {
+                        execl(argv[2], argv[2], "run", config_path.c_str(), node.directory.c_str(),
+                              key_path.c_str(), "2", "yamux:999", "--new", nullptr);
+                        _exit(127);
+                    }
+                    int code;
+                    CHECK(waitpid(child, &code, 0) == child && WIFEXITED(code) && WEXITSTATUS(code) == 1);
+                    CHECK(!fs::exists(node.directory / "round1"));
+                    fs::permissions(key_path, fs::perms::owner_read | fs::perms::owner_write);
+                }
                 int route[2], signer[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, route));
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, signer));
@@ -1659,7 +1678,7 @@ int main(int argc, char** argv) {
                 secret = secrets[1];
                 auto replies = hex(sign(*prepare)) + "\n" + hex(sign(*commit)) + "\n";
                 secret = secrets[2];
-                CHECK(write(signer[1], replies.data(), replies.size()) == ssize_t(replies.size()));
+                if (!internal) CHECK(write(signer[1], replies.data(), replies.size()) == ssize_t(replies.size()));
                 CHECK(!shutdown(signer[1], SHUT_WR));
                 auto pid = fork();
                 CHECK(pid >= 0);
@@ -1667,8 +1686,8 @@ int main(int argc, char** argv) {
                     close(route[1]);
                     close(signer[1]);
                     CHECK(dup2(signer[0], 0) == 0 && dup2(signer[0], 1) == 1);
-                    execl(argv[2], argv[2], "peer-vote", config_path.c_str(), node.directory.c_str(),
-                          hex(node.voter_key).c_str(), std::to_string(view + 1).c_str(),
+                    execl(argv[2], argv[2], internal ? "run" : "peer-vote", config_path.c_str(), node.directory.c_str(),
+                          internal ? key_path.c_str() : hex(node.voter_key).c_str(), std::to_string(view + 1).c_str(),
                           ("yamux:" + std::to_string(route[0])).c_str(), view == 1 ? "--new" : nullptr, nullptr);
                     _exit(127);
                 }
@@ -1684,6 +1703,7 @@ int main(int argc, char** argv) {
                 auto count = recv(route[1], traffic, sizeof traffic, 0);
                 CHECK(count > 0 && !std::ranges::search(Bytes(traffic, count), Bytes(encoded).subspan(15, 4)).empty());
                 auto expected = hex(*prepare) + "\n" + hex(*commit) + "\n";
+                if (internal) expected.clear();
                 std::string requests(expected.size() + 1, 0);
                 CHECK(recv(signer[1], requests.data(), requests.size(), MSG_WAITALL) == ssize_t(expected.size()));
                 CHECK(requests.substr(0, expected.size()) == expected);

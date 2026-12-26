@@ -330,7 +330,15 @@ For the E17 topic only, call `handle_gossip(packet, lookup, current, now, {}, Pr
 
 ### Run a local voting session with the VM
 
-Use a disposable committee and a trusted external signer. Create a dedicated empty directory for a new voter. For example, run these two sessions with the signer attached to standard input and output and a fresh connection each time.
+To sign inside the node, use a disposable committee and an empty voter directory. Supply a regular file owned by the current user with mode `0600` containing exactly 32 raw bytes of the big-endian BLS secret scalar. The derived public key must be in the genesis committee. Keep the key outside the data directory.
+
+```sh
+./build/vm/n42-c run GENESIS DIRECTORY BLS_KEY_FILE forever --noise-key NOISE_PEM listen:PORT noise:PUBLIC_KEY --new
+```
+
+Omit `--new` to resume. The voter saves and syncs each vote reservation before sending its signature. The same stop views, pinned routes and void views apply to both commands. Each listener still accepts a single pinned peer.
+
+For a trusted external signer, use `peer-vote`. Create a dedicated empty directory for a new voter. For example, run these two sessions with the signer attached to standard input and output and a fresh connection each time.
 
 ```sh
 ./build/vm/n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY 2 tcp:PORT noise:PUBLIC_KEY --new
