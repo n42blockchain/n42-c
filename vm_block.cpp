@@ -623,6 +623,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     auto routed = [&] {
         return std::ranges::any_of(peers, [](PeerSocket& peer) { return peer.can_publish(); });
     };
+    const char* missing = nullptr;
     bool needs_vote = false, retain_share = false, retry_timeout = false;
     uint64_t proof_view = 0;
     bool decision = false;
@@ -640,13 +641,22 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if (!bare.empty() && bare[0] == 5) return false;
         if (is_vote(bare)) return false;
         needs_vote = !bare.empty() && (bare.front() == 1 || bare.front() == 4);
+        if (needs_vote && bare.size() >= 13 && boost::endian::load_little_u64(bare.data() + 5) == current)
+            missing = bare.front() == 1 ? "Vote" : "CommitVote";
         return true;
     }, [&](const PeerSocket::Publication& item) {
         if (!current || pending_commit_view == current || collecting_commit_view == current) return false;
         parent = local.locked_block(current, true);
         return !parent.empty() || item.held_for_collection;
     }, bool(sign));
-    if (!message || (needs_vote && !routed())) return {};
+    if (!message) return {};
+    auto report = [&](const char* why) {
+        if (missing && sign) std::cerr << "No " << missing << " view=" << current << " reason=" << why << '\n';
+    };
+    if (needs_vote && !routed()) {
+        report("no publishing peer");
+        return {};
+    }
     const auto now = at ? *at : uint64_t(std::time(nullptr));
     if (message->held_view && message->held_view == current) {
         if (message->inspected_timeout) {
@@ -666,6 +676,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if ((message->held_view || message->replay_after) && !message->retain()) return {};
         return result;
     }
+    vote_failure = "message validation failed";
     refused_child = false;
     bool lookup_reset = false, used_stream = false, retry_child = false;
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
@@ -690,6 +701,9 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if (needs_vote && !routed()) return Data{};
         return block;
     }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
+    if (!result) report(!routed() ? "no publishing peer" : retry_child ? "parent fetched, retrying child" :
+                        lookup_reset ? "peer reset block lookup" : vote_failure);
+    else if (result->vote.empty()) report("already voted or deferred");
     if (retry_child && message->retain()) return ConsensusResult{current, {}};
     // A relay may refuse just this RPC. Keep the other routes and wait for another copy.
     if (!result && (lookup_reset || refused_child) && needs_vote) return ConsensusResult{current, {}};
@@ -701,7 +715,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     }
     if (result && !result->vote.empty()) {
         for (PeerSocket& peer : peers)
-            if (peer.can_publish() && !peer.publish_vote(result->vote)) return {};
+            if (peer.can_publish() && !peer.publish_vote(result->vote)) {
+                report("vote publication failed");
+                return {};
+            }
     }
     return result;
 }
@@ -709,16 +726,22 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::commit_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, Bytes prepared, Bytes block,
     uint64_t current, const std::function<Data(Bytes)>& sign) const {
-    if (!std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
-        !std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return {};
     auto bare = decode_consensus_gossip(prepared);
     if (bare.size() < 13 || bare.front() != 4 ||
         boost::endian::load_little_u64(bare.data() + 5) != current) return {};
+    auto refuse = [&](const char* reason) -> std::optional<ConsensusResult> {
+        std::cerr << "No CommitVote view=" << current << " reason=" << reason << '\n';
+        return {};
+    };
+    if (!std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
+        !std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return refuse("no publishing route");
+    vote_failure = "invalid Prepared";
     auto result = handle_consensus(bare, block, current, 0, sign);
-    if (!result || result->vote.empty()) return {};
+    if (!result) return refuse(vote_failure);
+    if (result->vote.empty()) return refuse("already voted");
     result->vote = encode_consensus_gossip(result->vote);
     for (PeerSocket& peer : peers)
-        if (peer.can_publish() && !peer.publish_vote(result->vote)) return {};
+        if (peer.can_publish() && !peer.publish_vote(result->vote)) return refuse("vote publication failed");
     return result;
 }
 
@@ -1052,6 +1075,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             fetched = lookup(id);
             block = fetched;
         }
+        if (block.empty()) vote_failure = "block lookup returned no body";
         return !block.empty() && block.size() <= 64 << 20;
     };
     std::optional<Data> reserved;
@@ -1120,6 +1144,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         auto h = block_header(block);
         if (!h || !std::ranges::equal(hash, h->hash)) return {};
         if (!std::ranges::equal(transactions, Hash{}) && !std::ranges::equal(transactions, h->tx_root)) return {};
+        vote_failure = "proposal header or time rejected";
         reserved = reserve_round(*h, block, view, qc, signature, now, true);
     } else {
         if ((kind != 4 && kind != 7) || !input.empty()) return {};
@@ -1142,7 +1167,9 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         }
         if (!sign) return {};
         auto voter = local;
+        vote_failure = "prepared block replay failed";
         if (!replay(voter, block)) return {};
+        vote_failure = "prepare certificate or commit reservation rejected";
         reserved = voter.process_prepare(current, qc, block, keys, true);
     }
     if (!reserved) return {};
@@ -1155,6 +1182,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
     Data vote{static_cast<unsigned char>(kind == 1 ? 2 : 3)};
     vote.resize(5);
     append(vote, message.subspan(5, 44));
+    vote_failure = "invalid local signature";
     auto signature = sign(*reserved);
     if (!verify_bls_signature(local.voter_key, *reserved, signature)) return {};
     finish_vote(vote, std::ranges::find(keys, local.voter_key) - keys.begin(), signature);
@@ -1513,7 +1541,9 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
         !live_time_ok(h.time, now)) return {};
     auto voter = local;
     Certificate lock{};
+    vote_failure = "proposal replay failed";
     if (!replay(voter, block, nullptr, nullptr, nullptr, &lock)) return {};
+    vote_failure = "vote reservation rejected";
     return voter.reserve_round(h, view, view, parent, lock, {}, members, tenure,
                                keys[*leader(keys.size(), tenure, view)], signature, now, allow_repeat);
 }

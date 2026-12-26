@@ -1465,7 +1465,12 @@ int main(int argc, char** argv) {
                 // A prepared child cannot confirm its parent's execution.
                 if (roots.empty()) CHECK(!fs::exists(confirmed));
                 else CHECK(snapshot_ok(confirmed, false));
-                CHECK(!exchange({}, {}, true));
+                std::ostringstream refusal;
+                auto previous = std::cerr.rdbuf(refusal.rdbuf());
+                auto refused = exchange({}, {}, true);
+                std::cerr.rdbuf(previous);
+                CHECK(!refused);
+                CHECK(refusal.str().find("No Vote view=" + std::to_string(view) + " reason=") != std::string::npos);
                 prepared = std::move(collected);
                 auto repeated_offer = receive(offer, block);
                 CHECK(repeated_offer && repeated_offer->view == view && repeated_offer->vote.empty() && calls == 1);
@@ -1476,7 +1481,11 @@ int main(int argc, char** argv) {
                 };
                 if (view == 11) {
                     CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1) == 0);
-                    CHECK(!commit_local(block));
+                    refusal.str({});
+                    previous = std::cerr.rdbuf(refusal.rdbuf());
+                    auto failed = commit_local(block);
+                    std::cerr.rdbuf(previous);
+                    CHECK(!failed && refusal.str().find("No CommitVote view=11 reason=") != std::string::npos);
                     unsigned char extra;
                     CHECK(calls == 1 && recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0);
                     CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
