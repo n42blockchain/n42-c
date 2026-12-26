@@ -7,6 +7,7 @@
 #include "gas.hpp"
 #include "checkpoint.hpp"
 #include "peer.hpp"
+#include "pool.hpp"
 #include "recording.hpp"
 #include "seal.hpp"
 #include "contract.hpp"
@@ -91,8 +92,8 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
 }
 
 
-ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config)
-    : local(std::move(voter)), genesis(config) {
+ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config, Pool* pool)
+    : local(std::move(voter)), pending_pool(pool), genesis(config) {
     auto zero = block_zero(genesis);
     if (!zero || keccak(*zero) != local.genesis ||
         genesis.at("config").at("chainId").to_number<uint64_t>() != local.chain_id)
@@ -114,14 +115,30 @@ ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config)
         throw std::invalid_argument("voter outside committee");
 }
 
+static SenderState sender_state(const Accounts& accounts, const Address& sender) {
+    auto it = accounts.find(sender);
+    if (it == accounts.end()) return {};
+    const auto& a = it->second;
+    return {a.nonce, a.balance, !a.code.empty()};
+}
+
 struct ProfileVoter::Confirmed {
     uint64_t height{}, snapshot{};
     Accounts accounts;
     StateTree tree;
+    std::vector<std::pair<Address, SenderState>> senders{};
+
+    void after_execution(const Accounts& accounts, const Pool* pool) {
+        if (!pool || !pool->size()) return;
+        for (const auto& [key, account] : accounts)
+            if (pool->next_nonce(key)) senders.emplace_back(key, SenderState{account.nonce, account.balance, !account.code.empty()});
+    }
 };
 
 bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!confirmed.height) return false;
+    if (pending_pool) pending_pool->advance(confirmed.senders);
+    confirmed.senders.clear();
     // Decision files are the durable suffix. A failed snapshot leaves the previous one usable.
     if (cached) {
         if (cached.use_count() > 1) cached = std::make_shared<Confirmed>(*cached);
@@ -232,7 +249,10 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
                 next.bloom = logs_bloom(result->receipts);
                 return true;
             }
-            if (vm.apply(h, child, raw, paid)) return true;
+            if (vm.apply(h, child, raw, paid)) {
+                if (confirmed && h.hash == target) confirmed->after_execution(vm.accounts, pending_pool);
+                return true;
+            }
             if (child && child->hash == head && !candidate.empty()) refused_child = true;
             return false;
         }, anchor ? &*anchor : nullptr)) return {};
@@ -1305,7 +1325,14 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto maker = members[*index];
     auto rewards = block_rewards(maker, faucet, quantity(hs.at("devBlockReward")));
     auto paid = encode_rewards(rewards);
-    std::vector<Data> selected;
+    std::vector<Data> picked, selected;
+    if (pending_pool && batch == Batch::contract_pool && transactions.empty()) {
+        if (!build.vm) build.vm.emplace(genesis);
+        auto state = [&](const Address& address) { return sender_state(build.vm->accounts, address); };
+        PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, h.fee); });
+        picked = pending_pool->pick(state, h.number, h.fee, h.limit, (64 << 20) - 16384);
+        transactions = picked;
+    }
     if (batch != Batch::exact) {
         if (!build.vm) build.vm.emplace(genesis);
         const auto& accounts = build.vm->accounts;
@@ -1367,7 +1394,11 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     if (block.size() > 64 << 20) return {};
     if (!transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
-        if (!build.vm->apply(*header, nullptr, transactions, rewards)) return {};
+        if (!build.vm->apply(*header, nullptr, transactions, rewards)) {
+            if (picked.empty()) return {};
+            node_log() << "Pool block failed execution, proposing empty view=" << current << '\n';
+            return build_block(current, commit_qc, h.time, {}, sign, Batch::exact, tip_qc, peers);
+        }
     }
     auto seal = sign(header->seal_hash);
     if (!verify_bls_signature(local.voter_key, header->seal_hash, seal)) return {};
@@ -1423,6 +1454,17 @@ std::optional<uint64_t> ProfileVoter::run_views(
             auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
             arm(timing.wait_ms(timeouts, *parent, now));
             timed_view = current;
+        }
+        if (pending_pool && !leading && !tick->timeout &&
+            std::ranges::any_of(peers, [](PeerSocket& p) { return p.has_transactions(); })) {
+            auto voter = local;
+            BuildContext parent{genesis_header, genesis_header, {}, {}, {}};
+            if (!replay(voter, {}, nullptr, nullptr, &parent)) return {};
+            if (!parent.vm) parent.vm.emplace(genesis);
+            auto fee = next_fee(parent.parent.fee, parent.parent.used, parent.parent.limit);
+            if (!fee) return {};
+            auto state = [&](const Address& address) { return sender_state(parent.vm->accounts, address); };
+            PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, *fee); });
         }
         auto before = finalized;
         if (tick->timeout || (automatic && timer.expired)) {
@@ -1669,14 +1711,20 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
         last = block_header(blocks.back());
     }
     if (!cert || !last || cert->block != last->hash || cert->view < last->view) return false;
+    Confirmed confirmed;
     if (!verify_local_chain(genesis, genesis_header, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
             // The checkpoint precedes the tip. Execute the tip on a disposable fork before publishing.
             if (child) return vm.apply(h, child, raw, paid);
             auto probe = vm;
-            return probe.apply(h, nullptr, raw, paid);
+            if (!probe.apply(h, nullptr, raw, paid)) return false;
+            confirmed.after_execution(probe.accounts, pending_pool);
+            return true;
         }, anchor ? &*anchor : nullptr)) return false;
+    confirmed.height = last->number;
+    confirmed.accounts = std::move(vm.accounts);
+    confirmed.tree = std::move(vm.state);
     return local.publish_range(*height, std::span(blocks).subspan(prefix), *cert, proof) &&
-           remember({last->number, 0, std::move(vm.accounts), std::move(vm.state)}) && last->number == head;
+           remember(std::move(confirmed)) && last->number == head;
 }
 
 std::optional<Certificate> ProfileVoter::recover() const {

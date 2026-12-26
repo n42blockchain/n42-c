@@ -5,6 +5,7 @@
 
 namespace n42 {
 class PeerSocket;
+class Pool;
 struct ReplayVM {
     explicit ReplayVM(uint64_t chain) : chain_id(chain) {}
     explicit ReplayVM(const boost::json::object& genesis, bool record = false, bool snapshots = false);
@@ -21,6 +22,7 @@ struct ReplayVM {
 // Serialized local voting on direct successors of the durable committed tip.
 class ProfileVoter {
     RoundOne local;
+    Pool* pending_pool;
     boost::json::object genesis;
     Header genesis_header;
     std::vector<Address> members;
@@ -53,7 +55,7 @@ class ProfileVoter {
 
 public:
     // Throws on invalid trusted genesis or signer configuration.
-    ProfileVoter(RoundOne voter, const boost::json::object& config);
+    ProfileVoter(RoundOne voter, const boost::json::object& config, Pool* pool = nullptr);
     void serve(PeerSocket& peer) const;
     // Caller-owned work on the serialized consensus path. Zero means inactive.
     uint64_t pending_commit_view{}, collecting_commit_view{};

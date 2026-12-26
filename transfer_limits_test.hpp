@@ -83,4 +83,46 @@
     auto id = block_header(*exact)->hash;
     auto signature = sign(vote_message(VotePhase::proposal, 7742, zero.hash, 1, id));
     CHECK(builder.reserve(*exact, 1, 1, {}, signature, zero.time + 8));
+
+    // A prepared transfer affects selection but remains available until the decision.
+    seat.directory = dir / "pool-leader";
+    CHECK(fs::create_directory(seat.directory) && seat.initialize({}));
+    PoolLimits limits{header.limit};
+    limits.least_tip = 1;
+    Pool mempool(7742, limits);
+    ProfileVoter leader(seat, chain, &mempool);
+    auto state = [](const Address&) { return SenderState{0, Fee{1} << 100, false}; };
+    auto first = std::span(batch).first(1);
+    CHECK(mempool.add(first.front(), state, 0) == PoolResult::added);
+    auto proposed = leader.build_block(1, {}, zero.time + 8, {}, sign, ProfileVoter::Batch::contract_pool);
+    CHECK(proposed && proposed == leader.build_block(1, {}, zero.time + 8, first, sign));
+    auto hash = block_header(*proposed)->hash;
+    auto reserved = leader.reserve(*proposed, 1, 1, {},
+        sign(vote_message(VotePhase::proposal, 7742, zero.hash, 1, hash)), zero.time + 8);
+    CHECK(reserved);
+    auto proof = quorum(*reserved, hash);
+    auto vote = leader.reserve_commit(1, proof, *proposed);
+    CHECK(vote && mempool.size() == 1);
+    CHECK(mempool.add(batch[1], state, 0) == PoolResult::added);
+    auto child = leader.build_block(2, proof, zero.time + 16, {}, sign, ProfileVoter::Batch::contract_pool);
+    CHECK(child && child == leader.build_block(2, proof, zero.time + 16, std::span(batch).subspan(1, 1), sign));
+    // A later decision at the same height can replace the prepared parent.
+    auto fork = seat;
+    fork.directory = dir / "pool-replaced";
+    fs::copy(seat.directory, fork.directory, fs::copy_options::recursive);
+    auto retained = mempool;
+    ProfileVoter replaced(fork, chain, &retained);
+    auto other = seat;
+    other.directory = dir / "pool-other";
+    CHECK(fs::create_directory(other.directory) && other.initialize({}));
+    auto alternative = ProfileVoter(other, chain).build_empty_block(2, {}, zero.time + 16, sign);
+    CHECK(alternative);
+    auto alt_hash = block_header(*alternative)->hash;
+    auto cert = quorum(vote_message(VotePhase::commit, 7742, zero.hash, 2, alt_hash), alt_hash);
+    cert[0] = 2;
+    CHECK(replaced.enter_commit(2, cert, *alternative) && retained.size() == 2);
+    auto retry = replaced.build_block(3, cert, zero.time + 24, {}, sign, ProfileVoter::Batch::contract_pool);
+    CHECK(retry && retry == replaced.build_block(3, cert, zero.time + 24, std::span(batch).first(2), sign));
+    CHECK(mempool.size() == 2 && leader.decide(quorum(*vote, hash)));
+    CHECK(mempool.size() == 1 && mempool.find(keccak(batch[1])));
 }

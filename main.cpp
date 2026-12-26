@@ -7,6 +7,7 @@
 #include <unistd.h>
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "pool.hpp"
 #include <blst.h>
 #include <openssl/crypto.h>
 #include <fcntl.h>
@@ -141,8 +142,9 @@ struct SigningKey {
 static std::atomic_bool stopping{};
 static_assert(std::atomic_bool::is_always_lock_free);
 
-static int vote(int argc, char** argv, const boost::json::object& genesis, const n42::codec::Hash& hash) {
+static int vote(int argc, char** argv, const boost::json::object& genesis, const n42::Header& zero) {
     using namespace n42;
+    const auto& hash = zero.hash;
     uint64_t stop{};
     if (std::string_view(argv[5]) != "forever" && !number(argv[5], stop)) return 1;
     bool internal = std::string_view(argv[1]) == "run";
@@ -160,7 +162,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         return 1;
     }
     RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, std::move(pub)};
-    ProfileVoter voter(local, genesis);
+    Pool pool(local.chain_id, PoolLimits{zero.limit});
+    ProfileVoter voter(local, genesis, follow ? nullptr : &pool);
     const bool fresh = std::string_view(argv[argc - 1]) == "--new";
     if (fresh) --argc;
     const bool named = std::string_view(argv[6]) == "--noise-key";
@@ -189,7 +192,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     auto negotiate = [&](Connection& connection, uint64_t committed) {
         auto& peer = connection.peer;
         auto height = peer_status(peer, hash, committed, true);
-        if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5)) return false;
+        if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5, !follow)) return false;
         connection.height = *height;
         return true;
     };
@@ -730,7 +733,7 @@ static int run(int argc, char** argv) try {
         return 1;
     }
 #ifdef N42_WITH_VM
-    if (voting) return vote(argc, argv, *genesis, header->hash);
+    if (voting) return vote(argc, argv, *genesis, *header);
     std::vector<n42::codec::Data> headers;
     auto history = store / "peer.headers";
     if (sync && !store.empty()) {
