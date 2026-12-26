@@ -777,6 +777,42 @@ int main(int argc, char** argv) {
                 for (int fd : {a[0], a[1], b[0], b[1]}) close(fd);
             }
             if (view == 1) {
+                for (bool goaway : {false, true}) {
+                    int link[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                    PeerSocket client(link[0], genesis), remote(link[1]);
+                    CHECK(!connect_peer(client, remote, link[1]));
+                    auto header = goaway ? frame(0, 0, {}, 3) : frame(7, 16, {}, 1);
+                    if (goaway) header.back() = 2;
+                    CHECK(remote.send_all(header) && !client.next_publication(genesis));
+                    CHECK(client.drop_details().find(goaway ? "rule=yamux-goaway code=2" :
+                          "rule=yamux-header kind=1 flags=16 stream=7") != std::string::npos);
+                    close(link[0]);
+                    close(link[1]);
+                }
+                // A quiet route may carry controls for several views between publications.
+                using namespace std::chrono;
+                int link[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                PeerSocket client(link[0], genesis), remote(link[1]);
+                CHECK(!connect_peer(client, remote, link[1]));
+                Data controls;
+                for (int i = 0; i < 64; ++i) append(controls, frame(1, 0, {}, 1));
+                CHECK(remote.send_all(controls));
+                client.deadline = steady_clock::now() + milliseconds(1100);
+                CHECK(!client.next_publication(genesis) && client.expired);
+                auto vote = encode_consensus_gossip(packet(2, h.hash, {}, sign(*prepare)));
+                CHECK(remote.send_all(controls) && remote.send_all(frame(2, 0, publication(topic, vote))));
+                client.deadline = steady_clock::now() + seconds(2);
+                auto got = client.next_publication(genesis);
+                CHECK(got && got->packet == vote && !client.disconnected);
+                CHECK(remote.send_all(controls) && remote.send_all(controls));
+                CHECK(!client.next_publication(genesis) && client.disconnected);
+                CHECK(client.drop_details().find("rule=yamux-control-limit") != std::string::npos);
+                close(link[0]);
+                close(link[1]);
+            }
+            if (view == 1) {
                 // A subscribed peer receives the body once on the block topic, after the vote.
                 int link[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));

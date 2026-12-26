@@ -49,6 +49,7 @@ class PeerSocket {
     Clock::time_point retry[3]{}; // Consensus, decisions, transactions. Zero means active.
     bool graft(bool subscribe, Clock::time_point now);
     bool scan_controls();
+    Clock::time_point frame_reset{};
     unsigned controls{}, pushes{}, fields{};
     uint32_t gossip_in{}, gossip_out{};
     bool wants_blocks{}, transactions{};
@@ -60,7 +61,7 @@ class PeerSocket {
     codec::Data unsent;
     Clock::time_point last_write = Clock::now(), vote_wait{};
     bool drain();
-    const char* rule = "protocol";
+    std::string rule = "protocol";
     bool send_gossip(codec::Bytes rpc);
     struct Inbound {
         uint32_t id{};
@@ -85,7 +86,7 @@ public:
     // The first socket owns the absolute deadline for a serialized group read.
     Clock::time_point deadline = Clock::time_point::max();
     bool expired{}, disconnected{};
-    bool drop(const char* reason);
+    bool drop(std::string reason);
     std::string drop_details() const;
     std::function<codec::Data(uint64_t, const codec::Hash*)> lookup;
     std::function<codec::Data()> commit_proof;

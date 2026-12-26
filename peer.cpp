@@ -16,8 +16,8 @@
 namespace n42 {
 using namespace codec;
 
-bool PeerSocket::drop(const char* reason) {
-    if (!disconnected) rule = reason;
+bool PeerSocket::drop(std::string reason) {
+    if (!disconnected) rule = std::move(reason);
     disconnected = true;
     return false;
 }
@@ -297,6 +297,12 @@ bool PeerStream::next_frame(bool await_credit) {
     for (int i = 0; i < 128; ++i) {
         // Yield between yamux frames while collecting gossip, keeping the same limits.
         if (!id && (i || inbound_frames)) {
+            // A peer can serve many views without sending us a gossip publication.
+            auto now = PeerSocket::Clock::now();
+            if (now >= socket.frame_reset) {
+                socket.frame_reset = now + std::chrono::seconds(1);
+                socket.controls = socket.pushes = 0;
+            }
             socket.pushes += inbound_frames;
             socket.controls += i;
             if (socket.pushes > 16384) return socket.drop("yamux-data-limit");
@@ -311,12 +317,17 @@ bool PeerStream::next_frame(bool await_credit) {
             if (!send_header(socket, ping, ack, 0, value)) return false;
             continue;
         }
-        if (kind > update || !stream || flags > 15) return socket.drop("yamux-header");
+        if (kind == 3 && !stream) return socket.drop("yamux-goaway code=" + std::to_string(value));
+        if (kind > update || !stream || flags > 15)
+            return socket.drop("yamux-header kind=" + std::to_string(kind) + " flags=" + std::to_string(flags) +
+                               " stream=" + std::to_string(ntohl(words[1])));
         if (!(stream & 1)) {
             if (kind == data && value > window) return socket.drop("yamux-window");
             Data payload(kind == data ? value : 0);
             auto before = socket.incoming.size();
-            if (!socket.receive(payload) || !socket.respond(stream, flags, payload, kind == update ? value : 0, !id)) return false;
+            if (!socket.receive(payload)) return false;
+            if (!socket.respond(stream, flags, payload, kind == update ? value : 0, !id))
+                return socket.drop("yamux-respond stream=" + std::to_string(ntohl(words[1])));
             if (!id && socket.incoming.size() > before) {
                 socket.controls = socket.pushes = 0;
                 return true;
@@ -326,7 +337,7 @@ bool PeerStream::next_frame(bool await_credit) {
                 (!payload.empty() && std::ranges::any_of(socket.inbound, [&](const auto& slot) {
                     return slot.id == stream && slot.push;
                 }))) {
-                if (++inbound_frames > 16384) return false;
+                if (++inbound_frames > 16384) return socket.drop("yamux-data-limit");
                 --i;
             }
             continue;
@@ -336,7 +347,7 @@ bool PeerStream::next_frame(bool await_credit) {
             if (kind != update || flags || value > UINT32_MAX - available) return socket.drop("gossip-credit");
             available += value;
             if (value && socket.gossip_writer().id) {
-                if (++inbound_frames > 16384) return false;
+                if (++inbound_frames > 16384) return socket.drop("yamux-data-limit");
                 --i;
             }
             continue;
@@ -348,7 +359,7 @@ bool PeerStream::next_frame(bool await_credit) {
                 if (value > UINT32_MAX - push.credit) return socket.drop("push-credit");
                 push.credit += value;
                 if (value) {
-                    if (++inbound_frames > 16384) return false;
+                    if (++inbound_frames > 16384) return socket.drop("yamux-data-limit");
                     --i;
                 }
             }
