@@ -402,13 +402,15 @@ int main(int argc, char** argv) {
     }
 
     // Blocks may be added while another is traced. Each of them changes all accounts.
-    for (const auto& block : added) {
+    for (const size_t kept : {128, 2}) for (const auto& block : added) {
         if (block.transactions.size() < 3 || block.header.number < 2) continue;
         const auto request = R"({"id":1,"method":"debug_traceBlockByHash","params":[)" + json::serialize(json::value(hex(block.header.hash))) +
                              R"(,{"tracer":"callTracer"}]})";
         const auto wanted = rpc.answer(request);
         auto now = states[block.header.number];
-        Rpc live(chain, now);
+        RpcLimits limits;
+        limits.states = kept;
+        Rpc live(chain, now, nullptr, limits);
         StateLock turn;
         live.lock = &turn;
         auto newest = added[block.header.number - 2].header;
@@ -416,7 +418,10 @@ int main(int argc, char** argv) {
         newest = block.header;
         std::atomic_bool done = false, differs = false;
         std::atomic_size_t rounds = 0;
-        std::thread caller([&] { for (; !done; ++rounds) if (live.answer(request) != wanted) differs = true; });
+        std::thread caller([&] { for (; !done; ++rounds) {
+            const auto answer = live.answer(request);
+            if (answer != wanted && (kept == 128 || answer.find("4444") == answer.npos)) differs = true;
+        } });
         bool all = true;
         for (unsigned char i = 1; i <= 30; ++i) {
             for (const auto before = rounds.load(); rounds == before;) std::this_thread::yield();

@@ -11,6 +11,7 @@
 #include <boost/json.hpp>
 #include <charconv>
 #include <random>
+#include <ranges>
 #include <set>
 #include <test/state/host.hpp>
 #include <test/state/precompiles.hpp>
@@ -351,6 +352,7 @@ struct Rpc::View : WorldView {
     mutable std::map<Address, Changes> seen;
     mutable bool lost{}; // The undo data has gone, and all answers since then are wrong.
 
+    // The header outlives the view.
     View(const Rpc& r, const Header& h) : WorldView(r.accounts, h), rpc(r) { rpc.undone(h.number); }
     void check() const { if (lost) throw Error{4444, "the state of the block was pruned during the call"}; }
 
@@ -371,6 +373,21 @@ struct Rpc::View : WorldView {
         static const n42::Account none;
         const auto it = world.find(address);
         take(it == world.end() ? none : it->second, old);
+    }
+
+    // With all its slots.
+    std::optional<n42::Account> account(const Address& address) const {
+        n42::Account out;
+        read(std::bit_cast<evmc::address>(address), [&](const auto& now, const auto& old) {
+            out = now;
+            if (!old.empty()) out.nonce = old[0]->nonce, out.balance = old[0]->balance, out.code = old[0]->code;
+            for (const auto* change : old | std::views::reverse)
+                for (const auto& [slot, value] : change->storage) {
+                    if (value == Hash{}) out.storage.erase(slot);
+                    else out.storage[slot] = value;
+                }
+        });
+        return out.empty() && out.storage.empty() ? std::nullopt : std::optional(std::move(out));
     }
 
     std::optional<Account> get_account(const evmc::address& address) const noexcept override {
@@ -584,31 +601,40 @@ json::value Rpc::trace(uint64_t height, std::optional<size_t> only, const json::
     if (flag("withLog")) bad("withLog is not supported");
     if (!height) failed("genesis is not traceable");
 
-    auto past = accounts.before(undone(height - 1));
-    auto block = [&]() -> const RpcBlock& { return blocks[height - blocks.front().header.number]; };
-    const auto end = only ? *only + 1 : block().transactions.size();
+    undone(height - 1); // Throws unless its parent is kept too.
+    const auto place = height - blocks.front().header.number;
+    const auto parent = blocks[place - 1].header; // The view refers to it.
+    const View view(*this, parent);
+    const auto h = blocks[place].header;
+    const auto end = only ? *only + 1 : blocks[place].transactions.size();
+    std::vector<std::pair<bool, uint64_t>> known; // Success and cumulative gas.
+    for (size_t i = 0; i < end; ++i) known.emplace_back(blocks[place].receipts[i].success, blocks[place].receipts[i].cumulative_gas);
     // The output of a precompile takes a second run.
-    const auto cost = end ? 2 * block().receipts[end - 1].cumulative_gas : 0;
+    const auto cost = end ? 2 * known.back().second : 0;
     if (cost > left.gas) failed("the calls of this request use too much gas");
     left.gas -= cost;
-    if (!run_system_calls(past, block().header, chain)) failed("the replay differs from the block");
+    const Pause pause(lock);
+    Accounts past([&](const Address& address) { return view.account(address); });
+    const bool begun = run_system_calls(past, h, chain);
+    view.check();
+    if (!begun) failed("the replay differs from the block");
     json::array out;
     TransferGas gas;
     auto room = limits.answer;
     for (size_t i = 0; i < end; ++i) {
-        if (i && lock) {
-            // Let a change in between, which may add a block to undo.
-            lock->unlock(), lock->lock_query();
-            past.undo_first(undone(height - 1));
-        }
-        const auto& [h, size, transactions, rewards, receipts, undo] = block();
-        const auto& raw = transactions[i];
+        const auto raw = [&] {
+            const Turn turn(lock);
+            const auto first = blocks.front().header.number;
+            if (height < first) throw Error{4444, "the block was pruned during the trace"};
+            return blocks[height - first].transactions[i];
+        }();
         const auto [tx, sender, v] = read(raw, chain);
         const bool wanted = !only || i == *only;
         Tracer calls(room, nested);
         auto receipt = wanted ? std::nullopt : execute_transfer(past, gas, h, chain, raw);
         if (!receipt) receipt = execute_contract(past, gas, h, chain, raw, nullptr, wanted ? &calls : nullptr);
-        if (!receipt || receipt->success != receipts[i].success || receipt->cumulative_gas != receipts[i].cumulative_gas)
+        view.check();
+        if (!receipt || std::pair(receipt->success, receipt->cumulative_gas) != known[i])
             failed("the replay differs from the block");
         if (!wanted) continue;
         if (receipt->success && tx.to && precompile(*tx.to)) {
@@ -625,7 +651,7 @@ json::value Rpc::trace(uint64_t height, std::optional<size_t> only, const json::
         room -= text;
         json::object frame{{"type", tx.to ? "CALL" : "CREATE"}, {"from", hex(sender)},
                            {"to", hex(tx.to ? *tx.to : created(sender, tx.nonce))}, {"value", number(tx.value)}, {"gas", number(tx.gas)},
-                           {"gasUsed", number(receipt->cumulative_gas - (i ? receipts[i - 1].cumulative_gas : 0))}, {"input", hex(tx.data)}};
+                           {"gasUsed", number(receipt->cumulative_gas - (i ? known[i - 1].second : 0))}, {"input", hex(tx.data)}};
         calls.finish(frame, receipt->success);
         if (only) return frame;
         out.push_back(json::object{{"txHash", hex(keccak(raw))}, {"result", std::move(frame)}});

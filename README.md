@@ -692,16 +692,9 @@ The listener binds to `127.0.0.1` and opens after the node rebuilds the index fr
 
 To use the library directly, supply your own transport. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it. Give each block its `undo(before, after)` from `accounts.hpp` as well, where `after` may be the working fork of `before`, to make the states before it available.
 
-Set `lock` to a `StateLock` to call `answer` from several threads, and hold it to change the accounts or the pool and to call `add`. Each call of a request takes the lock anew. `eth_call`, `eth_estimateGas` and `eth_createAccessList` run the EVM without the lock and take it for each read of the state, which stays that of their block while others are added. When the undo data of that block goes meanwhile, they fail with error 4444. A change goes before all waiting queries.
+Set `lock` to a `StateLock` to call `answer` from several threads, and hold it to change the accounts or the pool and to call `add`. Each call of a request takes the lock anew. `eth_call`, `eth_estimateGas` and `eth_createAccessList` run the EVM without the lock and take it for each read of the state, which stays that of their block while others are added. When the undo data of that block goes meanwhile, they and the traces fail with error 4444. A change goes before all waiting queries.
 
-On an Apple M1 Max, a Release build measured the following longest uninterrupted times inside the query lock. Each case ran three times against a local index. The timer excluded HTTP and JSON serialization. These measurements are examples, not upper bounds.
-
-| Query | Work | Longest hold |
-| --- | --- | ---: |
-| `debug_traceBlockByNumber` | Two transactions using 30 million gas in total | 330 ms |
-| `eth_getLogs` | 4,096 blocks, one million items examined and 10,000 logs returned | 46 ms |
-
-The trace releases the lock between transactions. A separate single-transaction trace held it for 371 ms. Run expensive queries on a follower to avoid delaying a voter.
+On an Apple M1 Max, an `eth_getLogs` over 4,096 blocks that examined one million items and returned 10,000 logs held the lock for 46 ms. Traces also replay without it and copy each account that they touch under it, with all its slots. On an AMD server, a contract with 60,000 slots took 2 to 3 ms to copy and one with a million slots 50 to 70 ms, so that about 1.5 million slots would hold the lock for 100 ms. These measurements are examples, not upper bounds.
 
 | Topic | Methods |
 | --- | --- |

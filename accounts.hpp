@@ -2,6 +2,7 @@
 #include "header.hpp"
 #include "state.hpp"
 #include <boost/json/object.hpp>
+#include <functional>
 #include <memory>
 
 namespace n42 {
@@ -61,6 +62,7 @@ class Accounts {
     using Map = std::map<Address, Account>;
     mutable Map entries;
     const Map* base{};
+    std::function<std::optional<Account>(const Address&)> source;
     std::vector<const Undo*> undone;
 
     auto lookup(const Address& key) const {
@@ -81,6 +83,8 @@ class Accounts {
                     else account.storage[slot] = value;
                 }
             }
+        } else if (it == entries.end() && source) {
+            if (auto account = source(key)) it = entries.emplace(key, std::move(*account)).first;
         }
         return it;
     }
@@ -88,6 +92,8 @@ class Accounts {
 public:
     Accounts() = default;
     Accounts(std::initializer_list<Map::value_type> values) : entries(values) {}
+    // A fork of accounts that the function gives when they are first asked for.
+    explicit Accounts(std::function<std::optional<Account>(const Address&)> get) : source(std::move(get)) {}
     Accounts fork() const & {
         Accounts result;
         result.base = &entries;
@@ -99,9 +105,7 @@ public:
         result.undone = std::move(blocks);
         return result;
     }
-    // The same state again, after the accounts it is a fork of have gone on.
-    void undo_first(std::vector<const Undo*> blocks) { undone = std::move(blocks); }
-    bool is_fork() const { return base; }
+    bool is_fork() const { return base || source; }
     void commit_to(Accounts& target) {
         for (auto& [key, value] : entries) target.entries.insert_or_assign(key, std::move(value));
     }
