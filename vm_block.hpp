@@ -62,7 +62,7 @@ public:
         ConsensusResult round;
     };
     struct Tick {
-        uint64_t now;
+        std::optional<uint64_t> now; // Use nullopt to read the clock at proposal or receipt.
         std::span<const codec::Data> pending;
         uint32_t stream; // Fresh lookup or push stream. Zero disables leader push.
         bool timeout{}; // Collect timeouts instead of leading or following.
@@ -87,7 +87,7 @@ public:
         uint64_t finalized = 0) const;
     // Use a fresh lookup stream ID. Only pass a finalized view after durable confirmation.
     std::optional<ConsensusResult> vote_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
-        uint32_t lookup_stream, uint64_t current, uint64_t now,
+        uint32_t lookup_stream, uint64_t current, std::optional<uint64_t> now,
         const std::function<codec::Data(codec::Bytes)>& sign, uint64_t finalized = 0) const;
     // Vote directly on a collected Prepared without waiting for a peer echo.
     std::optional<ConsensusResult> commit_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,

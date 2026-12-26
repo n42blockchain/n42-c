@@ -12,6 +12,7 @@
 #include "journal.hpp"
 #include "system_calls.hpp"
 #include <algorithm>
+#include <ctime>
 #include <blst.h>
 #include <boost/json.hpp>
 #include <boost/endian/conversion.hpp>
@@ -547,7 +548,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peer(PeerSocket&
 
 std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t lookup_stream,
-    uint64_t current, uint64_t now, const std::function<Data(Bytes)>& sign, uint64_t finalized) const {
+    uint64_t current, std::optional<uint64_t> at, const std::function<Data(Bytes)>& sign, uint64_t finalized) const {
     if (!(lookup_stream & 1)) return {};
     auto routed = [&] {
         return std::ranges::any_of(peers, [](PeerSocket& peer) { return peer.can_publish(); });
@@ -576,6 +577,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         return !parent.empty() || item.held_for_collection;
     });
     if (!message || (needs_vote && !routed())) return {};
+    const auto now = at ? *at : uint64_t(std::time(nullptr));
     if (message->held_view && message->held_view == current) {
         if (message->inspected_timeout) {
             // After collection closes, a matching Round-1 vote can still hold B+ until delivery.
@@ -1215,7 +1217,8 @@ std::optional<uint64_t> ProfileVoter::run_views(
             current = result->view;
             if (result->finalized) finalized = result->finalized;
         } else if (leading) {
-            auto result = drive_round(peers, current, tick->now, tick->pending, sign, tick->stream, finalized);
+            const auto now = tick->now ? *tick->now : uint64_t(std::time(nullptr));
+            auto result = drive_round(peers, current, now, tick->pending, sign, tick->stream, finalized);
             if (!result || result->view <= current) return {};
             current = result->view;
             finalized = result->finalized;

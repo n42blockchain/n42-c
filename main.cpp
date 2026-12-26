@@ -10,7 +10,6 @@
 #include "checkpoint.hpp"
 #include <algorithm>
 #include <charconv>
-#include <ctime>
 #include <deque>
 #include <netinet/in.h>
 #include <vector>
@@ -85,7 +84,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     auto next = [&](uint64_t view, bool) -> std::optional<ProfileVoter::Tick> {
         if (view >= stop || stream == UINT32_MAX) return {};
         stream += 2;
-        return ProfileVoter::Tick{uint64_t(std::time(nullptr)), {}, stream};
+        return ProfileVoter::Tick{std::nullopt, {}, stream};
     };
     auto sign = [](codec::Bytes message) {
         std::cout << hex(message) << std::endl;

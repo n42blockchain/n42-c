@@ -1393,8 +1393,11 @@ int main(int argc, char** argv) {
                     auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
                         if (current > view || (!events && current != (view == 10 && !saved ? 3 : view))) return {};
                         if (++events > 4 || leading != (current == 10 && !saved)) return {};
+                        if (view == 1) return ProfileVoter::Tick{std::nullopt, {}, 2 * events + 1};
                         return ProfileVoter::Tick{h.time, pending, leading ? 0u : 2 * events + 1, expire && current == 3};
                     };
+                    // The same proposal is too early at the start of a three-second wait.
+                    if (view == 1) CHECK(!ProfileVoter(node, g).handle_consensus(offer, block, view, h.time - 3, sign));
                     auto stopped = ProfileVoter(node, g).run_views(routes, 0, next,
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
                     CHECK(stopped == view + 1 && events == (saved ? 1 : view == 10 ? 2 : 4));
