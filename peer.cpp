@@ -43,6 +43,7 @@ Data read_push(Bytes request, const Hash& genesis);
 void put_length(Data& out, size_t n);
 
 bool send_header(PeerSocket& socket, unsigned char kind, unsigned char flags, uint32_t id, uint32_t value) {
+    if (id && !(id = socket.stream_id(id))) return false;
     uint32_t words[]{htonl((uint32_t(kind) << 16) | flags), htonl(id), htonl(value)};
     return socket.send_all({reinterpret_cast<const unsigned char*>(words), sizeof words});
 }
@@ -178,7 +179,7 @@ bool PeerStream::next_frame() {
         }
         uint32_t words[3];
         if (!socket.receive({reinterpret_cast<unsigned char*>(words), sizeof words})) return false;
-        auto tag = ntohl(words[0]), stream = ntohl(words[1]), value = ntohl(words[2]);
+        auto tag = ntohl(words[0]), stream = socket.stream_id(ntohl(words[1])), value = ntohl(words[2]);
         auto kind = tag >> 16, flags = tag & 0xffff;
         if (kind == ping && !stream && flags == syn) {
             if (!send_header(socket, ping, ack, 0, value)) return false;
@@ -244,9 +245,11 @@ bool PeerStream::negotiate(std::string_view protocol) {
         message.insert(message.end(), line.begin(), line.end());
         message.push_back('\n');
         unsigned char length;
-        if (!write(message) || !read({&length, 1}) || length != message.front()) return false;
+        bool echo_only = !id && socket.responder;
+        if ((!echo_only && !write(message)) || !read({&length, 1}) || length != message.front()) return false;
         Data echo(length);
         if (!read(echo) || !std::equal(echo.begin(), echo.end(), message.begin() + 1)) return false;
+        if (echo_only && !write(message)) return false;
     }
     return true;
 }
@@ -825,7 +828,7 @@ Data PeerStream::commit_proof() {
 
 Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash) {
     if (!gossip_genesis || !(stream & 1)) return {};
-    if (!pushed.empty() && pushed_hash == hash) return std::move(pushed);
+    if (!pushed.empty() && pushed_hash == hash) return pushed;
     return PeerStream(*this, stream).block_by_hash(*gossip_genesis, hash);
 }
 

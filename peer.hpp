@@ -25,7 +25,7 @@ public:
 // One borrowed connection. Keep transport counters and unread plaintext across streams.
 class PeerSocket {
     int fd;
-    bool encrypted{};
+    bool encrypted{}, responder{};
     codec::Hash sending{}, receiving{};
     uint64_t sent{}, received{};
     codec::Data pending;
@@ -100,7 +100,12 @@ public:
     bool publish_vote(codec::Bytes packet, bool decision = false);
     PeerSocket(const PeerSocket&) = delete;
     PeerSocket& operator=(const PeerSocket&) = delete;
-    bool noise(codec::Bytes identity, const NoiseIdentity& sender = NoiseIdentity{});
+    bool noise(codec::Bytes identity, const NoiseIdentity& sender = NoiseIdentity{}, bool accept = false);
+    // Keep local streams odd internally. A yamux responder uses even IDs on the wire.
+    uint32_t stream_id(uint32_t id) const {
+        if (!responder || !id) return id;
+        return (id & 1) ? id + 1 : id - 1;
+    }
     bool send_all(codec::Bytes bytes);
     bool receive(std::span<unsigned char> bytes);
 };

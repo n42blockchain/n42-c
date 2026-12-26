@@ -937,7 +937,7 @@ int main(int argc, char** argv) {
                 auto push = line("/rpc/block_push/1/ssz_snappy");
                 bool pushed = id == first_stream && view != 18;
                 bool rejected = view == 10 || view == 11 || view == 13;
-                bool hit = view == 14 ? rival : pushed && !rejected;
+                bool hit = view == 14 ? rival : view != 18 && !rejected && !rival;
                 // Directory sync or signing failed after the CommitVote record was replaced.
                 if ((view == 11 || view == 13) && std::ranges::equal(t, decisions)) hit = true;
                 if (pushed) {
@@ -1599,9 +1599,6 @@ int main(int argc, char** argv) {
                 append(answer, Bytes(genesis).first(4));
                 chunk(answer, block);
                 auto by_hash = line("/rpc/block_by_hash/1/ssz_snappy");
-                CHECK(script.send_all(frame(stream, 2, hello)));
-                CHECK(script.send_all(frame(stream, 0, by_hash)));
-                CHECK(script.send_all(frame(stream, 4, answer)));
                 std::array routes{std::ref(client_peer)};
                 secret = secrets[3];
                 // One remote Timeout raises the lock even if the last signature fails.

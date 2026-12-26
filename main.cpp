@@ -15,7 +15,8 @@
 #include <chrono>
 #include <future>
 #include <thread>
-#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
 #include <vector>
 #include <sstream>
 #endif
@@ -44,20 +45,41 @@ static bool number(std::string_view text, auto& value) {
     return ec == std::errc{} && end == text.data() + text.size() && value;
 }
 
-static int dial(std::string_view text) {
-    uint16_t port{};
-    if (!number(text, port)) return -1;
-    sockaddr_in address{};
+static bool endpoint(std::string_view route, sockaddr_in& address) {
+    if (!route.starts_with("tcp:") && !route.starts_with("listen:")) return false;
+    route.remove_prefix(route.find(':') + 1);
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto split = route.find(':');
+    if (split != route.npos) {
+        if (inet_pton(AF_INET, std::string(route.substr(0, split)).c_str(), &address.sin_addr) != 1) return false;
+        route.remove_prefix(split + 1);
+    }
+    uint16_t port{};
+    if (!number(route, port)) return false;
     address.sin_port = htons(port);
+    return true;
+}
+
+static int open_tcp(std::string_view route) {
+    sockaddr_in address{};
+    if (!endpoint(route, address)) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    if (!deadlines(fd) || connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address)) {
+    auto addr = reinterpret_cast<sockaddr*>(&address);
+    if (route.starts_with("listen:")) {
+        int reuse = 1, client = -1;
+        pollfd event{fd, POLLIN, 0};
+        if (!setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) &&
+            !bind(fd, addr, sizeof address) && !listen(fd, 1) && poll(&event, 1, 5000) == 1 &&
+            (event.revents & POLLIN)) client = accept(fd, nullptr, nullptr);
         close(fd);
-        return -1;
-    }
-    return fd;
+        fd = client;
+        if (fd < 0) return -1;
+        if (deadlines(fd)) return fd;
+    } else if (deadlines(fd) && !connect(fd, addr, sizeof address)) return fd;
+    close(fd);
+    return -1;
 }
 
 static int vote(int argc, char** argv, const boost::json::object& genesis, const n42::codec::Hash& hash) {
@@ -94,10 +116,10 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         int fd;
         if (pin.empty()) {
             if (!number(route.substr(6), fd) || fd < 3 || !deadlines(fd)) return {};
-        } else if ((fd = dial(route.substr(4))) < 0) return {};
+        } else if ((fd = open_tcp(route)) < 0) return {};
         Link link(new Connection{pin.empty() ? -1 : fd, PeerSocket(fd, hash)});
         auto& peer = link->peer;
-        if (!pin.empty() && !peer.noise(pin, sender)) return {};
+        if (!pin.empty() && !peer.noise(pin, sender, route.starts_with("listen:"))) return {};
         auto height = peer_status(peer, hash, 0, true);
         if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5)) return {};
         link->height = *height;
@@ -116,8 +138,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         auto& route = routes.emplace_back();
         route.address = argv[i];
         if (route.address.starts_with("yamux:")) { retry = false; continue; }
-        uint16_t port{};
-        if (!route.address.starts_with("tcp:") || !number(route.address.substr(4), port) || ++i >= argc ||
+        sockaddr_in address{};
+        if (!endpoint(route.address, address) || ++i >= argc ||
             !std::string_view(argv[i]).starts_with("noise:")) return 1;
         route.pin = codec::unhex(std::string_view(argv[i]).substr(6));
         if (route.pin.size() != 32 && route.pin.size() != 33) return 1;
@@ -132,7 +154,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
                 if (steady_clock::now() >= route.retry_at)
                     route.pending = std::async(std::launch::async, [&, range = void_views] {
                         void_views = range;
-                        return open_peer(route.address, route.pin);
+                        try { return open_peer(route.address, route.pin); }
+                        catch (const std::runtime_error&) { return Link{}; }
                     });
             } else if (route.pending.wait_for(seconds(0)) == std::future_status::ready) {
                 route.link = route.pending.get();
@@ -231,8 +254,8 @@ static int run(int argc, char** argv) try {
     if (!voting && !sync && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
-                     "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) [--noise-key FILE] (yamux:FD | tcp:PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
+        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:[IPv4:]PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
+                     "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) [--noise-key FILE] (yamux:FD | tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
@@ -519,9 +542,9 @@ static int run(int argc, char** argv) try {
         if (argc < 6 || argc % 2 || store.empty() || colon == arg.npos ||
             !number(arg.substr(0, colon), anchor) || anchor < 2) return 1;
         for (int i = 3; i < argc - 1; i += 2) {
-            uint16_t port{};
+            sockaddr_in address{};
             std::string_view route(argv[i]), identity(argv[i + 1]);
-            if (!route.starts_with("tcp:") || !number(route.substr(4), port) || !identity.starts_with("noise:")) return 1;
+            if (!route.starts_with("tcp:") || !endpoint(route, address) || !identity.starts_with("noise:")) return 1;
             auto key = n42::codec::unhex(identity.substr(6));
             if (key.size() != 32 && key.size() != 33) return 1;
             retry.emplace_back();
@@ -556,7 +579,7 @@ static int run(int argc, char** argv) try {
         if (sync && std::string_view(argv[3]).starts_with("tcp:")) {
             if (!anchor && (argc != 6 || !std::string_view(argv[4]).starts_with("noise:"))) return 1;
             mode = argv[route + 1];
-            fd = dial(std::string_view(argv[route]).substr(4));
+            fd = open_tcp(argv[route]);
             if (fd < 0 && anchor) continue;
             if (fd < 0) return 1;
         }

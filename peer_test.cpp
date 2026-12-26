@@ -49,7 +49,36 @@ static bool exchange(const Hash& genesis, uint64_t height, const Data& request,
     return ok && result == expected;
 }
 
+static bool inbound(bool wrong_pin) {
+    int fd[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return false;
+    n42::NoiseIdentity caller, receiver;
+    auto pin = caller.public_key();
+    if (wrong_pin) pin.front() ^= 1;
+    Hash genesis{42};
+    auto connect = [&](int side) {
+        timeval timeout{2, 0};
+        setsockopt(fd[side], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+        n42::PeerSocket peer(fd[side], genesis);
+        bool ready = side ? peer.noise(pin, receiver, true) : peer.noise(receiver.public_key(), caller);
+        if (wrong_pin && side) return !ready;
+        return ready && n42::peer_status(peer, genesis, 8 + side, true) == uint64_t(9 - side) &&
+               n42::PeerStream(peer, 3).identify() && peer.subscribe(5);
+    };
+    auto accepted = std::async(std::launch::async, [&] {
+        bool ok = connect(1);
+        if (wrong_pin) shutdown(fd[1], SHUT_RDWR);
+        return ok;
+    });
+    bool ok = connect(0);
+    bool remote = accepted.get();
+    close(fd[0]);
+    close(fd[1]);
+    return remote && ok != wrong_pin;
+}
+
 int main(int argc, char** argv) {
+    if (!inbound(false) || !inbound(true)) return 1;
     if (argc != 2) return 1;
     std::ifstream input(argv[1]);
     std::string line, hash, ssz, request, answer;

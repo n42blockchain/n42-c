@@ -221,7 +221,8 @@ static bool dial(const char* cli, const char* path, const char* head) {
     // Invalid TCP arguments must never start plaintext status negotiation on stdin.
     if (!run("tcp:65536", pin, false) || !run("tcp:35001", "yamux", false)) return false;
     if (listener < 0) return true;
-    bool ok = run("tcp:" + std::to_string(ntohs(address.sin_port)), pin, true);
+    auto port = std::to_string(ntohs(address.sin_port));
+    bool ok = run("tcp:" + port, pin, true) && run("tcp:127.0.0.1:" + port, pin, true);
     close(listener);
     return ok;
 }

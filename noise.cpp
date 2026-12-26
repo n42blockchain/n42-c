@@ -185,7 +185,8 @@ Data PeerSocket::read_packet() {
     return packet;
 }
 
-bool PeerSocket::noise(Bytes identity, const NoiseIdentity& sender) {
+bool PeerSocket::noise(Bytes identity, const NoiseIdentity& sender, bool accept) {
+    responder = accept;
     if (encrypted || (identity.size() != 32 && identity.size() != 33) ||
         !PeerStream(*this).negotiate("/noise")) return false;
     constexpr std::string_view name = "Noise_XX_25519_ChaChaPoly_SHA256";
@@ -201,37 +202,49 @@ bool PeerSocket::noise(Bytes identity, const NoiseIdentity& sender) {
     mix({}); // Empty prologue.
     Key ephemeral(EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519"), EVP_PKEY_free);
     auto e = public_key(ephemeral);
-    mix(e);
-    mix({}); // Empty first payload.
-    if (!send_packet(e)) return false;
-
-    // Responder: e, ee, s, es, signed identity.
-    auto packet = read_packet();
-    if (packet.size() < 96) return false;
-    Bytes reply(packet);
-    auto peer_e = reply.first(32);
-    mix(peer_e);
-    auto key = derive(chain, agree(ephemeral, peer_e));
-    auto sealed = reply.subspan(32, 48);
-    auto remote = crypt(false, key, 0, transcript, sealed);
-    mix(sealed);
-    key = derive(chain, agree(ephemeral, remote));
-    auto payload = crypt(false, key, 0, transcript, reply.subspan(80));
-    if (!authenticated(identity, remote, payload)) return false;
-    // Keep the authenticated protobuf PublicKey for the peer's identify reply.
-    remote_key.assign(payload.begin() + 2, payload.begin() + 2 + payload[1]);
-    mix(reply.subspan(80));
-
-    // Initiator: s, se, signed identity. Both X25519 keys are connection-local.
     Key local(EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519"), EVP_PKEY_free);
     auto pub = public_key(local);
-    auto response = crypt(true, key, 1, transcript, pub);
-    mix(response);
-    key = derive(chain, agree(local, peer_e));
-    append(response, crypt(true, key, 0, transcript, introduction(pub, identity_field, sender.key)));
-    if (!send_packet(response)) return false;
+    auto packet = responder ? read_packet() : Data(e.begin(), e.end());
+    if (packet.size() != 32) return false;
+    mix(packet);
+    mix({}); // Empty first payload.
+    if (!responder) {
+        if (!send_packet(packet)) return false;
+        packet = read_packet();
+        if (packet.size() < 96) return false;
+    }
+    auto peer_e = Bytes(packet).first(32);
+    mix(responder ? Bytes(e) : peer_e);
+    auto key = derive(chain, agree(ephemeral, peer_e));
+
+    // XX message two sends the responder's static key and identity. Message
+    // three sends the initiator's. The second payload advances the nonce.
+    auto send_identity = [&](Data out, uint64_t nonce) {
+        auto sealed = crypt(true, key, nonce, transcript, pub);
+        append(out, sealed);
+        mix(sealed);
+        key = derive(chain, agree(local, peer_e));
+        auto payload = crypt(true, key, 0, transcript, introduction(pub, identity_field, sender.key));
+        append(out, payload);
+        mix(payload);
+        return send_packet(out);
+    };
+    if (responder && !send_identity(Data(e.begin(), e.end()), 0)) return false;
+    auto last = responder ? read_packet() : Data{};
+    auto reply = responder ? Bytes(last) : Bytes(packet).subspan(32);
+    if (reply.size() < 64) return false;
+    auto sealed = reply.first(48);
+    auto remote = crypt(false, key, responder ? 1 : 0, transcript, sealed);
+    mix(sealed);
+    key = derive(chain, agree(ephemeral, remote));
+    auto payload = crypt(false, key, 0, transcript, reply.subspan(48));
+    if (!authenticated(identity, remote, payload)) return false;
+    remote_key.assign(payload.begin() + 2, payload.begin() + 2 + payload[1]);
+    mix(reply.subspan(48));
+    if (!responder && !send_identity({}, 1)) return false;
     receiving = derive(chain, {});
     sending = chain;
+    if (responder) std::swap(receiving, sending);
     encrypted = true;
     return true;
 }
