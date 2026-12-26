@@ -65,14 +65,18 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     if (std::string_view(argv[5]) != "forever" && !number(argv[5], stop)) return 1;
     RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, codec::unhex(argv[4])};
     ProfileVoter voter(local, genesis);
-    if (std::string_view(argv[argc - 1]) == "--new") {
-        if (--argc == 6 || !local.initialize({})) return 1;
-    }
+    const bool fresh = std::string_view(argv[argc - 1]) == "--new";
+    if (fresh) --argc;
+    const bool named = std::string_view(argv[6]) == "--noise-key";
+    int first = named ? 8 : 6;
+    if (argc <= first) return 1;
+    NoiseIdentity sender = named ? NoiseIdentity(argv[7]) : NoiseIdentity();
+    if (named) std::cerr << "Peer ID " << sender.peer_id() << '\n';
+    if (fresh && !local.initialize({})) return 1;
     if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
-    NoiseIdentity sender;
     std::deque<PeerSocket> sockets;
     std::vector<std::reference_wrapper<PeerSocket>> peers;
-    for (int i = 6; i < argc; ++i) {
+    for (int i = first; i < argc; ++i) {
         std::string_view route = argv[i];
         int fd;
         if (route.starts_with("tcp:")) {
@@ -152,7 +156,7 @@ static int run(int argc, char** argv) try {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
-                     "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) (yamux:FD | tcp:PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
+                     "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) [--noise-key FILE] (yamux:FD | tcp:PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
                      "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"

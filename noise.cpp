@@ -5,6 +5,7 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
+#include <openssl/pem.h>
 #include <secp256k1.h>
 #include <stdexcept>
 
@@ -142,6 +143,13 @@ Data introduction(Bytes local, Data& identity_field, const Key& identity) {
 NoiseIdentity::NoiseIdentity()
     : key(EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"), EVP_PKEY_free) {
     require(bool(key));
+}
+
+NoiseIdentity::NoiseIdentity(const char* pem) : key(nullptr, EVP_PKEY_free) {
+    std::unique_ptr<BIO, decltype(&BIO_free)> in(BIO_new_file(pem, "r"), BIO_free);
+    require(bool(in));
+    key.reset(PEM_read_bio_PrivateKey(in.get(), nullptr, [](char*, int, int, void*) { return 0; }, nullptr));
+    require(key && EVP_PKEY_is_a(key.get(), "ED25519"));
 }
 
 Hash NoiseIdentity::public_key() const {

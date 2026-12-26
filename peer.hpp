@@ -17,6 +17,7 @@ class NoiseIdentity {
     friend class PeerSocket;
 public:
     NoiseIdentity();
+    explicit NoiseIdentity(const char* pem);
     codec::Hash public_key() const;
     std::string peer_id() const;
 };

@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <chrono>
 #include <ctime>
-#include <thread>
 #include <blst.h>
 #include <boost/json.hpp>
 #include <boost/endian/conversion.hpp>
@@ -1077,7 +1076,8 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
 }
 
 // A17: pick the first genesis boundary at or after entry and beyond the parent.
-static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, uint64_t interval) {
+static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, uint64_t interval,
+    std::span<const std::reference_wrapper<PeerSocket>> peers, const Hash& hash) {
     using namespace std::chrono;
     const uint64_t limit = floor<milliseconds>(system_clock::time_point::max()).time_since_epoch().count();
     if (!interval || parent < genesis || parent > limit / 1000) return {};
@@ -1090,12 +1090,25 @@ static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, 
     if (slot > (limit - start) / interval) return {};
     const auto due = start + slot * interval;
     const sys_time<milliseconds> boundary{milliseconds(due)};
-    while (system_clock::now() < boundary) std::this_thread::sleep_until(boundary);
+    if (peers.empty()) return {};
+    auto& timer = peers.front().get();
+    const auto deadline = timer.deadline;
+    while (system_clock::now() < boundary) {
+        auto left = ceil<steady_clock::duration>(boundary - system_clock::now());
+        auto now = steady_clock::now();
+        timer.deadline = std::min(deadline, now + std::min(left, steady_clock::time_point::max() - now));
+        // Answer transport requests and leave gossip in the existing bounded queue.
+        PeerSocket::next_from(peers, hash, [](const auto&) { return false; });
+        timer.deadline = deadline;
+        if (!timer.expired || steady_clock::now() >= deadline) return {};
+        timer.expired = false;
+    }
     return due / 1000;
 }
 
 std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc, std::optional<uint64_t> slot_time,
-    std::span<const Data> transactions, const std::function<Data(Bytes)>& sign, Batch batch, Data* tip_qc) const {
+    std::span<const Data> transactions, const std::function<Data(Bytes)>& sign, Batch batch, Data* tip_qc,
+    std::span<const std::reference_wrapper<PeerSocket>> peers) const {
     auto index = leader(keys.size(), tenure, current);
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
     if (void_views && current <= void_views->through) return {};
@@ -1123,7 +1136,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     h.fee = *fee;
     auto interval = hs.at("blockIntervalMs").to_number<uint64_t>();
     if (!slot_time) {
-        slot_time = wait_for_slot(zero.time, parent.time, interval);
+        slot_time = wait_for_slot(zero.time, parent.time, interval, peers, local.genesis);
         if (!slot_time) return {};
     } else if (tip_qc && interval && interval % 1000 == 0 && *slot_time >= zero.time) {
         *slot_time -= (*slot_time - zero.time) % (interval / 1000);
@@ -1291,7 +1304,7 @@ std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint64_t current, std::optional<uint64_t> now,
     std::span<const Data> pending, const std::function<Data(Bytes)>& sign, uint32_t push_stream) const {
     Data justify;
-    auto block = build_block(current, {}, now, pending, sign, Batch::contract_pool, &justify);
+    auto block = build_block(current, {}, now, pending, sign, Batch::contract_pool, &justify, peers);
     if (!block) return {};
     const auto at = now ? *now : uint64_t(std::time(nullptr));
     auto vote = propose_peers(peers, *block, current, justify, at, sign, push_stream);

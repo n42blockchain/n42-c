@@ -514,11 +514,18 @@ int main(int argc, char** argv) {
                     Hash last{};
                     auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
                         if (!leading || current > 2) return {};
+                        if (current == 2 && !remote.send_all(frame(0, 1, {}, 2))) return {};
                         grid += ceil<duration<int64_t, std::ratio<8>>>(system_clock::now() - grid);
                         return ProfileVoter::Tick{std::nullopt, {}, 0};
                     };
                     auto stopped = ProfileVoter(live, g).run_views(routes, 0, next, [&](Bytes bytes) {
                         if (system_clock::now() < grid) return Data{};
+                        if (signatures == 4) {
+                            Data queued(65536);
+                            auto n = recv(sockets[1], queued.data(), queued.size(), MSG_DONTWAIT | MSG_PEEK);
+                            if (n <= 0 || std::ranges::search(Bytes(queued).first(n), frame(0, 2, {}, 2)).empty())
+                                return Data{};
+                        }
                         ++signatures;
                         if (bytes.size() == 32 || bytes[7] == 1) return sign(bytes);
                         std::ranges::copy(bytes.subspan(56, 32), last.begin());

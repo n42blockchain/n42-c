@@ -145,7 +145,7 @@ private:
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const;
     std::optional<codec::Data> build_block(uint64_t current, codec::Bytes commit_qc, std::optional<uint64_t> slot_time,
         std::span<const codec::Data> transactions, const std::function<codec::Data(codec::Bytes)>& sign,
-        Batch batch, codec::Data* tip_qc) const;
+        Batch batch, codec::Data* tip_qc, std::span<const std::reference_wrapper<PeerSocket>> peers = {}) const;
 };
 
 struct BlockResult {
