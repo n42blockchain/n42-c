@@ -126,17 +126,28 @@
         CHECK(open().enter_commit(30, final, child) == 31);
         CHECK(open().recover().value().block == id);
     }
-    {
-        auto member = seat(6, "lower");
+    auto second = build(19, 2, first, low);
+    for (bool gossip : {false, true}) {
+        auto member = seat(6, gossip ? "lower-gossip" : "lower");
         CHECK(fs::create_directory(member.directory) && member.initialize({}));
         auto open = [&] { return ProfileVoter(member, chain); };
-        auto second = build(19, 2, first, low);
         auto lock = cert(VotePhase::prepare, 19, block_header(second)->hash);
         CHECK(open().adopt_prepare(1, low, first));
         CHECK(open().adopt_prepare(19, lock, second));
-        auto jump = open().handle_gossip(new_view(20, timeout(19, low)), {}, 19, zero.time + 24, {});
-        CHECK(jump && jump->view == 20);
+        auto tc = timeout(19, low);
+        auto pid = fork();
+        if (pid == 0) {
+            if (gossip) {
+                auto jump = open().handle_gossip(new_view(20, tc), {}, 19, zero.time + 24, {});
+                if (!jump || jump->view != 20) _exit(1);
+            } else if (open().enter_timeout(19, tc) != 20) _exit(1);
+            raise(SIGKILL);
+            _exit(1);
+        }
+        int status{};
+        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
         CHECK(open().reserve_timeout(20).value().high_qc == lock);
+        if (gossip) continue;
         auto other = build(21, 3, first, low);
         auto other_hash = block_header(other)->hash;
         CHECK(open().adopt_prepare(21, cert(VotePhase::prepare, 21, other_hash), other));
