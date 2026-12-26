@@ -3,7 +3,9 @@
 #include "execution.hpp"
 #include "pool.hpp"
 #include <boost/json/value.hpp>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
 
 namespace n42 {
 struct RpcBlock {
@@ -23,8 +25,35 @@ struct RpcLimits {
     uint64_t gas = 30'000'000, request_gas = 240'000'000;
 };
 
-// JSON-RPC over final blocks. The state is the one after the newest block. The caller serializes all calls with
-// changes to the accounts and the pool, and supplies the transport.
+// Shared by the node, which changes the accounts and the pool, and by queries. A change goes before all waiting
+// queries, so it waits for one of them at most.
+class StateLock {
+    std::mutex mutex;
+    std::condition_variable freed;
+    unsigned changes{}; // Waiting ones.
+    bool held{};
+
+public:
+    void lock() {
+        std::unique_lock guard(mutex);
+        ++changes;
+        freed.wait(guard, [&] { return !held; });
+        --changes;
+        held = true;
+    }
+    void lock_query() {
+        std::unique_lock guard(mutex);
+        freed.wait(guard, [&] { return !held && !changes; });
+        held = true;
+    }
+    void unlock() {
+        std::lock_guard guard(mutex);
+        held = false;
+        freed.notify_all();
+    }
+};
+
+// JSON-RPC over final blocks. The state is the one after the newest block. The caller supplies the transport.
 class Rpc {
 public:
     // The accounts outlive this object. Without a pool, transactions are refused.
@@ -35,7 +64,10 @@ public:
     bool add(RpcBlock block);
     std::string answer(std::string_view request);
 
-    // Called with each transaction that the pool took from a caller.
+    // Held for each call of a request, and for each execution of an estimate. With it, several threads may call
+    // `answer`. Hold it to change the accounts or the pool and to call `add`.
+    StateLock* lock{};
+    // Called with each transaction that the pool took from a caller, under the lock.
     std::function<void(codec::Bytes)> publish;
 
 private:
@@ -57,8 +89,8 @@ private:
     const RpcBlock* find(const boost::json::value* block) const;
     const Account& account(const boost::json::array& params, size_t block) const;
     boost::json::value logs(const boost::json::value& filter, Budget& left) const;
-    Execution execute(const boost::json::object& call, const Header& head, uint64_t gas, Budget& left);
-    uint64_t estimate(const boost::json::object& call, const Header& head, Budget& left);
+    Execution execute(const boost::json::object& call, uint64_t gas, Budget& left);
+    uint64_t estimate(const boost::json::object& call, Budget& left);
 };
 
 // Decode a block without checking it against its header.

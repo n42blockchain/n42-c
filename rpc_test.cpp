@@ -4,11 +4,13 @@
 #include "transaction.hpp"
 #include "vm_block.hpp"
 #include <algorithm>
+#include <atomic>
 #include <boost/json.hpp>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <thread>
 
 using namespace n42;
 using namespace n42::codec;
@@ -136,6 +138,28 @@ static int calls() {
     const auto precompiles = twice("0x0000000000000000000000000000000000000004");
     CHECK(precompiles[0].as_object().contains("result"));
     CHECK(precompiles[1].at("error").at("message") == "the calls of this request use too much gas");
+
+    // A change waits for one execution, not for the batch or the estimate it is in.
+    StateLock lock;
+    rpc.lock = &lock;
+    // Runs for a while and wants more gas than it uses.
+    accounts[at(5)].code = unhex("0x5a62989680116100ff57620300005b6001900380600e5700");
+    auto turns = [&](std::string request) {
+        std::atomic_bool done = false;
+        std::string text;
+        std::thread caller([&] { text = rpc.answer(request); done = true; });
+        size_t turns = 0;
+        while (!done) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            std::lock_guard change(lock);
+            accounts[at(1)].nonce = ++turns;
+        }
+        caller.join();
+        return text.find("result") == text.npos ? 0 : turns;
+    };
+    const std::string five = R"("params":[{"to":"0xaa00000000000000000000000000000000000005"}]})", five_call = R"({"id":1,"method":"eth_call",)" + five;
+    CHECK(turns("[" + five_call + "," + five_call + "," + five_call + "," + five_call + "]") >= 4);
+    CHECK(turns(R"({"id":1,"method":"eth_estimateGas",)" + five) >= 4);
     return 0;
 }
 

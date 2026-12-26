@@ -250,6 +250,15 @@ struct CallView : WorldView {
 };
 }
 
+namespace {
+struct Turn {
+    StateLock* lock;
+    explicit Turn(StateLock* l) : lock(l) { if (lock) lock->lock_query(); }
+    ~Turn() { if (lock) lock->unlock(); }
+    Turn(const Turn&) = delete;
+};
+}
+
 struct Rpc::Execution {
     bool success{}, reverted{}, no_gas{};
     uint64_t used{};
@@ -329,6 +338,7 @@ json::value Rpc::answer_one(const json::value& request, Budget& left) {
         const auto* params = fields->if_contains("params");
         if (!method || !method->is_string() || (params && !params->is_array()))
             throw Error{-32600, "expected a method and a parameter list"};
+        const Turn turn(lock);
         if (blocks.empty()) failed("no final block yet");
         out["result"] = call(method->get_string(), params ? params->get_array() : json::array(), left);
     } catch (const Error& e) {
@@ -438,8 +448,8 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         if (!height || *height > head.number) failed("unknown block");
         if (*height != head.number)
             throw Error{4444, "state is only available after block " + std::to_string(head.number)};
-        if (method == "eth_estimateGas") return number(estimate(wanted, head, left));
-        const auto result = execute(wanted, head, limits.gas, left);
+        if (method == "eth_estimateGas") return number(estimate(wanted, left));
+        const auto result = execute(wanted, limits.gas, left);
         if (result.no_gas) failed("intrinsic gas too low");
         if (result.reverted) throw Error{3, "execution reverted", hex(result.output)};
         if (!result.success) failed("execution failed or ran out of gas");
@@ -527,7 +537,8 @@ json::value Rpc::logs(const json::value& value, Budget& left) const {
 }
 
 // Runs an unsigned call in the context of the newest block, on the state after it. Nothing is kept.
-Rpc::Execution Rpc::execute(const json::object& call, const Header& head, uint64_t gas, Budget& left) {
+Rpc::Execution Rpc::execute(const json::object& call, uint64_t gas, Budget& left) {
+    const auto& head = blocks.back().header;
     for (auto name : {"authorizationList", "blobVersionedHashes"})
         if (optional(call, name)) bad(std::string(name) + " is not supported");
     auto amount = [&](std::string_view name) {
@@ -613,19 +624,24 @@ Rpc::Execution Rpc::execute(const json::object& call, const Header& head, uint64
 }
 
 // The least gas that succeeds, or at most 1/64 more.
-uint64_t Rpc::estimate(const json::object& call, const Header& head, Budget& left) {
-    auto most = std::min(limits.gas, head.limit);
+uint64_t Rpc::estimate(const json::object& call, Budget& left) {
+    auto most = std::min(limits.gas, blocks.back().header.limit);
     if (const auto* gas = optional(call, "gas")) most = std::min(most, quantity64(*gas));
-    const auto result = execute(call, head, most, left);
+    const auto result = execute(call, most, left);
     if (result.no_gas) failed("intrinsic gas too low");
     if (result.reverted) throw Error{3, "execution reverted", hex(result.output)};
     if (!result.success) failed("execution failed or ran out of gas");
     // Most calls need what they pay. Others need more on the way, or get a refund.
     auto few = result.used;
-    if (execute(call, head, few, left).success) return few;
+    auto enough = [&](uint64_t gas) {
+        // Let a change in between. The call then goes on after the new block.
+        if (lock) lock->unlock(), lock->lock_query();
+        return execute(call, gas, left).success;
+    };
+    if (enough(few)) return few;
     while (most - few > most / 64) {
         const auto middle = few + (most - few) / 2;
-        (execute(call, head, middle, left).success ? most : few) = middle;
+        (enough(middle) ? most : few) = middle;
     }
     return most;
 }
