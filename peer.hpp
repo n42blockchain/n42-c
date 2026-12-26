@@ -7,6 +7,7 @@
 #include <openssl/evp.h>
 
 namespace n42 {
+enum class PoolResult;
 // E16 hotstuff_consensus payloads. Empty means invalid.
 codec::Data encode_consensus_gossip(codec::Bytes bare);
 codec::Data decode_consensus_gossip(codec::Bytes packet);
@@ -41,16 +42,20 @@ class PeerSocket {
     codec::Data identity_field, remote_key;
     codec::Data local_status;
     std::optional<codec::Hash> gossip_genesis;
-    codec::Data consensus_topic, block_topic, incoming, pushed;
+    codec::Data consensus_topic, block_topic, tx_topic, incoming, pushed;
     codec::Hash pushed_hash{};
     size_t cursor{}, rpc_end{}, scanned{};
     using Clock = std::chrono::steady_clock;
-    Clock::time_point retry[2]{}; // Consensus, decisions. Zero means active.
+    Clock::time_point retry[3]{}; // Consensus, decisions, transactions. Zero means active.
     bool graft(bool subscribe, Clock::time_point now);
     bool scan_controls();
     unsigned controls{}, pushes{}, fields{};
     uint32_t gossip_in{}, gossip_out{};
-    bool wants_blocks{};
+    bool wants_blocks{}, transactions{};
+    std::vector<codec::Data> tx_in;
+    codec::Data tx_out;
+    Clock::time_point tx_reset{};
+    size_t tx_bytes{}, attempts{}, refused{};
     bool stalled{};
     bool send_gossip(codec::Bytes rpc);
     struct Inbound {
@@ -81,7 +86,10 @@ public:
     std::function<std::optional<uint64_t>()> committed_height;
     explicit PeerSocket(int socket) : fd(socket) {}
     PeerSocket(int socket, const codec::Hash& genesis);
-    bool subscribe(uint32_t stream);
+    bool subscribe(uint32_t stream, bool enable_transactions = false);
+    bool has_transactions() const { return !tx_in.empty(); }
+    static void relay_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
+                                   const std::function<PoolResult(codec::Bytes)>& add);
     struct Publication {
         codec::Data packet;
         bool decisions;

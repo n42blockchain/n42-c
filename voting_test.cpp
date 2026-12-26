@@ -15,6 +15,7 @@
 #include "transaction.hpp"
 #include "checkpoint.hpp"
 #include "peer.hpp"
+#include "pool.hpp"
 #include "peer_test_chunk.hpp"
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -509,6 +510,14 @@ int main(int argc, char** argv) {
             auto subscription_rpc = field(0, subscriptions);
             append(subscriptions, field(26, grafts));
             auto join_rpc = field(0, subscriptions);
+            auto tx_name = "/n42/" + hex(Bytes(genesis).first(4)).substr(2) + "/transaction_v2/ssz_snappy";
+            Data tx_topic(tx_name.begin(), tx_name.end()), tx_sub{8, 1};
+            append(tx_sub, field(18, tx_topic));
+            Data with_tx = subscriptions;
+            with_tx.resize(with_tx.size() - field(26, grafts).size());
+            append(with_tx, field(10, tx_sub));
+            append(grafts, field(26, field(10, tx_topic)));
+            append(with_tx, field(26, grafts));
             auto publication = [&](Bytes t, Bytes payload, Bytes prune = {}) {
                 auto msg = field(18, payload);
                 append(msg, field(34, t));
@@ -719,7 +728,7 @@ int main(int argc, char** argv) {
                 fs::resize_file(joining.directory / "confirmed.chk", 1);
                 CHECK(!ProfileVoter(joining, g).recover());
             }
-            auto connect_peer = [&](PeerSocket& client, PeerSocket& remote, int fd) {
+            auto connect_peer = [&](PeerSocket& client, PeerSocket& remote, int fd, bool tx = false) {
                 CHECK(remote.send_all(frame(2, 1, hello)));
                 if (view == 1) {
                     auto newer = line("/meshsub/1.3.0");
@@ -729,15 +738,44 @@ int main(int argc, char** argv) {
                 CHECK(remote.send_all(frame(2, 0, mesh)));
                 CHECK(remote.send_all(frame(2, 0, subscription_rpc)));
                 CHECK(remote.send_all(frame(1, 2, hello)) && remote.send_all(frame(1, 0, mesh)));
-                CHECK(client.subscribe(1));
+                CHECK(client.subscribe(1, tx));
                 CHECK(received(fd, frame(1, 1, {}, 1)) && received(fd, frame(1, 0, hello)) && received(fd, frame(2, 2, {}, 1)));
                 CHECK(received(fd, frame(2, 0, hello)));
                 if (view == 1) CHECK(received(fd, frame(2, 0, line("na"))));
                 CHECK(received(fd, frame(2, 0, mesh)) && received(fd, frame(1, 0, mesh)));
                 // Only forward mesh traffic after both topic grafts.
-                CHECK(received(fd, frame(1, 0, join_rpc)));
+                CHECK(received(fd, frame(1, 0, tx ? field(0, with_tx) : join_rpc)));
                 return 0;
             };
+            if (view == 1) {
+                int a[2], b[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, a) && !socketpair(AF_UNIX, SOCK_STREAM, 0, b));
+                PeerSocket source(a[0], genesis), sender(a[1]), sink(b[0], genesis), reader(b[1]);
+                CHECK(!connect_peer(source, sender, a[1], true) && !connect_peer(sink, reader, b[1], true));
+                std::array routes{std::ref(source), std::ref(sink)};
+                std::vector<Data> batch(256, Data{2});
+                batch.front() = {1};
+                auto repeated = frame(2, 0, publication(tx_topic, encode_tx_gossip(batch)));
+                auto vote = encode_consensus_gossip(packet(2, h.hash, {}, sign(*prepare)));
+                CHECK(sender.send_all(repeated) && sender.send_all(repeated));
+                CHECK(sender.send_all(frame(2, 0, publication(topic, vote))));
+                source.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                auto result = PeerSocket::next_from(routes, genesis, {});
+                CHECK(result && result->packet == vote);
+                unsigned calls = 0;
+                PeerSocket::relay_transactions(routes, [&](Bytes raw) {
+                    ++calls;
+                    return raw.front() == 1 ? PoolResult::added : PoolResult::invalid;
+                });
+                CHECK(calls == 17);
+                sink.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+                CHECK(!sink.next_publication(genesis) && sink.expired);
+                batch.resize(1);
+                CHECK(received(b[1], frame(1, 0, publication(tx_topic, encode_tx_gossip(batch)))));
+                unsigned char extra;
+                CHECK(recv(a[1], &extra, 1, MSG_DONTWAIT) < 0 && recv(b[1], &extra, 1, MSG_DONTWAIT) < 0);
+                for (int fd : {a[0], a[1], b[0], b[1]}) close(fd);
+            }
             if (view == 1) {
                 // A subscribed peer receives the body once on the block topic, after the vote.
                 int link[2];

@@ -1,4 +1,5 @@
 #include "peer.hpp"
+#include "pool.hpp"
 #include "voting.hpp"
 #include <algorithm>
 #include <bit>
@@ -800,11 +801,12 @@ bool PeerSocket::scan_controls() {
                 if (tag != 34) continue;
                 uint64_t seconds = 0;
                 if (!read_prune(prune, topic, seconds)) return false;
-                bool decision = std::ranges::equal(topic, decisions);
-                if (!decision && !std::ranges::equal(topic, consensus_topic)) continue;
+                unsigned index = std::ranges::equal(topic, decisions) ? 1 :
+                                 transactions && std::ranges::equal(topic, tx_topic) ? 2 : 0;
+                if (!index && !std::ranges::equal(topic, consensus_topic)) continue;
                 // Match n42-ra's default and one-hour cap. A second PRUNE can extend the wait.
                 auto wait = std::chrono::seconds(seconds ? std::min<uint64_t>(seconds, 3600) : 60);
-                retry[decision] = std::max(retry[decision], Clock::now() + wait);
+                retry[index] = std::max(retry[index], Clock::now() + wait);
             }
         }
         scanned = pos + n;
@@ -817,6 +819,8 @@ PeerSocket::PeerSocket(int socket, const Hash& genesis) : fd(socket), gossip_gen
     boost::algorithm::hex_lower(genesis.begin(), genesis.begin() + 4, std::back_inserter(name));
     auto blocks = name + "/block/ssz_snappy";
     block_topic.assign(blocks.begin(), blocks.end());
+    auto tx = name + "/transaction_v2/ssz_snappy";
+    tx_topic.assign(tx.begin(), tx.end());
     name += "/hotstuff_consensus/ssz_snappy";
     consensus_topic.assign(name.begin(), name.end());
 }
@@ -837,12 +841,13 @@ bool PeerSocket::send_gossip(Bytes rpc) {
     return PeerStream(*this, gossip_out).write(frame);
 }
 
-bool PeerSocket::subscribe(uint32_t stream) {
+bool PeerSocket::subscribe(uint32_t stream, bool enable_transactions) {
     if (!gossip_genesis || gossip_out || !(stream & 1) ||
         !PeerStream(*this, stream).negotiate("/meshsub/1.2.0")) return false;
     // On macOS MSG_DONTWAIT alone can still wait for SO_SNDTIMEO on a short write.
     timeval limit{0, 20000};
     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit)) return false;
+    transactions = enable_transactions;
     gossip_out = stream;
     gossip_writer().credit = (256 << 10) - 36; // Both multistream lines.
     return graft(true, Clock::now());
@@ -850,15 +855,15 @@ bool PeerSocket::subscribe(uint32_t stream) {
 
 bool PeerSocket::graft(bool subscribe, Clock::time_point now) {
     Data rpc, control;
-    for (bool decision : {false, true}) {
-        if (!subscribe && can_publish(decision)) continue;
-        auto topic = decision ? Data(decisions.begin(), decisions.end()) : consensus_topic;
+    for (unsigned index = 0; index < (transactions ? 3u : 2u); ++index) {
+        if (!subscribe && retry[index] == Clock::time_point{}) continue;
+        auto topic = index == 1 ? Data(decisions.begin(), decisions.end()) : index == 2 ? tx_topic : consensus_topic;
         if (subscribe) {
             Data sub{8, 1};
             put_field(sub, 18, topic);
             put_field(rpc, 10, sub);
         }
-        if (retry[decision] > now) continue;
+        if (retry[index] > now) continue;
         Data graft;
         put_field(graft, 10, topic);
         put_field(control, 26, graft);
@@ -868,6 +873,55 @@ bool PeerSocket::graft(bool subscribe, Clock::time_point now) {
     for (auto& due : retry)
         if (due <= now) due = {};
     return true;
+}
+
+static Data publication(Bytes topic, Bytes packet) {
+    Data message, rpc, frame;
+    put_field(message, 18, packet);
+    put_field(message, 34, topic);
+    put_field(rpc, 18, message);
+    put_length(frame, rpc.size());
+    append(frame, rpc);
+    return frame;
+}
+
+// Called between views. Do not recover transaction signers in the gossip reader.
+void PeerSocket::relay_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
+                                    const std::function<PoolResult(Bytes)>& add) {
+    size_t budget = batch_count;
+    auto now = Clock::now();
+    for (PeerSocket& source : peers) {
+        if (source.tx_in.empty()) continue;
+        if (now >= source.tx_reset) {
+            source.tx_reset = now + std::chrono::seconds(1);
+            source.attempts = source.refused = 0;
+        }
+        for (const auto& packet : source.tx_in) {
+            if (!budget || source.refused >= 16 || source.attempts >= batch_count) break;
+            auto decoded = decode_tx_gossip(packet);
+            if (decoded.empty()) { ++source.refused; --budget; continue; }
+            std::vector<Data> accepted;
+            for (auto& tx : decoded) {
+                if (!budget || source.refused >= 16 || source.attempts >= batch_count) break;
+                --budget;
+                ++source.attempts;
+                auto result = add(tx);
+                if (result == PoolResult::added) accepted.push_back(std::move(tx));
+                else if (result != PoolResult::known) ++source.refused;
+            }
+            if (accepted.empty()) continue;
+            auto encoded = encode_tx_gossip(accepted);
+            if (encoded.empty()) continue;
+            auto frame = publication(source.tx_topic, encoded);
+            for (PeerSocket& peer : peers) {
+                if (&peer != &source && peer.transactions && !peer.disconnected &&
+                    peer.retry[2] == Clock::time_point{} && peer.tx_out.size() + frame.size() <= 320 << 10)
+                    append(peer.tx_out, frame);
+            }
+        }
+        source.tx_in.clear();
+        source.tx_bytes = 0;
+    }
 }
 
 bool PeerSocket::publish_vote(Bytes packet, bool decision) {
@@ -925,6 +979,15 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         for (size_t i = 0; i < peers.size(); ++i) {
             PeerSocket& peer = peers[i];
             sockets[i].events = POLLIN;
+            auto& writer = peer.gossip_writer();
+            if (!writer.id && !peer.tx_out.empty()) {
+                if (!peer.stalled && peer.retry[2] == Clock::time_point{}) {
+                    writer.id = peer.gossip_out;
+                    writer.outgoing = std::make_shared<Data>(std::move(peer.tx_out));
+                    writer.progress = now;
+                }
+                peer.tx_out.clear();
+            }
             for (auto& slot : peer.inbound) {
                 if (slot.progress == Clock::time_point{}) continue;
                 auto due = slot.progress + std::chrono::seconds(2);
@@ -1042,6 +1105,14 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
             else if (tag == 34 && topic.empty()) topic = value;
             else return {}; // No author, sequence number, signature or key.
         }
+        if (transactions && std::ranges::equal(topic, tx_topic)) {
+            fields = 0;
+            if (tx_in.size() < batch_count && packet.size() <= (320 << 10) - tx_bytes) {
+                tx_in.emplace_back(packet.begin(), packet.end());
+                tx_bytes += packet.size();
+            }
+            continue;
+        }
         bool decision = std::ranges::equal(topic, decisions);
         if (!decision && !std::ranges::equal(topic, consensus_topic)) continue;
         if (packet.empty() || packet.size() > 65536) return {};
@@ -1137,15 +1208,7 @@ void PeerSocket::queue_push(std::span<const std::reference_wrapper<PeerSocket>> 
         auto& writer = peer.gossip_writer();
         if (!peer.can_publish()) continue;
         if (peer.wants_blocks && !writer.id) {
-            if (!publication) {
-                Data message, rpc;
-                put_field(message, 18, raw_snappy(block));
-                put_field(message, 34, peer.block_topic);
-                put_field(rpc, 18, message);
-                publication = std::make_shared<Data>();
-                put_length(*publication, rpc.size());
-                append(*publication, rpc);
-            }
+            if (!publication) publication = std::make_shared<Data>(n42::publication(peer.block_topic, raw_snappy(block)));
             writer.id = peer.gossip_out;
             writer.outgoing = publication;
             writer.progress = Clock::now();
