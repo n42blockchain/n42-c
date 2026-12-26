@@ -59,6 +59,7 @@ class PeerSocket {
     bool wants_blocks{}, transactions{};
     std::vector<codec::Data> tx_in;
     codec::Data tx_out;
+    void queue_transactions(codec::Bytes frame);
     Clock::time_point tx_reset{};
     size_t tx_bytes{}, attempts{}, refused{};
     codec::Data unsent;
@@ -98,6 +99,8 @@ public:
     PeerSocket(int socket, const codec::Hash& genesis);
     bool subscribe(uint32_t stream, bool enable_transactions = false);
     bool has_transactions() const { return !tx_in.empty(); }
+    // Offers a local transaction to this peer. It is dropped if the topic is off or the queue is full.
+    void queue_transaction(codec::Bytes raw);
     static void relay_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
                                    const std::function<PoolResult(codec::Bytes)>& add);
     struct Publication {

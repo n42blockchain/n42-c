@@ -984,14 +984,23 @@ void PeerSocket::relay_transactions(std::span<const std::reference_wrapper<PeerS
             if (encoded.empty()) continue;
             auto frame = publication(source.tx_topic, encoded);
             for (PeerSocket& peer : peers) {
-                if (&peer != &source && peer.transactions && !peer.disconnected &&
-                    peer.retry[2] == Clock::time_point{} && peer.tx_out.size() + frame.size() <= 320 << 10)
-                    append(peer.tx_out, frame);
+                if (&peer != &source) peer.queue_transactions(frame);
             }
         }
         source.tx_in.clear();
         source.tx_bytes = 0;
     }
+}
+
+void PeerSocket::queue_transactions(Bytes frame) {
+    if (transactions && !disconnected && retry[2] == Clock::time_point{} && tx_out.size() + frame.size() <= 320 << 10)
+        append(tx_out, frame);
+}
+
+void PeerSocket::queue_transaction(Bytes raw) {
+    const Data one(raw.begin(), raw.end());
+    auto packet = encode_tx_gossip({&one, 1});
+    if (!packet.empty()) queue_transactions(publication(tx_topic, packet));
 }
 
 bool PeerSocket::publish_vote(Bytes packet, bool decision) {

@@ -16,7 +16,8 @@ using namespace std::chrono_literals;
 #define CHECK(x) do { if (!(x)) { std::cerr << "Failed line " << __LINE__ << '\n'; return 1; } } while (0)
 
 static const Hash genesis = [] { Hash h; h.fill(7); return h; }();
-static const std::string votes = "/n42/07070707/hotstuff_consensus/ssz_snappy", blocks = "/n42/07070707/block/ssz_snappy";
+static const std::string votes = "/n42/07070707/hotstuff_consensus/ssz_snappy", blocks = "/n42/07070707/block/ssz_snappy",
+                         transactions = "/n42/07070707/transaction_v2/ssz_snappy";
 
 static void add(Data& to, Bytes bytes) { to.insert(to.end(), bytes.begin(), bytes.end()); }
 static Data text(std::string_view s) { return Data(s.begin(), s.end()); }
@@ -55,7 +56,7 @@ static Data publication(const std::string& topic, Bytes packet) {
 struct Link {
     int fd[2];
     std::unique_ptr<PeerSocket> node, remote;
-    Link() {
+    explicit Link(bool with_transactions = false) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) std::abort();
         const timeval limit{5, 0};
         for (int option : {SO_RCVTIMEO, SO_SNDTIMEO}) setsockopt(fd[0], SOL_SOCKET, option, &limit, sizeof limit);
@@ -66,7 +67,7 @@ struct Link {
         const auto hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
         for (const auto& part : {frame(2, 1, hello), frame(2, 0, mesh), frame(2, 0, sized(field(10, join))),
                                  frame(1, 2, hello), frame(1, 0, mesh)}) remote->send_all(part);
-        if (!node->subscribe(1)) std::abort();
+        if (!node->subscribe(1, with_transactions)) std::abort();
         run(50ms);
         unsigned char greeting[4096];
         while (recv(fd[1], greeting, sizeof greeting, MSG_DONTWAIT) > 0) {}
@@ -164,9 +165,39 @@ static int lost_route() {
     return 0;
 }
 
+// The loop sends a local transaction on its topic. The queue is bounded and closed without a subscription.
+static int local_transaction() {
+    Link on(true), off;
+    const Data raw{2, 1, 2, 3};
+    on.node->queue_transaction(raw);
+    on.node->queue_transaction({});
+    off.node->queue_transaction(raw);
+    on.run(50ms);
+    off.run(50ms);
+    auto got = on.next();
+    CHECK(got && got->stream == 1 && got->body == publication(transactions, encode_tx_gossip({&raw, 1})));
+    unsigned char extra;
+    CHECK(recv(on.fd[1], &extra, 1, MSG_DONTWAIT) < 0 && recv(off.fd[1], &extra, 1, MSG_DONTWAIT) < 0);
+    for (int i = 0; i < 100'000; ++i) on.node->queue_transaction(raw);
+    const auto details = on.node->drop_details();
+    const auto queued = std::stoul(details.substr(details.find("waiting_bytes=") + 14));
+    CHECK(queued > 319 << 10 && queued <= 320 << 10);
+    size_t bytes = 0;
+    auto reading = background([&] {
+        while (auto more = on.next()) bytes += more->body.size();
+    });
+    on.run(300ms);
+    CHECK(!on.node->disconnected);
+    on.hang_up();
+    reading.get();
+    // This peer grants one default window and no more.
+    CHECK(bytes > 200 << 10 && bytes <= 256 << 10);
+    return 0;
+}
+
 int main() {
     std::vector<std::future<int>> all;
-    for (auto* one : {late_answer, busy_lookup, lost_route}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {late_answer, busy_lookup, lost_route, local_transaction}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;
