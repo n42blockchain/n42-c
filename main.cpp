@@ -15,12 +15,16 @@
 #include "seal.hpp"
 #include "checkpoint.hpp"
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <future>
 #include <list>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <vector>
 #include <sstream>
@@ -64,6 +68,19 @@ static bool endpoint(std::string_view route, sockaddr_in& address) {
     if (!number(route, port)) return false;
     address.sin_port = htons(port);
     return true;
+}
+
+static bool keepalive(int fd) {
+#ifdef __APPLE__
+    constexpr int idle = TCP_KEEPALIVE;
+#else
+    constexpr int idle = TCP_KEEPIDLE;
+#endif
+    int one = 1, probes = 2;
+    return !setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one) &&
+           !setsockopt(fd, IPPROTO_TCP, idle, &one, sizeof one) &&
+           !setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &one, sizeof one) &&
+           !setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof probes);
 }
 
 static int open_tcp(std::string_view route) {
@@ -153,60 +170,12 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         ~Connection() { if (owned >= 0) close(owned); }
     };
     using Link = std::unique_ptr<Connection>;
-    auto open_peer = [&](std::string_view route, const codec::Data& pin, std::optional<uint64_t> committed) -> Link {
-        if (!committed) return {};
-        int fd;
-        if (pin.empty()) {
-            if (!number(route.substr(6), fd) || fd < 3 || !deadlines(fd)) return {};
-        } else if ((fd = open_tcp(route)) < 0) return {};
-        Link link;
-        if (route.starts_with("listen:")) {
-            struct Attempt {
-                Link connection;
-                std::future<bool> authenticated;
-                // Wake the worker before its future joins and the descriptor closes.
-                ~Attempt() { if (connection) shutdown(connection->owned, SHUT_RDWR); }
-            };
-            std::list<Attempt> pending;
-            Connection listener{fd, PeerSocket(fd, hash)};
-            pollfd event{fd, POLLIN, 0};
-            auto until = steady_clock::now() + seconds(5);
-            while (!link) {
-                auto left = duration_cast<milliseconds>(until - steady_clock::now()).count();
-                if (left <= 0 || poll(&event, 1, pending.empty() ? left : std::min<int64_t>(left, 10)) < 0)
-                    return {};
-                for (auto it = pending.begin(); it != pending.end();) {
-                    auto& attempt = *it;
-                    if (attempt.authenticated.wait_for(seconds(0)) != std::future_status::ready) {
-                        ++it;
-                        continue;
-                    }
-                    if (attempt.authenticated.get()) {
-                        link = std::move(attempt.connection);
-                        break;
-                    }
-                    it = pending.erase(it);
-                }
-                if (link || !(event.revents & POLLIN)) continue;
-                int client = accept(fd, nullptr, nullptr);
-                if (client < 0) return {};
-                if (pending.size() == 32) pending.pop_front();
-                auto& attempt = pending.emplace_back();
-                attempt.connection.reset(new Connection{client, PeerSocket(client, hash)});
-                attempt.authenticated = std::async(std::launch::async, [&, client, connection = attempt.connection.get()] {
-                    try { return deadlines(client) && connection->peer.noise(pin, sender, true); }
-                    catch (const std::runtime_error&) { return false; }
-                });
-            }
-        } else {
-            link.reset(new Connection{pin.empty() ? -1 : fd, PeerSocket(fd, hash)});
-            if (!pin.empty() && !link->peer.noise(pin, sender)) return {};
-        }
-        auto& peer = link->peer;
-        auto height = peer_status(peer, hash, *committed, true);
-        if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5)) return {};
-        link->height = *height;
-        return link;
+    auto negotiate = [&](Connection& connection, uint64_t committed) {
+        auto& peer = connection.peer;
+        auto height = peer_status(peer, hash, committed, true);
+        if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5)) return false;
+        connection.height = *height;
+        return true;
     };
     struct Route {
         std::string_view address;
@@ -214,6 +183,36 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         Link link;
         std::future<Link> pending;
         steady_clock::time_point retry_at{};
+    };
+    auto open_peer = [&](const Route& route, std::optional<uint64_t> committed) -> Link {
+        if (!committed) return {};
+        int fd;
+        if (route.pin.empty()) {
+            if (!number(route.address.substr(6), fd) || fd < 3 || !deadlines(fd)) return {};
+        } else if ((fd = open_tcp(route.address)) < 0) return {};
+        Link link(new Connection{route.pin.empty() ? -1 : fd, PeerSocket(fd, hash)});
+        if (!route.pin.empty() && (!keepalive(fd) || !link->peer.noise(route.pin, sender))) return {};
+        if (!negotiate(*link, *committed)) return {};
+        return link;
+    };
+    struct Attempt {
+        Link connection;
+        std::future<bool> ready;
+        ~Attempt() { if (connection) shutdown(connection->owned, SHUT_RDWR); }
+    };
+    struct Listener {
+        int fd{-1};
+        std::vector<codec::Bytes> pins;
+        std::list<Attempt> pending;
+        std::mutex mutex;
+        std::optional<uint64_t> height;
+        std::atomic_bool closing{};
+        std::future<void> accepting;
+        ~Listener() {
+            closing = true;
+            if (accepting.valid()) accepting.wait();
+            if (fd >= 0) close(fd);
+        }
     };
     std::vector<Route> routes;
     bool retry = !stop;
@@ -228,16 +227,76 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (route.pin.size() != 32 && route.pin.size() != 33) return 1;
     }
     if (retry && !void_views && !fresh && !voter.recover()) return 1;
+    std::map<std::string_view, Listener> listeners;
+    for (auto& route : routes) {
+        if (!route.address.starts_with("listen:")) continue;
+        auto& listener = listeners[route.address];
+        if (listener.fd < 0) {
+            listener.fd = open_tcp(route.address);
+            if (listener.fd < 0 || fcntl(listener.fd, F_SETFL, O_NONBLOCK) < 0) return 1;
+        }
+        if (std::ranges::any_of(listener.pins, [&](auto p) { return std::ranges::equal(p, route.pin); })) return 1;
+        listener.pins.push_back(route.pin);
+    }
+    // Accept while the voting thread waits for a block. Only that thread reads the vote record.
+    for (auto& [address, listener] : listeners) {
+        listener.height = local.height();
+        listener.accepting = std::async(std::launch::async, [&, range = void_views] {
+            pollfd event{listener.fd, POLLIN, 0};
+            while (!listener.closing) {
+                if (poll(&event, 1, 100) <= 0) continue;
+                int fd = accept(listener.fd, nullptr, nullptr);
+                if (fd < 0) continue;
+                std::lock_guard guard(listener.mutex);
+                if (listener.pending.size() >= 32) { close(fd); continue; }
+                auto& attempt = listener.pending.emplace_back();
+                attempt.connection.reset(new Connection{fd, PeerSocket(fd, hash)});
+                attempt.ready = std::async(std::launch::async, [&, fd, range, committed = listener.height,
+                    pins = std::span(listener.pins), link = attempt.connection.get()] {
+                    void_views = range;
+                    try {
+                        return committed && fcntl(fd, F_SETFL, 0) == 0 && deadlines(fd) && keepalive(fd) &&
+                               link->peer.noise(pins, sender, true) && negotiate(*link, *committed);
+                    } catch (const std::runtime_error&) { return false; }
+                });
+            }
+        });
+    }
+    auto incoming = [&] {
+        bool added = false;
+        if (listeners.empty()) return false;
+        auto height = local.height();
+        for (auto& [address, listener] : listeners) {
+            std::lock_guard guard(listener.mutex);
+            listener.height = height;
+            auto& pending = listener.pending;
+            for (auto it = pending.begin(); it != pending.end();) {
+                if (it->ready.wait_for(seconds(0)) != std::future_status::ready) { ++it; continue; }
+                if (it->ready.get()) {
+                    auto pin = it->connection->peer.remote_pin();
+                    for (auto& route : routes) {
+                        if (route.address == address && !route.link && std::ranges::equal(route.pin, pin)) {
+                            route.link = std::move(it->connection);
+                            added = true;
+                            break;
+                        }
+                    }
+                }
+                it = pending.erase(it);
+            }
+        }
+        return added;
+    };
     // Only connection setup runs off the voting thread. Transfer a fully negotiated socket once.
     auto refresh = [&] {
-        bool added = false;
+        bool added = incoming();
         for (auto& route : routes) {
-            if (route.link) continue;
+            if (route.link || route.address.starts_with("listen:")) continue;
             if (!route.pending.valid()) {
                 if (steady_clock::now() >= route.retry_at)
                     route.pending = std::async(std::launch::async, [&, range = void_views, committed = local.height()] {
                         void_views = range;
-                        try { return open_peer(route.address, route.pin, committed); }
+                        try { return open_peer(route, committed); }
                         catch (const std::runtime_error&) { return Link{}; }
                     });
             } else if (route.pending.wait_for(seconds(0)) == std::future_status::ready) {
@@ -265,7 +324,14 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         std::vector<std::reference_wrapper<PeerSocket>> peers;
         std::vector<ProfileVoter::Source> sources;
         for (auto& route : routes) {
-            if (!retry && !(route.link = open_peer(route.address, route.pin, local.height()))) return 1;
+            if (!retry && route.address.starts_with("listen:")) {
+                auto until = steady_clock::now() + seconds(5);
+                while (!route.link && steady_clock::now() < until) {
+                    incoming();
+                    if (!route.link) std::this_thread::sleep_for(milliseconds(10));
+                }
+                if (!route.link) return 1;
+            } else if (!retry && !(route.link = open_peer(route, local.height()))) return 1;
             if (!route.link) continue;
             voter.serve(route.link->peer);
             peers.emplace_back(route.link->peer);

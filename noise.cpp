@@ -186,8 +186,12 @@ Data PeerSocket::read_packet() {
 }
 
 bool PeerSocket::noise(Bytes identity, const NoiseIdentity& sender, bool accept) {
+    return noise(std::span(&identity, 1), sender, accept);
+}
+
+bool PeerSocket::noise(std::span<const Bytes> pins, const NoiseIdentity& sender, bool accept) {
     responder = accept;
-    if (encrypted || (identity.size() != 32 && identity.size() != 33) ||
+    if (encrypted || pins.empty() || std::ranges::any_of(pins, [](Bytes p) { return p.size() != 32 && p.size() != 33; }) ||
         !PeerStream(*this).negotiate("/noise")) return false;
     constexpr std::string_view name = "Noise_XX_25519_ChaChaPoly_SHA256";
     Hash chain;
@@ -238,7 +242,7 @@ bool PeerSocket::noise(Bytes identity, const NoiseIdentity& sender, bool accept)
     mix(sealed);
     key = derive(chain, agree(ephemeral, remote));
     auto payload = crypt(false, key, 0, transcript, reply.subspan(48));
-    if (!authenticated(identity, remote, payload)) return false;
+    if (!std::ranges::any_of(pins, [&](Bytes pin) { return authenticated(pin, remote, payload); })) return false;
     remote_key.assign(payload.begin() + 2, payload.begin() + 2 + payload[1]);
     mix(reply.subspan(48));
     if (!responder && !send_identity({}, 1)) return false;

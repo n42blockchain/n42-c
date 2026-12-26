@@ -104,6 +104,8 @@ public:
     PeerSocket(const PeerSocket&) = delete;
     PeerSocket& operator=(const PeerSocket&) = delete;
     bool noise(codec::Bytes identity, const NoiseIdentity& sender = NoiseIdentity{}, bool accept = false);
+    bool noise(std::span<const codec::Bytes> pins, const NoiseIdentity& sender, bool accept);
+    codec::Bytes remote_pin() const { return encrypted ? codec::Bytes(remote_key).subspan(4) : codec::Bytes{}; }
     // Keep local streams odd internally. A yamux responder uses even IDs on the wire.
     uint32_t stream_id(uint32_t id) const {
         if (!responder || !id) return id;
