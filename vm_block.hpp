@@ -6,6 +6,13 @@
 namespace n42 {
 class PeerSocket;
 class Pool;
+
+// Read the same clock as the slot wait, including immediately after a second boundary.
+inline uint64_t wall_seconds() {
+    using namespace std::chrono;
+    return floor<seconds>(system_clock::now()).time_since_epoch().count();
+}
+
 struct ReplayVM {
     explicit ReplayVM(uint64_t chain) : chain_id(chain) {}
     explicit ReplayVM(const boost::json::object& genesis, bool record = false, bool snapshots = false);
