@@ -336,10 +336,12 @@ int main(int argc, char** argv) {
             CHECK(prepare);
             auto [other, conflict] = build(16, false);
             CHECK(!reserve(other, conflict));
-            auto quorum = [&](Bytes message, const Hash& hash) {
+            auto quorum = [&](Bytes message, const Hash& hash, std::span<const blst_scalar> voters = {}) {
+                if (voters.empty()) voters = secrets;
+                unsigned count = quorum_size(voters.size());
                 blst_p2 aggregate{};
-                for (unsigned i = 0; i < 3; ++i) {
-                    secret = secrets[i];
+                for (unsigned i = 0; i < count; ++i) {
+                    secret = voters[i];
                     blst_p2_affine sig;
                     auto bytes = sign(message);
                     blst_p2_uncompress(&sig, bytes.data());
@@ -353,8 +355,8 @@ int main(int argc, char** argv) {
                 qc[44] = 96;
                 blst_p2_compress(qc.data() + 48, &aggregate);
                 qc[144] = 3;
-                qc[148] = 4;
-                qc[150] = 7;
+                qc[148] = voters.size();
+                qc[150] = (1u << count) - 1;
                 return qc;
             };
             auto qc = quorum(*prepare, h.hash);
@@ -497,6 +499,7 @@ int main(int argc, char** argv) {
             if (view == 1) {
 #include "bad_child_test.hpp"
 #include "branch_test.hpp"
+#include "replace_branch_test.hpp"
 #include "transfer_limits_test.hpp"
                 RoundOne isolated{dir / "execution", vm.chain_id, genesis, a.voter_key};
                 CHECK(fs::create_directory(isolated.directory) && isolated.initialize({}));
@@ -2531,7 +2534,9 @@ int main(int argc, char** argv) {
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
                     CHECK(result && result->view == (current == 2 ? 4 : current) && result->vote.empty());
                     CHECK(!signatures && ProfileVoter(refused, g).recover().value().block == genesis);
-                    CHECK(!ProfileVoter(refused, g).enter_commit(4, rival_qc, conflict));
+                    auto equal = current == 1 ? quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, 1, other.hash),
+                                                      other.hash) : rival_qc;
+                    CHECK(!ProfileVoter(refused, g).enter_commit(4, equal, conflict));
                     CHECK(ProfileVoter(refused, g).reserve_timeout(result->view).value().high_qc == high);
                     CHECK(ProfileVoter(refused, g).enter_commit(4, current == 1 ? decision : final_qc, block) == 4);
                     CHECK(ProfileVoter(refused, g).recover().value().block == h.hash);

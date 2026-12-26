@@ -198,10 +198,18 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     if (lock) *lock = highest;
     if (build) build->high = high.empty() ? build->commit : std::move(high);
     Hash head = highest.block;
+    Data prior;
     const auto saved = blocks.size();
     if (!candidate.empty() && !(saved && std::ranges::equal(blocks.back(), candidate))) {
         auto h = block_header(candidate);
-        if (!h || h->parent != head) return {};
+        if (!h) return {};
+        // Truncate only the replay copy. The durable branch changes after QC verification.
+        while (h->parent != head) {
+            if (head == tip->block || blocks.empty()) return {};
+            head = block_header(blocks.back())->parent;
+            if (prior.empty()) prior = std::move(blocks.back());
+            blocks.pop_back();
+        }
         blocks.emplace_back(candidate.begin(), candidate.end());
         head = h->hash;
     }
@@ -230,7 +238,6 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
         }, anchor ? &*anchor : nullptr)) return {};
     if (build) build->vm.emplace(std::move(vm));
     // Under the write lock accept only the revalidated lock or the exact new body.
-    Data prior;
     if (saved && saved < blocks.size()) prior = std::move(blocks[saved - 1]);
     voter.import_block = [prior = std::move(prior), last = std::move(blocks.back()), head,
                           parent = highest.block](Bytes raw) -> std::optional<Hash> {
@@ -541,7 +548,6 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             hash = cert->block;
             // AM48 1.2: adopt a higher QC before waiting for another sender.
             if (count < quorum_size(keys.size())) {
-                // An outstanding lock allows only the same body for a later QC.
                 if (block.empty()) block = source->proposal_block(lookup_stream, hash);
                 auto next = adopt_high(current, *cert, qc, block, phase);
                 if (!next) return {};
@@ -757,7 +763,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         Data block;
         if (timeout->high && timeout->high->block != tip->block) {
             // Replay checked the outstanding body. A later HighQC can certify it again.
-            block = local.locked_block(std::nullopt, false);
+            block = local.locked_block(timeout->high->block);
             if (block.empty()) {
                 if (!lookup) return {};
                 block = lookup(timeout->high->block);

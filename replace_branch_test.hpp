@@ -1,0 +1,122 @@
+// Seven members. Only seats 5 and 6 learn the first branch before the other five certify its rival.
+{
+    auto chain = g;
+    auto& config = chain.at("config").as_object();
+    config["chainId"] = 7742;
+    auto& validators = config.at("hotstuff").at("validators").as_array();
+    std::array<blst_scalar, 7> keys;
+    std::ranges::copy(secrets, keys.begin());
+    for (unsigned i = 4; i < keys.size(); ++i) {
+        Hash seed{42, static_cast<unsigned char>(i)};
+        blst_keygen(&keys[i], seed.data(), seed.size(), nullptr, 0);
+        blst_sk_to_pk_in_g1(&pk, &keys[i]);
+        Data pub(48);
+        blst_p1_compress(pub.data(), &pk);
+        validators.emplace_back(boost::json::object{{"address", hex(Address{42, static_cast<unsigned char>(i)})},
+                                                     {"blsKey", hex(pub)}});
+    }
+    chain["extraData"] = hex(config_digest(config).value());
+    auto zero = decode_header(block_zero(chain).value()).value();
+    auto seat = [&](unsigned i, std::string name) {
+        return RoundOne{dir / ("replace-" + name), 7742, zero.hash, unhex(validators[i].at("blsKey").as_string())};
+    };
+    auto cert = [&](VotePhase phase, unsigned char at, const Hash& hash) {
+        auto msg = vote_message(phase, 7742, zero.hash, at, hash);
+        auto qc = quorum(msg, hash, keys);
+        qc[0] = at;
+        return qc;
+    };
+    auto build = [&](unsigned at, unsigned slot, Bytes parent, Bytes proof) {
+        auto member = seat(at / 10, "leader-" + std::to_string(at));
+        if (!fs::create_directory(member.directory) || !member.initialize({})) return Data{};
+        ProfileVoter v(member, chain);
+        if (!proof.empty() && !v.adopt_prepare(at, proof, parent)) return Data{};
+        secret = keys[at / 10];
+        return v.build_empty_block(at, proof, zero.time + 8 * slot, sign).value();
+    };
+    auto first = build(1, 1, {}, {});
+    auto first_hash = block_header(first)->hash;
+    auto low = cert(VotePhase::prepare, 1, first_hash);
+    auto old = build(10, 2, first, low);
+    auto old_qc = cert(VotePhase::prepare, 10, block_header(old)->hash);
+    auto rival = build(20, 3, {}, {});
+    auto hash = block_header(rival)->hash;
+    auto high = cert(VotePhase::prepare, 20, hash);
+    auto child = build(30, 4, rival, high);
+    auto id = block_header(child)->hash;
+    auto prepared = cert(VotePhase::prepare, 30, id);
+    auto final = cert(VotePhase::commit, 30, id);
+    secret = keys[3];
+    auto sig = sign(vote_message(VotePhase::proposal, 7742, zero.hash, 30, id));
+    auto offer = packet(1, id, high, sig, {}, 30);
+    for (unsigned mode = 0; mode < 9; ++mode) {
+        auto member = seat(5 + mode % 2, std::to_string(mode));
+        CHECK(fs::create_directory(member.directory) && member.initialize({}));
+        auto open = [&] { return ProfileVoter(member, chain); };
+        CHECK(open().adopt_prepare(1, low, first));
+        if (mode >= 3) CHECK(open().adopt_prepare(10, old_qc, old));
+        secret = keys[5 + mode % 2];
+        auto lookup = [&](const Hash& value) { return value == hash ? rival : value == id ? child : Data{}; };
+        auto crash = [&](const char* file, auto write) {
+            auto pid = fork();
+            if (pid == 0) {
+                if (!setenv("N42_TEST_KILL_AFTER_RENAME", file, 1)) write();
+                _exit(1);
+            }
+            int status{};
+            return pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+        };
+        if (mode == 3) {
+            CHECK(open().enter_commit(20, cert(VotePhase::commit, 20, hash), rival) == 21);
+            CHECK(open().recover().value().block == hash);
+            CHECK(!open().enter_commit(21, cert(VotePhase::commit, 21, first_hash), first));
+            continue;
+        }
+        if (mode == 1) {
+            Data tc(8);
+            tc[0] = 20;
+            append(tc, Bytes(cert(VotePhase::timeout, 20, {})).subspan(44));
+            append(tc, Data{151, 0, 0, 0});
+            append(tc, high);
+            Data notice(17);
+            notice[0] = 6;
+            notice[5] = 30;
+            notice[13] = tc.size() & 255;
+            notice[14] = tc.size() >> 8;
+            append(notice, tc);
+            append(notice, Data{3, 0, 0, 0, 96, 0, 0, 0});
+            secret = keys[3];
+            append(notice, sign(vote_message(VotePhase::new_view, 7742, zero.hash, 30, {})));
+            notice[1] = (notice.size() - 5) & 255;
+            notice[2] = (notice.size() - 5) >> 8;
+            auto jump = open().handle_gossip(encode_consensus_gossip(notice), lookup, 20, zero.time + 24, {});
+            CHECK(jump && jump->view == 30);
+        } else if (mode == 4) {
+            CHECK(crash("round1", [&] { return open().adopt_prepare(20, high, rival); }));
+        } else if (mode != 2) {
+            auto learned = open().handle_consensus(packet(4, hash, high, {}, {}, 20), rival, 20, zero.time + 24, sign);
+            CHECK(learned && learned->vote.empty());
+        }
+        CHECK(open().recover().value().block == zero.hash);
+        secret = keys[5 + mode % 2];
+        auto vote = open().handle_consensus(offer, {}, 30, zero.time + 32, sign, lookup);
+        CHECK(vote && !vote->vote.empty());
+        CHECK(!open().reserve(child, 30, 30, high, sig, zero.time + 32));
+        for (auto view : {19, 20}) CHECK(!open().adopt_prepare(30, cert(VotePhase::prepare, view, first_hash), first));
+        if (mode == 5) CHECK(crash("prepare-1", [&] { return open().reserve_commit(30, prepared, child); }));
+        CHECK(open().reserve_commit(30, prepared, child) == vote_message(VotePhase::commit, 7742, zero.hash, 30, id));
+        CHECK(!open().reserve_commit(30, prepared, child));
+        if (mode >= 6) {
+            auto file = mode == 6 ? "decision-1" : mode == 7 ? "decision-2" : "round1";
+            CHECK(crash(file, [&] { return open().enter_commit(30, final, child); }));
+            if (mode == 8) {
+                CHECK(open().recover().value().block == id);
+                continue;
+            }
+        }
+        CHECK(open().recover().value().block == zero.hash);
+        CHECK(open().enter_commit(30, final, child) == 31);
+        CHECK(open().recover().value().block == id);
+    }
+    secret = secrets[proposer];
+}

@@ -178,10 +178,22 @@ bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, 
                 VotePhase phase = VotePhase::prepare) {
     if (!voter.import_block || block.empty() || block.size() > max_block) return false;
     auto h = block_header(block);
-    if (!h || h->hash != cert.block || h->view > cert.view || !record.follows(voter.genesis, *h) ||
+    if (!h || h->hash != cert.block || h->view > cert.view ||
         (record.lock && (cert.view <= record.lock->view ||
             (record.lock_height == record.height && h->view <= record.lock->view))) ||
         voter.import_block(block) != cert.block) return false;
+    if (!record.follows(voter.genesis, *h)) {
+        // Only a higher verified QC may replace an unpublished prepare suffix.
+        if (record.phase != VotePhase::prepare || h->number <= record.height ||
+            h->number > record.lock_height) return false;
+        if (h->number == record.lock_height) {
+            if (h->parent != record.lock_parent) return false;
+        } else {
+            auto replaced = load(voter, true, h->number);
+            if (!replaced || replaced->height != record.height || replaced->tip != record.tip ||
+                replaced->lock_parent != h->parent) return false;
+        }
+    }
     // Sync the old lock before round1 starts referring to it as an ancestor.
     if (record.lock_height > record.height && h->number > record.lock_height &&
         !save(voter, record, record.lock_height)) return false;

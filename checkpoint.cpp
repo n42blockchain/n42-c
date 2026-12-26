@@ -3,6 +3,7 @@
 #include <boost/json/serialize.hpp>
 #include <boost/endian/conversion.hpp>
 #include <cstdlib>
+#include <csignal>
 #include <fcntl.h>
 #include <fstream>
 #include <unistd.h>
@@ -36,6 +37,7 @@ static PublishResult publish(const fs::path& path, std::string_view text, Bytes 
         else {
             int sync_fd = dir;
 #ifdef N42_TEST_FAIL_DIR_SYNC
+            if (auto name = std::getenv("N42_TEST_KILL_AFTER_RENAME"); name && path.filename() == name) raise(SIGKILL);
             if (auto name = std::getenv("N42_TEST_FAIL_DIR_SYNC"); name && path.filename() == name) sync_fd = -1;
 #endif
             result = fsync(sync_fd) == 0 ? PublishResult::synced : PublishResult::renamed_unsynced;
