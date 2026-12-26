@@ -432,6 +432,48 @@ int main(int argc, char** argv) {
                        std::ranges::equal(got, expected);
             };
             auto hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
+            if (view == 1) {
+                RoundOne behind{dir / "catch-up", vm.chain_id, genesis, a.voter_key};
+                CHECK(fs::create_directory(behind.directory) && behind.initialize({}));
+                auto restart = [&] { return ProfileVoter(behind, g); };
+                CHECK(restart().reserve(block, 1, 1, {}, proposal, h.time));
+                CHECK(restart().reserve_commit(1, qc, block));
+                CHECK(restart().recover().value().block == genesis);
+                secret = secrets[0];
+                auto replacement = builder.build_empty_block(2, {}, other.time, sign).value();
+                auto hash = block_header(replacement)->hash;
+                CHECK(hash != h.hash);
+                auto proof = quorum(vote_message(VotePhase::commit, vm.chain_id, genesis, 2, hash), hash);
+                proof[0] = 2;
+                Data bodies{0}, answer{0}, cert(37);
+                append(bodies, Bytes(genesis).first(4));
+                chunk(bodies, replacement);
+                cert[0] = 2;
+                cert[33] = proof.size();
+                append(cert, proof);
+                chunk(answer, cert);
+                int link[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                PeerSocket peer(link[0], genesis), remote(link[1]);
+                auto reply = [&](unsigned char id, std::string_view method, Bytes data) {
+                    return remote.send_all(frame(id, 2, hello)) && remote.send_all(frame(id, 0, line(method))) &&
+                           remote.send_all(frame(id, 4, data));
+                };
+                CHECK(reply(7, "/rpc/bodies_by_range/1/ssz_snappy", bodies));
+                CHECK(reply(9, "/rpc/view_cert/1/ssz_snappy", answer));
+                uint32_t id = 5;
+                CHECK(restart().catch_up(peer, id, 1));
+                close(link[0]);
+                close(link[1]);
+                CHECK(restart().recover().value().block == hash);
+                CHECK(!restart().reserve(block, 1, 1, {}, proposal, h.time));
+                auto child = restart().build_empty_block(3, proof, other.time + 8, sign).value();
+                auto child_hash = block_header(child)->hash;
+                auto sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, 3, child_hash));
+                CHECK(restart().reserve(child, 3, 3, proof, sig, other.time + 8) ==
+                      vote_message(VotePhase::prepare, vm.chain_id, genesis, 3, child_hash));
+                secret = secrets[2];
+            }
             auto connect_peer = [&](PeerSocket& client, PeerSocket& remote, int fd) {
                 CHECK(remote.send_all(frame(2, 1, hello)) && remote.send_all(frame(2, 0, mesh)));
                 CHECK(remote.send_all(frame(2, 0, subscription_rpc)));

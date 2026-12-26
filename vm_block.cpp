@@ -1475,13 +1475,12 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
     };
     auto tip = voter.recover(keys);
     if (!tip || blocks.size() < *height) return false;
+    blocks.resize(*height); // Recovery also imports a pending lock beyond the committed tip.
     for (uint64_t i = 0; i < count; ++i) {
         auto block = range.read_body(local.genesis);
         auto h = block_header(block);
         if (!h || h->number != *height + i + 1 || h->view <= tip->view) return false;
-        if (blocks.size() > *height + i) {
-            if (blocks.back() != block) return false;
-        } else blocks.push_back(std::move(block));
+        blocks.push_back(std::move(block));
     }
     if (!range.finished()) return false;
     auto proof = count == head - *height ? PeerStream(peer, stream += 2).commit_proof() : Data{};

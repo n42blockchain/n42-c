@@ -332,7 +332,8 @@ bool RoundOne::publish_range(uint64_t height, std::span<const Data> blocks, cons
     if (!record || record->height != height || !first ||
         first->parent != (height ? record->tip : genesis) ||
         (record->lock && (cert.view < record->lock->view ||
-            (record->lock->block != record->tip && record->lock->block != first->hash) ||
+            (record->phase == VotePhase::commit && record->lock->block != record->tip &&
+             record->lock->block != first->hash) ||
             (record->lock->view == cert.view && record->lock->block != cert.block)))) return false;
     for (size_t i = 0; i < blocks.size(); ++i)
         if (!write_decision(*this, ++height, blocks[i], {}, i + 1 == blocks.size() ? proof : Bytes{})) return false;
