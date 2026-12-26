@@ -1,7 +1,8 @@
 #!/bin/sh
-# Usage: sh spec.sh <configured VM build directory>
+# Usage: sh spec.sh <configured VM build directory> [--native]
 set -eu
 build=${1:?Expected a configured VM build directory}
+shift
 cmake -S . -B "$build" -DN42_SPEC_TESTS=ON
 cmake --build "$build" --target spec_test
 cd "$build"
@@ -12,7 +13,9 @@ fi
 echo '46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24  fixtures.tar.gz' | shasum -a 256 -c -
 ulimit -s 65520
 tar -xzf fixtures.tar.gz fixtures/blockchain_tests/for_amsterdam fixtures/state_tests/for_amsterdam
+status=0
 for suite in blockchain_tests state_tests; do
     dir=fixtures/$suite/for_amsterdam
-    ./spec_test "$dir"
+    ./spec_test "$dir" "$@" || status=$?
 done
+exit "$status"

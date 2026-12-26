@@ -9,4 +9,4 @@ foreach(unit blob_schedule block_transition blockchaintest_loader blockchaintest
              statetest_logs_hash statetest_runner test_report test_state utils)
   target_sources(spec_test PRIVATE "${N42_EVMONE_SOURCE}/test/utils/${unit}.cpp")
 endforeach()
-target_link_libraries(spec_test PRIVATE n42_state nlohmann_json::nlohmann_json)
+target_link_libraries(spec_test PRIVATE vm_fixtures profile1 n42_state nlohmann_json::nlohmann_json)

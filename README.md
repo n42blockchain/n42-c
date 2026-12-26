@@ -907,6 +907,17 @@ Run `sh spec.sh build/vm` from the repository root with a configured VM build. T
 
 On macOS, 16,907 state tests passed. Of 26,417 blockchain tests, 26,413 passed and four were skipped. The input contains 27,066 valid and 5,755 invalid blocks. The loader cannot read four malformed blob blocks without `rlp_decoded` (one contract creation and three full-blob cases). The adapter prints each skipped test and reason.
 
+Run `sh spec.sh build/vm --native` to replay the same archive through N42. This mode loads the accounts, runs the transfer path with contract fallback and applies the pre- and post-block system calls. It checks the two gas dimensions, receipt trie, bloom and requests hash. State cases compare the logs hash and full post-state. Ethereum trie encodings allow comparison without changing the node’s own roots. Negative transaction cases check rejection, not the specific error code.
+
+| Native suite | Passed | Differences | Skipped |
+| --- | ---: | ---: | ---: |
+| State | 16,044 | 31 | 832 |
+| Blockchain | 19,419 | 531 | 6,467 |
+
+The state skips are blob transactions. Blockchain skips include 5,385 blob cases, 733 blob header cases, 117 withdrawal or reward cases, 4 malformed inputs and 228 other Ethereum validation cases. The runner prints counts by reason. A skipped test with several blocks counts once.
+
+The native command returns nonzero on differences. On macOS, supplying Ethereum PREVRANDAO and slot values in a separate diagnostic build resolved 31 state and 33 blockchain differences. Adding Ethereum deposit logs and builder deposit and exit processing resolved the remaining 498 blockchain differences. Profile 1 uses the block number for the slot and processes withdrawal and consolidation requests. The diagnostic changes are outside the node and excluded from the table.
+
 ## State benchmarks
 
 The open QMDB twig keeps one completed subtree per occupied level. Across 8,192 successive inserts and 222 temporary update and deletion batches, all 8,414 roots matched [the prior version](https://github.com/n42blockchain/n42-c/blob/ba64c94/state.cpp). Each rollback also restored its previous root.

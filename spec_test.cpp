@@ -1,3 +1,4 @@
+#include "spec_native.hpp"
 #include <evmone/evmone.h>
 #include <test/utils/blockchaintest.hpp>
 #include <test/utils/statetest.hpp>
@@ -8,9 +9,11 @@
 using namespace evmone::test;
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 2;
+    bool profile = argc == 3 && std::string_view(argv[2]) == "--native";
+    if (argc != 2 && !profile) return 2;
     evmc::VM vm{evmc_create_evmone()};
     size_t passed = 0, failed = 0, skipped = 0, valid = 0, invalid = 0;
+    std::map<std::string, size_t> exclusions;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(argv[1])) {
         if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
         std::ifstream input(entry.path());
@@ -27,12 +30,17 @@ int main(int argc, char** argv) {
                         if (block.contains("expectException")) ++invalid;
                         else ++valid;
                     }
-                    run_blockchain_test(make_blockchain_test(id, test), vm, report);
+                    auto chain = make_blockchain_test(id, test);
+                    if (profile) native::run(chain);
+                    else run_blockchain_test(chain, vm, report);
                 } else {
-                    run_state_test(make_state_test(id, test), vm, {std::cerr}, report);
+                    auto state = make_state_test(id, test);
+                    if (profile) native::run(state);
+                    else run_state_test(state, vm, {std::cerr}, report);
                 }
             } catch (const UnsupportedTestFeature& e) {
                 std::cerr << "SKIP " << id << ' ' << e.what() << '\n';
+                ++exclusions[e.what()];
                 ++skipped;
                 continue;
             } catch (const std::exception& e) {
@@ -43,6 +51,7 @@ int main(int argc, char** argv) {
             else ++failed;
         }
     }
+    for (auto& [reason, count] : exclusions) std::cout << "skipped=" << count << " reason=" << reason << '\n';
     std::cout << "tests=" << passed + failed + skipped << " passed=" << passed
               << " failed=" << failed << " skipped=" << skipped << " valid_blocks=" << valid
               << " invalid_blocks=" << invalid << '\n';
