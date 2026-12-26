@@ -389,13 +389,28 @@ static std::nullopt_t drop_route(PeerSocket* peer) {
     return std::nullopt;
 }
 
+static bool publishing(PeerSocket& peer) {
+    return !peer.disconnected && peer.can_publish();
+}
+
+static bool publish_to_peers(std::span<const std::reference_wrapper<PeerSocket>> peers, Bytes packet,
+                             bool decision = false) {
+    bool sent = false;
+    for (PeerSocket& peer : peers) {
+        if (peer.disconnected || !peer.can_publish(decision)) continue;
+        if (peer.publish_vote(packet, decision)) sent = true;
+        else peer.drop("publish");
+    }
+    return sent;
+}
+
 std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t lookup_stream,
     uint64_t current, const std::function<Data(Bytes)>& sign) const {
     using namespace boost::endian;
     if (!sign || !(lookup_stream & 1) ||
         !std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
-        !std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return {};
+        !std::ranges::any_of(peers, publishing)) return {};
     auto reserved = reserve_timeout(current);
     if (!reserved) return {};
     Data start(52);
@@ -421,16 +436,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         finish_vote(bare, index, sig);
         auto packet = encode_consensus_gossip(bare);
         if (packet.empty()) return false;
-        bool sent = false;
-        for (PeerSocket& peer : peers) {
-            if (!peer.can_publish()) continue;
-            if (!peer.publish_vote(packet)) {
-                peer.drop("publish");
-                return false;
-            }
-            sent = true;
-        }
-        return sent;
+        return publish_to_peers(peers, packet);
     };
     if (!broadcast(5, current, high, signature)) return {};
 
@@ -670,7 +676,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     uint64_t current, std::optional<uint64_t> at, const std::function<Data(Bytes)>& sign, uint64_t finalized) const {
     if (!(lookup_stream & 1)) return {};
     auto routed = [&] {
-        return std::ranges::any_of(peers, [](PeerSocket& peer) { return peer.can_publish(); });
+        return std::ranges::any_of(peers, publishing);
     };
     unsigned vote_kind = 0;
     bool needs_vote = false, retain_share = false, retry_timeout = false;
@@ -769,11 +775,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if (!message->retain()) return {};
     }
     if (result && !result->vote.empty()) {
-        for (PeerSocket& peer : peers)
-            if (peer.can_publish() && !peer.publish_vote(result->vote)) {
-                report("vote publication failed");
-                return {};
-            }
+        if (!publish_to_peers(peers, result->vote)) {
+            report("vote publication failed");
+            return {};
+        }
         if (vote_kind && !at) node_log() << "Sent " << ballot << " view=" << current << '\n';
     }
     return result;
@@ -790,14 +795,13 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::commit_peers(
         return {};
     };
     if (!std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
-        !std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return refuse("no publishing route");
+        !std::ranges::any_of(peers, publishing)) return refuse("no publishing route");
     vote_failure = "invalid Prepared";
     auto result = handle_consensus(bare, block, current, 0, sign);
     if (!result) return refuse(vote_failure);
     if (result->vote.empty()) return refuse("already voted");
     result->vote = encode_consensus_gossip(result->vote);
-    for (PeerSocket& peer : peers)
-        if (peer.can_publish() && !peer.publish_vote(result->vote)) return refuse("vote publication failed");
+    if (!publish_to_peers(peers, result->vote)) return refuse("vote publication failed");
     return result;
 }
 
@@ -1021,17 +1025,8 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
     }
     auto result = encode_certificate(*certificate, &decisions);
     if (!result) return {};
-    bool sent = false;
-    for (PeerSocket& socket : peers) {
-        if (socket.can_publish()) {
-            if (!socket.publish_vote(*result)) return drop_route(&socket);
-            sent = true;
-        }
-        if (!decisions.empty() && socket.can_publish(true)) {
-            if (!socket.publish_vote(decisions, true)) return drop_route(&socket);
-            sent = true;
-        }
-    }
+    bool sent = publish_to_peers(peers, *result);
+    if (!decisions.empty()) sent |= publish_to_peers(peers, decisions, true);
     if (!sent) return {};
     return RoundResult{std::move(*result), active, finalized};
 }
@@ -1628,7 +1623,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key ||
         block.empty() || block.size() > 64 << 20 || justify.size() > 8192 - (8 + 36 + 4 + 4 + 100 + 4 + 36) ||
         !std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
-        !std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return {};
+        !std::ranges::any_of(peers, publishing)) return {};
     auto h = block_header(block);
     if (!h) return {};
     // F6: consume the same durable slot for our proposal and our Round-1 vote.
@@ -1661,12 +1656,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
     proposal_body.assign(block.begin(), block.end());
     if (push_stream) {
         for (PeerSocket& peer : peers)
-            if (peer.can_publish() && !PeerStream(peer, push_stream).push_block(local.genesis, block)) return {};
-        // Reading the push replies can also process a PRUNE.
-        if (!std::ranges::any_of(peers, [](PeerSocket& p) { return p.can_publish(); })) return {};
+            if (publishing(peer) && !PeerStream(peer, push_stream).push_block(local.genesis, block))
+                peer.drop("push");
     }
-    for (PeerSocket& peer : peers)
-        if (peer.can_publish() && (!peer.publish_vote(packet) || !peer.publish_vote(reply))) return {};
+    if (!publish_to_peers(peers, packet) || !publish_to_peers(peers, reply)) return {};
     return ConsensusResult{current, std::move(reply)};
 }
 

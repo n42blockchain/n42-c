@@ -1158,6 +1158,7 @@ int main(int argc, char** argv) {
                         if (!locked) CHECK(reply(id, first_block));
                         if (collecting) CHECK(!reopen().collect_peer(idle_peer, local_vote));
                         else CHECK(!reopen().timeout_peers(routes, id, 1, sign));
+                        idle_peer.disconnected = false;
                         CHECK(reopen().recover().value().block == genesis);
                         id += 2;
                     }
@@ -1369,6 +1370,9 @@ int main(int argc, char** argv) {
                 secret = secrets[2];
                 if (view != 1) CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
             }
+            if (view == 1) {
+#include "publish_test.hpp"
+            }
             const bool pushing = view == 1 || view == 10 || view == 17;
             unsigned char first_stream = pushing ? 5 : 3, stream = first_stream;
             Data leader_body;
@@ -1520,6 +1524,8 @@ int main(int argc, char** argv) {
                 } else if (view == 17) {
                     unsigned char extra;
                     CHECK(!own && signed_count == 3 && recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0);
+                    CHECK(client_peer.disconnected);
+                    client_peer.disconnected = false;
                     CHECK(ProfileVoter(scheduled, g).recover().value().block == parent.hash);
                     CHECK(!propose(scheduled, conflict) && signed_count == 3);
                 } else {
@@ -1678,6 +1684,8 @@ int main(int argc, char** argv) {
                         if (!send(topic, left->vote) || !send(topic, encode_consensus_gossip(attached)) ||
                             collector.collect_peer(client_peer, reply)) return Data{};
                     }
+                    // Reuse the scripted connection after the rejected certificates and shares.
+                    client_peer.disconnected = false;
                     // The same vote may arrive on both routes before the next signer.
                     if (view == 10 && !other_script.send_all(frame(2, 0, publication(topic, left->vote))))
                         return Data{};
@@ -1756,6 +1764,7 @@ int main(int argc, char** argv) {
                 std::cerr.rdbuf(previous);
                 CHECK(!refused);
                 CHECK(refusal.str().find("No Vote view=" + std::to_string(view) + " reason=") != std::string::npos);
+                client_peer.disconnected = other_peer.disconnected = false; // Reuse after the conflicting offer.
                 prepared = std::move(collected);
                 auto repeated_offer = receive(offer, block);
                 CHECK(repeated_offer && repeated_offer->view == view && repeated_offer->vote.empty() && calls == 1);
@@ -2151,6 +2160,7 @@ int main(int argc, char** argv) {
                     CHECK(other_script.send_all(frame(id, 4, answer)));
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bad)))));
                     CHECK(!ProfileVoter(interrupted, g).timeout_peers(partial, id, 2, sign));
+                    other_peer.disconnected = false;
                     auto tip = ProfileVoter(interrupted, g).recover();
                     CHECK(tip && tip->block == genesis);
                     auto retry = ProfileVoter(interrupted, g).reserve_timeout(2);
@@ -2191,6 +2201,7 @@ int main(int argc, char** argv) {
                     forged[commit ? 17 + 48 : forged.size() - 108] ^= 1; // Damage the QC or change the sender.
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(forged)))));
                     CHECK(!reopen().vote_peer(other_peer, id, 1, h.time, {}));
+                    other_peer.disconnected = false;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, carrier))));
                     auto supply = [&](unsigned char stream_id) {
                         return other_script.send_all(frame(stream_id, 2, hello)) &&
@@ -2208,6 +2219,7 @@ int main(int argc, char** argv) {
                     CHECK(!signatures);
                     if (collecting) {
                         CHECK(!result && reopen().recover().value().block == genesis);
+                        other_peer.disconnected = false;
                         CHECK(supply(id + 2));
                         auto jump = reopen().vote_peer(other_peer, id + 2, 1, h.time, count_sign);
                         CHECK(!signatures);
@@ -2217,6 +2229,7 @@ int main(int argc, char** argv) {
                     }
                     if (mode == "higher-delivered" || mode == "higher-pending" || (collecting && voted)) {
                         CHECK(!result && reopen().recover().value().block == genesis);
+                        other_peer.disconnected = false;
                         CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(prepared)))));
                         CHECK(supply(id + 2));
                         auto vote = reopen().vote_peer(other_peer, id + 2, 1, h.time, count_sign);
@@ -2225,6 +2238,7 @@ int main(int argc, char** argv) {
                         pending.pending_commit_view = 1;
                         CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(forged)))));
                         CHECK(!pending.vote_peer(other_peer, id + 4, 1, h.time, count_sign));
+                        other_peer.disconnected = false;
                         if (mode == "higher-pending") {
                             auto jump = pending.timeout_peers(partial, id + 4, 1, count_sign);
                             CHECK(jump && jump->view == 2 && jump->tc.empty() && signatures == 2);
@@ -2239,6 +2253,7 @@ int main(int argc, char** argv) {
                         CHECK(result && result->view == 2 && result->vote.empty());
                     } else if (!collecting) {
                         CHECK(!result && reopen().recover().value().block == genesis);
+                        other_peer.disconnected = false;
                         CHECK(supply(id + 2));
                         auto jump = reopen().timeout_peers(partial, id + 2, 1, count_sign);
                         CHECK(jump && jump->view == 2 && jump->tc.empty() && signatures == 1);
@@ -2339,6 +2354,7 @@ int main(int argc, char** argv) {
                 secret = secrets[3];
                 CHECK(other_script.send_all(frame(2, 0, publication(topic, conflicting_notice))));
                 CHECK(!restart().vote_peer(other_peer, 67, 2, h.time, {}));
+                other_peer.disconnected = false;
                 CHECK(other_script.send_all(frame(2, 0, publication(topic, peer_notice))));
                 unsigned signed_count = 0;
                 auto joined = restart().timeout_peers(partial, 69, 2, [&](Bytes bytes) {
@@ -2441,6 +2457,7 @@ int main(int argc, char** argv) {
                         invalid[invalid.size() - 5] ^= 1;
                         CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(invalid)))));
                         CHECK(!reopen().timeout_peers(partial, id, current, sign));
+                        other_peer.disconnected = false;
                         CHECK(reopen().recover().value().block == genesis);
                         CHECK(reopen().reserve_timeout(current).value().high_qc == high);
                         id += 2;
@@ -2569,12 +2586,14 @@ int main(int argc, char** argv) {
                     else forged[forged.size() - (timeout ? 5 : 1)] ^= 1;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(forged)))));
                     CHECK(!collect());
+                    other_peer.disconnected = false;
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, notice))));
                     if (fail_sync) CHECK(!setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1));
                     auto result = collect();
                     if (fail_sync) {
                         CHECK(!unsetenv("N42_TEST_FAIL_DIR_SYNC"));
                         CHECK(!result);
+                        other_peer.disconnected = false;
                     } else CHECK(result == notice);
                     CHECK(recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) < 0);
                     CHECK(reopen().recover().value().block == genesis);
@@ -2710,6 +2729,7 @@ int main(int argc, char** argv) {
                     if (fail_sync) {
                         CHECK(!unsetenv("N42_TEST_FAIL_DIR_SYNC"));
                         CHECK(!result && recv(other_pair[1], sent, sizeof sent, MSG_DONTWAIT) < 0);
+                        other_peer.disconnected = false;
                     } else {
                         CHECK(result && decode_consensus_gossip(*result) == proof);
                         CHECK(received(other_pair[1], frame(1, 0, publication(topic, *result))));
@@ -3053,7 +3073,7 @@ int main(int argc, char** argv) {
                     CHECK(script.send_all(frame(2, 0, publication(topic, last))));
                     auto next = run();
                     CHECK(expect(frame(1, 0, publication(topic, own_timeout))));
-                    if (last != right_timeout) CHECK(!next);
+                    if (last != right_timeout) { CHECK(!next); client_peer.disconnected = false; }
                     else {
                         CHECK(next && next->view == 10);
                         network_tc = next->tc;
@@ -3174,6 +3194,7 @@ int main(int argc, char** argv) {
                     vote = first->vote;
                     CHECK(script.send_all(frame(2, 0, publication(decisions, published))));
                     CHECK(!follower().collect_peer(client_peer, vote, conflict));
+                    client_peer.disconnected = false;
                     CHECK(follower().recover().value().block == parent.hash);
                 }
                 auto current = view == 15 ? 15 : 16;
@@ -3211,6 +3232,7 @@ int main(int argc, char** argv) {
                 if (view == 15) {
                     CHECK(script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(decide)))));
                     CHECK(!follower().collect_peer(client_peer, vote, block));
+                    client_peer.disconnected = false;
                     unsigned char extra;
                     CHECK(recv(pair[1], &extra, 1, MSG_DONTWAIT) < 0);
                 } else CHECK(!follower().enter_commit(current, decision, block));
