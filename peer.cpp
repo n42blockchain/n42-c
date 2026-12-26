@@ -255,8 +255,16 @@ bool PeerStream::next_frame() {
             socket.credit += value;
             continue;
         }
-        if ((!id || stream < id) && kind == update) continue;
-        if (stream == id && flags == reset && (kind == update || !value)) reset_by_peer = true;
+        if (!id || stream < id) {
+            // The rest of an abandoned reply can arrive after we stop reading its stream.
+            if (kind == data) {
+                if (value > window) return false;
+                Data late(value);
+                if (!socket.receive(late)) return false;
+            }
+            continue;
+        }
+        if (stream == id && flags == reset && (kind == update || !value)) refused = true;
         if (stream != id || (flags & (syn | reset))) return false;
         if (kind == data) {
             if (value > window - consumed) return false;
@@ -935,12 +943,12 @@ Data PeerStream::commit_proof() {
     return Data(qc.begin(), qc.end());
 }
 
-Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* reset_by_peer) {
+Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused) {
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
     PeerStream request(*this, stream);
     auto body = request.block_by_hash(*gossip_genesis, hash);
-    if (reset_by_peer) *reset_by_peer = request.reset_by_peer;
+    if (refused) *refused = request.refused;
     return body;
 }
 
@@ -977,8 +985,15 @@ bool PeerStream::request_range(uint64_t start, uint64_t count) {
 
 codec::Data PeerStream::read_body(const codec::Hash& genesis) {
     unsigned char code, digest[4];
-    if (!read({&code, 1}) || code || !read(digest) ||
-        !std::equal(std::begin(digest), std::end(digest), genesis.begin())) return {};
+    if (!read({&code, 1})) return {};
+    if (code) {
+        // A reason follows the code. Leave the connection at the next frame.
+        Data reason(remaining);
+        remaining = 0;
+        refused = socket.receive(reason);
+        return {};
+    }
+    if (!read(digest) || !std::equal(std::begin(digest), std::end(digest), genesis.begin())) return {};
     return read_chunk(*this, 64 << 20);
 }
 
