@@ -297,4 +297,15 @@ std::optional<uint64_t> Pool::next_nonce(const Address& sender) const {
     while (own->second.entries.contains(next)) ++next;
     return next;
 }
+
+std::vector<Pool::Listed> Pool::list(size_t count, size_t bytes) const {
+    std::vector<Listed> out;
+    for (auto it = by_tip.rbegin(); it != by_tip.rend() && out.size() < count && it->second->raw.size() <= bytes; ++it) {
+        const auto& entry = *it->second;
+        const auto& [sender, nonce] = entry.place;
+        bytes -= entry.raw.size();
+        out.push_back({&entry.raw, sender, nonce, nonce < next_nonce(sender)});
+    }
+    return out;
+}
 }

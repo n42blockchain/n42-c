@@ -130,7 +130,16 @@ int main() {
         CHECK(pool.add(a, state, base) == added && pool.next_nonce(who[0]) == 6 && pick(pool) == List{a});
         CHECK(pool.add(b, state, base) == added && pool.next_nonce(who[0]) == 8);
         CHECK((pick(pool) == List{a, b, c}));
+        {
+            // Best tips first, with those behind a nonce gap marked.
+            const auto listed = pool.list(9, room);
+            CHECK(listed.size() == 3 && *listed[0].raw == b && listed[0].sender == who[0] && listed[0].nonce == 6 && pool.behind_gaps() == 0);
+            CHECK(pool.list(2, room).size() == 2 && pool.list(9, b.size()).size() == 1 && pool.list(9, b.size() - 1).empty());
+            for (const auto& one : listed) CHECK(one.ready);
+        }
         CHECK(pool.erase(keccak(b)) && !pool.erase(keccak(b)) && pick(pool) == List{a});
+        CHECK(pool.behind_gaps() == 1);
+        for (const auto& one : pool.list(9, room)) CHECK(one.ready == (one.nonce == 5));
         CHECK(pool.add(make(1, {.tip = usual.least_tip - 1}), state, base) == too_cheap);
         CHECK(pool.add(make(1, {.tip = usual.least_tip, .fee = gwei / 2 - 1}), state, base) == too_cheap);
         auto low = make(1, {.tip = usual.least_tip, .fee = gwei / 2});

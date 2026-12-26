@@ -23,6 +23,7 @@ struct RpcLimits {
     size_t states = 128;  // Before the newest one.
     size_t batch = 100;   // Calls in one request.
     size_t filters = 256; // The one asked longest ago makes room.
+    size_t pooled = 1000, pooled_bytes = 4 << 20; // Listed from the pool at once, and their encoded size.
     size_t logs = 10'000, answer = 16 << 20;
     size_t searched = 1'000'000; // Blocks, receipts and logs that the searches of one request look at.
     // Gas of one execution, and of all executions in one request together.

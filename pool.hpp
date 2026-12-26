@@ -46,6 +46,15 @@ public:
     const codec::Data* find(const codec::Hash& hash) const;
     // The nonce after the sender's gapless run. Empty when nothing of the sender waits.
     std::optional<uint64_t> next_nonce(const Address& sender) const;
+    struct Listed {
+        const codec::Data* raw;
+        Address sender;
+        uint64_t nonce;
+        bool ready; // Not behind a nonce gap.
+    };
+    // Best tips first, up to a count and to their encoded bytes together.
+    std::vector<Listed> list(size_t count, size_t bytes) const;
+    size_t behind_gaps() const { return behind.count; }
     size_t size() const { return places.size(); }
     size_t bytes() const { return total.bytes; }
 

@@ -216,7 +216,7 @@ int main(int argc, char** argv) {
     const auto first = decode_header(zero).value();
     Pool pool(chain, {first.limit});
     Rpc rpc(chain, vm.accounts, &pool);
-    size_t published = 0, sent = 0, logs = 0;
+    size_t published = 0, sent = 0, logs = 0, waiting = 0;
     rpc.publish = [&](Bytes) { ++published; };
     auto hex = [](Bytes bytes) {
         std::ostringstream out;
@@ -239,16 +239,37 @@ int main(int argc, char** argv) {
                 ++sent;
             }
         }
+        // The pool lists each of its transactions once.
+        const auto status = result(rpc, "txpool_status"), content = result(rpc, "txpool_content");
+        size_t listed = 0;
+        for (const std::string kind : {"pending", "queued"}) {
+            const auto before = listed;
+            for (const auto& [sender, own] : content.at(kind).as_object())
+                for (const auto& [nonce, tx] : own.as_object()) {
+                    if (tx.at("from") != sender || integer(tx.at("nonce")) != std::stoull(std::string(nonce)) ||
+                        tx != result(rpc, "eth_getTransactionByHash", quoted(tx.at("hash")))) return false;
+                    ++listed;
+                }
+            if (listed - before != integer(status.at(kind))) return false;
+        }
+        if (listed != pool.size()) return false;
+        waiting += listed;
         auto done = execute_block(vm.accounts, vm.state, h, chain, raw, paid, child);
         if (!done) return false;
         for (const auto& receipt : done->receipts) logs += receipt.logs.size();
         used.push_back(done->used);
         added.push_back({h, 0, {raw.begin(), raw.end()}, {paid.begin(), paid.end()}, done->receipts, undo(states.back(), vm.accounts)});
         states.push_back(vm.accounts);
+        std::vector<std::pair<Address, SenderState>> changed;
+        for (const auto& [address, old] : *added.back().undo) {
+            const auto it = vm.accounts.find(address);
+            changed.push_back({address, it == vm.accounts.end() ? SenderState{} : SenderState{it->second.nonce, it->second.balance, !it->second.code.empty()}});
+        }
+        pool.advance(changed);
         return rpc.add(added.back());
     };
     CHECK(verify_recording(genesis, rows, unhex("0x" + head), visit));
-    CHECK(sent > 10 && published == sent && logs > 0);
+    CHECK(sent > 10 && published == sent && logs > 0 && waiting >= sent);
     CHECK(!rpc.add(added.front())); // Not a child of the newest block.
 
     // Each trace agrees with the transaction and its receipt, and a block has those of its transactions.

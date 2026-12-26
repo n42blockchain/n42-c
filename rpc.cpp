@@ -609,6 +609,20 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         if (!result.success) failed("execution failed or ran out of gas");
         return hex(result.output);
     }
+    if (method == "txpool_status") {
+        const auto queued = pool ? pool->behind_gaps() : 0;
+        return {{"pending", number(pool ? pool->size() - queued : 0)}, {"queued", number(queued)}};
+    }
+    if (method == "txpool_content") {
+        json::object pending, queued;
+        if (pool) for (const auto& [raw, sender, nonce, ready] : pool->list(limits.pooled, limits.pooled_bytes)) {
+            left.look(100); // Recovers the signer.
+            auto& own = (ready ? pending : queued)[hex(sender)];
+            if (own.is_null()) own.emplace_object();
+            own.get_object()[std::to_string(nonce)] = transaction_json(*raw, chain, nullptr, 0);
+        }
+        return {{"pending", std::move(pending)}, {"queued", std::move(queued)}};
+    }
     if (method == "eth_sendRawTransaction") {
         if (!pool) failed("this node takes no transactions");
         const auto raw = bytes(param(params, 0));
