@@ -64,7 +64,7 @@ class PeerSocket {
     Clock::time_point tx_reset{};
     size_t tx_bytes{}, attempts{}, refused{};
     codec::Data unsent;
-    Clock::time_point last_write = Clock::now(), vote_wait{}, read_until = Clock::time_point::max();
+    Clock::time_point last_write = Clock::now(), vote_wait{}, paused{}, read_until = Clock::time_point::max();
     bool drain();
     std::string rule = "protocol";
     bool send_gossip(codec::Bytes rpc);
@@ -91,6 +91,7 @@ public:
     // The first socket owns the absolute deadline for a serialized group read.
     Clock::time_point deadline = Clock::time_point::max();
     bool expired{}, disconnected{};
+    size_t next_read{}, next_write{}; // On the first socket: whose turn it is, kept across group reads.
     bool drop(std::string reason);
     std::string drop_details() const;
     std::function<codec::Data(uint64_t, const codec::Hash*)> lookup;

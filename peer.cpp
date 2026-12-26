@@ -1068,8 +1068,17 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
     }
     auto& timer = peers.front().get();
     timer.expired = false;
+    // A vote waits only while this loop runs, not while the caller executes a block.
+    struct Pause {
+        std::span<const std::reference_wrapper<PeerSocket>> peers;
+        explicit Pause(std::span<const std::reference_wrapper<PeerSocket>> all) : peers(all) {
+            for (PeerSocket& peer : peers)
+                if (peer.vote_wait != Clock::time_point{})
+                    peer.vote_wait += Clock::now() - std::max(peer.vote_wait, peer.paused);
+        }
+        ~Pause() { for (PeerSocket& peer : peers) peer.paused = Clock::now(); }
+    } pause{peers};
     bool check_queue = true;
-    size_t start = 0;
     // The caller drops only the failed route.
     auto fail = [](PeerSocket& peer, const char* reason) {
         peer.drop(reason);
@@ -1188,26 +1197,28 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             if (wake == limit && timer.deadline == Clock::time_point::max()) return {};
             continue;
         }
-        // Drain incoming votes before writing one ready body fragment.
-        bool reading = buffered || std::ranges::any_of(sockets, [](const pollfd& p) { return p.revents & ~POLLOUT; });
+        // Read one frame, then write one fragment. Neither side can wait for the other to run dry.
         for (size_t i = 0; i < peers.size(); ++i) {
-            auto index = (start + i) % peers.size();
+            auto index = (timer.next_read + i) % peers.size();
             PeerSocket& peer = peers[index];
-            if (peer.disconnected) continue;
-            if (reading) {
-                if (!(sockets[index].revents & ~POLLOUT) && peer.offset == peer.pending.size()) continue;
-                if (!PeerStream(peer).next_frame()) return fail(peer, "yamux");
-            } else {
-                if (!(sockets[index].revents & POLLOUT)) continue;
-                if (!peer.unsent.empty()) {
-                    peer.drain(); // It drops a route that fails.
-                } else if (auto slot = std::ranges::find_if(peer.inbound, ready_slot);
-                           slot != std::end(peer.inbound) && !peer.flush_blocks(*slot, true)) {
-                    peer.drop("body-write");
-                }
+            if (peer.disconnected || (!(sockets[index].revents & ~POLLOUT) && peer.offset == peer.pending.size())) continue;
+            if (!PeerStream(peer).next_frame()) return fail(peer, "yamux");
+            idle = Clock::now();
+            timer.next_read = index + 1;
+            break;
+        }
+        for (size_t i = 0; i < peers.size(); ++i) {
+            auto index = (timer.next_write + i) % peers.size();
+            PeerSocket& peer = peers[index];
+            if (peer.disconnected || !(sockets[index].revents & POLLOUT)) continue;
+            if (!peer.unsent.empty()) {
+                peer.drain(); // It drops a route that fails.
+            } else if (auto slot = std::ranges::find_if(peer.inbound, ready_slot);
+                       slot != std::end(peer.inbound) && !peer.flush_blocks(*slot, true)) {
+                peer.drop("body-write");
             }
             idle = Clock::now();
-            start = (index + 1) % peers.size();
+            timer.next_write = index + 1;
             break;
         }
     }
