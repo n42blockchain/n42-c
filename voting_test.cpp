@@ -494,6 +494,7 @@ int main(int argc, char** argv) {
             };
             if (view == 1) {
 #include "bad_child_test.hpp"
+#include "branch_test.hpp"
                 RoundOne isolated{dir / "execution", vm.chain_id, genesis, a.voter_key};
                 CHECK(fs::create_directory(isolated.directory) && isolated.initialize({}));
                 txs.push_back(txs.front());
@@ -761,19 +762,18 @@ int main(int argc, char** argv) {
                     CHECK(send(late));
                     CHECK(remote.send_all(frame(2, 0, publication(decisions, old_decision))));
                     CHECK(send(decide));
+                    auto prepared = reopen().vote_peers(routes, 3, view, h.time, sign);
+                    CHECK(prepared && prepared->vote.empty() && reopen().recover().value().block == genesis);
+                    auto published = reopen().vote_peers(routes, 5, view, h.time, sign);
+                    CHECK(published && published->finalized == 1 && reopen().recover().value().block == parent.hash);
                     unsigned events = 0, signatures = 0;
                     auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
-                        if (current != view) return {};
-                        if (++events == 1 && !leading) return ProfileVoter::Tick{h.time, {}, 3};
-                        if (events == 2 && !leading && reopen().recover().value().block == genesis)
-                            return ProfileVoter::Tick{h.time, {}, 5};
-                        if (events == 3 && leading && reopen().recover().value().block == parent.hash)
-                            return ProfileVoter::Tick{h.time, pending, 0};
-                        return {};
+                        if (current != view || !leading || ++events != 1) return {};
+                        return ProfileVoter::Tick{h.time, pending, 0};
                     };
                     auto stopped = reopen().run_views(routes, view, next,
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
-                    CHECK(stopped == 3 && events == 3 && signatures == 3);
+                    CHECK(stopped == 3 && events == 1 && signatures == 3);
                     CHECK(reopen().recover().value().block == h.hash);
                     CHECK(!reopen().handle_consensus(rival_offer, conflict, view, other.time, sign));
                     CHECK(send(decide));
@@ -990,6 +990,24 @@ int main(int argc, char** argv) {
                     while (recv(idle_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
                     id += 6;
                 }
+                // One publication, two lookup streams, no parent Decide.
+                auto receiver = wire;
+                receiver.directory = dir / "fetch-branch";
+                CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
+                auto reopen = [&] { return ProfileVoter(receiver, g); };
+                auto child = packet(1, h.hash, prior_qc, proposal);
+                CHECK(idle_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(child)))));
+                CHECK(reply(id, first_block));
+                auto learned = reopen().vote_peer(idle_peer, id, view, h.time, sign);
+                CHECK(learned && learned->vote.empty() && reopen().recover().value().block == genesis);
+                CHECK(reply(id + 2, block));
+                auto voted = reopen().vote_peer(idle_peer, id + 2, view, h.time, sign);
+                CHECK(voted && !voted->vote.empty());
+                CHECK(reopen().handle_consensus(prepared, block, view, h.time, sign));
+                CHECK(reopen().handle_consensus(decide, block, view, h.time, {}));
+                CHECK(reopen().recover().value().block == h.hash);
+                unsigned char sent[4096];
+                while (recv(idle_pair[1], sent, sizeof sent, MSG_DONTWAIT) > 0) {}
             }
             if (view == 14) CHECK(!connect_peer(idle_peer, idle_script, idle_pair[1]));
             // An early Timeout must survive the proposal, both vote batches and Decide.
@@ -2539,6 +2557,10 @@ int main(int argc, char** argv) {
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
                     unsigned target = std::max(current, 4u);
                     CHECK(result && result->view == target && result->vote.empty() && !signatures);
+                    if (current == 4 || result->replay_after) {
+                        auto saved = other_peer.next_publication(genesis);
+                        CHECK(saved && saved->packet == encode_consensus_gossip(offer));
+                    }
                     CHECK(reopen().recover().value().block == genesis);
                     if (current == 3) CHECK(!reopen().reserve_commit(current, high, block));
                     CHECK(!reopen().enter_commit(target, rival_qc, conflict));

@@ -37,7 +37,7 @@ struct RoundOne {
     std::optional<TimeoutVote> reserve_timeout(uint64_t current, std::span<const codec::Data> keys) const;
     bool verify_decide(codec::Bytes commit_qc, std::span<const codec::Data> keys) const;
 
-    // Publish a direct successor of the committed tip. Replay before voting on restart.
+    // Publish the certified branch above the committed tip. Replay before voting on restart.
     bool decide(codec::Bytes commit_qc, std::span<const codec::Data> keys) const;
     // Returns the order certificate (view zero for genesis). Stage importer effects until success.
     std::optional<Certificate> recover(std::span<const codec::Data> keys) const;
@@ -56,7 +56,7 @@ private:
     bool publish_range(uint64_t height, std::span<const codec::Data> blocks, const Certificate& cert,
                        codec::Bytes proof) const;
     std::optional<Certificate> recover(std::span<const codec::Data> keys, codec::Data* tip_qc,
-        uint64_t* persisted_view = nullptr, uint64_t start = 1) const;
+        uint64_t* persisted_view = nullptr, uint64_t start = 1, codec::Data* high_qc = nullptr) const;
     std::optional<bool> may_propose(uint64_t current) const;
     std::optional<uint64_t> lock_view() const;
     std::optional<uint64_t> height() const;

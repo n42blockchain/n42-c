@@ -144,11 +144,11 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
 struct ProfileVoter::BuildContext {
     Header parent, child;
     std::optional<ReplayVM> vm;
-    Data* tip_qc;
+    Data commit, high;
 };
 
 std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, std::vector<Data>& blocks,
-    std::optional<Hash>& anchor, Data* proof, uint64_t* persisted_view) const {
+    std::optional<Hash>& anchor, Data* proof, uint64_t* persisted_view, Data* high) const {
     voter.import_block = [&](Bytes raw) -> std::optional<Hash> {
         auto h = block_header(raw);
         if (!h) return {};
@@ -164,7 +164,7 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
                 std::move(state->accounts), std::move(state->tree)});
     }
     if (cached) {
-        auto tip = voter.recover(keys, proof, persisted_view, cached->height);
+        auto tip = voter.recover(keys, proof, persisted_view, cached->height, high);
         if (tip && !blocks.empty()) {
             auto h = block_header(blocks.front());
             if (h && h->number == cached->height && h->state_root == cached->tree.root()) {
@@ -179,30 +179,32 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
         blocks.clear();
     }
     vm = ReplayVM(genesis, false, true);
-    auto tip = voter.recover(keys, proof, persisted_view);
+    auto tip = voter.recover(keys, proof, persisted_view, 1, high);
     voter.import_block = {};
     return tip;
 }
 
 std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate,
-    Confirmed* confirmed, uint64_t* persisted_view, BuildContext* build) const {
+    Confirmed* confirmed, uint64_t* persisted_view, BuildContext* build, Certificate* lock) const {
     if (candidate.size() > 64 << 20) return {};
     std::vector<Data> blocks;
     ReplayVM vm(local.chain_id);
     std::optional<Hash> anchor;
-    auto tip = history(voter, vm, blocks, anchor, build ? build->tip_qc : nullptr, persisted_view);
+    Data high;
+    auto tip = history(voter, vm, blocks, anchor, build ? &build->commit : nullptr, persisted_view, &high);
     if (!tip) return {};
-    Hash head = blocks.empty() ? local.genesis : block_header(blocks.back())->hash;
+    // Recovery verified both certificates. Only the published tip is final.
+    auto highest = high.empty() ? *tip : decode_qc(high).value();
+    if (lock) *lock = highest;
+    if (build) build->high = high.empty() ? build->commit : std::move(high);
+    Hash head = highest.block;
     const auto saved = blocks.size();
-    if (!candidate.empty() && !(saved && head == tip->block && std::ranges::equal(blocks.back(), candidate))) {
+    if (!candidate.empty() && !(saved && std::ranges::equal(blocks.back(), candidate))) {
         auto h = block_header(candidate);
-        if (!h || h->parent != tip->block) return {};
-        if (head == tip->block) {
-            blocks.emplace_back(candidate.begin(), candidate.end());
-            head = h->hash;
-        } else if (!std::ranges::equal(blocks.back(), candidate)) return {};
+        if (!h || h->parent != head) return {};
+        blocks.emplace_back(candidate.begin(), candidate.end());
+        head = h->hash;
     }
-    if (build && head != tip->block) return {}; // Never rebuild over an outstanding lock.
     if (blocks.empty()) return tip;
     // Recovery may also replay an uncommitted lock above the published tip.
     const auto target = persisted_view ? tip->block : head;
@@ -231,7 +233,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     Data prior;
     if (saved && saved < blocks.size()) prior = std::move(blocks[saved - 1]);
     voter.import_block = [prior = std::move(prior), last = std::move(blocks.back()), head,
-                          parent = tip->block](Bytes raw) -> std::optional<Hash> {
+                          parent = highest.block](Bytes raw) -> std::optional<Hash> {
         if (std::ranges::equal(raw, last)) return head;
         if (!prior.empty() && std::ranges::equal(raw, prior)) return parent;
         return {};
@@ -569,7 +571,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
 static std::optional<PeerSocket::Publication> next_consensus(
     std::span<const std::reference_wrapper<PeerSocket>> peers, const RoundOne& local,
     uint64_t current, uint64_t finalized, size_t members, auto accept,
-    const std::function<bool(const PeerSocket::Publication&)>& retry_held = {}) {
+    const std::function<bool(const PeerSocket::Publication&)>& retry_held = {}, bool voting = false) {
     if (finalized && finalized >= current) return {};
     for (;;) {
         bool stale = false;
@@ -587,7 +589,7 @@ static std::optional<PeerSocket::Publication> next_consensus(
             if (bare.size() >= 13) {
                 auto view = boost::endian::load_little_u64(bare.data() + 5);
                 if (item.replay_after && view >= current &&
-                    (view != current || finalized < item.replay_after)) return false;
+                    (view != current || (!voting && finalized < item.replay_after))) return false;
                 // An old share cannot count again, but its HighQC can still raise the lock.
                 if (item.inspected_timeout) return stale = view < current;
                 if (bare[0] == 5) stale = view < current && !timeout_with_qc(bare, finalized + 1);
@@ -637,7 +639,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if (!current || pending_commit_view == current || collecting_commit_view == current) return false;
         parent = local.locked_block(current, true);
         return !parent.empty() || item.held_for_collection;
-    });
+    }, bool(sign));
     if (!message || (needs_vote && !routed())) return {};
     const auto now = at ? *at : uint64_t(std::time(nullptr));
     if (message->held_view && message->held_view == current) {
@@ -659,7 +661,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         return result;
     }
     refused_child = false;
-    bool lookup_reset = false;
+    bool lookup_reset = false, used_stream = false, retry_child = false;
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         // Only verified Timeout shares may stay queued for their own view.
         if (retain_share) {
@@ -671,11 +673,18 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
             auto locked = local.locked_block(hash);
             if (!locked.empty()) return locked;
         }
+        // Each RPC needs its own stream. Resume the child after saving the parent.
+        if (used_stream) {
+            retry_child = true;
+            return Data{};
+        }
+        used_stream = true;
         auto block = message->source.get().proposal_block(lookup_stream, hash, &lookup_reset);
         // A PRUNE can arrive during lookup. Do not consume a vote without a route.
         if (needs_vote && !routed()) return Data{};
         return block;
     }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
+    if (retry_child && message->retain()) return ConsensusResult{current, {}};
     // A relay may refuse just this RPC. Keep the other routes and wait for another copy.
     if (!result && (lookup_reset || refused_child) && needs_vote) return ConsensusResult{current, {}};
     if (result && (result->replay_after || result->held_for_commit)) {
@@ -1073,13 +1082,13 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 proof = prepared;
                 phase = VotePhase::prepare;
             }
-            // A current proposal can reveal an unpublished parent. Only a covered
-            // proof permits normal validation of the proposed child below.
+            // A current proposal may extend a prepared parent without a separate Decide.
             if (view == current && cert->view < current) {
                 auto voter = local;
-                auto tip = replay(voter, {});
+                Certificate lock{};
+                auto tip = replay(voter, {}, nullptr, nullptr, nullptr, &lock);
                 if (!tip) return {};
-                if (cert->view <= tip->view) cert.reset();
+                if (cert->view <= (sign ? lock.view : tip->view)) cert.reset();
             }
             if (cert) {
                 // A restarted voter may already hold the certified body even if the peer dropped it.
@@ -1094,7 +1103,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 // AM48 §1.2: keep the child until Decide publishes its parent.
                 bool held = view > current && cert->view == current && *next == current;
                 bool child = parent && view == (held ? current + 1 : *next);
-                return ConsensusResult{*next, {}, child ? cert->view : 0, held};
+                if (!child || held || view != current || !lookup || !sign)
+                    return ConsensusResult{*next, {}, child ? cert->view : 0, held};
+                block = {};
+                fetched.clear();
             }
         }
         if (!sign || current != view || !load_block(requested)) return {};
@@ -1185,17 +1197,21 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
     if (void_views && current <= void_views->through) return {};
     const auto& zero = genesis_header;
-    BuildContext build{zero, zero, {}, tip_qc}; // Block 1 carries genesis results.
+    BuildContext build{zero, zero, {}, {}, {}}; // Block 1 carries genesis results.
     auto voter = local;
-    auto tip = replay(voter, {}, nullptr, nullptr, &build);
-    if (!tip || current <= tip->view) return {};
+    Certificate highest{};
+    auto tip = replay(voter, {}, nullptr, nullptr, &build, &highest);
+    if (!tip || current <= highest.view) return {};
     if (tip_qc) {
-        // Recovery already verified this decision against the same replayed parent.
-        commit_qc = *tip_qc;
-    } else if (tip->view) {
-        auto qc = verify_qc(commit_qc, keys, local.chain_id, local.genesis, VotePhase::commit);
-        if (!qc || qc->view != tip->view || qc->block != tip->block) return {};
+        *tip_qc = std::move(build.high);
+    } else if (highest.view) {
+        VotePhase phase;
+        auto qc = verify_high(commit_qc, phase);
+        if (!qc || qc->view != highest.view || qc->block != highest.block ||
+            (highest.block == tip->block && phase != VotePhase::commit)) return {};
     } else if (!commit_qc.empty()) return {};
+    // The outer proposal justifies the parent. The sealed header carries the latest commit.
+    commit_qc = build.commit;
 
     const auto& parent = build.parent;
     auto& h = build.child;
@@ -1481,9 +1497,9 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
     if (!proposal_header_ok(h, view, parent, members, tenure) ||
         !live_time_ok(h.time, now)) return {};
     auto voter = local;
-    auto tip = replay(voter, block);
-    if (!tip || tip->block != parent.block || tip->view != parent.view) return {};
-    return voter.reserve_round(h, view, view, parent, *tip, {}, members, tenure,
+    Certificate lock{};
+    if (!replay(voter, block, nullptr, nullptr, nullptr, &lock)) return {};
+    return voter.reserve_round(h, view, view, parent, lock, {}, members, tenure,
                                keys[*leader(keys.size(), tenure, view)], signature, now, allow_repeat);
 }
 
@@ -1553,7 +1569,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
     std::optional<Hash> anchor;
     auto tip = history(voter, vm, blocks, anchor, nullptr, nullptr);
     if (!tip) return false;
-    if (!blocks.empty() && block_header(blocks.back())->hash != tip->block) blocks.pop_back();
+    while (!blocks.empty() && block_header(blocks.back())->hash != tip->block) blocks.pop_back();
     const auto prefix = blocks.size();
     for (uint64_t i = 0; i < count; ++i) {
         auto block = range.read_body(local.genesis);
