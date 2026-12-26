@@ -690,7 +690,7 @@ Set `lock` to a `StateLock` to call `answer` from several threads, and hold it t
 | Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`, `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash` |
 | Transactions | `eth_getTransactionByHash`, `eth_getRawTransactionByHash`, `eth_getTransactionReceipt`, `eth_sendRawTransaction` |
 | State | `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` |
-| Execution | `eth_call`, `eth_estimateGas` |
+| Execution | `eth_call`, `eth_estimateGas`, `eth_createAccessList` |
 | Traces | `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash` with the `callTracer` |
 | Pool | `txpool_status`, `txpool_content` |
 | Logs | `eth_getLogs` by range or block hash, address and topics; `eth_newFilter`, `eth_getFilterChanges`, `eth_uninstallFilter` |
@@ -705,6 +705,7 @@ Set `lock` to a `StateLock` to call `answer` from several threads, and hold it t
 - Block rewards stand in `withdrawals`, the coinbase before the faucet. `index` is twice the height plus the place in the block, so none repeats, and `amount` is in gwei without the rest. The header and the body keep their own form.
 - `txpool_status` counts the whole pool. `txpool_content` lists at most the 1,000 transactions with the best tips and 4 MiB of them. `queued` are those behind a nonce gap.
 - `eth_call` runs in the context of the named block with at most 30 million gas and pays nothing without a price. A revert returns error 3 with its data and, for `Error(string)`, its text. State overrides, block overrides, authorizations and blobs are refused. `eth_estimateGas` returns at most 1/64 of the gas cap above the least sufficient gas.
+- `eth_createAccessList` runs the call until its list stays the same, then gives the list and the gas used with it. Sender, recipient, precompiles and contracts made by the call are named only with their slots. A call that fails still gets its list and gas, with an `error`.
 - A trace replays its block from the state before it and compares each result with the receipt, so it needs the undo data of that block. It lets a change in between two transactions. It takes `onlyTopCall`, but no `withLog` and no other tracer. A call inside a static call is named `STATICCALL`, and one that lacks the balance or exceeds the depth is left out, since evmone does not make it. `gas` and `gasUsed` of inner calls include state gas. A trace of more than 16 MiB is refused.
 - One request holds at most 100 calls and runs at most 240 million gas, where a call to a precompile and a replayed transaction count twice. Its log and fee queries look at most at one million blocks, receipts and logs together, where a transaction whose tip is asked for counts 16 times. One log query returns at most 10,000 logs.
 - `eth_subscribe` takes `newHeads` and `logs` with an address and topics, at most 32 on one connection. Every block after the subscription is told once and in order, with its own hash as `eth_getBlockByNumber` gives it. Blocks are final, so no log is ever removed.

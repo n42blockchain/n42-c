@@ -113,6 +113,31 @@ static int calls() {
         CHECK(!with(gas) && with(gas - gas / 32 - 1) == -32000);
     }
 
+    // An access list names what the call touches when it carries that list. Here a warm slot 5 leads to account 3.
+    // The caller, a precompile, the contract itself and the one it creates are not named, but slots always are.
+    const std::string seven = "0xaa00000000000000000000000000000000000007", fifth = "0x" + std::string(63, '0') + "5";
+    const auto touching = "0x5a6005545" "05a90036103e810602657" "73" + three.substr(2) + "31505b73" + two.substr(2) +
+                          "3150333150600431503031506000600060" "00f050";
+    auto listed = [&](const std::string& end, const std::string& fields = "") {
+        accounts[at(7)].code = unhex(touching + end);
+        return result(rpc, "eth_createAccessList", params(R"("from":")" + one + R"(","to":")" + seven + "\"" + fields)).as_object();
+    };
+    const auto whole = json::parse(R"([{"address":")" + two + R"(","storageKeys":[]},{"address":")" + three +
+                                   R"(","storageKeys":[]},{"address":")" + seven + R"(","storageKeys":[")" + fifth + "\"]}]");
+    const auto touched = listed("00");
+    CHECK(touched.at("accessList") == whole && !touched.contains("error"));
+    CHECK(touched.at("gasUsed") == result(rpc, "eth_estimateGas", params(R"("from":")" + one + R"(","to":")" + seven +
+                                                                        R"(","accessList":)" + json::serialize(whole))));
+    // What the caller lists stays, and a failed call has a list too.
+    const auto more = listed("602a60005260206000fd", R"(,"accessList":[{"address":")" + one + R"(","storageKeys":[]},{"address":")" +
+                             two + R"(","storageKeys":[")" + nine + "\"]}]");
+    CHECK(more.at("error") == "execution reverted" && integer(more.at("gasUsed")) > 21'000);
+    CHECK(more.at("accessList").at(0).at("storageKeys") == json::array{json::value(nine)} && more.at("accessList").as_array().size() == 3);
+    CHECK(listed("fe").at("error") == "execution failed or ran out of gas" && listed("fe").at("accessList") == whole);
+    CHECK(result(rpc, "eth_createAccessList", params(R"("from":")" + one + R"(","to":")" + two + R"(","value":"0x1")")).at("accessList").as_array().size() == 1);
+    CHECK(result(rpc, "eth_createAccessList", params(R"("from":")" + one + R"(","to":")" + one + "\"")).at("accessList").as_array().empty());
+    CHECK(code(rpc, "eth_createAccessList", params(R"("to":")" + two + R"(","gas":"0x64")")) == -32000);
+
     // Requests.
     CHECK(json::parse(rpc.answer("{")).at("error").at("code") == -32700);
     CHECK(json::parse(rpc.answer("[]")).at("error").at("code") == -32600);

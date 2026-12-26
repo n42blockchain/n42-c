@@ -61,6 +61,7 @@ public:
 };
 
 class RpcSession;
+struct Touched;
 
 // JSON-RPC over final blocks. The accounts are those after the newest block. The caller supplies the transport.
 class Rpc {
@@ -124,7 +125,8 @@ private:
     boost::json::value logs(const Query& query, uint64_t first, uint64_t last, Budget& left) const;
     boost::json::value new_filter(const boost::json::object& wanted);
     boost::json::value fees(const boost::json::array& params, Budget& left) const;
-    Execution execute(const boost::json::object& call, const boost::json::value* block, uint64_t gas, Budget& left);
+    Execution execute(const boost::json::object& call, const boost::json::value* block, uint64_t gas, Budget& left, Touched* list = {});
+    boost::json::value access_list(const boost::json::object& call, const boost::json::value* block, Budget& left);
     uint64_t estimate(const boost::json::object& call, const boost::json::value* block, Budget& left);
 };
 

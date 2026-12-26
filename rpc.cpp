@@ -21,6 +21,17 @@ using namespace codec;
 namespace json = boost::json;
 namespace vmstate = evmone::state;
 
+// The accounts and slots that a call touches, for its access list.
+struct Touched {
+    std::map<Address, std::set<Hash>> all;
+    std::set<Address> warm; // Without being named. To name them alone would only cost gas.
+    void tidy() {
+        std::erase_if(all, [&](const auto& one) {
+            return one.second.empty() && (warm.contains(one.first) || precompile(one.first));
+        });
+    }
+};
+
 namespace {
 struct Error {
     int code;
@@ -242,16 +253,44 @@ json::object block_json(const RpcBlock& block, uint64_t chain, bool full) {
     return out;
 }
 
-// evmone's transition drops the output, so keep that of the outermost frame.
+// evmone calls back with its own context only, so the interface it gets finds these here.
+thread_local Touched* touched;
+thread_local const evmc_host_interface* real;
+thread_local evmc_host_interface watched;
+
+// evmone's transition drops the output, so keep that of the outermost frame, and what the code touches when wanted.
 struct OutputVM : evmc_vm {
     evmc::VM inner{create_vm()};
     Data output;
+    Touched* wanted;
 
-    OutputVM() : evmc_vm{EVMC_ABI_VERSION, "output", "", [](evmc_vm*) {}, run, nullptr} {}
+    explicit OutputVM(Touched* wanted) : evmc_vm{EVMC_ABI_VERSION, "output", "", [](evmc_vm*) {}, run, nullptr}, wanted(wanted) {}
+    static void watch(const evmc_host_interface* host, Touched* into) {
+        touched = into;
+        real = host;
+        watched = *host;
+        watched.access_account = [](evmc_host_context* context, const evmc_address* account) {
+            touched->all[std::bit_cast<Address>(*account)];
+            return real->access_account(context, account);
+        };
+        watched.access_storage = [](evmc_host_context* context, const evmc_address* account, const evmc_bytes32* key) {
+            touched->all[std::bit_cast<Address>(*account)].insert(std::bit_cast<Hash>(*key));
+            return real->access_storage(context, account, key);
+        };
+        watched.call = [](evmc_host_context* context, const evmc_message* message) {
+            if (message->kind == EVMC_CREATE || message->kind == EVMC_CREATE2)
+                touched->warm.insert(std::bit_cast<Address>(message->recipient));
+            return real->call(context, message);
+        };
+    }
     static evmc_result run(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context,
                            evmc_revision rev, const evmc_message* message, const uint8_t* code, size_t size) {
         auto& self = *static_cast<OutputVM*>(vm);
         auto* evmone = self.inner.get_raw_pointer();
+        if (self.wanted) {
+            if (!message->depth) watch(host, self.wanted);
+            host = &watched;
+        }
         auto result = evmone->execute(evmone, host, context, rev, message, code, size);
         if (!message->depth) self.output.assign(result.output_data, result.output_data + result.output_size);
         return result;
@@ -652,11 +691,12 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         session->all.emplace(id, std::move(wanted));
         return json::value(id);
     }
-    if (method == "eth_call" || method == "eth_estimateGas") {
+    if (method == "eth_call" || method == "eth_estimateGas" || method == "eth_createAccessList") {
         const auto& wanted = object(param(params, 0));
         if (params.size() > 2) bad("state and block overrides are not supported");
         const auto* block = optional(params, 1);
         if (method == "eth_estimateGas") return number(estimate(wanted, block, left));
+        if (method == "eth_createAccessList") return access_list(wanted, block, left);
         const auto result = execute(wanted, block, limits.gas, left);
         if (result.no_gas) failed("intrinsic gas too low");
         if (result.reverted) reverted(result.output);
@@ -827,7 +867,7 @@ json::value Rpc::fees(const json::array& params, Budget& left) const {
 }
 
 // Runs an unsigned call in the context of the newest block, on the state after it. Nothing is kept.
-Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, uint64_t gas, Budget& left) {
+Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, uint64_t gas, Budget& left, Touched* list) {
     Accounts past;
     const auto [head, accounts] = state(height_of(name), past);
     for (auto name : {"authorizationList", "blobVersionedHashes"})
@@ -876,6 +916,21 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
         }
     }
 
+    if (list) {
+        list->warm = {sender, input.to ? std::bit_cast<Address>(*input.to) : created(sender, input.nonce)};
+        for (const auto& [account, slots] : input.access_list) {
+            auto& keys = list->all[std::bit_cast<Address>(account)];
+            for (const auto& slot : slots) keys.insert(std::bit_cast<Hash>(slot));
+        }
+        list->tidy();
+        input.access_list.clear();
+        for (const auto& [address, keys] : list->all) {
+            auto& [account, slots] = input.access_list.emplace_back();
+            account = std::bit_cast<evmc::address>(address);
+            for (const auto& key : keys) slots.push_back(std::bit_cast<evmc::bytes32>(key));
+        }
+    }
+
     const CallView callable(accounts, head, sender);
     const WorldView view(accounts, head);
     auto block = block_info(head, chain);
@@ -893,10 +948,11 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
     const bool twice = input.to && precompile(std::bit_cast<Address>(*input.to));
     if (uint64_t(input.gas_limit) * (1 + twice) > left.gas) failed("the calls of this request use too much gas");
 
-    OutputVM capture;
+    OutputVM capture(list);
     evmc::VM vm{&capture};
     const auto receipt = vmstate::transition(view, block, view, input, EVMC_AMSTERDAM, vm, props);
     left.gas -= receipt.gas_used * (1 + twice);
+    if (list) list->tidy();
     if (twice && receipt.status == EVMC_SUCCESS) {
         vmstate::State state{view};
         vmstate::Host host{EVMC_AMSTERDAM, vm, state, block, view, input};
@@ -912,6 +968,29 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
     }
     return {receipt.status == EVMC_SUCCESS, receipt.status == EVMC_REVERT, false, uint64_t(receipt.gas_used),
             std::move(capture.output)};
+}
+
+// Run with the list of the run before until it stays the same, since what a call touches can depend on it.
+json::value Rpc::access_list(const json::object& call, const json::value* block, Budget& left) {
+    Touched list;
+    Execution result;
+    for (bool same = false; !same;) {
+        const auto before = list.all;
+        result = execute(call, block, limits.gas, left, &list);
+        if (result.no_gas) failed("intrinsic gas too low");
+        same = list.all == before;
+        if (!same && lock) lock->unlock(), lock->lock_query(); // As for an estimate.
+    }
+    json::array out;
+    for (const auto& [address, keys] : list.all) {
+        json::array slots;
+        for (const auto& key : keys) slots.push_back(hex(key));
+        out.push_back({{"address", hex(address)}, {"storageKeys", std::move(slots)}});
+    }
+    json::object answer{{"accessList", std::move(out)}, {"gasUsed", number(result.used)}};
+    if (result.reverted) answer["error"] = "execution reverted";
+    else if (!result.success) answer["error"] = "execution failed or ran out of gas";
+    return answer;
 }
 
 // The least gas that succeeds, or at most 1/64 more.
