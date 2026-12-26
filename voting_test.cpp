@@ -5,6 +5,7 @@
 #include "execution.hpp"
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "contract.hpp"
 #include "recording.hpp"
 #include "transaction.hpp"
 #include "checkpoint.hpp"
@@ -34,6 +35,33 @@ namespace fs = std::filesystem;
 #define CHECK(x) do { if (!(x)) { std::cerr << "Failed line " << __LINE__ << '\n'; return 1; } } while (0)
 
 int main(int argc, char** argv) {
+#ifdef N42_WITH_VM
+    {
+        auto raw = unhex(
+            "0x01f8f0820478808477359400830186a094000000000000000000000000000000000000c0de8080f887f794000000000000"
+            "000000000000000000000000c0dee1a00000000000000000000000000000000000000000000000000000000000000000d694"
+            "000000000000000000000000000000000000dedec0f794000000000000000000000000000000000000ddaae1a00000000000"
+            "00000000000000000000000000000000000000000000000000000001a058815e11b182cade12e2d1342e4ce376d471c44457"
+            "c6e1587cbe166eeec04e44a04d9031e33b77910cd9172fdcaa74c008bccf0d23436b79890eb3909bd1f49477");
+        Header h{};
+        h.limit = 480000000;
+        h.fee = 2'000'000'000;
+        auto tx = decode_transaction(raw, 1144, h.limit);
+        CHECK(tx && tx->to && tx->access.size() == 3);
+        auto sender = recover_sender(*tx);
+        CHECK(sender);
+        Accounts accounts;
+        accounts[*sender].balance = 1'000'000'000'000'000;
+        accounts[tx->access[1].first].balance = 7;
+        accounts[*tx->to].storage[Hash{}].back() = 7;
+        // Require SLOAD(0) == BALANCE(0xdede), both warm. The third address stays absent.
+        accounts[*tx->to].code = unhex("0x5f5461dede3114600b57fe5b00");
+        TransferGas gas;
+        auto receipt = execute_contract(accounts, gas, h, 1144, raw);
+        CHECK(receipt && receipt->success && receipt->cumulative_gas == 35'858);
+        CHECK(accounts.size() == 3 && !accounts.contains(tx->access[2].first));
+    }
+#endif
     auto dir = fs::temp_directory_path() / ("n42-vote-" + std::to_string(getpid()));
     CHECK(fs::create_directory(dir));
     Hash seed{17};

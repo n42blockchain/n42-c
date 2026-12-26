@@ -1214,10 +1214,10 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             auto tx = decode_transaction(raw, local.chain_id, h.limit);
             if (!tx || !tx->chain || tx->gas > remaining) continue;
             const bool builtin = tx->to && precompile(*tx->to);
-            if (builtin && (tx->type == 4 || !precompile_cost(*tx->to, tx->data.size()))) continue;
+            if (builtin && tx->type == 4) continue;
             auto target = tx->to ? accounts.find(*tx->to) : accounts.end();
             if (tx->type == 4 || !tx->to || builtin || (target != accounts.end() && !target->second.code.empty())) {
-                if (batch != Batch::contract_pool || !tx->access.empty() || tx->gas > (1 << 24)) continue;
+                if (batch != Batch::contract_pool || tx->gas > (1 << 24)) continue;
             }
             auto sender = recover_sender(*tx);
             if (!sender || !check_gas(*tx, *sender, h.fee)) continue;

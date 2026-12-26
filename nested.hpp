@@ -2,6 +2,7 @@
 #include "contract.hpp"
 #include "vm_storage.hpp"
 #include <evmone/evmone.h>
+#include <state/precompiles.hpp>
 #include <set>
 
 namespace n42 {
@@ -157,11 +158,9 @@ struct NestedHost : StorageHost {
 
     evmc::Result run(const evmc_message& msg, codec::Bytes code) {
         const auto to = std::bit_cast<Address>(msg.recipient);
-        if (precompile(to)) {
-            const auto cost = precompile_cost(to, msg.input_size);
-            if (!cost || msg.gas < cost) return fail();
-            return evmc::Result{EVMC_SUCCESS, msg.gas - cost};
-        }
+        if (msg.kind != EVMC_CREATE && msg.kind != EVMC_CREATE2 && !(msg.flags & EVMC_DELEGATED) &&
+            evmone::state::is_precompile(EVMC_AMSTERDAM, msg.code_address))
+            return evmone::state::call_precompile(EVMC_AMSTERDAM, msg);
         auto result = vm.execute(*this, EVMC_AMSTERDAM, msg, code.data(), code.size());
         if (result.status_code < 0) return fail();
         if (result.status_code != EVMC_SUCCESS) return result;

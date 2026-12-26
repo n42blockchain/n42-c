@@ -9,8 +9,7 @@ using namespace codec;
 
 std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, Bytes raw) {
     auto tx = decode_transaction(raw, chain, h.limit);
-    if (!tx || !tx->access.empty() ||
-        tx->gas > (1 << 24) || std::max(gas.regular, gas.state) > h.limit - tx->gas) return {};
+    if (!tx || tx->gas > (1 << 24) || std::max(gas.regular, gas.state) > h.limit - tx->gas) return {};
     auto sender = recover_sender(*tx);
     if (!sender || !accounts.contains(*sender)) return {};
     const auto& payer = accounts.at(*sender);
@@ -48,6 +47,15 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
     host.world.insert_or_assign(addr, std::move(call.target));
     for (auto& [key, account] : call.others) host.world.insert_or_assign(key, std::move(account));
     host.warm = {*sender, addr, h.maker, call.code_address};
+    for (const auto& [address, slots] : tx->access) {
+        host.warm.insert(address);
+        if (slots.empty()) continue;
+        const auto account = std::bit_cast<evmc::address>(address);
+        // Load original values before warming slots in the EVMC cache.
+        if (!host.accounts.contains(account) && host.world.contains(address))
+            host.load(account, host.world.at(address));
+        for (const auto& key : slots) host.access_storage(account, std::bit_cast<evmc::bytes32>(key));
+    }
     if (create) host.created.insert(addr);
     host.world.at(*sender).balance -= cost->price * tx->gas;
     host.move_value(*sender, addr, tx->value);
