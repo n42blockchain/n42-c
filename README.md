@@ -192,6 +192,18 @@ After block 1 we stopped one n42-ra member in the four-seat run and two in the s
 
 N42-gov5, N42-rs, n42-26 and the remaining n42-ra nodes agreed on block and parent hashes and state, transaction and receipt roots at heights 0–3. After removing the test checkpoint, a fresh C++ process recovered the same block 3 hash and rebuilt a byte-identical `confirmed.chk`. This run did not exercise C++ proposal production or autonomous view changes on timeout.
 
+### Five-client voting and restart test
+
+On macOS arm64, seven voters on disposable chain 7742 ran at an eight-second interval with n42-c at f7a9500. Each seat stopped normally once and received SIGKILL once, one at a time, with restart after about 13 seconds. All seven agreed on every block hash and parent through height 500. The longest timestamp gap was 16 seconds. The observed gap is the longest time between observed head advances, including downtime, sampled about every 0.8 seconds. The vote check grouped logged Prepare and Commit votes by signer, view and kind.
+
+| Client | Blocks matched per seat | Led per seat | Longest observed gap | Views with conflicting votes |
+| --- | ---: | ---: | ---: | ---: |
+| n42-c | 500 | 72 + 72 | 16.46 s | 0 |
+| n42-ra | 500 | 77 + 74 | 16.46 s | 0 |
+| N42-rs | 500 | 80 | 24.52 s | 0 |
+| N42-gov5 | 500 | 78 | 16.46 s | 0 |
+| n42-26 | 500 | 47 | 16.46 s | 0 |
+
 ## Void views
 
 Pass `--consensus.void-views NUMBER:0xHASH:L:F` to `peer-vote` or `peer-sync`. Use the same value for every member and follower. NUMBER and HASH name the last block before the range. Its commit certificate has view L. Views L+1 through F cannot certify blocks. The voter can sign proposals and votes only above F. Timeout and NewView messages can cross the range when their highest QC is outside it.
