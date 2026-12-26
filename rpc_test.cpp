@@ -8,6 +8,7 @@
 #include <boost/json.hpp>
 #include <fstream>
 #include <iomanip>
+#include <set>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -78,6 +79,16 @@ static int calls() {
     auto reverted = ask(rpc, "eth_call", params(R"("to":")" + three + "\""));
     CHECK(reverted.at("error").at("code") == 3 && reverted.at("error").at("data") == forty_two);
     CHECK(code(rpc, "eth_estimateGas", params(R"("to":")" + three + "\"")) == 3);
+    // The text of Error(string) goes into the message, with only plain characters.
+    auto reason = [&](const std::string& length) {
+        accounts[at(6)].code = unhex("0x6064600c60003960646000fd08c379a0" + std::string(62, '0') + "20" + std::string(64 - length.size(), '0') +
+                                     length + "6e6f0a" + std::string(58, '0'));
+        const auto answer = ask(rpc, "eth_call", params(R"("to":"0xaa00000000000000000000000000000000000006")"));
+        return answer.at("error").at("message");
+    };
+    CHECK(reason("3") == "execution reverted: no?" && reason("0") == "execution reverted");
+    CHECK(reason("21") == "execution reverted" && reason(std::string(64, 'f')) == "execution reverted");
+    CHECK(result(rpc, "eth_syncing") == false);
     // Creation returns the deployed code, and a precompile its output.
     CHECK(result(rpc, "eth_call", params(R"("input":"0x602a60005260206000f3")")) == forty_two);
     CHECK(result(rpc, "eth_call", params(R"("to":"0x0000000000000000000000000000000000000004","data":"0x1234")")) == "0x1234");
@@ -219,6 +230,8 @@ int main(int argc, char** argv) {
         CHECK(whole == result(rpc, "eth_getBlockByNumber", "[" + json::serialize(whole.at("number")) + ",true]"));
         CHECK(whole.at("hash") == id && whole.at("transactions").as_array().size() == block.transactions.size());
         CHECK(whole.at("withdrawals").as_array().size() == block.rewards.size());
+        for (const auto& [method, name] : {std::pair{"eth_getBlockTransactionCountByHash", id}, {"eth_getBlockTransactionCountByNumber", whole.at("number")}})
+            CHECK(integer(result(rpc, method, quoted(name))) == block.transactions.size());
         const auto receipts = result(rpc, "eth_getBlockReceipts", quoted(id)).as_array();
         const auto range = json::serialize(json::object{{"blockHash", id}});
         auto in_block = result(rpc, "eth_getLogs", "[" + range + "]").as_array();
@@ -272,6 +285,60 @@ int main(int argc, char** argv) {
     CHECK(code(rpc, "eth_getLogs", R"([{"blockHash":)" + json::serialize(sample.at("blockHash")) + R"(,"toBlock":"0x1"}])") == -32602);
     CHECK(result(rpc, "eth_getBlockByNumber", R"(["0xffff",false])").is_null());
     CHECK(code(rpc, "eth_getBlockByNumber", quoted(sample.at("blockHash"))) == -32602);
+
+    // The fees are those of the headers, and the tips those that were paid.
+    const auto fees = result(rpc, "eth_feeHistory", R"(["0x400","latest",[0,50.5,100]])").as_object();
+    CHECK(fees.at("oldestBlock") == "0x0" && fees.at("baseFeePerGas").as_array().size() == added.size() + 2);
+    CHECK(fees.at("gasUsedRatio").as_array().size() == added.size() + 1 && fees.at("reward").as_array().size() == added.size() + 1);
+    for (const auto& block : added) {
+        const auto n = block.header.number;
+        CHECK(integer(fees.at("baseFeePerGas").at(n)) == block.header.fee);
+        CHECK(fees.at("gasUsedRatio").at(n).to_number<double>() == double(block.header.used) / double(block.header.limit));
+        std::vector<uint64_t> tips;
+        const auto receipts = result(rpc, "eth_getBlockReceipts", quoted(json::value(hex(block.header.hash))));
+        for (const auto& receipt : receipts.as_array())
+            tips.push_back(integer(receipt.at("effectiveGasPrice")) - uint64_t(block.header.fee));
+        std::ranges::sort(tips);
+        const auto& paid = fees.at("reward").at(n).as_array();
+        CHECK(paid.size() == 3 && integer(paid[0]) == (tips.empty() ? 0 : tips.front()));
+        CHECK(integer(paid[2]) == (tips.empty() ? 0 : tips.back()) && integer(paid[0]) <= integer(paid[1]) && integer(paid[1]) <= integer(paid[2]));
+    }
+    const auto some = result(rpc, "eth_feeHistory", R"([2,"0x5",[]])").as_object();
+    CHECK(some.at("oldestBlock") == "0x4" && some.at("baseFeePerGas").as_array().size() == 3 && !some.contains("reward"));
+    CHECK(some.at("baseFeePerGas").at(2) == fees.at("baseFeePerGas").at(6));
+    for (auto wrong : {R"([2,"latest",[50,10]])", R"([2,"latest",[101]])", R"([2,"latest",["1"]])", R"([-1,"latest"])", R"([2,"latest",5])"})
+        CHECK(code(rpc, "eth_feeHistory", wrong) == -32602);
+
+    // Refusals say what is wrong.
+    auto refusal = [&](Rpc& at, const Data& raw) {
+        return std::string(ask(at, "eth_sendRawTransaction", quoted(json::value(hex(raw)))).at("error").at("message").as_string());
+    };
+    Pool elsewhere(chain + 1, {first.limit});
+    Rpc other(chain + 1, vm.accounts, &elsewhere);
+    CHECK(other.add({first, zero.size(), {}, {}, {}}));
+    std::set<int> kinds;
+    for (const auto& block : added)
+        for (const auto& raw : block.transactions) {
+            const auto tx = decode_transaction(raw, chain, UINT32_MAX).value();
+            if (!tx.chain) continue;
+            kinds.insert(tx.type);
+            CHECK(refusal(other, raw) == "invalid chain id");
+        }
+    CHECK(kinds.contains(2) && kinds.contains(4) && refusal(rpc, Data{2, 0xc0}) == "invalid transaction");
+    Data fields;
+    for (uint64_t value : {chain, uint64_t(0), uint64_t(1), uint64_t(2'000'000'000), uint64_t(10'000)}) append(fields, rlp(value));
+    for (const auto& part : {rlp(Data(20, 7)), rlp(0), rlp(Data{}), Data{0xc0}, rlp(0), rlp(Data(32, 1)), rlp(Data(32, 1))}) append(fields, part);
+    Data low{2};
+    append(low, list(fields));
+    CHECK(refusal(rpc, low) == "intrinsic gas too low");
+    auto legacy = [&](uint64_t v) {
+        Data fields;
+        for (uint64_t value : {0, 2'000'000'000, 10'000}) append(fields, rlp(value));
+        for (const auto& part : {rlp(Data(20, 7)), rlp(0), rlp(Data{}), rlp(v), rlp(Data(32, 1)), rlp(Data(32, 1))}) append(fields, part);
+        return list(fields);
+    };
+    CHECK(refusal(rpc, legacy(chain * 2 + 36)) == "intrinsic gas too low" && refusal(rpc, legacy(chain * 2 + 37)) == "invalid chain id");
+    CHECK(refusal(rpc, legacy(27)) == "transaction names no chain" && refusal(rpc, legacy(29)) == "invalid transaction");
 
     // Older blocks leave together with their transactions.
     RpcLimits few;

@@ -5,6 +5,7 @@
 #include "world.hpp"
 #include <algorithm>
 #include <boost/algorithm/hex.hpp>
+#include <boost/endian/conversion.hpp>
 #include <boost/json.hpp>
 #include <charconv>
 #include <evmone/evmone.h>
@@ -237,6 +238,38 @@ struct OutputVM : evmc_vm {
     }
 };
 
+[[noreturn]] void reverted(const Data& output) {
+    std::string message = "execution reverted";
+    // Error(string): selector, offset 32, length, text.
+    const auto prefix = unhex("0x08c379a0" + std::string(62, '0') + "20" + std::string(56, '0'));
+    if (output.size() >= 68 && std::ranges::equal(prefix, Bytes(output).first(prefix.size()))) {
+        const auto size = boost::endian::load_big_u32(output.data() + 64);
+        if (size && size <= output.size() - 68) message += ": ";
+        if (size <= output.size() - 68)
+            for (auto c : Bytes(output).subspan(68, std::min(size, 1024u))) message += c < 0x20 || c > 0x7e ? '?' : char(c);
+    }
+    throw Error{3, std::move(message), hex(output)};
+}
+
+// Why the pool calls a transaction invalid.
+std::string_view fault(Bytes raw, uint64_t chain) {
+    if (const auto tx = decode_transaction(raw, chain, UINT32_MAX)) {
+        const auto sender = recover_sender(*tx);
+        return !check_gas(*tx, sender.value_or(Address{}), 0) ? "intrinsic gas too low" : sender ? "invalid transaction" : "invalid signature";
+    }
+    // Typed transactions begin with the chain id. Others have it in v, after six fields.
+    const bool typed = !raw.empty() && raw.front() < 0xc0;
+    if (typed) raw = raw.subspan(1);
+    auto fields = take(raw, true);
+    for (int i = 0; !typed && fields && i < 6; ++i) if (!take(*fields)) fields.reset();
+    const auto item = fields ? take(*fields) : std::nullopt;
+    if (!item || item->empty() || item->size() > 9) return "invalid transaction";
+    Fee named = 0;
+    for (auto byte : *item) named = (named << 8) | byte;
+    if (!typed) named = named < 35 ? Fee(chain) : (named - 35) / 2;
+    return named == chain ? "invalid transaction" : "invalid chain id";
+}
+
 // Calls may come from an account with code.
 struct CallView : WorldView {
     Address sender;
@@ -264,6 +297,11 @@ struct Rpc::Execution {
     uint64_t used{};
     Data output{};
 };
+
+void Rpc::Budget::look(size_t cost) {
+    if (searched < cost) failed("too much to search, ask for fewer blocks");
+    searched -= cost;
+}
 
 std::optional<RpcBlock> rpc_block(Bytes encoded) {
     RpcBlock block{{}, encoded.size(), {}, {}, {}};
@@ -399,6 +437,8 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         if (!fee) failed("base fee overflow");
         return number(*fee + tip);
     }
+    if (method == "eth_syncing") return false;
+    if (method == "eth_feeHistory") return fees(params, left);
     if (method == "eth_getBalance") return number(account(params, 1).balance);
     if (method == "eth_getCode") return hex(account(params, 1).code);
     if (method == "eth_getTransactionCount") {
@@ -420,6 +460,10 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         if (full && !full->is_bool()) bad("expected a boolean");
         const auto* block = find(&name);
         return block ? json::value(block_json(*block, chain, full && full->get_bool())) : json::value();
+    }
+    if (method == "eth_getBlockTransactionCountByNumber" || method == "eth_getBlockTransactionCountByHash") {
+        const auto* block = find(&param(params, 0));
+        return block ? json::value(number(block->transactions.size())) : json::value();
     }
     if (method == "eth_getBlockReceipts") {
         const auto* block = find(&param(params, 0));
@@ -451,7 +495,7 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         if (method == "eth_estimateGas") return number(estimate(wanted, left));
         const auto result = execute(wanted, limits.gas, left);
         if (result.no_gas) failed("intrinsic gas too low");
-        if (result.reverted) throw Error{3, "execution reverted", hex(result.output)};
+        if (result.reverted) reverted(result.output);
         if (!result.success) failed("execution failed or ran out of gas");
         return hex(result.output);
     }
@@ -470,6 +514,7 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
             "too many authorizations", "authorization by the sender", "insufficient funds for gas * price + value",
             "replacement transaction underpriced", "too many transactions behind nonce gaps",
             "too many transactions from this sender", "transaction pool is full"};
+        if (result == PoolResult::invalid) failed(std::string(fault(raw, chain)));
         if (result != PoolResult::added) failed(reasons[static_cast<size_t>(result)]);
         if (publish) publish(raw);
         return hex(keccak(raw));
@@ -505,20 +550,16 @@ json::value Rpc::logs(const json::value& value, Budget& left) const {
 
     json::array found;
     size_t size = 0;
-    auto look = [&] {
-        if (!left.searched) failed("too many logs to search, ask for fewer blocks");
-        --left.searched;
-    };
     const auto start = blocks.front().header.number;
     for (auto n = first->header.number; n <= std::min(*last, blocks.back().header.number); ++n) {
-        look();
+        left.look();
         const auto& block = blocks[n - start];
         size_t log_index = 0;
         for (size_t i = 0; i < block.receipts.size(); ++i) {
-            look();
+            left.look();
             std::optional<Hash> transaction;
             for (const auto& log : block.receipts[i].logs) {
-                look();
+                left.look();
                 const auto index = log_index++;
                 if (!addresses.empty() && !addresses.contains(log.address)) continue;
                 if (topics.size() > log.topics.size()) continue;
@@ -534,6 +575,64 @@ json::value Rpc::logs(const json::value& value, Budget& left) const {
         }
     }
     return found;
+}
+
+// From the headers, whose gas used is that of the parent's execution, as the base fee takes it.
+json::value Rpc::fees(const json::array& params, Budget& left) const {
+    const auto& wanted = param(params, 0);
+    boost::system::error_code failure;
+    const auto count = wanted.is_string() ? quantity64(wanted) : wanted.to_number<uint64_t>(failure);
+    if (failure) bad("expected a number of blocks");
+    std::vector<double> shares;
+    if (const auto* list = optional(params, 2)) {
+        if (!list->is_array() || list->get_array().size() > 100) bad("expected at most 100 percentiles");
+        for (const auto& one : list->get_array()) {
+            const auto share = one.to_number<double>(failure);
+            if (failure || !(share >= (shares.empty() ? 0 : shares.back()) && share <= 100)) bad("expected rising percentiles up to 100");
+            shares.push_back(share);
+        }
+    }
+    const auto* newest = find(optional(params, 1));
+    if (!newest) failed("unknown block");
+    const auto start = blocks.front().header.number, end = newest->header.number + 1;
+    const auto first = std::max(start, end - std::min({count, end, uint64_t(1024)}));
+    json::array prices, used, rewards;
+    for (auto n = first; n < end; ++n) {
+        left.look();
+        const auto& block = blocks[n - start];
+        const auto& h = block.header;
+        prices.push_back(number(h.fee));
+        used.push_back(double(h.used) / double(h.limit));
+        if (shares.empty()) continue;
+        std::vector<std::pair<Fee, uint64_t>> tips;
+        uint64_t before = 0;
+        for (size_t i = 0; i < block.transactions.size(); ++i) {
+            left.look(16); // Decoding costs more than a look at a log.
+            const auto tx = decode_transaction(block.transactions[i], chain, UINT32_MAX);
+            if (!tx) failed("stored transaction is unreadable");
+            const auto total = block.receipts[i].cumulative_gas;
+            tips.emplace_back(std::min(tx->tip, Fee(tx->fee - h.fee)), total - before);
+            before = total;
+        }
+        std::ranges::sort(tips);
+        // The tip of the transaction that reaches each share of the gas.
+        auto& row = rewards.emplace_back(json::array()).get_array();
+        auto at = tips.begin();
+        uint64_t passed = at == tips.end() ? 0 : at->second;
+        for (const auto share : shares) {
+            while (at != tips.end() && std::next(at) != tips.end() && double(passed) < double(before) * share / 100) passed += (++at)->second;
+            row.push_back(number(at == tips.end() ? Fee(0) : at->first));
+        }
+    }
+    if (first < end) {
+        const auto& h = newest->header;
+        const auto next = next_fee(h.fee, h.used, h.limit);
+        if (!next) failed("base fee overflow");
+        prices.push_back(number(*next));
+    }
+    json::object out{{"oldestBlock", number(first)}, {"baseFeePerGas", std::move(prices)}, {"gasUsedRatio", std::move(used)}};
+    if (!shares.empty()) out["reward"] = std::move(rewards);
+    return out;
 }
 
 // Runs an unsigned call in the context of the newest block, on the state after it. Nothing is kept.
@@ -629,7 +728,7 @@ uint64_t Rpc::estimate(const json::object& call, Budget& left) {
     if (const auto* gas = optional(call, "gas")) most = std::min(most, quantity64(*gas));
     const auto result = execute(call, most, left);
     if (result.no_gas) failed("intrinsic gas too low");
-    if (result.reverted) throw Error{3, "execution reverted", hex(result.output)};
+    if (result.reverted) reverted(result.output);
     if (!result.success) failed("execution failed or ran out of gas");
     // Most calls need what they pay. Others need more on the way, or get a refund.
     auto few = result.used;
