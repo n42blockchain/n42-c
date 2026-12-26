@@ -338,6 +338,14 @@ To sign inside the node, use a disposable committee and an empty voter directory
 
 Omit `--new` to resume. The voter saves and syncs each vote reservation before sending its signature. The same stop views, pinned routes and void views apply to both commands.
 
+To follow without a committee key, use a separate empty directory. Keep the Noise transport identity when peers pin it.
+
+```sh
+./build/vm/n42-c run GENESIS DIRECTORY --follow forever --noise-key NOISE_PEM tcp:PORT noise:PUBLIC_KEY --new
+```
+
+Omit `--new` to resume. The follower polls committed heights, verifies certificates and executes blocks before publishing them. It serves other peers on the same connections. Add `listen:PORT noise:PUBLIC_KEY` for an inbound peer. Follower and voter journals use different identities.
+
 For a trusted external signer, use `peer-vote`. Create a dedicated empty directory for a new voter. For example, run these two sessions with the signer attached to standard input and output and a fresh connection each time.
 
 ```sh
@@ -587,7 +595,7 @@ Set socket deadlines. Each idle poll uses the shortest nonzero receive timeout a
 
 The connection holds up to 32 deferred publications in memory. A further unmatched publication fails the call. This queue is separate from the 2 MiB input buffer used during block retrieval. Each protobuf RPC is limited to 1 MiB and each compressed packet to 64 KiB. The smaller decoded handler limit above still applies. Use a trusted disposable peer. It skips incoming subscription fields and controls other than PRUNE and assumes the peer sends full publications. There is no automatic reconnect, mesh balancing, relay, stale vote eviction or concurrent reading. Decisions for other rounds stay queued.
 
-During voting, peers can retrieve a missed proposal or one of the last 32 committed blocks through `/rpc/block_by_hash/1/ssz_snappy` or `/rpc/bodies_by_range/1/ssz_snappy`. The hash request is 32 raw bytes. A range starts at a positive height with step 1. Each connection accepts eight requests per second. A reply stays inside the initial yamux window (255 KiB payload budget) and returns code 3 at the first missing or oversized body. The library caller binds a voter with `voter.serve(peer)` and keeps the voter alive while the peer processes requests.
+Peers can retrieve a missed proposal or one of the last 32 committed blocks through `/rpc/block_by_hash/1/ssz_snappy`. They can request older blocks by height through `/rpc/bodies_by_range/1/ssz_snappy` and the tip commit proof through `/rpc/view_cert/1/ssz_snappy` with view zero. The hash request is 32 raw bytes. A range starts at a positive height with step 1. Each connection accepts eight requests per second. A reply stays inside the initial yamux window (255 KiB payload budget) and returns code 3 at the first missing or oversized body. The library caller binds a voter with `voter.serve(peer)` and keeps the voter alive while the peer processes requests.
 
 The same connection advertises `/rpc/block_push/1/ssz_snappy` and accepts one push at a time. Send the four-byte genesis prefix and a framed Snappy block, then close the write side. The parser also accepts the leading zero response code used by the n42-ra push fixture. It buffers the request until FIN, with a wire limit of 128 MiB plus 65,555 bytes and a decoded limit of 64 MiB. While waiting for an RPC response, the reader allows up to 16,384 interleaved push and gossip data frames. These frames do not count toward the separate limit of 128 control frames. The gossip buffer remains capped at 2 MiB. A zero reply acknowledges framing, checksum and header decoding only. The latest pushed block stays in memory until replaced. A matching hash can reuse it for both voting phases. A push alone cannot trigger signing or finalization. Proposal, Prepared and Decide still go through the same VM and journal checks. A push arriving during a lookup does not cancel that lookup.
 

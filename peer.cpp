@@ -42,6 +42,7 @@ enum : unsigned char { syn = 1, ack = 2, fin = 4, reset = 8 };
 bool answer_status(PeerStream& reply, Bytes request, Bytes local);
 Data read_push(Bytes request, const Hash& genesis);
 Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash);
+Data answer_proof(PeerSocket& socket, Bytes request);
 void put_length(Data& out, size_t n);
 
 bool send_header(PeerSocket& socket, unsigned char kind, unsigned char flags, uint32_t id, uint32_t value) {
@@ -83,6 +84,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
     constexpr std::string_view mesh = "\x0f/meshsub/1.2.0\n";
     constexpr std::string_view push = "\x1d/rpc/block_push/1/ssz_snappy\n";
     constexpr std::string_view by_hash = "\x20/rpc/block_by_hash/1/ssz_snappy\n";
+    constexpr std::string_view cert = "\x1c/rpc/view_cert/1/ssz_snappy\n";
     constexpr std::string_view range = "\x22/rpc/bodies_by_range/1/ssz_snappy\n";
     PeerStream reply(*this, stream);
     auto& matched = slot->matched;
@@ -93,13 +95,14 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
             slot->push = true;
         }
         if (lookup && gossip_genesis && matched == hello.size()) {
+            slot->cert = commit_proof && bytes.front() == cert.front();
             slot->by_hash = bytes.front() == by_hash.front();
             slot->range = bytes.front() == range.front();
         }
         bool first = matched < hello.size();
         // Identify and meshsub share the length and leading slash.
         if (gossip_genesis && matched == hello.size() + 2 && bytes.front() == 'm') slot->mesh = true;
-        auto line = first ? hello : slot->by_hash ? by_hash : slot->range ? range :
+        auto line = first ? hello : slot->cert ? cert : slot->by_hash ? by_hash : slot->range ? range :
                     slot->push ? push : slot->status ? status : slot->mesh ? mesh : identify;
         auto pos = first ? matched : matched - hello.size();
         if (pos == line.size()) break;
@@ -117,8 +120,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
         if (pos + 1 == line.size() && !reply.write({reinterpret_cast<const unsigned char*>(line.data()), line.size()}))
             return false;
     }
-    if (slot->by_hash || slot->range) {
-        if (matched != hello.size() + (slot->by_hash ? by_hash : range).size()) return !(flags & fin) || reject();
+    if (slot->by_hash || slot->range || slot->cert) {
+        if (matched != hello.size() + (slot->cert ? cert : slot->by_hash ? by_hash : range).size()) return !(flags & fin) || reject();
         if (slot->request.size() + bytes.size() > 512) return reject();
         append(slot->request, bytes);
         if (!(flags & fin)) return true;
@@ -129,7 +132,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
         }
         if (!requests) return reject();
         --requests;
-        auto response = answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash);
+        auto response = slot->cert ? answer_proof(*this, slot->request) :
+                                     answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash);
         if (response.empty()) return reject();
         *slot = {};
         return reply.write(response, true);
@@ -168,6 +172,11 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes) {
         if (slot->request.size() + bytes.size() > 1024) return reject();
         append(slot->request, bytes);
         if (!(flags & fin)) return true;
+        if (committed_height && local_status.size() == 72) {
+            auto tip = committed_height();
+            if (!tip) return reject();
+            boost::endian::store_little_u64(local_status.data() + 64, *tip);
+        }
         bool ok = answer_status(reply, slot->request, local_status);
         *slot = {};
         return ok;
@@ -469,9 +478,7 @@ Data read_push(Bytes request, const Hash& genesis) {
     return {};
 }
 
-void append_body(Data& request, const Hash& genesis, Bytes block) {
-    request.push_back(0);
-    append(request, Bytes(genesis).first(4));
+void append_chunk(Data& request, Bytes block) {
     put_length(request, block.size());
     append(request, magic);
     while (!block.empty()) {
@@ -483,6 +490,25 @@ void append_body(Data& request, const Hash& genesis, Bytes block) {
         append(request, part);
         block = block.subspan(part.size());
     }
+}
+
+void append_body(Data& request, const Hash& genesis, Bytes block) {
+    request.push_back(0);
+    append(request, Bytes(genesis).first(4));
+    append_chunk(request, block);
+}
+
+Data answer_proof(PeerSocket& socket, Bytes request) {
+    Reader input{request};
+    if (read_chunk(input, 8) != Data(8) || !input.remaining.empty()) return {};
+    auto proof = socket.commit_proof();
+    if (proof.empty() || proof.size() > 1329 - 37) return {};
+    Data answer(37), response{0};
+    answer[0] = 2;
+    boost::endian::store_little_u32(answer.data() + 33, proof.size());
+    append(answer, proof);
+    append_chunk(response, answer);
+    return response;
 }
 
 Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash) {

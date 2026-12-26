@@ -137,9 +137,11 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     uint64_t stop{};
     if (std::string_view(argv[5]) != "forever" && !number(argv[5], stop)) return 1;
     bool internal = std::string_view(argv[1]) == "run";
+    bool follow = internal && std::string_view(argv[4]) == "--follow";
+    if (follow && stop) return 1;
     SigningKey key;
-    auto pub = internal ? key.load(argv[4]) : codec::unhex(argv[4]);
-    if (internal && pub.empty()) {
+    auto pub = follow ? codec::Data{} : internal ? key.load(argv[4]) : codec::unhex(argv[4]);
+    if (internal && !follow && pub.empty()) {
         std::cerr << "Expected an owned mode 0600 file with a 32-byte BLS signing key\n";
         return 1;
     }
@@ -226,6 +228,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         route.pin = codec::unhex(std::string_view(argv[i]).substr(6));
         if (route.pin.size() != 32 && route.pin.size() != 33) return 1;
     }
+    if (follow && !retry) return 1;
     if (retry && !void_views && !fresh && !voter.recover()) return 1;
     std::map<std::string_view, Listener> listeners;
     for (auto& route : routes) {
@@ -346,7 +349,21 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             stream += 2;
             return ProfileVoter::Tick{std::nullopt, {}, stream};
         };
-        if (!retry || voter.catch_up(sources, stream)) {
+        if (follow) {
+            // Poll only committed heads. Drain gossip and serve inbound RPCs between polls.
+            for (auto& source : sources) {
+                auto height = PeerStream(*source.peer, stream += 2).status();
+                if (!height) source.peer->disconnected = true;
+                else source.height = *height;
+            }
+            voter.catch_up(sources, stream);
+            if (void_views && void_views->wrong) return 1;
+            auto& timer = peers.front().get();
+            timer.deadline = steady_clock::now() + seconds(2);
+            while (PeerSocket::next_from(peers, hash, {})) {}
+            timer.deadline = steady_clock::time_point::max();
+            if (timer.expired && std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
+        } else if (!retry || voter.catch_up(sources, stream)) {
             auto stopped = voter.run_views(peers, 0, next, sign, !stop, &clock);
             if (!retry) return stop && stopped && *stopped >= stop ? 0 : 1;
             if (stopped && stream != UINT32_MAX) continue;
@@ -415,6 +432,7 @@ static int run(int argc, char** argv) try {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:[IPv4:]PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
+                     "       n42-c run GENESIS DIRECTORY --follow forever [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c run GENESIS DIRECTORY BLS_KEY_FILE (STOP_VIEW | forever) [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) [--noise-key FILE] (yamux:FD | tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"

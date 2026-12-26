@@ -110,7 +110,7 @@ ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config)
         members.push_back(address);
         keys.push_back(unhex(v.at("blsKey").as_string()));
     }
-    if (std::ranges::find(keys, local.voter_key) == keys.end())
+    if (!local.voter_key.empty() && std::ranges::find(keys, local.voter_key) == keys.end())
         throw std::invalid_argument("voter outside committee");
 }
 
@@ -1462,6 +1462,8 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<con
 }
 
 void ProfileVoter::serve(PeerSocket& peer) const {
+    peer.committed_height = [this] { return local.height(); };
+    peer.commit_proof = [this] { return local.tip_proof(); };
     peer.lookup = [this](uint64_t number, const Hash* hash) {
         return local.recent(number, hash, proposal_body);
     };
@@ -1605,7 +1607,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
     auto height = local.height();
     if (!height) return false;
     if (*height >= head) return true;
-    auto count = std::min<uint64_t>(head - *height, 1024);
+    auto count = std::min<uint64_t>(head - *height, local.voter_key.empty() ? 64 : 1024);
     PeerStream range(peer, stream += 2);
     if (!range.request_range(*height + 1, count)) return false;
     std::vector<Data> blocks;

@@ -576,7 +576,7 @@ int main(int argc, char** argv) {
                 uint32_t id = 5;
                 CHECK(restart().catch_up(peer, id, 1));
                 // The highest peer refuses the range. The next one has a certified block.
-                RoundOne joining{dir / "fallback", vm.chain_id, genesis, a.voter_key};
+                RoundOne joining{dir / "fallback", vm.chain_id, genesis, {}};
                 CHECK(fs::create_directory(joining.directory) && joining.initialize({}));
                 int unavailable[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, unavailable));
@@ -593,7 +593,11 @@ int main(int argc, char** argv) {
                 // A live peer can request a missed block on a separate inbound stream.
                 unsigned char drain[4096];
                 while (recv(link[1], drain, sizeof drain, MSG_DONTWAIT) > 0) {}
-                auto service = restart();
+                ProfileVoter service(joining, g);
+                CHECK(!service.reserve_timeout(2));
+                auto wrong_role = joining;
+                wrong_role.voter_key = a.voter_key;
+                CHECK(!ProfileVoter(wrong_role, g).recover());
                 service.serve(peer);
                 auto request = [&](unsigned char stream, std::string_view method, Bytes query, Bytes expected) {
                     auto protocol = line(method);
@@ -615,7 +619,14 @@ int main(int argc, char** argv) {
                 CHECK(request(6, "/rpc/bodies_by_range/1/ssz_snappy", encoded_range, body));
                 CHECK(service.recover().value().block == hash);
                 CHECK(peer.lookup(0, &h.hash).empty() && peer.lookup(2, nullptr).empty());
-                for (unsigned char stream = 8; stream <= 18; stream += 2)
+                Data query, answer{0}, cert(37);
+                chunk(query, Data(8));
+                cert[0] = 2;
+                cert[33] = proof.size();
+                append(cert, proof);
+                chunk(answer, cert);
+                CHECK(request(8, "/rpc/view_cert/1/ssz_snappy", query, answer));
+                for (unsigned char stream = 10; stream <= 18; stream += 2)
                     CHECK(request(stream, "/rpc/block_by_hash/1/ssz_snappy", hash, body));
                 auto protocol = line("/rpc/block_by_hash/1/ssz_snappy");
                 CHECK(remote.send_all(frame(20, 1, hello)) && remote.send_all(frame(20, 0, protocol)) &&

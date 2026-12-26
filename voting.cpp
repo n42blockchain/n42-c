@@ -29,6 +29,7 @@ struct DirectoryLock {
 
 Data identity(const RoundOne& voter) {
     Data bytes{'N','4','2','R','1',1};
+    if (voter.voter_key.empty()) bytes[3] = 'F';
     bytes.resize(14);
     store_little_u64(bytes.data() + 6, voter.chain_id);
     append(bytes, voter.genesis);
@@ -302,7 +303,7 @@ std::optional<Header> block_header(Bytes raw) {
 
 bool RoundOne::initialize(VoteWatermarks marks) const {
     DirectoryLock guard(directory);
-    return !marks.committed && valid_bls_key(voter_key) && guard.acquire() &&
+    return !marks.committed && (voter_key.empty() || valid_bls_key(voter_key)) && guard.acquire() &&
            std::filesystem::is_empty(directory) && save(*this, Record{marks});
 }
 
@@ -318,7 +319,7 @@ std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, u
     const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
     std::span<const Address> validators, uint64_t tenure, Bytes leader_key,
     std::optional<Bytes> proposal_signature, uint64_t now, bool allow_repeat) const {
-    if (!above_floor(view) || (void_views && (!void_views->accepts(h) ||
+    if (voter_key.empty() || !above_floor(view) || (void_views && (!void_views->accepts(h) ||
         void_views->contains(justify.view) || void_views->contains(lock.view)))) return {};
     if (lock.view > current || !proposal_header_ok(h, view, justify, validators, tenure) ||
         !deferred_lock_ok(h, justify, lock, ancestors) || !live_time_ok(h.time, now) ||
@@ -364,6 +365,17 @@ std::optional<uint64_t> RoundOne::lock_view() const {
     return record->lock ? record->lock->view : 0;
 }
 
+Data RoundOne::tip_proof() const {
+    auto tip = height();
+    if (!tip || !*tip) return {};
+    auto bytes = read_checked(decision_path(*this, *tip));
+    if (!bytes) return {};
+    Bytes raw = *bytes;
+    if (!take(raw)) return {};
+    auto proof = take(raw);
+    return proof ? Data(proof->begin(), proof->end()) : Data{};
+}
+
 Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
     auto tip = height();
     if (!tip) return {};
@@ -372,7 +384,7 @@ Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
         if (h && (hash ? h->hash == *hash : h->number == number && number > *tip))
             return {proposal.begin(), proposal.end()};
     }
-    for (auto n = hash ? *tip : number; n && n <= *tip && *tip - n < 32; --n) {
+    for (auto n = hash ? *tip : number; n && n <= *tip && (!hash || *tip - n < 32); --n) {
         auto bytes = read_checked(decision_path(*this, n));
         if (!bytes) return {};
         Bytes raw = *bytes;
@@ -593,7 +605,7 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {
 std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* tip_qc,
     uint64_t* persisted_view, uint64_t start, Data* high_qc) const {
     DirectoryLock guard(directory);
-    if (!guard.acquire() || std::ranges::find(keys, voter_key) == keys.end()) return {};
+    if (!guard.acquire() || (!voter_key.empty() && std::ranges::find(keys, voter_key) == keys.end())) return {};
     auto record = load(*this, true);
     if (!record || (record->lock && !import_block)) return {};
     Certificate tip{0, genesis, 0};
