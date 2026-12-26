@@ -359,6 +359,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     };
     ProfileVoter::ViewClock clock;
     uint32_t stream = 5;
+    bool refresh_heads = false;
     for (;;) {
         if (stopping) {
             node_log() << "Stopping node at a round boundary\n";
@@ -380,6 +381,12 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (!route.link) continue;
             voter.serve(route.link->peer);
             peers.emplace_back(route.link->peer);
+            // The commit proof may have moved past the height advertised at handshake.
+            if (follow || refresh_heads) {
+                auto height = PeerStream(route.link->peer, stream += 2).status();
+                if (!height) route.link->peer.drop("status");
+                else route.link->height = *height;
+            }
             sources.push_back({&route.link->peer, route.link->height});
         }
         if (peers.empty()) {
@@ -396,12 +403,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             return ProfileVoter::Tick{std::nullopt, {}, first};
         };
         if (follow) {
-            // Poll only committed heads. Drain gossip and serve inbound RPCs between polls.
-            for (auto& source : sources) {
-                auto height = PeerStream(*source.peer, stream += 2).status();
-                if (!height) source.peer->drop("status");
-                else source.height = *height;
-            }
+            // Drain gossip and serve inbound RPCs between polls.
             voter.catch_up(sources, stream);
             if (void_views && void_views->wrong) return 1;
             auto& timer = peers.front().get();
@@ -410,11 +412,12 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             timer.deadline = steady_clock::time_point::max();
             if (timer.expired && std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
         } else if (!retry || voter.catch_up(sources, stream)) {
+            refresh_heads = false;
             auto stopped = voter.run_views(peers, 0, next, sign, !stop, &clock);
             if (!retry) return stop && stopped && *stopped >= stop ? 0 : 1;
             if (stopped && stream != UINT32_MAX &&
                 std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
-        }
+        } else refresh_heads = true;
         if ((void_views && void_views->wrong) || !voter.recover()) return 1;
         bool dropped = false;
         for (auto& route : routes) {

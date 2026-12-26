@@ -1799,7 +1799,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
     auto height = local.height();
     if (!height) return false;
     if (*height >= head) return true;
-    auto count = std::min<uint64_t>(head - *height, local.voter_key.empty() ? 64 : 1024);
+    auto count = std::min<uint64_t>(head - *height, local.voter_key.empty() ? 64 : 256);
     PeerStream range(peer, stream += 2);
     if (!range.request_range(*height + 1, count)) return false;
     std::vector<Data> blocks;
