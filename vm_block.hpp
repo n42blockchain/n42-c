@@ -132,6 +132,8 @@ public:
     bool adopt_prepare(uint64_t current, codec::Bytes prepare, codec::Bytes block) const;
     std::optional<TimeoutVote> reserve_timeout(uint64_t current) const;
     bool decide(codec::Bytes commit) const;
+    struct Source { PeerSocket* peer; uint64_t height; };
+    bool catch_up(std::span<Source> sources, uint32_t& stream) const;
     bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) const;
     std::optional<Certificate> recover() const;
 private:

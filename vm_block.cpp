@@ -1458,6 +1458,15 @@ bool ProfileVoter::decide(Bytes commit) const {
     return replay(voter, {}, &confirmed) && voter.decide(commit, keys) && confirmed.save(voter);
 }
 
+bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
+    std::ranges::sort(sources, std::greater{}, &Source::height);
+    for (auto [peer, height] : sources) {
+        if (catch_up(*peer, stream, height)) return true;
+        if (void_views && void_views->wrong) break;
+    }
+    return false;
+}
+
 bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) const {
     auto height = local.height();
     if (!height) return false;

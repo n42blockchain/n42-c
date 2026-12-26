@@ -463,6 +463,22 @@ int main(int argc, char** argv) {
                 CHECK(reply(9, "/rpc/view_cert/1/ssz_snappy", answer));
                 uint32_t id = 5;
                 CHECK(restart().catch_up(peer, id, 1));
+                // The highest peer refuses the range. The next one has a certified block.
+                RoundOne joining{dir / "fallback", vm.chain_id, genesis, a.voter_key};
+                CHECK(fs::create_directory(joining.directory) && joining.initialize({}));
+                int unavailable[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, unavailable));
+                PeerSocket high(unavailable[0], genesis), refused(unavailable[1]);
+                CHECK(refused.send_all(frame(11, 2, hello)));
+                CHECK(refused.send_all(frame(11, 0, line("/rpc/bodies_by_range/1/ssz_snappy"))));
+                CHECK(refused.send_all(frame(11, 4, Data{1})));
+                CHECK(reply(13, "/rpc/bodies_by_range/1/ssz_snappy", bodies));
+                CHECK(reply(15, "/rpc/view_cert/1/ssz_snappy", answer));
+                ProfileVoter::Source sources[]{{&peer, 1}, {&high, 2}};
+                CHECK(ProfileVoter(joining, g).catch_up(sources, id));
+                CHECK(id == 15 && ProfileVoter(joining, g).recover().value().block == hash);
+                close(unavailable[0]);
+                close(unavailable[1]);
                 close(link[0]);
                 close(link[1]);
                 CHECK(restart().recover().value().block == hash);

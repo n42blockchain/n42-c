@@ -101,8 +101,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         std::deque<PeerSocket> sockets;
         std::vector<std::reference_wrapper<PeerSocket>> peers;
         std::vector<std::string_view> missing;
-        PeerSocket* source = nullptr;
-        uint64_t head = 0;
+        std::vector<ProfileVoter::Source> sources;
         uint32_t stream = 5;
         for (int i = first; i < argc; ++i) {
             std::string_view route = argv[i];
@@ -128,9 +127,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
                 continue;
             }
             peers.emplace_back(peer);
-            if (*height > head) { head = *height; source = &peer; }
+            sources.push_back({&peer, *height});
         }
-        if (retry && (peers.empty() || (source && !voter.catch_up(*source, stream, head)))) {
+        if (retry && !voter.catch_up(sources, stream)) {
             if (void_views && void_views->wrong) return 1;
             continue;
         }
