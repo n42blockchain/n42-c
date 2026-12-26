@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     };
 
 #ifdef N42_WITH_VM
-    if (argc == 2) {
+    if (argc == 2 || argc == 3) {
         std::ifstream file(argv[1]);
         auto g = boost::json::parse(file).as_object();
         auto& config = g.at("config").as_object();
@@ -1276,6 +1276,71 @@ int main(int argc, char** argv) {
             if (view == 2) {
                 timeout0 = left_timeout;
                 timeout2 = own_timeout;
+            }
+            if (argc == 3 && view <= 2) {
+                // Restart the actual CLI with fresh transport and the same seat.
+                auto node = b;
+                node.directory = dir / "cli";
+                auto config_path = dir / "genesis.json";
+                if (view == 1) {
+                    CHECK(fs::create_directory(node.directory));
+                    CHECK(std::ofstream(config_path) << boost::json::serialize(g));
+                }
+                int route[2], signer[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, route));
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, signer));
+                PeerSocket remote(route[1]);
+                CHECK(remote.send_all(hello) && remote.send_all(line("/yamux/1.0.0")));
+                auto stream = [&](unsigned id, std::string_view protocol, Bytes reply) {
+                    return remote.send_all(frame(id, 2, hello)) && remote.send_all(frame(id, 0, line(protocol))) &&
+                           (reply.empty() || remote.send_all(frame(id, 4, reply)));
+                };
+                Data status{8, 0, 0, 0, 40}, response{0};
+                status.resize(72);
+                for (unsigned i = 0; i < 32; ++i) status[8 + i] = genesis[i ^ 7];
+                chunk(response, status);
+                CHECK(stream(1, "/rpc/status/1/ssz_snappy", response));
+                CHECK(stream(3, "/ipfs/id/1.0.0", Data{3, 10, 1, 1}));
+                CHECK(stream(5, "/meshsub/1.2.0", {}));
+                CHECK(remote.send_all(frame(2, 1, hello)) && remote.send_all(frame(2, 0, mesh)));
+                CHECK(remote.send_all(frame(2, 0, subscription_rpc)));
+                response = {0};
+                append(response, Bytes(genesis).first(4));
+                chunk(response, block);
+                unsigned id = 7;
+                for (auto msg : {&offer, &prepared, &decide}) {
+                    CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(*msg)))));
+                    CHECK(stream(id, "/rpc/block_by_hash/1/ssz_snappy", response));
+                    id += 2;
+                }
+                secret = secrets[1];
+                auto replies = hex(sign(*prepare)) + "\n" + hex(sign(*commit)) + "\n";
+                secret = secrets[2];
+                CHECK(write(signer[1], replies.data(), replies.size()) == ssize_t(replies.size()));
+                CHECK(!shutdown(signer[1], SHUT_WR));
+                auto pid = fork();
+                CHECK(pid >= 0);
+                if (!pid) {
+                    close(route[1]);
+                    close(signer[1]);
+                    CHECK(dup2(signer[0], 0) == 0 && dup2(signer[0], 1) == 1);
+                    execl(argv[2], argv[2], "peer-vote", config_path.c_str(), node.directory.c_str(),
+                          hex(node.voter_key).c_str(), std::to_string(view + 1).c_str(),
+                          ("yamux:" + std::to_string(route[0])).c_str(), view == 1 ? "--new" : nullptr, nullptr);
+                    _exit(127);
+                }
+                close(route[0]);
+                close(signer[0]);
+                int result;
+                CHECK(waitpid(pid, &result, 0) == pid && WIFEXITED(result) && !WEXITSTATUS(result));
+                auto expected = hex(*prepare) + "\n" + hex(*commit) + "\n";
+                std::string requests(expected.size() + 1, 0);
+                CHECK(recv(signer[1], requests.data(), requests.size(), MSG_WAITALL) == ssize_t(expected.size()));
+                CHECK(requests.substr(0, expected.size()) == expected);
+                close(signer[1]);
+                close(route[1]);
+                CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
+                CHECK(!ProfileVoter(node, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
             }
             enum class Rotation { notice, timeout, saved };
             for (auto mode : {Rotation::notice, Rotation::timeout, Rotation::saved}) {

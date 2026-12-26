@@ -96,7 +96,7 @@ if(EXISTS "${vectors}/profile-headers.txt")
     0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a97)
   set_tests_properties(wrong_head PROPERTIES WILL_FAIL TRUE)
   if(TARGET n42_evmone)
-    add_test(NAME profile_voting COMMAND voting_test "${recording}-genesis.json")
+    add_test(NAME profile_voting COMMAND voting_test "${recording}-genesis.json" "$<TARGET_FILE:n42-c>")
     protocol_test(peer_sync peer_sync "${recording}" "$<TARGET_FILE:n42-c>")
     set_tests_properties(peer_sync PROPERTIES TIMEOUT 60)
     add_test(NAME execution_cli COMMAND n42-c execute-recording "${recording}-genesis.json" "${recording}.txt"
