@@ -50,6 +50,24 @@ void StateTree::clear_bit(size_t slot) {
     twigs[slot / capacity].bitmap[1 + i / 8] &= ~(1 << (i % 8));
 }
 
+static Hash leaf_hash(const Hash& key, Bytes value) {
+    Data leaf{1};
+    append(leaf, key);
+    append(leaf, value);
+    return digest(leaf);
+}
+
+void StateTree::push(Node node) {
+    if (proof) proof->push_back(node);
+    size_t i = next % capacity;
+    if (!i) twigs.emplace_back();
+    next += size_t{1} << node.level;
+    const auto level = node.level + std::countr_one(i >> node.level);
+    for (int j = node.level; j < level; ++j) node.hash = pair_hash(frontier[j], node.hash);
+    if (next % capacity == 0) twigs.back().leaves_root = node.hash;
+    else frontier[level] = node.hash;
+}
+
 void StateTree::write(const Batch& batch, Undo* undo) {
     for (const auto& [key, value] : batch) {
         auto old = active.find(key);
@@ -60,17 +78,9 @@ void StateTree::write(const Batch& batch, Undo* undo) {
         }
         if (!value) continue;
         const size_t i = next % capacity;
-        if (!i) twigs.emplace_back();
+        active.emplace(key, next);
+        push({0, leaf_hash(key, *value)});
         twigs.back().bitmap[1 + i / 8] |= 1 << (i % 8);
-        active.emplace(key, next++);
-        Data leaf{1};
-        append(leaf, key);
-        append(leaf, *value);
-        auto node = digest(leaf);
-        const auto level = std::countr_one(i);
-        for (int j = 0; j < level; ++j) node = pair_hash(frontier[j], node);
-        if (i + 1 == capacity) twigs.back().leaves_root = node;
-        else frontier[level] = node;
     }
 }
 
@@ -86,12 +96,68 @@ bool StateTree::rollback(Undo&& undo) {
         const size_t i = slot % capacity;
         twigs[slot / capacity].bitmap[1 + i / 8] |= 1 << (i % 8);
     }
+    if (proof) proof->resize(proof->size() - (next - undo.slots));
     next = undo.slots;
     twigs.resize((next + capacity - 1) / capacity);
     frontier = undo.frontier;
     version = std::move(undo.before);
     undo = {};
     return true;
+}
+
+// Replace aligned, inactive sibling subtrees with their parent. Active leaves
+// carry a key instead of a hash so restore must derive them from the accounts.
+Data StateTree::snapshot() {
+    version.reset();
+    auto& nodes = proof.value();
+    std::map<size_t, Hash> keys;
+    for (const auto& [key, slot] : active) keys.emplace(slot, key);
+    Data out;
+    size_t slot = 0, kept = 0, barrier = 0;
+    for (Node node : nodes) {
+        slot += size_t{1} << node.level;
+        auto key = keys.find(slot - 1);
+        if (key != keys.end()) {
+            barrier = kept + 1;
+            out.push_back(255);
+            append(out, key->second);
+        } else {
+            while (kept > barrier && node.level < frontier.size() &&
+                   nodes[kept - 1].level == node.level && slot % (size_t{2} << node.level) == 0) {
+                node.hash = pair_hash(nodes[--kept].hash, node.hash);
+                ++node.level;
+                out.resize(out.size() - 33);
+            }
+            out.push_back(node.level);
+            append(out, node.hash);
+        }
+        nodes[kept++] = node;
+    }
+    nodes.resize(kept);
+    return out;
+}
+
+std::optional<StateTree> StateTree::restore(Bytes bytes, const Batch& live) {
+    StateTree tree(true);
+    while (!bytes.empty()) {
+        if (bytes.size() < 33) return {};
+        auto level = bytes.front();
+        Hash value;
+        std::ranges::copy(bytes.subspan(1, 32), value.begin());
+        bytes = bytes.subspan(33);
+        if (level == 255) {
+            auto entry = live.find(value);
+            const auto i = tree.next % capacity;
+            if (entry == live.end() || !entry->second || !tree.active.emplace(value, tree.next).second) return {};
+            tree.push({0, leaf_hash(value, *entry->second)});
+            tree.twigs.back().bitmap[1 + i / 8] |= 1 << (i % 8);
+        } else {
+            if (level > tree.frontier.size() || tree.next % (size_t{1} << level)) return {};
+            tree.push({level, value});
+        }
+    }
+    if (tree.live() != live.size()) return {};
+    return tree;
 }
 
 Hash StateTree::root() const {

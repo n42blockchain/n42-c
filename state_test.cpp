@@ -57,8 +57,36 @@ static bool reversible_batches() {
     return !tree.rollback(std::move(stale)) && tree.root() == final;
 }
 
+static bool snapshots() {
+    StateTree state(true);
+    StateTree::Batch live{{key(1), little(1)}, {key(2), little(0)}};
+    state.apply(live);
+    for (int i = 1; i < 8200; ++i) state.apply({{key(2), little(i)}});
+    live[key(2)] = little(8199);
+    auto undo = state.apply_reversible({{key(2), std::nullopt}, {key(3), little(7)}});
+    if (!state.rollback(std::move(undo))) return false;
+    auto bytes = state.snapshot();
+    if (bytes.size() > 2048) return false;
+    auto restored = StateTree::restore(bytes, live);
+    if (!restored || restored->root() != state.root() || restored->slots() != state.slots()) return false;
+    auto wrong = live;
+    wrong[key(2)] = little(3);
+    auto mismatch = StateTree::restore(bytes, wrong);
+    if (mismatch && mismatch->root() == state.root()) return false;
+    bytes.pop_back();
+    if (StateTree::restore(bytes, live)) return false;
+    for (size_t i = 0; i < 2100; ++i) {
+        StateTree::Batch update{{key(1), little(i)}};
+        state.apply(update);
+        restored->apply(update);
+    }
+    live[key(1)] = little(2099);
+    auto again = StateTree::restore(restored->snapshot(), live);
+    return again && again->root() == state.root();
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2 || !reversible_batches()) return 1;
+    if (argc != 2 || !reversible_batches() || !snapshots()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;

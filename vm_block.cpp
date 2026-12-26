@@ -22,9 +22,9 @@
 namespace n42 {
 using namespace codec;
 
-ReplayVM::ReplayVM(const boost::json::object& genesis, bool record)
+ReplayVM::ReplayVM(const boost::json::object& genesis, bool record, bool snapshots)
   : chain_id(genesis.at("config").at("chainId").to_number<uint64_t>()),
-    accounts(read_accounts(genesis.at("alloc").as_object()).value()) {
+    accounts(read_accounts(genesis.at("alloc").as_object()).value()), state(snapshots) {
     auto initial = changes({}, accounts);
     state.apply(initial);
     if (record) journal = encode_batch(initial);
@@ -98,16 +98,26 @@ ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config)
 }
 
 struct ProfileVoter::Confirmed {
+    uint64_t height{}, snapshot{};
     Accounts accounts;
-    Data journal;
-    std::vector<Hash> roots;
-
-    bool resumed{};
-    bool save(const RoundOne& voter) const {
-        if (resumed) return journal.empty() || extend_checkpoint(voter.directory / "confirmed.chk", journal, accounts);
-        return save_checkpoint(voter.directory / "confirmed.chk", journal, roots, accounts);
-    }
+    StateTree tree;
 };
+
+bool ProfileVoter::remember(Confirmed&& confirmed) const {
+    if (!confirmed.height) return false;
+    // Decision files are the durable suffix. A failed snapshot leaves the previous one usable.
+    if (cached) confirmed.snapshot = cached->snapshot;
+    // Scale the interval with live state, bounded to limit restart work.
+    const auto interval = std::clamp<size_t>(confirmed.tree.live() / 96, 32, 256);
+    if (!confirmed.snapshot || (confirmed.snapshot == 1 && confirmed.height > 1) ||
+        confirmed.height - confirmed.snapshot >= interval) {
+        if (!save_validator_state(local.directory / "confirmed.chk", confirmed.height,
+                                  confirmed.accounts, confirmed.tree)) return false;
+        confirmed.snapshot = confirmed.height;
+    }
+    cached = std::make_shared<Confirmed>(std::move(confirmed));
+    return true;
+}
 
 struct ProfileVoter::BuildContext {
     Header parent, child;
@@ -124,22 +134,27 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
         return h->hash;
     };
     // The checkpoint stores state before its header. Only a certified decision can anchor it.
-    uint64_t start{};
     if (!void_views || void_views->certified) {
-        auto state = read_validator_state(voter.directory / "confirmed.chk", start);
-        if (state && start > 1) {
-            auto tip = voter.recover(keys, proof, persisted_view, start);
+        if (!cached) {
+            uint64_t start{};
+            bool compact{};
+            if (auto state = read_validator_state(voter.directory / "confirmed.chk", start, compact))
+                cached = std::make_shared<Confirmed>(Confirmed{start, compact ? start : 0,
+                    std::move(state->accounts), std::move(state->tree)});
+        }
+        if (cached) {
+            auto tip = voter.recover(keys, proof, persisted_view, cached->height);
             if (tip && !blocks.empty()) {
                 auto h = block_header(blocks.front());
-                if (h && h->number == start && h->state_root == state->tree.root()) {
-                    vm.accounts = std::move(state->accounts);
-                    vm.state = std::move(state->tree);
-                    if (vm.journal) vm.journal->clear();
+                if (h && h->number == cached->height && h->state_root == cached->tree.root()) {
+                    vm.accounts = cached->accounts;
+                    vm.state = cached->tree;
                     anchor = h->hash;
                     voter.import_block = {};
                     return tip;
                 }
             }
+            cached.reset();
             blocks.clear();
         }
     }
@@ -152,11 +167,10 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     Confirmed* confirmed, uint64_t* persisted_view, BuildContext* build) const {
     if (candidate.size() > 64 << 20) return {};
     std::vector<Data> blocks;
-    ReplayVM vm(genesis, confirmed != nullptr);
+    ReplayVM vm(genesis, false, true);
     std::optional<Hash> anchor;
     auto tip = history(voter, vm, blocks, anchor, build ? build->tip_qc : nullptr, persisted_view);
     if (!tip) return {};
-    if (confirmed) confirmed->resumed = anchor.has_value();
     Hash head = blocks.empty() ? local.genesis : block_header(blocks.back())->hash;
     const auto saved = blocks.size();
     if (!candidate.empty() && !(saved && head == tip->block && std::ranges::equal(blocks.back(), candidate))) {
@@ -171,18 +185,10 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     if (blocks.empty()) return tip;
     // Recovery may also replay an uncommitted lock above the published tip.
     const auto target = persisted_view ? tip->block : head;
-    if (target == local.genesis) vm.journal.reset();
     if (!verify_local_chain(genesis, blocks, head, [&](const Header& h, const Header* child,
                 std::span<const Data> raw, std::span<const Reward> paid) {
-            if (vm.journal) {
-                confirmed->roots.push_back(h.state_root);
-                if (h.hash == target) {
-                    // This header certifies only the state before its own execution.
-                    confirmed->accounts = vm.accounts;
-                    confirmed->journal = std::move(*vm.journal);
-                    vm.journal.reset();
-                }
-            }
+            // Each header certifies the state before its own execution.
+            if (confirmed && h.hash == target) *confirmed = {h.number, 0, vm.accounts, vm.state};
             if (build && !child) {
                 auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, raw, paid);
                 if (!result) return false;
@@ -1470,7 +1476,7 @@ std::optional<uint64_t> ProfileVoter::enter_commit(uint64_t current, Bytes commi
     Confirmed confirmed;
     if (block.empty() || !replay(voter, block, &confirmed)) return {};
     auto next = voter.enter_commit(current, commit, block, keys);
-    if (!next || !confirmed.save(voter)) return {};
+    if (!next || !remember(std::move(confirmed))) return {};
     return next;
 }
 
@@ -1489,7 +1495,7 @@ std::optional<uint64_t> ProfileVoter::enter_timeout(uint64_t current, Bytes tc, 
 bool ProfileVoter::decide(Bytes commit) const {
     auto voter = local;
     Confirmed confirmed;
-    return replay(voter, {}, &confirmed) && voter.decide(commit, keys) && confirmed.save(voter);
+    return replay(voter, {}, &confirmed) && voter.decide(commit, keys) && remember(std::move(confirmed));
 }
 
 bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
@@ -1510,7 +1516,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
     if (!range.request_range(*height + 1, count)) return false;
     std::vector<Data> blocks;
     auto voter = local;
-    ReplayVM vm(genesis, true);
+    ReplayVM vm(genesis, false, true);
     std::optional<Hash> anchor;
     auto tip = history(voter, vm, blocks, anchor, nullptr, nullptr);
     if (!tip) return false;
@@ -1535,16 +1541,11 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
         last = block_header(blocks.back());
     }
     if (!cert || !last || cert->block != last->hash || cert->view < last->view) return false;
-    Confirmed confirmed;
-    confirmed.resumed = anchor.has_value();
     if (!verify_local_chain(genesis, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
-            confirmed.roots.push_back(h.state_root);
             return !child || vm.apply(h, child, raw, paid);
         }, anchor ? &*anchor : nullptr)) return false;
-    confirmed.accounts = std::move(vm.accounts);
-    confirmed.journal = std::move(*vm.journal);
     return local.publish_range(*height, std::span(blocks).subspan(prefix), *cert, proof) &&
-           confirmed.save(local) && last->number == head;
+           remember({last->number, 0, std::move(vm.accounts), std::move(vm.state)}) && last->number == head;
 }
 
 std::optional<Certificate> ProfileVoter::recover() const {
@@ -1556,7 +1557,7 @@ std::optional<Certificate> ProfileVoter::recover_tip(uint64_t& persisted_view) c
     Confirmed confirmed;
     auto voter = local;
     auto tip = replay(voter, {}, &confirmed, &persisted_view);
-    if (!tip || (tip->view && !confirmed.save(voter))) return {};
+    if (!tip || (tip->view && !remember(std::move(confirmed)))) return {};
     return tip;
 }
 }

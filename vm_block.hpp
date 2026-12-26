@@ -6,7 +6,7 @@
 namespace n42 {
 class PeerSocket;
 struct ReplayVM {
-    explicit ReplayVM(const boost::json::object& genesis, bool record = false);
+    explicit ReplayVM(const boost::json::object& genesis, bool record = false, bool snapshots = false);
     bool apply(const Header& h, const Header* child, std::span<const codec::Data> raw,
                std::span<const Reward> paid);
 
@@ -34,6 +34,8 @@ class ProfileVoter {
     std::optional<uint64_t> adopt_high(uint64_t current, const Certificate& cert, codec::Bytes qc,
         codec::Bytes block, VotePhase phase, uint64_t carrier = 0, bool allow_locked_parent = false) const;
     struct Confirmed;
+    mutable std::shared_ptr<Confirmed> cached;
+    bool remember(Confirmed&& confirmed) const;
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct BuildContext;
     std::optional<Certificate> history(RoundOne& voter, ReplayVM& vm, std::vector<codec::Data>& blocks,

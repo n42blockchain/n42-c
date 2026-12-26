@@ -46,7 +46,7 @@ static bool apply_batch(StateTree& tree, StateTree::Batch* live, Bytes& journal)
 
 // Stream one batch at a time. The caller must check the root against a certified header.
 std::optional<StateTree> read_tree(std::istream& file, uint64_t& height, const Accounts& accounts) {
-    StateTree tree;
+    StateTree tree(true);
     StateTree::Batch live;
     Data batch;
     for (height = 0; file.peek() != EOF; ++height) {

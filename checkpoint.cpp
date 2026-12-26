@@ -1,6 +1,7 @@
 #include "checkpoint.hpp"
 #include "json_input.hpp"
 #include <boost/json/serialize.hpp>
+#include <boost/endian/conversion.hpp>
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
@@ -20,23 +21,15 @@ static bool write_all(int fd, Bytes bytes) {
     return true;
 }
 
-static PublishResult publish(const fs::path& path, std::string_view text, Bytes journal, std::istream* prefix = nullptr) {
+static PublishResult publish(const fs::path& path, std::string_view text, Bytes journal) {
     auto temp = path.string() + ".XXXXXX";
     int dir = open(path.has_parent_path() ? path.parent_path().c_str() : ".", O_RDONLY | O_DIRECTORY);
     if (dir < 0) return PublishResult::failed;
     int fd = mkstemp(temp.data());
     auto result = PublishResult::failed;
     if (fd >= 0) {
-        bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()});
-        if (prefix) {
-            unsigned char buffer[65536];
-            while (ok && *prefix) {
-                prefix->read(reinterpret_cast<char*>(buffer), sizeof buffer);
-                ok = write_all(fd, Bytes(buffer, prefix->gcount()));
-            }
-            ok = ok && prefix->eof() && !prefix->bad();
-        }
-        ok = ok && write_all(fd, journal) && fsync(fd) == 0;
+        bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()}) &&
+                  write_all(fd, journal) && fsync(fd) == 0;
         if (close(fd) != 0) ok = false;
         if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
         if (!ok) unlink(temp.c_str());
@@ -64,11 +57,13 @@ PublishResult publish_checkpoint(const fs::path& path, Bytes journal, std::span<
     return publish(path, json, journal);
 }
 
-bool extend_checkpoint(const fs::path& path, Bytes suffix, const Accounts& accounts) {
-    std::ifstream file(path, std::ios::binary);
-    std::string line;
-    if (!std::getline(file, line)) return false;
-    return publish(path, boost::json::serialize(write_accounts(accounts)) + '\n', suffix, &file) == PublishResult::synced;
+bool save_validator_state(const fs::path& path, uint64_t height, const Accounts& accounts, StateTree& state) {
+    auto text = boost::json::serialize(write_accounts(accounts)) + '\n';
+    // A zero byte distinguishes the snapshot from the old RLP batch journal.
+    auto offset = text.size();
+    text.resize(offset + 9);
+    boost::endian::store_little_u64(reinterpret_cast<unsigned char*>(text.data()) + offset + 1, height);
+    return publish(path, text, state.snapshot()) == PublishResult::synced;
 }
 
 static std::optional<Accounts> snapshot(std::istream& file) {
@@ -79,11 +74,20 @@ static std::optional<Accounts> snapshot(std::istream& file) {
     return read_accounts(*alloc);
 }
 
-std::optional<Checkpoint> read_validator_state(const fs::path& path, uint64_t& height) {
+std::optional<Checkpoint> read_validator_state(const fs::path& path, uint64_t& height, bool& compact) {
     std::ifstream file(path, std::ios::binary);
     auto accounts = snapshot(file);
     if (!accounts) return {};
-    auto tree = read_tree(file, height, *accounts);
+    compact = file.peek() == 0;
+    std::optional<StateTree> tree;
+    if (compact) {
+        unsigned char header[9];
+        if (!file.read(reinterpret_cast<char*>(header), sizeof header)) return {};
+        height = boost::endian::load_little_u64(header + 1);
+        Data proof{std::istreambuf_iterator<char>(file), {}};
+        if (!height || file.bad()) return {};
+        tree = StateTree::restore(proof, changes({}, *accounts));
+    } else tree = read_tree(file, height, *accounts);
     if (!tree) return {};
     return Checkpoint{std::move(*accounts), std::move(*tree), {}};
 }

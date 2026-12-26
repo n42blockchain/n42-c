@@ -18,12 +18,19 @@ class StateTree {
     Frontier frontier{};
     std::map<codec::Hash, size_t> active;
     size_t next = 0;
+    // Validators retain the hashes needed to prove live slots in a compact snapshot.
+    struct Node { unsigned char level; codec::Hash hash; };
+    std::optional<std::vector<Node>> proof;
     struct Version {};
     std::shared_ptr<Version> version;
 
 public:
     // A block supplies its final value per key. nullopt deletes that key.
     using Batch = std::map<codec::Hash, std::optional<codec::Data>>;
+    StateTree() = default;
+    explicit StateTree(bool track) { if (track) proof.emplace(); }
+    codec::Data snapshot();
+    static std::optional<StateTree> restore(codec::Bytes bytes, const Batch& live);
     class Undo {
         friend class StateTree;
         std::shared_ptr<Version> before, after;
@@ -42,6 +49,7 @@ public:
 
 private:
     void write(const Batch& batch, Undo* undo);
+    void push(Node node);
     void clear_bit(size_t slot);
 };
 }

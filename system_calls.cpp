@@ -5,6 +5,24 @@
 #include <openssl/sha.h>
 
 namespace n42 {
+// Amsterdam SLOAD and SSTORE call access_storage before reading or writing.
+// Load just the touched slots of the history and request contracts.
+struct SystemHost : StorageHost {
+    const Account& source;
+
+    SystemHost(const Header& h, uint64_t chain, const Address& addr, const Account& account)
+        : StorageHost(h, chain, addr, {}), source(account) {}
+
+    evmc_access_status access_storage(const evmc::address& addr, const evmc::bytes32& key) noexcept override {
+        if (addr == recipient && !accounts.at(addr).storage.contains(key)) {
+            auto it = source.storage.find(std::bit_cast<codec::Hash>(key));
+            if (it != source.storage.end())
+                accounts.at(addr).storage.emplace(key, std::bit_cast<evmc::bytes32>(it->second));
+        }
+        return MockedHost::access_storage(addr, key);
+    }
+};
+
 bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
                       codec::Hash* requests_hash) {
     evmc::VM vm{evmc_create_evmone()};
@@ -18,7 +36,7 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
         auto it = accounts.find(address);
         if (it == accounts.end() || it->second.code.empty()) return false;
         auto& account = it->second;
-        StorageHost host(h, chain, address, account);
+        SystemHost host(h, chain, address, account);
         evmc_message msg{};
         std::ranges::fill(msg.sender.bytes, 0xff);
         msg.sender.bytes[19] = 0xfe;

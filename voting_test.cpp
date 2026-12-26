@@ -139,6 +139,14 @@ int main(int argc, char** argv) {
         Data tc, network_tc, old_vote, old_decision, timeout0, timeout2;
         std::vector<Hash> roots;
         auto confirmed = wire.directory / "confirmed.chk";
+        auto snapshot_ok = [&](const fs::path& file, bool current = true) {
+            uint64_t height{};
+            bool compact{};
+            auto saved = read_validator_state(file, height, compact);
+            return saved && compact && height && height <= roots.size() &&
+                saved->tree.root() == roots[height - 1] &&
+                (!current || height != roots.size() || write_accounts(saved->accounts) == write_accounts(vm.accounts));
+        };
         Hash requests = parent.requests_hash;
         Hash receipts = parent.receipts_root;
         auto bloom = parent.bloom;
@@ -510,8 +518,13 @@ int main(int argc, char** argv) {
                 CHECK(ProfileVoter(joining, g).catch_up(peer, id, h.number));
                 close(pair[0]);
                 close(pair[1]);
-                CHECK(ProfileVoter(joining, g).recover().value().block == h.hash);
-                fs::rename(joining.directory / "older", joining.directory / "confirmed.chk");
+                auto resumed = ProfileVoter(joining, g);
+                CHECK(resumed.recover().value().block == h.hash);
+                auto snapshot = joining.directory / "confirmed.chk";
+                CHECK(fs::file_size(snapshot) == fs::file_size(joining.directory / "older"));
+                fs::remove(snapshot);
+                CHECK(resumed.recover().value().block == h.hash);
+                fs::rename(joining.directory / "older", snapshot);
                 auto recovered = ProfileVoter(joining, g).recover();
                 CHECK(recovered && recovered->block == h.hash);
                 fs::resize_file(joining.directory / "confirmed.chk", 1);
@@ -1283,7 +1296,7 @@ int main(int argc, char** argv) {
                 CHECK(collected == prepared && published.empty());
                 // A prepared child cannot confirm its parent's execution.
                 if (roots.empty()) CHECK(!fs::exists(confirmed));
-                else CHECK(load_checkpoint(confirmed, roots));
+                else CHECK(snapshot_ok(confirmed, false));
                 CHECK(!exchange({}, {}, true));
                 prepared = std::move(collected);
                 auto repeated_offer = receive(offer, block);
@@ -1385,8 +1398,7 @@ int main(int argc, char** argv) {
             auto final = exchange(decisions, published);
             CHECK(final && final->view == view + 1 && final->vote.empty());
             roots.push_back(h.state_root);
-            auto saved = load_checkpoint(confirmed, roots);
-            CHECK(saved && write_accounts(saved->accounts) == write_accounts(vm.accounts));
+            CHECK(snapshot_ok(confirmed));
             CHECK(receive(decide, block));
             CHECK(ProfileVoter(a, g).handle_gossip(published, lookup, view + 1, h.time, {},
                 ProfileVoter::Topic::decisions));
@@ -2740,7 +2752,7 @@ int main(int argc, char** argv) {
                 CHECK(fs::remove(dir / "confirmed.chk"));
             } else CHECK(voter().decide(justify));
             CHECK(voter().recover().value().block == h.hash);
-            CHECK(load_checkpoint(dir / "confirmed.chk", roots));
+            CHECK(snapshot_ok(dir / "confirmed.chk"));
             if (view == 2) {
                 fs::rename(dir / "decision-1", dir / "archived");
                 auto restored = voter().recover();
