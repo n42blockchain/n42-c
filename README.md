@@ -206,6 +206,23 @@ On macOS arm64, seven voters on disposable chain 7742 ran at an eight-second int
 | N42-gov5 | 500 | 78 | 16.46 s | 0 |
 | n42-26 | 500 | 47 | 16.46 s | 0 |
 
+### Restart and catch-up at 20,000 blocks
+
+On a local macOS chain with three n42-ra seats and one n42-c seat, each block held one transfer. The table shows the recovered height and time from process launch to the first logged Vote. Resident memory and persistent files were sampled at that vote. The chain kept advancing during startup. File totals exclude temporary writes and include any earlier checkpoints.
+
+| Height | RPC | First vote (s) | RSS (MiB) | Files | Bytes |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| 1,005 | off | 0.18 | 11.1 | 1,008 | 1,616,780 |
+| 1,006 | on | 1.01 | 13.8 | 1,013 | 1,622,506 |
+| 5,000 | off | 0.28 | 18.6 | 5,003 | 8,635,828 |
+| 5,001 | on | 10.14 | 32.5 | 5,062 | 8,731,270 |
+| 20,000 | off | 1.51 | 30.4 | 20,012 | 38,547,421 |
+| 20,009 | on | 101.13 | 56.4 | 20,558 | 39,219,807 |
+
+The first four samples used earlier builds during the run. At 20,009, `5a93ccf` rebuilt the RPC index before voting. With background indexing in `e340918`, a restart at 20,564 took 1.82 s to vote and 100.23 s to serve indexed queries. RSS increased over the run.
+
+A fresh `5a93ccf` follower reached 20,000 in 326.15 s (61.32 blocks/s, peak sampled RSS 45.6 MiB). All 20,000 block bodies matched the voter and the three n42-ra archives. In 20 SIGKILL trials during temporary file writes, the voter resumed from the same directory each time. The longest wait for a vote was 5.20 s. The logs showed no repeated vote for a given phase and view. Power loss was not tested.
+
 ## Void views
 
 Pass `--consensus.void-views NUMBER:0xHASH:L:F` to `peer-vote` or `peer-sync`. Use the same value for every member and follower. NUMBER and HASH name the last block before the range. Its commit certificate has view L. Views L+1 through F cannot certify blocks. The voter can sign proposals and votes only above F. Timeout and NewView messages can cross the range when their highest QC is outside it.
