@@ -828,6 +828,38 @@ int main(int argc, char** argv) {
                 publisher.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
                 CHECK(publisher.next_publication(genesis) && publisher.publish_vote(vote));
                 CHECK(publisher.next_publication(genesis) && reading.get());
+                CHECK(subscriber.send_all(frame(2, 4, {})));
+                CHECK(!publisher.next_publication(genesis) && publisher.disconnected);
+                CHECK(publisher.drop_details().find("rule=gossip-closed") != std::string::npos);
+                close(link[0]);
+                close(link[1]);
+            }
+            if (view == 1) {
+                // Never replenish the optional push window. The next block must still get a new stream.
+                using namespace std::chrono;
+                int link[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                PeerSocket publisher(link[0], genesis), subscriber(link[1]);
+                CHECK(!connect_peer(publisher, subscriber, link[1]));
+                std::array routes{std::ref(publisher)};
+                PeerSocket::queue_push(routes, 3, genesis, Data(1 << 20, 42));
+                timeval limit{8, 0};
+                CHECK(!setsockopt(link[1], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit));
+                auto reading = std::async(std::launch::async, [&] {
+                    Data control(12);
+                    if (!subscriber.receive(control) || control != frame(3, 1, {}, 1)) return false;
+                    for (int i = 0; i < 16; ++i) {
+                        Data header(12), body(16384);
+                        if (!subscriber.receive(header) || header[7] != 3 || header[10] != 64 || !subscriber.receive(body)) return false;
+                    }
+                    return subscriber.receive(control) && control == frame(3, 8, {}, 1) &&
+                           subscriber.receive(control) && control == frame(5, 1, {}, 1);
+                });
+                publisher.deadline = steady_clock::now() + seconds(6);
+                CHECK(!publisher.next_publication(genesis) && publisher.expired && !publisher.disconnected);
+                PeerSocket::queue_push(routes, 5, genesis, block);
+                publisher.deadline = steady_clock::now() + milliseconds(100);
+                CHECK(!publisher.next_publication(genesis) && publisher.expired && reading.get());
                 close(link[0]);
                 close(link[1]);
             }

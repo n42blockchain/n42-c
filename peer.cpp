@@ -134,7 +134,7 @@ bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
 bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t increase, bool shared) {
     auto slots = std::span(inbound).first(gossip_genesis ? 4 : 2);
     auto slot = std::ranges::find(slots, stream, &Inbound::id);
-    if (stream == gossip_in && (flags & (reset | fin))) return false;
+    if (stream == gossip_in && (flags & (reset | fin))) return drop("gossip-closed");
     if (flags & reset) {
         if (slot != slots.end()) *slot = {};
         return true;
@@ -234,11 +234,11 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         }
     }
     if (slot->mesh) {
-        if ((flags & fin) || (gossip_in && gossip_in != stream)) return false;
+        if ((flags & fin) || (gossip_in && gossip_in != stream)) return drop("gossip-stream");
         gossip_in = stream;
-        if (incoming.size() + bytes.size() > 2 << 20) return false;
+        if (incoming.size() + bytes.size() > 2 << 20) return drop("gossip-buffer-full");
         append(incoming, bytes);
-        if (!scan_controls()) return false;
+        if (!scan_controls()) return drop("gossip-control");
     }
     if (slot->mesh || slot->push) {
         slot->consumed += bytes.size();
@@ -299,7 +299,9 @@ bool PeerStream::next_frame(bool await_credit) {
         if (!id && (i || inbound_frames)) {
             socket.pushes += inbound_frames;
             socket.controls += i;
-            return socket.pushes <= 16384 && socket.controls < 128;
+            if (socket.pushes > 16384) return socket.drop("yamux-data-limit");
+            if (socket.controls >= 128) return socket.drop("yamux-control-limit");
+            return true;
         }
         uint32_t words[3];
         if (!socket.receive({reinterpret_cast<unsigned char*>(words), sizeof words})) return false;
@@ -309,9 +311,9 @@ bool PeerStream::next_frame(bool await_credit) {
             if (!send_header(socket, ping, ack, 0, value)) return false;
             continue;
         }
-        if (kind > update || !stream || flags > 15) return false;
+        if (kind > update || !stream || flags > 15) return socket.drop("yamux-header");
         if (!(stream & 1)) {
-            if (kind == data && value > window) return false;
+            if (kind == data && value > window) return socket.drop("yamux-window");
             Data payload(kind == data ? value : 0);
             auto before = socket.incoming.size();
             if (!socket.receive(payload) || !socket.respond(stream, flags, payload, kind == update ? value : 0, !id)) return false;
@@ -331,7 +333,7 @@ bool PeerStream::next_frame(bool await_credit) {
         }
         if (stream == socket.gossip_out) {
             auto& available = socket.gossip_writer().credit;
-            if (kind != update || flags || value > UINT32_MAX - available) return false;
+            if (kind != update || flags || value > UINT32_MAX - available) return socket.drop("gossip-credit");
             available += value;
             if (value && socket.gossip_writer().id) {
                 if (++inbound_frames > 16384) return false;
@@ -343,7 +345,7 @@ bool PeerStream::next_frame(bool await_credit) {
         if (stream == push.id) {
             if (flags & (reset | fin)) push = {};
             else if (kind == update) {
-                if (value > UINT32_MAX - push.credit) return false;
+                if (value > UINT32_MAX - push.credit) return socket.drop("push-credit");
                 push.credit += value;
                 if (value) {
                     if (++inbound_frames > 16384) return false;
@@ -354,7 +356,7 @@ bool PeerStream::next_frame(bool await_credit) {
         if (!id || stream < id) {
             // The rest of an abandoned reply can arrive after we stop reading its stream.
             if (kind == data) {
-                if (value > window) return false;
+                if (value > window) return socket.drop("late-window");
                 Data late(value);
                 if (!socket.receive(late)) return false;
             }
@@ -1019,6 +1021,14 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                     writer.progress = now;
                 }
                 peer.tx_out.clear();
+            }
+            auto& push = peer.push_writer();
+            if (push.id && !push.credit) {
+                auto due = push.progress + std::chrono::seconds(5);
+                if (now >= due) {
+                    if (!send_header(peer, update, reset, push.id, 0)) return fail(peer, "push-reset");
+                    push = {};
+                } else wake = std::min(wake, due);
             }
             if (peer.vote_wait != Clock::time_point{}) {
                 if (peer.unsent.empty() && writer.request.empty()) peer.vote_wait = {};
