@@ -803,10 +803,16 @@ int main(int argc, char** argv) {
                     append(bare, Data{sender, 0, 0, 0, 96, 0, 0, 0});
                     append(bare, sign(message));
                     bare.resize(bare.size() + 4);
+                    if (view == 19 && sender == 1) {
+                        bare[bare.size() - 4] = network_tc.size();
+                        bare[bare.size() - 3] = network_tc.size() >> 8;
+                        append(bare, network_tc);
+                    }
                     bare[1] = bare.size() - 5;
                     bare[2] = (bare.size() - 5) >> 8;
                     return encode_consensus_gossip(bare);
                 };
+                if (view == 19) CHECK(!network_tc.empty());
                 left_timeout = timeout(0, start);
                 if (view == 1) {
                     initial_timeout = timeout(1, start);
@@ -2501,6 +2507,14 @@ int main(int argc, char** argv) {
                 }
             } else if (view == 19) {
                 // Decide arrived without Prepared. The restarted voter must still rotate.
+                auto invalid = decode_consensus_gossip(right_timeout);
+                invalid.back() ^= 1;
+                bool fetched = false;
+                CHECK(!follower().handle_gossip(encode_consensus_gossip(invalid), [&](const Hash&) {
+                    fetched = true;
+                    return block;
+                }, 20, h.time, {}));
+                CHECK(!fetched);
                 CHECK(follower().enter_commit(view, decision, block) == 20);
                 CHECK(script.send_all(frame(2, 0, publication(topic, right_timeout))));
                 std::array routes{std::ref(client_peer)};

@@ -258,7 +258,7 @@ static bool timeout_with_qc(Bytes bare, uint64_t min_qc) {
         load_little_u64(bare.data() + 17) >= min_qc;
 }
 
-static bool read_timeout(Bytes bare, uint32_t& sender, Bytes& qc, Bytes& sig) {
+bool ProfileVoter::read_timeout(Bytes bare, uint32_t& sender, Bytes& qc, Bytes& sig) const {
     using namespace boost::endian;
     auto input = bare.subspan(13);
     if (load_little_u32(bare.data() + 1) != bare.size() - 5 ||
@@ -266,7 +266,11 @@ static bool read_timeout(Bytes bare, uint32_t& sender, Bytes& qc, Bytes& sig) {
     sender = load_little_u32(input.data());
     input = input.subspan(4);
     Bytes attached;
-    return read_field(input, sig) && read_field(input, attached) && input.empty() && attached.empty();
+    if (!read_field(input, sig) || !read_field(input, attached) || !input.empty()) return false;
+    if (attached.empty()) return true;
+    auto timeout = verify_timeout(attached, keys, local.chain_id, local.genesis);
+    return timeout && after_timeout(tenure, epoch_length, timeout->view).value_or(UINT64_MAX) <=
+        load_little_u64(bare.data() + 5);
 }
 
 // Route by the scheduled view or the E11 HighQC. handle_gossip verifies both.
