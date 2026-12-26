@@ -56,7 +56,7 @@ static Data publication(const std::string& topic, Bytes packet) {
 struct Link {
     int fd[2];
     std::unique_ptr<PeerSocket> node, remote;
-    explicit Link(bool with_transactions = false) {
+    explicit Link(bool with_transactions = false, uint32_t first_grant = 0) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) std::abort();
         const timeval limit{5, 0};
         for (int option : {SO_RCVTIMEO, SO_SNDTIMEO}) setsockopt(fd[0], SOL_SOCKET, option, &limit, sizeof limit);
@@ -65,7 +65,7 @@ struct Link {
         Data join{8, 1};
         add(join, field(18, text(blocks)));
         const auto hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
-        for (const auto& part : {frame(2, 1, hello), frame(2, 0, mesh), frame(2, 0, sized(field(10, join))),
+        for (const auto& part : {frame(2, 1, hello), frame(2, 0, mesh), frame(2, 0, sized(field(10, join))), frame(1, 2, {}, 1, first_grant),
                                  frame(1, 2, hello), frame(1, 0, mesh)}) remote->send_all(part);
         if (!node->subscribe(1, with_transactions)) std::abort();
         run(50ms);
@@ -76,6 +76,11 @@ struct Link {
         hang_up();
         for (int end : fd) close(end);
     }
+    // Ends the threads that read from this link, also after a failed check.
+    struct End {
+        const Link& link;
+        ~End() { link.hang_up(); }
+    };
     void hang_up() const { for (int end : fd) shutdown(end, SHUT_RDWR); }
     void run(milliseconds time) {
         node->deadline = steady_clock::now() + time;
@@ -195,9 +200,47 @@ static int local_transaction() {
     return 0;
 }
 
+// A gossip stream may use all that the peer grants: with its first answer, or at the half and then during a lookup.
+static int gossip_window() {
+    for (uint32_t first_grant : {0u, 1u << 20}) {
+        Link link(false, first_grant);
+        const Data vote(20'000, 1);
+        const int count = first_grant ? 60 : 20; // More than the first 256 KiB.
+        std::atomic<int> arrived = 0;
+        auto reading = background([&] {
+            size_t taken = 0;
+            bool granted = first_grant != 0;
+            const auto wanted = publication(votes, vote).size();
+            while (auto got = link.next()) {
+                if (got->stream == 3 && got->kind == 0 && got->flags == 4) {
+                    if (!granted) link.remote->send_all(frame(1, 0, {}, 1, taken)); // More than the half was read.
+                    granted = true;
+                    link.remote->send_all(frame(3, 8, {}, 1));
+                } else if (got->stream == 3 && got->kind == 1) {
+                    link.remote->send_all(frame(3, 2, line("/multistream/1.0.0")));
+                    link.remote->send_all(frame(3, 0, line("/rpc/block_by_hash/1/ssz_snappy")));
+                } else if (got->stream == 1) {
+                    taken += got->body.size();
+                    arrived = taken / wanted;
+                }
+            }
+        });
+        const Link::End end{link};
+        for (int i = 0; i < count; ++i) {
+            bool refused = false;
+            if (i == 10) CHECK(link.node->proposal_block(3, Hash{}, &refused, steady_clock::now() + 2s).empty() && refused);
+            CHECK(link.node->publish_vote(vote));
+            link.run(5ms);
+        }
+        link.run(200ms);
+        CHECK(arrived == count && !link.node->disconnected);
+    }
+    return 0;
+}
+
 int main() {
     std::vector<std::future<int>> all;
-    for (auto* one : {late_answer, busy_lookup, lost_route, local_transaction}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {late_answer, busy_lookup, lost_route, local_transaction, gossip_window}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;

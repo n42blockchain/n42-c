@@ -912,14 +912,15 @@ bool PeerSocket::send_gossip(Bytes rpc) {
 }
 
 bool PeerSocket::subscribe(uint32_t stream, bool enable_transactions) {
-    if (!gossip_genesis || gossip_out || !(stream & 1) ||
-        !PeerStream(*this, stream).negotiate("/meshsub/1.2.0")) return false;
+    if (!gossip_genesis || gossip_out || !(stream & 1)) return false;
+    PeerStream opened(*this, stream);
+    if (!opened.negotiate("/meshsub/1.2.0")) return false;
     // On macOS MSG_DONTWAIT alone can still wait for SO_SNDTIMEO on a short write.
     timeval limit{0, 20000};
     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit)) return false;
     transactions = enable_transactions;
     gossip_out = stream;
-    gossip_writer().credit = (256 << 10) - 36; // Both multistream lines.
+    gossip_writer().credit = opened.credit; // With what the peer granted when it took the stream.
     return graft(true, Clock::now());
 }
 
