@@ -897,6 +897,12 @@ The voter passes Profile 1 transaction types 0, 1, 2 and 4 to the Amsterdam stat
 
 The VM test runs SLOTNUM and SSTORE with EVMC ABI 19. It checks the returned slot, storage write and separate regular and state gas charges.
 
+### Amsterdam execution-spec tests
+
+Run `sh spec.sh build/vm` from the repository root with a configured VM build. This fetches the SHA-256 checked Ethereum `tests@v21.0.3` archive into the build directory. The optional adapter uses evmone's Ethereum header and Merkle Patricia trie test utilities with the same `n42_state` library as the voter. It does not test Profile 1 decoding, QMDB or consensus. The shared replay tests cover the N42 integration.
+
+On macOS, 16,907 state tests passed. Of 26,417 blockchain tests, 26,413 passed and four were skipped. The input contains 27,066 valid and 5,755 invalid blocks. The loader cannot read four malformed blob blocks without `rlp_decoded` (one contract creation and three full-blob cases). The adapter prints each skipped test and reason.
+
 ## State benchmarks
 
 The open QMDB twig keeps one completed subtree per occupied level. Across 8,192 successive inserts and 222 temporary update and deletion batches, all 8,414 roots matched [the prior version](https://github.com/n42blockchain/n42-c/blob/ba64c94/state.cpp). Each rollback also restored its previous root.
