@@ -18,7 +18,7 @@ bool raised(const Fee& old, const Fee& now) { return now > old && now * 10 >= ol
 
 // Short lists can take several times the memory of their encoding.
 size_t memory(const Transaction& tx, Bytes raw) {
-    size_t size = 1024 + raw.size() + tx.data.size() + tx.authorizations.size() * sizeof(Authorization);
+    size_t size = 1024 + raw.size() + tx.data.size() + tx.authorizations.size() * (sizeof(Authorization) + sizeof(Address));
     for (const auto& entry : tx.access) size += sizeof(entry) + entry.second.size() * sizeof(Hash);
     return size;
 }
@@ -59,14 +59,18 @@ PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee) {
             before += it->first < tx->nonce;
         }
     }
-    for (const auto& one : tx->authorizations)
-        if (recover_authority(one) == sender) return own_authorization;
+    std::vector<Address> authorities;
+    for (const auto& one : tx->authorizations) {
+        const auto signer = recover_authority(one);
+        if (signer == sender) return own_authorization;
+        if (signer) authorities.push_back(*signer);
+    }
 
     const Place place{*sender, tx->nonce};
     const auto size = memory(*tx, raw);
     std::vector<Removed> gone;
     if (auto old = remove(place)) gone.push_back(std::move(*old));
-    insert({std::move(*tx), Data(raw.begin(), raw.end()), hash, place, size, next_age}, account.nonce);
+    insert({std::move(*tx), Data(raw.begin(), raw.end()), hash, place, size, next_age, std::move(authorities)}, account.nonce);
     // An entry behind a gap may never run, whatever it offers.
     const bool gaps = before < ahead && (behind.count > limits.count / 2 || behind.bytes > limits.bytes / 2);
     const auto result = gaps ? gap : make_room(place, base_fee, gone);
@@ -109,7 +113,7 @@ bool Pool::too_many(const Address& sender) const {
 // A transaction pays the lower of its tip and its fee above the base fee, so the least payer
 // heads one of the two orders at any base fee.
 Address Pool::pays_least(const Fee& base_fee) const {
-    const auto& [tip, tip_age, by_tip_place] = *by_tip.begin();
+    const auto& [tip, tip_age, by_tip_place] = by_tip.begin()->first;
     const auto& [fee, fee_age, by_fee_place] = *by_fee.begin();
     const Fee same = tip + base_fee;
     return (fee < same || (fee == same && fee_age < tip_age) ? by_fee_place : by_tip_place).first;
@@ -117,13 +121,14 @@ Address Pool::pays_least(const Fee& base_fee) const {
 
 void Pool::insert(Entry entry, uint64_t nonce) {
     const auto place = entry.place;
-    by_tip.emplace(entry.tx.tip, entry.age, place);
+    const Rank rank{entry.tx.tip, entry.age, place};
     by_fee.emplace(entry.tx.fee, entry.age, place);
     places.emplace(entry.hash, place);
     total.bytes += entry.bytes;
+    carriers += !entry.tx.authorizations.empty();
     auto& queue = senders[place.first];
     queue.bytes += entry.bytes;
-    queue.entries.emplace(place.second, std::move(entry));
+    by_tip.emplace(rank, &queue.entries.emplace(place.second, std::move(entry)).first->second);
     count_gaps(queue, nonce);
 }
 
@@ -137,6 +142,7 @@ std::optional<Pool::Removed> Pool::remove(Place place) {
     const auto nonce = queue.nonce;
     queue.bytes -= entry.bytes;
     total.bytes -= entry.bytes;
+    carriers -= !entry.tx.authorizations.empty();
     count_gaps(queue, nonce);
     if (queue.entries.empty()) senders.erase(own);
     by_tip.erase({entry.tx.tip, entry.age, place});
@@ -162,35 +168,63 @@ void Pool::count_gaps(Queue& queue, uint64_t nonce) {
     behind.bytes += queue.behind.bytes;
 }
 
+void Pool::Names::add(const Entry& entry) {
+    senders.insert(entry.place.first);
+    authorities.insert(entry.authorities.begin(), entry.authorities.end());
+}
+
+bool Pool::Names::sends(const Entry& entry) const {
+    return std::ranges::any_of(entry.authorities, [&](const Address& a) { return senders.contains(a); });
+}
+
 std::vector<Data> Pool::pick(const State& state, const Fee& base_fee, uint64_t gas, size_t bytes) const {
-    struct Next { const Entry* entry; uint64_t gas_left; };
-    std::map<Address, SenderState> accounts;
-    std::map<std::pair<Fee, Hash>, Next> order; // The complement puts the highest tip first.
-    auto offer = [&](const Queue& queue, uint64_t nonce, uint64_t gas_left) {
-        const auto it = queue.entries.find(nonce);
-        if (it == queue.entries.end() || it->second.tx.fee < base_fee || it->second.tx.gas > gas_left) return;
-        const auto& tx = it->second.tx;
-        const Fee tip = std::min(tx.tip, Fee(tx.fee - base_fee));
-        order.emplace(std::pair{~tip, it->second.hash}, Next{&it->second, gas_left - tx.gas});
+    struct Turn { SenderState account; uint64_t gas_left; };
+    std::map<Address, Turn> turns;
+    std::map<std::pair<Fee, uint64_t>, const Entry*> order; // Paid tip and age. The best is last.
+    std::vector<const Entry*> chosen;
+    Names taken;
+    // What has no room now has none later.
+    auto has_room = [&](const Entry& entry) {
+        return entry.tx.gas <= gas && entry.raw.size() + 9 <= bytes; // Longest RLP prefix.
     };
-    for (const auto& [sender, queue] : senders) {
-        const auto& account = accounts[sender] = state(sender);
-        if (!account.has_code) offer(queue, account.nonce, limits.gas_one);
+    auto offer = [&](const Entry& entry) {
+        if (entry.tx.fee >= base_fee && has_room(entry))
+            order.emplace(std::pair{std::min(entry.tx.tip, Fee(entry.tx.fee - base_fee)), entry.age}, &entry);
+    };
+    auto offer_next = [&](const Address& sender, uint64_t nonce) {
+        const auto& entries = senders.at(sender).entries;
+        if (auto it = entries.find(nonce); it != entries.end()) offer(it->second);
+    };
+    auto unseen = by_tip.rbegin();
+    while (gas >= minimum_tx_gas) {
+        // The tip bounds what an entry pays, so the rest of the index can wait while the best pays more.
+        while (unseen != by_tip.rend() &&
+               (order.empty() || std::tie(std::get<0>(unseen->first), std::get<1>(unseen->first)) >
+                                     std::tie(order.rbegin()->first.first, order.rbegin()->first.second)))
+            offer(*unseen++->second);
+        if (order.empty()) break;
+        const auto& entry = *order.extract(std::prev(order.end())).mapped();
+        const auto& sender = entry.place.first;
+        if (!has_room(entry)) continue;
+        auto turn = turns.find(sender);
+        if (turn == turns.end()) {
+            turn = turns.emplace(sender, Turn{state(sender), limits.gas_one}).first;
+            offer_next(sender, turn->second.account.nonce);
+            continue;
+        }
+        auto& [account, gas_left] = turn->second;
+        // AM19 counts the worst-case cost from the state before the block. A later nonce is offered again in turn.
+        if (entry.tx.gas > gas_left || taken.excludes(entry) || !account.reserve(entry.tx)) continue;
+        gas -= entry.tx.gas;
+        gas_left -= entry.tx.gas;
+        bytes -= entry.raw.size() + 9;
+        if (carriers) taken.add(entry);
+        chosen.push_back(&entry);
+        offer_next(sender, account.nonce);
     }
-    // The voters' rule: worst-case cost from the state before the block, and no authority that also sends.
-    InclusionState selected;
-    std::vector<Data> chosen;
-    while (!order.empty()) {
-        const auto [entry, gas_left] = order.extract(order.begin()).mapped();
-        const auto size = entry->raw.size() + 9; // Longest RLP prefix.
-        const auto& [sender, nonce] = entry->place;
-        if (entry->tx.gas > gas || size > bytes || !selected.reserve(entry->tx, sender, accounts.at(sender))) continue;
-        gas -= entry->tx.gas;
-        bytes -= size;
-        chosen.push_back(entry->raw);
-        offer(senders.at(sender), nonce + 1, gas_left);
-    }
-    return chosen;
+    std::vector<Data> raw;
+    for (const auto* entry : chosen) raw.push_back(entry->raw);
+    return raw;
 }
 
 void Pool::advance(Changes changed) {

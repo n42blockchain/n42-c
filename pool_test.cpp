@@ -269,6 +269,14 @@ int main() {
         one.authorizations = 1;
         CHECK(Pool(chain, one).add(carrier, state, base) == too_many_authorizations);
     }
+    { // State is read only for senders that the order reaches. At equal tips the earlier arrival comes first.
+        Pool pool(chain, usual);
+        List all;
+        for (unsigned i = 0; i < 8; ++i) CHECK(pool.add(all.emplace_back(make(i, {.gas = 10'000'000})), state, base) == added);
+        size_t asked = 0;
+        auto counted = [&](const Address& a) { ++asked; return state(a); };
+        CHECK((pool.pick(counted, base, usual.gas, room) == List{all[0], all[1], all[2]}) && asked == 3);
+    }
     // Random use under tight limits. Every pick must pass the AM19 rule that voters apply.
     PoolLimits tight = usual;
     tight.count = 24;

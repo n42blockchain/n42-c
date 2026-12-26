@@ -34,7 +34,8 @@ public:
     // State after the last block, final or not, and the next block's base fee. A refusal changes nothing.
     PoolResult add(codec::Bytes raw, const State& state, const Fee& base_fee);
 
-    // Best tips first within the block's declared gas and bytes. The state precedes the block on any branch.
+    // Best tips first within the block's declared gas and bytes, then earlier arrivals. The state precedes the block
+    // on any branch.
     std::vector<codec::Data> pick(const State& state, const Fee& base_fee, uint64_t gas, size_t bytes) const;
 
     // Call only for final blocks, with the accounts they changed. Entries of replaced blocks are still here.
@@ -58,6 +59,15 @@ private:
         Place place;
         size_t bytes;
         uint64_t age;
+        std::vector<Address> authorities;
+    };
+    // Senders and authorities of chosen entries. AM19 forbids an address in both.
+    struct Names {
+        std::set<Address> senders, authorities;
+        void add(const Entry& entry);
+        bool sends(const Entry& entry) const; // An authority of the entry sends.
+        bool carries(const Entry& entry) const { return authorities.contains(entry.place.first); }
+        bool excludes(const Entry& entry) const { return sends(entry) || carries(entry); }
     };
     struct Queue {
         std::map<uint64_t, Entry> entries;
@@ -71,9 +81,11 @@ private:
     PoolLimits limits;
     std::map<Address, Queue> senders;
     std::map<codec::Hash, Place> places;
-    std::set<Rank> by_tip, by_fee;
+    std::map<Rank, const Entry*> by_tip;
+    std::set<Rank> by_fee;
     Use total, behind; // Behind a nonce gap.
     uint64_t next_age = UINT64_MAX;
+    size_t carriers = 0; // Entries with authorizations.
 
     void insert(Entry entry, uint64_t nonce);
     std::optional<Removed> remove(Place place);
