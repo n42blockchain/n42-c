@@ -670,6 +670,27 @@ The first linked block must carry the genesis state root, gas used, receipt root
 
 Refusals that depend on the state or the pool cost one signature recovery each time. The network layer must limit what each peer sends. Run `ctest --test-dir build -R '^pool$' -V` for the fixed cases and 6,000 seeded additions under tight limits, where each selection is checked with `check_inclusion`.
 
+### Answer JSON-RPC queries
+
+`Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. It needs the VM build. It has no transport or threads and is not yet connected to the CLI. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it. Serialize `answer` with changes to the accounts and the pool.
+
+| Topic | Methods |
+| --- | --- |
+| Chain | `eth_chainId`, `net_version`, `web3_clientVersion`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas` |
+| Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts` |
+| Transactions | `eth_getTransactionByHash`, `eth_getRawTransactionByHash`, `eth_getTransactionReceipt`, `eth_sendRawTransaction` |
+| State | `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` |
+| Execution | `eth_call`, `eth_estimateGas` |
+| Logs | `eth_getLogs` by range or block hash, address and topics |
+
+- The tags `latest`, `safe`, `finalized` and `pending` all name the newest final block. `eth_getTransactionCount` with `pending` also counts pooled transactions.
+- State and calls are only available after the newest block. Older heights return error 4444, as do blocks older than the newest 4,096.
+- The `stateRoot`, `gasUsed`, `receiptsRoot`, `logsBloom` and `requestsHash` of a block are its Profile 1 header fields, which describe the parent's execution. Receipts describe the block itself.
+- `eth_call` runs in the context of the newest block with at most 30 million gas and pays nothing without a price. A revert returns error 3 with its data. State overrides, block overrides, authorizations and blobs are refused. `eth_estimateGas` returns at most 1/64 of the gas cap above the least sufficient gas.
+- One request holds at most 100 calls and runs at most 240 million gas. One log query returns at most 10,000 logs.
+
+Run `ctest --test-dir build -R '^rpc$' -V`. The test replays 40 recorded blocks, sends their transactions through the pool before each block and checks every block, receipt and log query.
+
 ### Restore the QMDB tree
 
 Append the bytes from `encode_batch` for each final write set, starting with genesis. Each RLP batch holds sorted entries of the form `[key, value]` for a write or `[key]` for a deletion. Keep an empty batch for a block with no writes.

@@ -1,0 +1,621 @@
+#include "rpc.hpp"
+#include "contract.hpp"
+#include "gas.hpp"
+#include "inclusion.hpp"
+#include "world.hpp"
+#include <algorithm>
+#include <boost/algorithm/hex.hpp>
+#include <boost/json.hpp>
+#include <charconv>
+#include <evmone/evmone.h>
+#include <test/state/host.hpp>
+#include <test/state/state.hpp>
+
+namespace n42 {
+using namespace codec;
+namespace json = boost::json;
+namespace vmstate = evmone::state;
+
+namespace {
+struct Error {
+    int code;
+    std::string message;
+    std::optional<json::value> data{};
+};
+[[noreturn]] void bad(std::string what) { throw Error{-32602, std::move(what)}; }
+[[noreturn]] void failed(std::string what) { throw Error{-32000, std::move(what)}; }
+
+json::string hex(Bytes bytes) {
+    json::string out = "0x";
+    out.reserve(2 + 2 * bytes.size());
+    boost::algorithm::hex_lower(bytes.begin(), bytes.end(), std::back_inserter(out));
+    return out;
+}
+
+json::string number(const Fee& value) {
+    if (!value) return "0x0";
+    Data bytes;
+    export_bits(value, std::back_inserter(bytes), 8);
+    auto text = hex(bytes);
+    if (text[2] == '0') text.erase(2, 1);
+    return text;
+}
+
+std::string_view text(const json::value& value) {
+    if (!value.is_string()) bad("expected a hex string");
+    return value.get_string();
+}
+
+Data bytes(const json::value& value) {
+    try {
+        return unhex(text(value));
+    } catch (const std::invalid_argument&) {
+        bad("expected 0x-prefixed bytes");
+    }
+}
+
+template<size_t N>
+std::array<unsigned char, N> fixed(const json::value& value) {
+    const auto data = bytes(value);
+    if (data.size() != N) bad("expected " + std::to_string(N) + " bytes");
+    std::array<unsigned char, N> out;
+    std::ranges::copy(data, out.begin());
+    return out;
+}
+
+// Quantities, with leading zeros and odd lengths accepted.
+Hash word32(const json::value& value) {
+    auto digits = text(value);
+    if (!digits.starts_with("0x") || digits.size() == 2 || digits.size() > 66) bad("expected a hex quantity");
+    digits.remove_prefix(2);
+    return fixed<32>(json::string("0x" + std::string(64 - digits.size(), '0') + std::string(digits)));
+}
+
+Fee quantity256(const json::value& value) {
+    Fee out;
+    const auto word = word32(value);
+    import_bits(out, word.begin(), word.end());
+    return out;
+}
+
+uint64_t quantity64(const json::value& value) {
+    const auto out = quantity256(value);
+    if (out > UINT64_MAX) bad("quantity too large");
+    return static_cast<uint64_t>(out);
+}
+
+const json::value& param(const json::array& params, size_t i) {
+    if (i >= params.size()) bad("missing parameter");
+    return params[i];
+}
+
+// Absent and null mean the same.
+const json::value* optional(const json::value* value) { return value && !value->is_null() ? value : nullptr; }
+const json::value* optional(const json::array& params, size_t i) {
+    return optional(i < params.size() ? &params[i] : nullptr);
+}
+const json::value* optional(const json::object& object, std::string_view name) {
+    return optional(object.if_contains(name));
+}
+
+const json::object& object(const json::value& value) {
+    if (!value.is_object()) bad("expected an object");
+    return value.get_object();
+}
+
+json::value address_or_null(const std::optional<Address>& address) {
+    return address ? json::value(hex(*address)) : json::value();
+}
+
+struct Signed {
+    Transaction tx;
+    Address sender;
+    Fee v; // As encoded.
+};
+
+Signed read(Bytes raw, uint64_t chain) {
+    auto tx = decode_transaction(raw, chain, UINT32_MAX);
+    const auto sender = tx ? recover_sender(*tx) : std::nullopt;
+    if (!sender) failed("stored transaction is unreadable");
+    Fee v = tx->parity;
+    if (!tx->type) v += tx->chain ? Fee(chain) * 2 + 35 : Fee(27);
+    return {std::move(*tx), *sender, v};
+}
+
+json::object transaction_json(Bytes raw, uint64_t chain, const RpcBlock* block, size_t index) {
+    const auto [tx, sender, v] = read(raw, chain);
+    json::object out{
+        {"hash", hex(keccak(raw))}, {"type", number(tx.type)}, {"nonce", number(tx.nonce)},
+        {"blockHash", nullptr}, {"blockNumber", nullptr}, {"transactionIndex", nullptr},
+        {"from", hex(sender)}, {"to", address_or_null(tx.to)}, {"value", number(tx.value)},
+        {"gas", number(tx.gas)}, {"gasPrice", number(tx.fee)}, {"input", hex(tx.data)},
+        {"v", number(v)}, {"r", number(tx.r)}, {"s", number(tx.s)}};
+    if (block) {
+        out["blockHash"] = hex(block->header.hash);
+        out["blockNumber"] = number(block->header.number);
+        out["transactionIndex"] = number(index);
+        out["gasPrice"] = number(block->header.fee + std::min(tx.tip, Fee(tx.fee - block->header.fee)));
+    }
+    if (tx.chain) out["chainId"] = number(*tx.chain);
+    if (!tx.type) return out;
+    out["yParity"] = number(tx.parity);
+    auto& access = out["accessList"].emplace_array();
+    for (const auto& [address, slots] : tx.access) {
+        json::array keys;
+        for (const auto& slot : slots) keys.push_back(hex(slot));
+        access.push_back({{"address", hex(address)}, {"storageKeys", std::move(keys)}});
+    }
+    if (tx.type > 1) {
+        out["maxFeePerGas"] = number(tx.fee);
+        out["maxPriorityFeePerGas"] = number(tx.tip);
+    }
+    if (tx.type == 4) {
+        auto& list = out["authorizationList"].emplace_array();
+        for (const auto& a : tx.authorizations)
+            list.push_back({{"chainId", number(a.chain)}, {"address", hex(a.address)}, {"nonce", number(a.nonce)},
+                            {"yParity", number(a.parity)}, {"r", number(a.r)}, {"s", number(a.s)}});
+    }
+    return out;
+}
+
+json::object log_json(const RpcBlock& block, const Hash& tx, size_t index, size_t log_index, const Log& log) {
+    json::array topics;
+    for (const auto& topic : log.topics) topics.push_back(hex(topic));
+    return {{"address", hex(log.address)}, {"topics", std::move(topics)}, {"data", hex(log.data)},
+            {"blockNumber", number(block.header.number)}, {"blockHash", hex(block.header.hash)},
+            {"blockTimestamp", number(block.header.time)}, {"transactionHash", hex(tx)},
+            {"transactionIndex", number(index)}, {"logIndex", number(log_index)}, {"removed", false}};
+}
+
+json::object receipt_json(const RpcBlock& block, uint64_t chain, size_t index) {
+    const auto& raw = block.transactions[index];
+    const auto& receipt = block.receipts[index];
+    const auto [tx, sender, v] = read(raw, chain);
+    const auto hash = keccak(raw);
+    std::optional<Address> created;
+    if (!tx.to) {
+        auto fields = rlp(sender);
+        append(fields, rlp(tx.nonce));
+        const auto id = keccak(list(fields));
+        std::copy_n(id.begin() + 12, 20, created.emplace().begin());
+    }
+    size_t log_index = 0;
+    for (size_t i = 0; i < index; ++i) log_index += block.receipts[i].logs.size();
+    json::array logs;
+    for (const auto& log : receipt.logs) logs.push_back(log_json(block, hash, index, log_index++, log));
+    const auto before = index ? block.receipts[index - 1].cumulative_gas : 0;
+    return {{"transactionHash", hex(hash)}, {"transactionIndex", number(index)},
+            {"blockHash", hex(block.header.hash)}, {"blockNumber", number(block.header.number)},
+            {"from", hex(sender)}, {"to", address_or_null(tx.to)},
+            {"cumulativeGasUsed", number(receipt.cumulative_gas)}, {"gasUsed", number(receipt.cumulative_gas - before)},
+            {"contractAddress", address_or_null(created)}, {"logs", std::move(logs)},
+            {"logsBloom", hex(logs_bloom({&receipt, 1}))}, {"status", number(receipt.success)},
+            {"effectiveGasPrice", number(block.header.fee + std::min(tx.tip, Fee(tx.fee - block.header.fee)))},
+            {"type", number(tx.type)}};
+}
+
+// Header fields keep their Profile 1 meaning, so the state root is the one before the block.
+json::object block_json(const RpcBlock& block, uint64_t chain, bool full) {
+    const auto& h = block.header;
+    const Hash zero{};
+    json::array transactions, rewards;
+    for (size_t i = 0; i < block.transactions.size(); ++i) {
+        const auto& raw = block.transactions[i];
+        if (full) transactions.push_back(transaction_json(raw, chain, &block, i));
+        else transactions.push_back(hex(keccak(raw)));
+    }
+    for (const auto& reward : block.rewards)
+        rewards.push_back({{"index", number(rewards.size())}, {"validatorIndex", "0x0"},
+                           {"address", hex(reward.address)}, {"amount", number(reward.wei)}});
+    return {{"number", number(h.number)}, {"hash", hex(h.hash)}, {"parentHash", hex(h.parent)},
+            {"nonce", "0x0000000000000000"}, {"mixHash", hex(zero)}, {"sha3Uncles", hex(zero)},
+            {"logsBloom", hex(h.bloom)}, {"transactionsRoot", hex(h.tx_root)}, {"stateRoot", hex(h.state_root)},
+            {"receiptsRoot", hex(h.receipts_root)}, {"miner", hex(h.maker)}, {"difficulty", "0x0"},
+            {"totalDifficulty", "0x0"}, {"extraData", hex(h.extra)}, {"gasLimit", number(h.limit)},
+            {"gasUsed", number(h.used)}, {"timestamp", number(h.time)}, {"baseFeePerGas", number(h.fee)},
+            {"withdrawalsRoot", hex(h.rewards_root)}, {"blobGasUsed", "0x0"}, {"excessBlobGas", "0x0"},
+            {"parentBeaconBlockRoot", hex(h.evidence_root)}, {"requestsHash", hex(h.requests_hash)},
+            {"mobileRegistryRoot", hex(h.mobile_registry_root)}, {"slotNumber", number(h.number)},
+            {"size", number(block.size)}, {"uncles", json::array()},
+            {"transactions", std::move(transactions)}, {"withdrawals", std::move(rewards)}};
+}
+
+// evmone's transition drops the output, so keep that of the outermost frame.
+struct OutputVM : evmc_vm {
+    evmc::VM inner{evmc_create_evmone()};
+    Data output;
+
+    OutputVM() : evmc_vm{EVMC_ABI_VERSION, "output", "", [](evmc_vm*) {}, run, nullptr} {}
+    static evmc_result run(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context,
+                           evmc_revision rev, const evmc_message* message, const uint8_t* code, size_t size) {
+        auto& self = *static_cast<OutputVM*>(vm);
+        auto* evmone = self.inner.get_raw_pointer();
+        auto result = evmone->execute(evmone, host, context, rev, message, code, size);
+        if (!message->depth) self.output.assign(result.output_data, result.output_data + result.output_size);
+        return result;
+    }
+};
+
+// Calls may come from an account with code.
+struct CallView : WorldView {
+    Address sender;
+    CallView(const Accounts& accounts, const Header& h, const Address& a) : WorldView(accounts, h), sender(a) {}
+    std::optional<Account> get_account(const evmc::address& address) const noexcept override {
+        auto account = WorldView::get_account(address);
+        if (account && std::bit_cast<Address>(address) == sender)
+            account->code_hash = std::bit_cast<evmc::bytes32>(keccak({}));
+        return account;
+    }
+};
+}
+
+struct Rpc::Execution {
+    bool success{}, reverted{}, no_gas{};
+    uint64_t used{};
+    Data output{};
+};
+
+std::optional<RpcBlock> rpc_block(Bytes encoded) {
+    RpcBlock block{{}, encoded.size(), {}, {}, {}};
+    auto fields = take(encoded, true);
+    if (!fields || !encoded.empty()) return {};
+    auto header = take(*fields, true), transactions = take(*fields, true);
+    auto verifiers = take(*fields, true), rewards = take(*fields, true);
+    if (!rewards || !transactions || !fields->empty() || !verifiers->empty()) return {};
+    auto h = decode_header(list(*header));
+    if (!h) return {};
+    block.header = std::move(*h);
+    while (!transactions->empty()) {
+        auto raw = take(*transactions);
+        if (!raw) return {};
+        block.transactions.emplace_back(raw->begin(), raw->end());
+    }
+    while (!rewards->empty()) {
+        auto entry = take(*rewards, true);
+        auto recipient = entry ? take(*entry) : std::nullopt, amount = recipient ? take(*entry) : std::nullopt;
+        if (!amount || recipient->size() != 20 || amount->size() > 32) return {};
+        auto& reward = block.rewards.emplace_back();
+        std::ranges::copy(*recipient, reward.address.begin());
+        for (auto byte : *amount) reward.wei = (reward.wei << 8) | byte;
+    }
+    return block;
+}
+
+bool Rpc::add(RpcBlock block) {
+    if (block.receipts.size() != block.transactions.size() ||
+        (!blocks.empty() && (block.header.number != blocks.back().header.number + 1 ||
+                             block.header.parent != blocks.back().header.hash))) return false;
+    const auto height = block.header.number;
+    numbers[block.header.hash] = height;
+    for (size_t i = 0; i < block.transactions.size(); ++i) places[keccak(block.transactions[i])] = {height, i};
+    blocks.push_back(std::move(block));
+    if (blocks.size() > limits.blocks) {
+        numbers.erase(blocks.front().header.hash);
+        for (const auto& raw : blocks.front().transactions) places.erase(keccak(raw));
+        blocks.pop_front();
+    }
+    return true;
+}
+
+std::string Rpc::answer(std::string_view request) {
+    auto error = [](int code, std::string_view message) {
+        return json::serialize(json::object{{"jsonrpc", "2.0"}, {"id", nullptr},
+                                            {"error", {{"code", code}, {"message", message}}}});
+    };
+    boost::system::error_code failure;
+    const auto parsed = json::parse(request, failure);
+    if (failure) return error(-32700, "invalid JSON");
+    gas_left = limits.request_gas;
+    if (!parsed.is_array()) return json::serialize(answer_one(parsed));
+    const auto& all = parsed.get_array();
+    if (all.empty() || all.size() > limits.batch) return error(-32600, "empty batch or too many calls");
+    std::string out = "[";
+    for (const auto& one : all) {
+        if (out.size() > limits.answer) return error(-32000, "answer too large");
+        if (out.size() > 1) out += ',';
+        out += json::serialize(answer_one(one));
+    }
+    return out + ']';
+}
+
+json::value Rpc::answer_one(const json::value& request) {
+    json::object out{{"jsonrpc", "2.0"}, {"id", nullptr}};
+    try {
+        const auto* fields = request.if_object();
+        if (!fields) throw Error{-32600, "expected a request object"};
+        if (const auto* id = fields->if_contains("id"); id && !id->is_structured()) out["id"] = *id;
+        const auto* method = fields->if_contains("method");
+        const auto* params = fields->if_contains("params");
+        if (!method || !method->is_string() || (params && !params->is_array()))
+            throw Error{-32600, "expected a method and a parameter list"};
+        if (blocks.empty()) failed("no final block yet");
+        out["result"] = call(method->get_string(), params ? params->get_array() : json::array());
+    } catch (const Error& e) {
+        auto& error = out["error"].emplace_object();
+        error = {{"code", e.code}, {"message", e.message}};
+        if (e.data) error["data"] = *e.data;
+    }
+    return out;
+}
+
+// Final blocks have no newer candidates, so every tag names the newest one.
+std::optional<uint64_t> Rpc::height_of(const json::value* block) const {
+    const auto latest = blocks.back().header.number;
+    if (!block) return latest;
+    if (const auto* fields = block->if_object()) {
+        const auto* height = optional(*fields, "blockNumber");
+        const auto* hash = optional(*fields, "blockHash");
+        if (!height == !hash) bad("expected blockNumber or blockHash");
+        return height_of(height ? height : hash);
+    }
+    const auto name = text(*block);
+    if (name == "latest" || name == "pending" || name == "safe" || name == "finalized") return latest;
+    if (name == "earliest") return 0;
+    if (name.size() != 66) return quantity64(*block);
+    const auto it = numbers.find(fixed<32>(*block));
+    return it == numbers.end() ? std::nullopt : std::optional(it->second);
+}
+
+const RpcBlock* Rpc::find(const json::value* block) const {
+    const auto height = height_of(block);
+    if (!height || *height > blocks.back().header.number) return nullptr;
+    const auto first = blocks.front().header.number;
+    if (*height < first) throw Error{4444, "pruned history unavailable before block " + std::to_string(first)};
+    return &blocks[*height - first];
+}
+
+const Account& Rpc::account(const json::array& params, size_t block) const {
+    static const Account empty{};
+    const auto address = fixed<20>(param(params, 0));
+    const auto height = height_of(optional(params, block));
+    if (!height || *height > blocks.back().header.number) failed("unknown block");
+    if (*height != blocks.back().header.number)
+        throw Error{4444, "state is only available after block " + std::to_string(blocks.back().header.number)};
+    const auto it = accounts.find(address);
+    return it == accounts.end() ? empty : it->second;
+}
+
+json::value Rpc::call(std::string_view method, const json::array& params) {
+    const auto& head = blocks.back().header;
+    if (method == "eth_chainId") return number(chain);
+    if (method == "net_version") return json::value(std::to_string(chain));
+    if (method == "web3_clientVersion") return "n42-c";
+    if (method == "eth_blockNumber") return number(head.number);
+    if (method == "eth_gasPrice" || method == "eth_maxPriorityFeePerGas") {
+        const Fee tip = 1'000'000'000;
+        if (method != "eth_gasPrice") return number(tip);
+        const auto fee = next_fee(head.fee, head.used, head.limit);
+        if (!fee) failed("base fee overflow");
+        return number(*fee + tip);
+    }
+    if (method == "eth_getBalance") return number(account(params, 1).balance);
+    if (method == "eth_getCode") return hex(account(params, 1).code);
+    if (method == "eth_getTransactionCount") {
+        const auto nonce = account(params, 1).nonce;
+        const auto* block = optional(params, 1);
+        const auto next = pool && block && block->is_string() && text(*block) == "pending" ? pool->next_nonce(fixed<20>(params[0])) : std::nullopt;
+        return number(std::max(nonce, next.value_or(0)));
+    }
+    if (method == "eth_getStorageAt") {
+        const auto& storage = account(params, 2).storage;
+        const auto it = storage.find(word32(param(params, 1)));
+        return hex(it == storage.end() ? Hash{} : it->second);
+    }
+    if (method == "eth_getBlockByNumber" || method == "eth_getBlockByHash") {
+        const auto& name = param(params, 0);
+        if ((name.is_string() && name.get_string().size() == 66) != (method == "eth_getBlockByHash"))
+            bad("expected a block number or hash as the method says");
+        const auto* full = optional(params, 1);
+        if (full && !full->is_bool()) bad("expected a boolean");
+        const auto* block = find(&name);
+        return block ? json::value(block_json(*block, chain, full && full->get_bool())) : json::value();
+    }
+    if (method == "eth_getBlockReceipts") {
+        const auto* block = find(&param(params, 0));
+        if (!block) return nullptr;
+        json::array out;
+        for (size_t i = 0; i < block->receipts.size(); ++i) out.push_back(receipt_json(*block, chain, i));
+        return out;
+    }
+    if (method == "eth_getTransactionByHash" || method == "eth_getRawTransactionByHash" ||
+        method == "eth_getTransactionReceipt") {
+        const auto hash = fixed<32>(param(params, 0));
+        const auto it = places.find(hash);
+        const auto* block = it == places.end() ? nullptr : &blocks[it->second.number - blocks.front().header.number];
+        if (method == "eth_getTransactionReceipt")
+            return block ? json::value(receipt_json(*block, chain, it->second.index)) : json::value();
+        const auto* raw = block ? &block->transactions[it->second.index] : pool ? pool->find(hash) : nullptr;
+        if (!raw) return nullptr;
+        if (method == "eth_getRawTransactionByHash") return hex(*raw);
+        return transaction_json(*raw, chain, block, block ? it->second.index : 0);
+    }
+    if (method == "eth_getLogs") return logs(param(params, 0));
+    if (method == "eth_call" || method == "eth_estimateGas") {
+        const auto& wanted = object(param(params, 0));
+        if (params.size() > 2) bad("state and block overrides are not supported");
+        const auto height = height_of(optional(params, 1));
+        if (!height || *height > head.number) failed("unknown block");
+        if (*height != head.number)
+            throw Error{4444, "state is only available after block " + std::to_string(head.number)};
+        if (method == "eth_estimateGas") return number(estimate(wanted, head));
+        const auto result = execute(wanted, head, limits.gas);
+        if (result.no_gas) failed("intrinsic gas too low");
+        if (result.reverted) throw Error{3, "execution reverted", hex(result.output)};
+        if (!result.success) failed("execution failed or ran out of gas");
+        return hex(result.output);
+    }
+    if (method == "eth_sendRawTransaction") {
+        if (!pool) failed("this node takes no transactions");
+        const auto raw = bytes(param(params, 0));
+        const auto fee = next_fee(head.fee, head.used, head.limit);
+        if (!fee) failed("base fee overflow");
+        const auto result = pool->add(raw, [&](const Address& address) {
+            const auto it = accounts.find(address);
+            return it == accounts.end() ? SenderState{} : SenderState{it->second.nonce, it->second.balance, !it->second.code.empty()};
+        }, *fee);
+        static constexpr const char* reasons[] = {
+            "", "transaction too long", "already known", "invalid transaction", "transaction names no chain",
+            "sender has code", "nonce too low", "nonce too high", "transaction underpriced", "gas limit too high",
+            "too many authorizations", "authorization by the sender", "insufficient funds for gas * price + value",
+            "replacement transaction underpriced", "too many transactions behind nonce gaps",
+            "too many transactions from this sender", "transaction pool is full"};
+        if (result != PoolResult::added) failed(reasons[static_cast<size_t>(result)]);
+        if (publish) publish(raw);
+        return hex(keccak(raw));
+    }
+    throw Error{-32601, "unknown method"};
+}
+
+json::value Rpc::logs(const json::value& value) const {
+    const auto& filter = object(value);
+    std::vector<Address> addresses;
+    if (const auto* wanted = optional(filter, "address")) {
+        if (wanted->is_array()) for (const auto& one : wanted->get_array()) addresses.push_back(fixed<20>(one));
+        else addresses.push_back(fixed<20>(*wanted));
+    }
+    std::vector<std::vector<Hash>> topics; // An empty place matches anything.
+    if (const auto* wanted = optional(filter, "topics")) {
+        if (!wanted->is_array() || wanted->get_array().size() > 4) bad("expected at most four topics");
+        for (const auto& place : wanted->get_array()) {
+            auto& choices = topics.emplace_back();
+            if (place.is_array()) for (const auto& one : place.get_array()) choices.push_back(fixed<32>(one));
+            else if (!place.is_null()) choices.push_back(fixed<32>(place));
+        }
+    }
+    size_t choices = addresses.size();
+    for (const auto& place : topics) choices += place.size();
+    if (choices > 1000) bad("too many addresses and topics");
+    const auto *hash = optional(filter, "blockHash"), *from = optional(filter, "fromBlock"), *to = optional(filter, "toBlock");
+    if (hash && (from || to)) bad("expected a block hash or a range");
+    const auto* first = find(hash ? hash : from);
+    if (!first) failed("unknown block");
+    const auto last = height_of(hash ? hash : to);
+    if (!last) failed("unknown block");
+
+    json::array found;
+    size_t size = 0;
+    const auto start = blocks.front().header.number;
+    for (auto n = first->header.number; n <= std::min(*last, blocks.back().header.number); ++n) {
+        const auto& block = blocks[n - start];
+        size_t log_index = 0;
+        for (size_t i = 0; i < block.receipts.size(); ++i) {
+            for (const auto& log : block.receipts[i].logs) {
+                const auto index = log_index++;
+                if (!addresses.empty() && std::ranges::find(addresses, log.address) == addresses.end()) continue;
+                if (topics.size() > log.topics.size()) continue;
+                bool match = true;
+                for (size_t t = 0; t < topics.size() && match; ++t)
+                    match = topics[t].empty() || std::ranges::find(topics[t], log.topics[t]) != topics[t].end();
+                if (!match) continue;
+                size += 800 + 2 * log.data.size();
+                if (found.size() == limits.logs || size > limits.answer) failed("too many logs, ask for fewer blocks");
+                found.push_back(log_json(block, keccak(block.transactions[i]), i, index, log));
+            }
+        }
+    }
+    return found;
+}
+
+// Runs an unsigned call in the context of the newest block, on the state after it. Nothing is kept.
+Rpc::Execution Rpc::execute(const json::object& call, const Header& head, uint64_t gas) {
+    for (auto name : {"authorizationList", "blobVersionedHashes"})
+        if (optional(call, name)) bad(std::string(name) + " is not supported");
+    auto amount = [&](std::string_view name) {
+        const auto* value = optional(call, name);
+        return value ? quantity256(*value) : Fee(0);
+    };
+    auto who = [&](std::string_view name) {
+        const auto* value = optional(call, name);
+        return value ? std::optional(fixed<20>(*value)) : std::nullopt;
+    };
+    const auto price = amount("gasPrice");
+    auto fee = amount("maxFeePerGas"), tip = amount("maxPriorityFeePerGas");
+    if (price && (fee || tip)) bad("gasPrice conflicts with EIP-1559 fees");
+    if (price) fee = tip = price;
+    if (tip > fee) bad("maxPriorityFeePerGas above maxFeePerGas");
+    if (fee >> 128) bad("fee too large");
+
+    vmstate::Transaction input{};
+    input.type = vmstate::Transaction::Type::eip1559;
+    const auto sender = who("from").value_or(Address{});
+    input.sender = std::bit_cast<evmc::address>(sender);
+    if (const auto to = who("to")) input.to = std::bit_cast<evmc::address>(*to);
+    input.chain_id = chain;
+    if (const auto it = accounts.find(sender); it != accounts.end()) input.nonce = it->second.nonce;
+    if (const auto* wanted = optional(call, "gas")) gas = std::min(gas, quantity64(*wanted));
+    input.gas_limit = static_cast<int64_t>(std::min({gas, limits.gas, head.limit}));
+    input.max_gas_price = word(fee);
+    input.max_priority_gas_price = word(tip);
+    input.value = word(amount("value"));
+    const auto *data = optional(call, "input"), *old = optional(call, "data");
+    if (data && old && bytes(*data) != bytes(*old)) bad("input and data differ");
+    if (data || old) {
+        const auto code = bytes(data ? *data : *old);
+        input.data.assign(code.begin(), code.end());
+    }
+    if (const auto* access = optional(call, "accessList")) {
+        if (!access->is_array()) bad("expected an access list");
+        for (const auto& entry : access->get_array()) {
+            const auto *address = optional(object(entry), "address"), *keys = optional(object(entry), "storageKeys");
+            if (!address || !keys || !keys->is_array()) bad("incomplete access list entry");
+            auto& [account, slots] = input.access_list.emplace_back();
+            account = std::bit_cast<evmc::address>(fixed<20>(*address));
+            for (const auto& key : keys->get_array()) slots.push_back(std::bit_cast<evmc::bytes32>(word32(key)));
+        }
+    }
+
+    const CallView callable(accounts, head, sender);
+    const WorldView view(accounts, head);
+    auto block = block_info(head, chain);
+    if (!fee) block.base_fee = 0; // A call without a price pays nothing.
+    const auto check = vmstate::validate_transaction(callable, block, input, EVMC_AMSTERDAM,
+                                                     block.gas_limit, block.gas_limit, 0);
+    if (const auto* why = std::get_if<std::error_code>(&check)) {
+        if (*why == vmstate::make_error_code(vmstate::INTRINSIC_GAS_TOO_LOW)) return {.no_gas = true};
+        if (*why == vmstate::make_error_code(vmstate::INSUFFICIENT_ACCOUNT_FUNDS))
+            failed("insufficient funds for gas * price + value");
+        failed(why->message());
+    }
+    const auto& props = std::get<vmstate::TransactionProperties>(check);
+    if (uint64_t(input.gas_limit) > gas_left) failed("the calls of this request use too much gas");
+
+    OutputVM capture;
+    evmc::VM vm{&capture};
+    const auto receipt = vmstate::transition(view, block, view, input, EVMC_AMSTERDAM, vm, props);
+    gas_left -= receipt.gas_used;
+    if (input.to && precompile(std::bit_cast<Address>(*input.to)) && receipt.status == EVMC_SUCCESS) {
+        // Precompiles run outside the VM.
+        vmstate::State state{view};
+        vmstate::Host host{EVMC_AMSTERDAM, vm, state, block, view, input};
+        evmc_message message{};
+        message.gas = props.execution_gas_limit;
+        message.state_gas = props.state_gas_limit;
+        message.recipient = message.code_address = *input.to;
+        message.sender = input.sender;
+        message.input_data = input.data.data();
+        message.input_size = input.data.size();
+        const auto result = host.call(message);
+        capture.output.assign(result.output_data, result.output_data + result.output_size);
+    }
+    return {receipt.status == EVMC_SUCCESS, receipt.status == EVMC_REVERT, false, uint64_t(receipt.gas_used),
+            std::move(capture.output)};
+}
+
+// The least gas that succeeds, or at most 1/64 more.
+uint64_t Rpc::estimate(const json::object& call, const Header& head) {
+    auto most = std::min(limits.gas, head.limit);
+    if (const auto* gas = optional(call, "gas")) most = std::min(most, quantity64(*gas));
+    const auto result = execute(call, head, most);
+    if (result.no_gas) failed("intrinsic gas too low");
+    if (result.reverted) throw Error{3, "execution reverted", hex(result.output)};
+    if (!result.success) failed("execution failed or ran out of gas");
+    // Most calls need what they pay. Others need more on the way, or get a refund.
+    auto few = result.used;
+    if (execute(call, head, few).success) return few;
+    while (most - few > most / 64) {
+        const auto middle = few + (most - few) / 2;
+        (execute(call, head, middle).success ? most : few) = middle;
+    }
+    return most;
+}
+}
