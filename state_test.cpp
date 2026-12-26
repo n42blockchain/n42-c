@@ -65,6 +65,18 @@ static bool snapshots() {
     live[key(2)] = little(8199);
     auto undo = state.apply_reversible({{key(2), std::nullopt}, {key(3), little(7)}});
     if (!state.rollback(std::move(undo))) return false;
+    auto branch = state.fork();
+    auto old = state.root();
+    auto discarded = branch.apply_reversible({{key(1), std::nullopt}, {key(2), little(13)}});
+    if (!branch.rollback(std::move(discarded)) || branch.root() != old) return false;
+    StateTree::Batch update{{key(1), std::nullopt}, {key(3), little(17)}};
+    branch.apply(update);
+    if (state.root() != old || branch.root() == old) return false;
+    auto expected = state;
+    expected.apply(update);
+    branch.commit_to(state);
+    if (state.root() != expected.root() || state.live() != expected.live()) return false;
+    state.apply({{key(1), little(1)}, {key(3), std::nullopt}});
     auto bytes = state.snapshot();
     if (bytes.size() > 2048) return false;
     auto restored = StateTree::restore(bytes, live);

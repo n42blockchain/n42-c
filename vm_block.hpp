@@ -6,6 +6,7 @@
 namespace n42 {
 class PeerSocket;
 struct ReplayVM {
+    explicit ReplayVM(uint64_t chain) : chain_id(chain) {}
     explicit ReplayVM(const boost::json::object& genesis, bool record = false, bool snapshots = false);
     bool apply(const Header& h, const Header* child, std::span<const codec::Data> raw,
                std::span<const Reward> paid);
@@ -21,6 +22,7 @@ struct ReplayVM {
 class ProfileVoter {
     RoundOne local;
     boost::json::object genesis;
+    Header genesis_header;
     std::vector<Address> members;
     std::vector<codec::Data> keys;
     uint64_t tenure, epoch_length;

@@ -78,6 +78,14 @@ int main(int argc, char** argv) {
     Accounts old;
     old[{}].nonce = 1;
     old[{}].storage[{}] = Hash{1};
+    auto touched = old.fork();
+    auto staged = touched;
+    staged[{}].nonce++;
+    staged[Address{1}].balance = 3;
+    if (old.at({}).nonce != 1 || old.contains(Address{1}) || changes(touched, staged).size() != 2) return 1;
+    auto merged = old;
+    staged.commit_to(merged);
+    if (merged.at({}).nonce != 2 || merged.at(Address{1}).balance != 3 || merged.at({}).storage != old.at({}).storage) return 1;
     auto cleared = old;
     cleared[{}].storage.clear();
     if (changes(old, cleared).size() != 2) return 1;

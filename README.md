@@ -250,6 +250,16 @@ On macOS arm64, a local harness used four disposable validators, signed empty bl
 | 10,000 | 106.1 → 75.4 | 7,820,459 → 24,774 | 106.9 → 8.7 |
 | 100,000 | 573.4 → 75.0 | 47,681,585 → 24,821 | 570.2 → 8.8 |
 
+At a fixed starting height of 2, the voter now borrows confirmed accounts and tree slots for replay. It copies accounts on access, keeps changes local until the decision is durable and reuses the verified genesis header. The following macOS arm64 run used the same four-validator workload with generated allocations. The baseline at `361f9cc` measured three warm votes per size. The new run measured 256 votes per size. Times are medians. Peak RSS includes startup, recovery and any snapshot writes in the measured process. Bytes per block include snapshots over the 256 new decisions.
+
+| Accounts | Vote ms, old → new | Peak RSS MiB, old → new | New bytes/block | Snapshots |
+| ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 32.67 → 4.86 | 32.39 → 21.83 | 13,675 | 2 |
+| 100,000 | 344.03 → 4.85 | 250.11 → 143.30 | 43,500 | 1 |
+| 1,000,000 | 4,882.98 → 5.41 | 2,376.05 → 1,272.83 | 381,000 | 1 |
+
+Each snapshot still writes the full state. The three baseline votes did not cross a snapshot boundary, so their write volume is not comparable. Replay still copies twig metadata and the storage of each account it touches.
+
 Live history contract storage grows until its rings fill. System calls load only the slots they access. Memory and restart cost still depend on live state, twig metadata and the suffix length. Network requests fetch at most 1,024 blocks per range.
 
 When the caller's timer expires, call `reserve_timeout(current)`. It syncs the timeout watermark before returning a 56-byte E10 phase-4 `message` and a separate `high_qc` (the saved PrepareQC or CommitQC, empty at genesis). Sign only `message`. Both vote phases remain barred through that view after restart. A retry in the same view can carry a newer lock with the same signing bytes. A vote floor does not bar a timeout.

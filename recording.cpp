@@ -98,13 +98,17 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 std::optional<uint64_t>* unexpected_height,
                                                 std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
                                                 std::vector<Data>* headers = nullptr, std::span<const Data> local = {},
-                                                uint64_t anchor = 0, const Hash* saved = nullptr) try {
+                                                uint64_t anchor = 0, const Hash* saved = nullptr, const Header* trusted_zero = nullptr) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
-    auto zero = block_zero(genesis);
-    if (!zero) return {};
-    std::vector<Header> chain{decode_header(*zero).value()};
+    std::vector<Header> chain;
+    if (trusted_zero) chain.push_back(*trusted_zero);
+    else {
+        auto zero = block_zero(genesis);
+        if (!zero) return {};
+        chain.push_back(decode_header(*zero).value());
+    }
     RecordingStats stats;
     const auto& config = genesis.at("config");
     const auto& hs = config.at("hotstuff");
@@ -263,10 +267,10 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     return {};
 }
 
-bool verify_local_chain(const boost::json::object& genesis, std::span<const Data> blocks,
+bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const Data> blocks,
                         const Hash& head, const BlockVisitor& visit, const Hash* saved) {
     return visit && verify_blocks(genesis, nullptr, head, visit, 0, nullptr, nullptr, nullptr,
-                                  {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved).has_value();
+                                  {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved, &zero).has_value();
 }
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,

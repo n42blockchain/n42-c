@@ -68,17 +68,44 @@ void StateTree::push(Node node) {
     else frontier[level] = node.hash;
 }
 
+StateTree StateTree::fork() const & {
+    StateTree result(proof.has_value());
+    result.twigs = twigs;
+    result.frontier = frontier;
+    result.next = next;
+    result.base = this;
+    return result;
+}
+
+void StateTree::commit_to(StateTree& target) {
+    target.twigs = std::move(twigs);
+    target.frontier = frontier;
+    target.next = next;
+    target.version.reset();
+    for (const auto& [key, slot] : active) {
+        if (slot == SIZE_MAX) target.active.erase(key);
+        else target.active.insert_or_assign(key, slot);
+    }
+    if (proof) target.proof->insert(target.proof->end(), proof->begin(), proof->end());
+}
+
 void StateTree::write(const Batch& batch, Undo* undo) {
     for (const auto& [key, value] : batch) {
         auto old = active.find(key);
-        if (undo) undo->previous.emplace_back(key, old == active.end() ? undo->slots : old->second);
-        if (old != active.end()) {
-            clear_bit(old->second);
-            active.erase(old);
+        if (old == active.end() && base) {
+            auto saved = base->active.find(key);
+            if (saved != base->active.end()) old = active.insert(*saved).first;
         }
-        if (!value) continue;
+        auto slot = old == active.end() ? SIZE_MAX : old->second;
+        if (undo) undo->previous.emplace_back(key, slot);
+        if (slot != SIZE_MAX) clear_bit(slot);
+        if (!value) {
+            if (base) active[key] = SIZE_MAX; // Shadow a deletion until commit.
+            else active.erase(key);
+            continue;
+        }
         const size_t i = next % capacity;
-        active.emplace(key, next);
+        active.insert_or_assign(key, next);
         push({0, leaf_hash(key, *value)});
         twigs.back().bitmap[1 + i / 8] |= 1 << (i % 8);
     }
@@ -88,10 +115,13 @@ bool StateTree::rollback(Undo&& undo) {
     if (!version || version != undo.after) return false;
     for (const auto& [key, slot] : undo.previous) {
         if (auto it = active.find(key); it != active.end()) {
-            clear_bit(it->second);
+            if (it->second != SIZE_MAX) clear_bit(it->second);
             active.erase(it);
         }
-        if (slot == undo.slots) continue; // Absent before the batch.
+        if (slot == SIZE_MAX) {
+            if (base) active[key] = SIZE_MAX;
+            continue;
+        }
         active.emplace(key, slot);
         const size_t i = slot % capacity;
         twigs[slot / capacity].bitmap[1 + i / 8] |= 1 << (i % 8);

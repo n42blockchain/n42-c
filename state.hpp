@@ -17,6 +17,7 @@ class StateTree {
     using Frontier = std::array<codec::Hash, std::countr_zero(capacity)>;
     Frontier frontier{};
     std::map<codec::Hash, size_t> active;
+    const StateTree* base{};
     size_t next = 0;
     // Validators retain the hashes needed to prove live slots in a compact snapshot.
     struct Node { unsigned char level; codec::Hash hash; };
@@ -29,6 +30,8 @@ public:
     using Batch = std::map<codec::Hash, std::optional<codec::Data>>;
     StateTree() = default;
     explicit StateTree(bool track) { if (track) proof.emplace(); }
+    StateTree fork() const &;
+    void commit_to(StateTree& target);
     codec::Data snapshot();
     static std::optional<StateTree> restore(codec::Bytes bytes, const Batch& live);
     class Undo {

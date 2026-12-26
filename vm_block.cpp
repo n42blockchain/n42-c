@@ -70,7 +70,7 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         }
         if (journal) codec::append(*journal, encode_batch(writes));
     } else state.apply(writes);
-    accounts.swap(staged);
+    accounts = std::move(staged);
     return result;
 }
 
@@ -81,6 +81,7 @@ ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config)
     if (!zero || keccak(*zero) != local.genesis ||
         genesis.at("config").at("chainId").to_number<uint64_t>() != local.chain_id)
         throw std::invalid_argument("voter genesis mismatch");
+    genesis_header = decode_header(*zero).value();
     const auto& hs = genesis.at("config").at("hotstuff");
     timing = {hs.at("validators").as_array().size(), hs.at("baseTimeoutMs").to_number<uint64_t>(),
               hs.at("maxTimeoutMs").to_number<uint64_t>(), hs.at("blockIntervalMs").to_number<uint64_t>(),
@@ -106,16 +107,21 @@ struct ProfileVoter::Confirmed {
 bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!confirmed.height) return false;
     // Decision files are the durable suffix. A failed snapshot leaves the previous one usable.
-    if (cached) confirmed.snapshot = cached->snapshot;
+    if (cached) {
+        if (cached.use_count() > 1) cached = std::make_shared<Confirmed>(*cached);
+        confirmed.accounts.commit_to(cached->accounts);
+        confirmed.tree.commit_to(cached->tree);
+        cached->height = confirmed.height;
+    } else cached = std::make_shared<Confirmed>(std::move(confirmed));
+    auto& current = *cached;
     // Scale the interval with live state, bounded to limit restart work.
-    const auto interval = std::clamp<size_t>(confirmed.tree.live() / 96, 32, 256);
-    if (!confirmed.snapshot || (confirmed.snapshot == 1 && confirmed.height > 1) ||
-        confirmed.height - confirmed.snapshot >= interval) {
-        if (!save_validator_state(local.directory / "confirmed.chk", confirmed.height,
-                                  confirmed.accounts, confirmed.tree)) return false;
-        confirmed.snapshot = confirmed.height;
+    const auto interval = std::clamp<size_t>(current.tree.live() / 96, 32, 256);
+    if (!current.snapshot || (current.snapshot == 1 && current.height > 1) ||
+        current.height - current.snapshot >= interval) {
+        if (!save_validator_state(local.directory / "confirmed.chk", current.height,
+                                  current.accounts, current.tree)) return false;
+        current.snapshot = current.height;
     }
-    cached = std::make_shared<Confirmed>(std::move(confirmed));
     return true;
 }
 
@@ -146,8 +152,8 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
         if (tip && !blocks.empty()) {
             auto h = block_header(blocks.front());
             if (h && h->number == cached->height && h->state_root == cached->tree.root()) {
-                vm.accounts = cached->accounts;
-                vm.state = cached->tree;
+                vm.accounts = cached->accounts.fork();
+                vm.state = cached->tree.fork();
                 anchor = h->hash;
                 voter.import_block = {};
                 return tip;
@@ -156,6 +162,7 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
         cached.reset();
         blocks.clear();
     }
+    vm = ReplayVM(genesis, false, true);
     auto tip = voter.recover(keys, proof, persisted_view);
     voter.import_block = {};
     return tip;
@@ -165,7 +172,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     Confirmed* confirmed, uint64_t* persisted_view, BuildContext* build) const {
     if (candidate.size() > 64 << 20) return {};
     std::vector<Data> blocks;
-    ReplayVM vm(genesis, false, true);
+    ReplayVM vm(local.chain_id);
     std::optional<Hash> anchor;
     auto tip = history(voter, vm, blocks, anchor, build ? build->tip_qc : nullptr, persisted_view);
     if (!tip) return {};
@@ -183,7 +190,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     if (blocks.empty()) return tip;
     // Recovery may also replay an uncommitted lock above the published tip.
     const auto target = persisted_view ? tip->block : head;
-    if (!verify_local_chain(genesis, blocks, head, [&](const Header& h, const Header* child,
+    if (!verify_local_chain(genesis, genesis_header, blocks, head, [&](const Header& h, const Header* child,
                 std::span<const Data> raw, std::span<const Reward> paid) {
             // Each header certifies the state before its own execution.
             if (confirmed && h.hash == target) *confirmed = {h.number, 0, vm.accounts, vm.state};
@@ -1150,7 +1157,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto index = leader(keys.size(), tenure, current);
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
     if (void_views && current <= void_views->through) return {};
-    auto zero = decode_header(block_zero(genesis).value()).value();
+    const auto& zero = genesis_header;
     BuildContext build{zero, zero, {}, tip_qc}; // Block 1 carries genesis results.
     auto voter = local;
     auto tip = replay(voter, {}, nullptr, nullptr, &build);
@@ -1515,7 +1522,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
     if (!range.request_range(*height + 1, count)) return false;
     std::vector<Data> blocks;
     auto voter = local;
-    ReplayVM vm(genesis, false, true);
+    ReplayVM vm(local.chain_id);
     std::optional<Hash> anchor;
     auto tip = history(voter, vm, blocks, anchor, nullptr, nullptr);
     if (!tip) return false;
@@ -1540,7 +1547,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
         last = block_header(blocks.back());
     }
     if (!cert || !last || cert->block != last->hash || cert->view < last->view) return false;
-    if (!verify_local_chain(genesis, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
+    if (!verify_local_chain(genesis, genesis_header, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
             return !child || vm.apply(h, child, raw, paid);
         }, anchor ? &*anchor : nullptr)) return false;
     return local.publish_range(*height, std::span(blocks).subspan(prefix), *cert, proof) &&

@@ -61,7 +61,7 @@ std::optional<Accounts> read_accounts(const json::object& alloc) try {
             if (account.empty() || val == Hash{} || !account.storage.emplace(word(slot), val).second) return {};
         }
     }
-    std::erase_if(accounts, [](const auto& item) { return item.second.empty(); });
+    accounts.drop_empty();
     return accounts;
 } catch (const boost::system::system_error&) {
     return {};

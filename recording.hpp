@@ -23,7 +23,7 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
                                                 std::optional<uint64_t>* unexpected_height = nullptr);
 
 // With a verified checkpoint, the first body must match its certified header.
-bool verify_local_chain(const boost::json::object& genesis, std::span<const codec::Data> blocks,
+bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const codec::Data> blocks,
                         const codec::Hash& head, const BlockVisitor& visit, const codec::Hash* saved = nullptr);
 
 class PeerSocket;
