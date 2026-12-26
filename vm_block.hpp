@@ -40,6 +40,7 @@ class ProfileVoter {
     // A relay of the same proposal or its PrepareQC may not serve the body.
     mutable codec::Hash proposal_hash{};
     mutable codec::Data proposal_body;
+    mutable bool refused_child{}; // Scoped to one serialized gossip delivery.
     bool remember(Confirmed&& confirmed) const;
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct BuildContext;

@@ -47,16 +47,16 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child, codec::Data* journal) {
     BlockResult result;
-    auto fail = [&](std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
+    auto fail = [&](const Header& offending, std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
         std::string hash = "0x";
-        boost::algorithm::hex_lower(h.hash.begin(), h.hash.end(), std::back_inserter(hash));
-        std::cerr << "Execution failed height=" << h.number << " hash=" << hash
+        boost::algorithm::hex_lower(offending.hash.begin(), offending.hash.end(), std::back_inserter(hash));
+        std::cerr << "Execution failed height=" << offending.number << " hash=" << hash
                   << " tx=" << (transaction ? std::to_string(result.receipts.size()) : "none")
                   << " reason=" << reason << '\n';
         return {};
     };
     auto staged = accounts;
-    if (!run_system_calls(staged, h, chain)) return fail("pre-transaction system call");
+    if (!run_system_calls(staged, h, chain)) return fail(h, "pre-transaction system call");
     result.receipts.reserve(raw.size());
     TransferGas gas;
     for (const auto& bytes : raw) {
@@ -64,25 +64,25 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         if (!receipt) {
             std::string reason;
             receipt = execute_contract(staged, gas, h, chain, bytes, &reason);
-            if (!receipt) return fail(reason.empty() ? "transaction rejected" : reason, true);
+            if (!receipt) return fail(h, reason.empty() ? "transaction rejected" : reason, true);
         }
         result.receipts.push_back(std::move(*receipt));
     }
-    if (!run_system_calls(staged, h, chain, &result.requests)) return fail("post-transaction system call");
+    if (!run_system_calls(staged, h, chain, &result.requests)) return fail(h, "post-transaction system call");
     for (const auto& reward : rewards) credit(staged[reward.address], reward.wei);
     result.used = std::max(gas.regular, gas.state);
     if (child) {
-        if (child->used != result.used) return fail("gas used mismatch");
-        if (child->requests_hash != result.requests) return fail("requests hash mismatch");
-        if (child->receipts_root != receipts_root(result.receipts)) return fail("receipts root mismatch");
-        if (child->bloom != logs_bloom(result.receipts)) return fail("logs bloom mismatch");
+        if (child->used != result.used) return fail(*child, "gas used mismatch");
+        if (child->requests_hash != result.requests) return fail(*child, "requests hash mismatch");
+        if (child->receipts_root != receipts_root(result.receipts)) return fail(*child, "receipts root mismatch");
+        if (child->bloom != logs_bloom(result.receipts)) return fail(*child, "logs bloom mismatch");
     }
     auto writes = changes(accounts, staged);
     if (child) {
         auto undo = state.apply_reversible(writes);
         if (child->state_root != state.root()) {
             if (!state.rollback(std::move(undo))) throw std::logic_error("state rollback failed");
-            return fail("state root mismatch");
+            return fail(*child, "state root mismatch");
         }
         if (journal) codec::append(*journal, encode_batch(writes));
     } else state.apply(writes);
@@ -222,7 +222,9 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
                 next.bloom = logs_bloom(result->receipts);
                 return true;
             }
-            return vm.apply(h, child, raw, paid);
+            if (vm.apply(h, child, raw, paid)) return true;
+            if (child && child->hash == head && !candidate.empty()) refused_child = true;
+            return false;
         }, anchor ? &*anchor : nullptr)) return {};
     if (build) build->vm.emplace(std::move(vm));
     // Under the write lock accept only the revalidated lock or the exact new body.
@@ -656,6 +658,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if ((message->held_view || message->replay_after) && !message->retain()) return {};
         return result;
     }
+    refused_child = false;
     bool lookup_reset = false;
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         // Only verified Timeout shares may stay queued for their own view.
@@ -674,7 +677,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         return block;
     }, current, now, sign, message->decisions ? Topic::decisions : Topic::hotstuff_consensus);
     // A relay may refuse just this RPC. Keep the other routes and wait for another copy.
-    if (!result && lookup_reset && needs_vote) return ConsensusResult{current, {}};
+    if (!result && (lookup_reset || refused_child) && needs_vote) return ConsensusResult{current, {}};
     if (result && (result->replay_after || result->held_for_commit)) {
         message->replay_after = result->replay_after;
         message->held_view = result->held_for_commit ? current : 0;

@@ -493,6 +493,7 @@ int main(int argc, char** argv) {
                        reply(id + 2, "/rpc/view_cert/1/ssz_snappy", answer);
             };
             if (view == 1) {
+#include "bad_child_test.hpp"
                 RoundOne isolated{dir / "execution", vm.chain_id, genesis, a.voter_key};
                 CHECK(fs::create_directory(isolated.directory) && isolated.initialize({}));
                 txs.push_back(txs.front());

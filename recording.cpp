@@ -145,7 +145,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             *unexpected_height = h.number;
         if (saved && !stats.blocks) {
             if (h.hash != *saved) return false;
-        } else if ((empty && h.receipts_root != receipts_root({})) ||
+        } else if ((!trusted_zero && empty && h.receipts_root != receipts_root({})) ||
                    !links(h, parent, chain.front().time, interval) ||
                    !check_evidence(h, parent, pool) ||
                    !check_committee(h, members, tenure, chain)) return false;
