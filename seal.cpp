@@ -1,6 +1,8 @@
 #include "void_views.hpp"
 #include "seal.hpp"
 #include <algorithm>
+#include <map>
+#include <set>
 #include <blst.h>
 #include <boost/endian/conversion.hpp>
 
@@ -18,8 +20,19 @@ codec::Hash seal_hash(const std::array<Bytes, 24>& fields) {
 }
 
 static bool public_key(Bytes bytes, blst_p1_affine& pk) {
-    return bytes.size() == 48 && blst_p1_uncompress(&pk, bytes.data()) == BLST_SUCCESS &&
-           !blst_p1_affine_is_inf(&pk) && blst_p1_affine_in_g1(&pk);
+    if (bytes.size() != 48) return false;
+    static thread_local std::map<std::array<unsigned char, 48>, blst_p1_affine> keys;
+    std::array<unsigned char, 48> encoded;
+    std::ranges::copy(bytes, encoded.begin());
+    if (auto it = keys.find(encoded); it != keys.end()) {
+        pk = it->second;
+        return true;
+    }
+    if (blst_p1_uncompress(&pk, bytes.data()) != BLST_SUCCESS ||
+        blst_p1_affine_is_inf(&pk) || !blst_p1_affine_in_g1(&pk)) return false;
+    if (keys.size() == 256) keys.clear();
+    keys.emplace(encoded, pk);
+    return true;
 }
 
 bool valid_bls_key(Bytes key) {
@@ -29,11 +42,24 @@ bool valid_bls_key(Bytes key) {
 
 static bool verify(const blst_p1_affine& pk, Bytes message, Bytes signature) {
     static constexpr unsigned char dst[] = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+    if (signature.size() != 96) return false;
+    // Replays repeat the same checks. Keep only exact positive results in this process.
+    static thread_local std::set<codec::Data> verified;
+    codec::Data entry;
+    if (message.size() <= 120) {
+        entry.resize(48);
+        blst_p1_affine_compress(entry.data(), &pk);
+        codec::append(entry, message);
+        codec::append(entry, signature);
+        if (verified.contains(entry)) return true;
+    }
     blst_p2_affine sig;
-    return signature.size() == 96 && blst_p2_uncompress(&sig, signature.data()) == BLST_SUCCESS &&
-           !blst_p2_affine_is_inf(&sig) &&
-           blst_core_verify_pk_in_g1(&pk, &sig, true, message.data(), message.size(),
-                                     dst, sizeof(dst) - 1) == BLST_SUCCESS;
+    if (blst_p2_uncompress(&sig, signature.data()) != BLST_SUCCESS || blst_p2_affine_is_inf(&sig) ||
+        blst_core_verify_pk_in_g1(&pk, &sig, true, message.data(), message.size(),
+                                  dst, sizeof(dst) - 1) != BLST_SUCCESS) return false;
+    if (verified.size() == 4096) verified.clear();
+    if (!entry.empty()) verified.insert(std::move(entry));
+    return true;
 }
 
 bool verify_bls_signature(Bytes key, Bytes message, Bytes signature) {

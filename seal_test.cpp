@@ -37,6 +37,12 @@ int main(int argc, char** argv) {
                 !verify_seal(*h, keys.at(h->view))) return 1;
             if (h->number == 2 && (!verify_commit_qc(*h, keys, 1144, genesis_hash) ||
                                    verify_commit_qc(*h, keys, 1145, genesis_hash))) return 1;
+            if (!verify_seal(*h, keys.at(h->view)) || verify_seal(*h, keys.at(0))) return 1;
+            h->seal_hash[0] ^= 1;
+            if (verify_seal(*h, keys.at(h->view))) return 1;
+            h->seal_hash[0] ^= 1;
+            h->extra.back() ^= 1;
+            if (verify_seal(*h, keys.at(h->view))) return 1;
             ++good;
         }
     }
