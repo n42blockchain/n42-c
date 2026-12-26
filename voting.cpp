@@ -45,6 +45,11 @@ struct Record {
             (!lock || current > lock->view || (current == lock->view && cert.block == lock->block));
     }
 
+    bool matches_unpublished(const Certificate& cert, Bytes raw) const {
+        return lock && lock->view == cert.view && lock->block == cert.block &&
+            tip != cert.block && std::ranges::equal(block, raw);
+    }
+
     void set_lock(Certificate cert, Bytes qc, Bytes raw, VotePhase domain = VotePhase::prepare) {
         phase = domain;
         lock = cert;
@@ -325,6 +330,9 @@ std::optional<Data> RoundOne::process_prepare(uint64_t current, Bytes prepare_qc
     auto record = load(*this);
     if (!record) return {};
     if (!record->may_commit(current, *cert)) {
+        // A repeated Prepared after CommitVote needs neither a new vote nor a lock update.
+        if (allow_adoption && record->marks.committed == current &&
+            record->matches_unpublished(*cert, block)) return Data{};
         // AM48 §1.2: a current Prepared can raise the lock without authorizing a vote.
         if (!allow_adoption || !raise_lock(*this, *record, *cert, prepare_qc, block) ||
             !save(*this, *record)) return {};
@@ -352,9 +360,7 @@ bool RoundOne::adopt_verified(const Certificate& cert, Bytes qc, Bytes block, Vo
     auto record = load(*this);
     if (!record) return false;
     // A child can arrive after Prepared locked its parent but before Decide publishes it.
-    if (allow_locked_parent && record->lock && record->lock->view == cert.view &&
-        record->lock->block == cert.block && record->tip != cert.block)
-        return std::ranges::equal(record->block, block);
+    if (allow_locked_parent && record->matches_unpublished(cert, block)) return true;
     if (!raise_lock(*this, *record, cert, qc, block, phase)) return false;
     // Commit locks require a covering floor on reload.
     if (phase == VotePhase::commit) record->marks.floor = std::max(record->marks.floor, cert.view);

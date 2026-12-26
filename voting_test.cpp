@@ -475,8 +475,9 @@ int main(int argc, char** argv) {
                         CHECK(proposal && proposal->block == block);
                         if (committed) {
                             CHECK(ProfileVoter(node, g).commit_peers(routes, encode_consensus_gossip(prepared), block, view, sign));
-                        } else {
-                            CHECK(send(prepared));
+                        }
+                        CHECK(send(prepared));
+                        if (!committed) {
                             Data response{0};
                             append(response, Bytes(genesis).first(4));
                             chunk(response, block);
@@ -496,7 +497,7 @@ int main(int argc, char** argv) {
                                 ++signatures;
                                 return std::ranges::equal(bytes, *commit) ? sign(bytes) : Data{};
                             });
-                        CHECK(stopped == 2 && signatures == (committed ? 0 : 1));
+                        CHECK(stopped == 2 && events == 2 && signatures == (committed ? 0 : 1));
                         CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
                     }
                     for (auto kind : {2, 3}) {
@@ -1193,7 +1194,17 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(wire, g).recover().value().block == h.hash);
                     decide = std::move(collected);
                 }
-                CHECK(!receive(prepared, block));
+                auto repeated = receive(prepared, block);
+                if (view == 11 || view == 13) {
+                    // The reservation survived a directory sync or signer failure.
+                    CHECK(repeated && repeated->view == view && repeated->vote.empty() && !repeated->finalized);
+                    CHECK(!ProfileVoter(wire, g).handle_consensus(prepared, conflict, view, h.time, sign));
+                    auto invalid = prepared;
+                    invalid.back() ^= 1;
+                    CHECK(!receive(invalid, block));
+                } else {
+                    CHECK(!repeated); // Already finalized.
+                }
                 CHECK(calls == (view == 11 ? 1 : 2));
             }
             const auto expected_tip = published.empty() ? parent.hash : h.hash;
