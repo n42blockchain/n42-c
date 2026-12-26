@@ -694,6 +694,16 @@ To use the library directly, supply your own transport. Call `add` with genesis 
 
 Set `lock` to a `StateLock` to call `answer` from several threads, and hold it to change the accounts or the pool and to call `add`. Each call of a request takes the lock anew, and an estimate takes it anew for each execution. A change goes before all waiting queries, so it waits for one call or execution at most.
 
+On an Apple M1 Max, a Release build measured the following longest uninterrupted times inside the query lock. Each case ran three times against a local index. The timer excluded HTTP and JSON serialization. These measurements are examples, not upper bounds.
+
+| Query | Work | Longest hold |
+| --- | --- | ---: |
+| `eth_call` | Precompile call with a 30 million gas allowance | 373 ms |
+| `debug_traceBlockByNumber` | Two transactions using 30 million gas in total | 330 ms |
+| `eth_getLogs` | 4,096 blocks, one million items examined and 10,000 logs returned | 46 ms |
+
+The trace releases the lock between transactions. A separate single-transaction trace held it for 371 ms. Run expensive queries on a follower to avoid delaying a voter.
+
 | Topic | Methods |
 | --- | --- |
 | Chain | `eth_chainId`, `net_version`, `web3_clientVersion`, `eth_blockNumber`, `eth_syncing`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory` |
