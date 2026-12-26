@@ -1574,10 +1574,11 @@ int main(int argc, char** argv) {
                         CHECK(child && child->packet == notice && child->replay_after == 12);
                     }
                 }
-                // A Timeout raises the lock between two Votes without ending collection.
+                // A Timeout or Proposal raises the lock between two Votes without ending collection.
+                for (bool proposing : {false, true})
                 for (unsigned char at : {1, 2, 3}) {
                     auto receiver = late;
-                    receiver.directory = dir / ("in-place-collection-" + std::to_string(at));
+                    receiver.directory = dir / ((proposing ? "proposal-lock-" : "in-place-collection-") + std::to_string(at));
                     CHECK(fs::create_directory(receiver.directory) && receiver.initialize({}));
                     auto reopen = [&] { return ProfileVoter(receiver, g); };
                     secret = secrets[0];
@@ -1585,10 +1586,19 @@ int main(int argc, char** argv) {
                     secret = secrets[3];
                     auto vote = reopen().handle_consensus(packet(1, h.hash, start, sig, {}, 2), block, 2, h.time, sign);
                     CHECK(vote && !vote->vote.empty());
-                    auto high = at == 2 ? future(VotePhase::prepare, h.hash, 2) : decision;
-                    auto share = decode_consensus_gossip(retime(right_timeout, at, 1));
-                    std::ranges::copy(high, share.begin() + 17);
-                    auto notice = encode_consensus_gossip(share);
+                    bool attached = proposing && at == 1;
+                    auto high = (attached || (!proposing && at == 2)) ? future(VotePhase::prepare, h.hash, 2) : decision;
+                    Data notice;
+                    if (proposing) {
+                        secret = secrets[0];
+                        auto proof_sig = sign(vote_message(VotePhase::proposal, vm.chain_id, genesis, at, other.hash));
+                        notice = encode_consensus_gossip(packet(1, other.hash, attached ? start : high,
+                                                                proof_sig, attached ? high : Data{}, at));
+                    } else {
+                        auto share = decode_consensus_gossip(retime(right_timeout, at, 1));
+                        std::ranges::copy(high, share.begin() + 17);
+                        notice = encode_consensus_gossip(share);
+                    }
                     auto send_vote = [&](unsigned char sender) {
                         secret = secrets[sender];
                         auto signature = sign(vote_message(VotePhase::prepare, vm.chain_id, genesis, 2, h.hash));
@@ -1605,9 +1615,10 @@ int main(int argc, char** argv) {
                     CHECK(reopen().recover().value().block == genesis);
                     CHECK(!reopen().enter_commit(2, rival, conflict));
                     CHECK(reopen().reserve_timeout(2).value().high_qc == high);
-                    if (at >= 2) {
+                    if (at == 2 || (!proposing && at == 3)) {
                         auto saved = other_peer.next_publication(genesis);
-                        CHECK(saved && saved->packet == notice && saved->inspected_timeout);
+                        CHECK(saved && saved->packet == notice);
+                        CHECK(proposing ? saved->replay_after == 1 : saved->inspected_timeout);
                     }
                     CHECK(reopen().enter_commit(2, future(VotePhase::commit, h.hash, 2), block) == 3);
                     CHECK(reopen().recover().value().block == h.hash);

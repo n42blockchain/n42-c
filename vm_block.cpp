@@ -731,22 +731,20 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     Data locked;
     std::optional<uint64_t> highest;
     while (votes.size() < quorum) {
-        bool view_change = false;
+        bool proof_packet = false;
         uint64_t timeout_view = 0;
         auto packet = next_consensus(peers, local, view, finalized, [&](Bytes bare, bool) {
-            // AM48 B+: a higher carrier can interrupt on CommitQC(V), but
-            // keep PrepareQC(V) queued until collection closes.
-            auto interrupts = [&](Bytes proof) {
-                auto at = proof_view(proof);
-                return at > view || (at == view && boost::endian::load_little_u64(bare.data() + 5) > view &&
-                    verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit).has_value());
-            };
-            if (timeout_with_qc(bare, finalized + 1)) {
-                auto input = bare.subspan(13);
+            // Proposal and Timeout carry the same AM48 lock and B+ entry rules.
+            if (bare.size() >= 13 && (bare[0] == 1 || timeout_with_qc(bare, finalized + 1))) {
                 Bytes proof;
-                if (!read_field(input, proof)) return false;
+                if (bare[0] == 1) proof = proposal_proof(bare);
+                else {
+                    auto input = bare.subspan(13);
+                    if (!read_field(input, proof)) return false;
+                }
                 auto carrier = boost::endian::load_little_u64(bare.data() + 5);
                 auto at = proof_view(proof);
+                if (at <= finalized) return false;
                 if (at < view || (at == view && carrier <= view)) {
                     // A CommitVote already locked this view. Only a newer lock needs replay.
                     if (!preparing) return false;
@@ -754,17 +752,15 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                     if (!highest) return true; // Fail collection on an unreadable journal.
                     if (at <= *highest) return false;
                     highest = at;
-                } else if (!interrupts(proof)) return false;
-                timeout_view = carrier;
+                } else if (at == view && !verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit))
+                    return false; // Keep PrepareQC(V) queued until collection closes.
+                proof_packet = true;
+                if (bare[0] == 5) timeout_view = carrier;
                 return true;
             }
             if (bare.size() >= 13 && bare[0] == 6) {
-                view_change = relevant_new_view(bare, view, view, keys.size());
-                return view_change;
-            }
-            if (bare.size() >= 13 && bare[0] == 1) {
-                view_change = interrupts(proposal_proof(bare));
-                return view_change;
+                proof_packet = relevant_new_view(bare, view, view, keys.size());
+                return proof_packet;
             }
             if (bare.size() >= 49 && (bare[0] == 4 || bare[0] == 7) &&
                 std::ranges::equal(bare.subspan(13, 36), Bytes(votes.front()).subspan(13, 36))) {
@@ -789,7 +785,7 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
         if (!packet) return {};
         if (certificate) break;
         if (packet->decisions) return {};
-        if (view_change || timeout_view) {
+        if (proof_packet) {
             auto next = handle_gossip(packet->packet, [&](const Hash& hash) {
                 if (timeout_view) {
                     auto body = local.locked_block(hash);
@@ -797,14 +793,13 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
                 }
                 return Data(block.begin(), block.end());
             }, view, 0, {});
-            if (!next) return {};
+            if (!next || next->view < view) return {};
             if (timeout_view >= next->view && !packet->retain_timeout()) return {};
-            if (timeout_view && next->view == view) continue;
-            if (next->view <= view) return {};
             if (next->replay_after) {
                 packet->replay_after = next->replay_after;
                 if (!packet->retain()) return {};
             }
+            if (next->view == view) continue;
             return std::move(packet->packet);
         }
         auto vote = decode_consensus_gossip(packet->packet);
