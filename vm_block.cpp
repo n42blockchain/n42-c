@@ -352,6 +352,11 @@ static bool relevant_new_view(Bytes bare, uint64_t current, uint64_t highest, si
     return read_field(tail, high_qc) && high_qc.size() >= 8 && load_little_u64(high_qc.data()) > highest;
 }
 
+static std::nullopt_t drop_route(PeerSocket* peer) {
+    if (peer) peer->disconnected = true;
+    return std::nullopt;
+}
+
 std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t lookup_stream,
     uint64_t current, const std::function<Data(Bytes)>& sign) const {
@@ -387,7 +392,10 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         bool sent = false;
         for (PeerSocket& peer : peers) {
             if (!peer.can_publish()) continue;
-            if (!peer.publish_vote(packet)) return false;
+            if (!peer.publish_vote(packet)) {
+                peer.disconnected = true;
+                return false;
+            }
             sent = true;
         }
         return sent;
@@ -437,6 +445,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 (bare.size() >= 25 && load_little_u64(bare.data() + 17) > highest);
         });
         if (!item) return {};
+        auto* sender_peer = &item->source.get();
         // B+ ends at local timeout. Recheck held proofs against the durable CommitVote body.
         if (item->held_view == current && block.empty()) block = local.locked_block(current, true);
         auto decoded = decode_consensus_gossip(item->packet);
@@ -446,17 +455,17 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         if (bare[0] == 6) {
             auto input = bare.subspan(13);
             Bytes proof;
-            if (!read_field(input, proof)) return {};
+            if (!read_field(input, proof)) return drop_route(sender_peer);
             auto next = handle_gossip(item->packet, [&](const Hash& parent) {
                 if (block.empty()) block = item->source.get().proposal_block(lookup_stream, parent);
                 return block;
             }, current, 0, {});
-            if (!next) return {};
+            if (!next) return drop_route(sender_peer);
             if (next->view > current) return TimeoutResult{next->view, Data(proof.begin(), proof.end())};
             // NewView verified and persisted the lock in place. Only current Timeout shares count.
             auto tail = proof.subspan(tc.size());
             Bytes high_qc;
-            if (!read_field(tail, high_qc) || high_qc.size() < 8) return {};
+            if (!read_field(tail, high_qc) || high_qc.size() < 8) return drop_route(sender_peer);
             highest = load_little_u64(high_qc.data());
             high.assign(high_qc.begin(), high_qc.end());
             continue;
@@ -467,13 +476,13 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             Bytes proposed, qc;
             if (view == UINT64_MAX || bare.size() > 5 + 8192 ||
                 load_little_u32(bare.data() + 1) != bare.size() - 5 ||
-                !read_field(input, proposed) || !read_field(input, qc) || !input.empty()) return {};
+                !read_field(input, proposed) || !read_field(input, qc) || !input.empty()) return drop_route(sender_peer);
             auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare);
-            if (!cert || cert->view != view || !std::ranges::equal(proposed, cert->block)) return {};
+            if (!cert || cert->view != view || !std::ranges::equal(proposed, cert->block)) return drop_route(sender_peer);
             if (block.empty() && highest > finalized) block = local.locked_block(cert->block);
             if (block.empty()) block = item->source.get().proposal_block(lookup_stream, cert->block);
             auto next = adopt_high(current, *cert, qc, block, VotePhase::prepare);
-            if (!next) return {};
+            if (!next) return drop_route(sender_peer);
             if (*next > current) return TimeoutResult{*next, {}};
             highest = view;
             high.assign(qc.begin(), qc.end());
@@ -481,7 +490,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         }
         if (bare[0] == 1 || bare[0] == 7) {
             // Keep a held child for replay. Decide can advance without a TC.
-            if (item->replay_after && !item->retain()) return {};
+            if (item->replay_after && !item->retain()) return drop_route(sender_peer);
             auto jump = handle_consensus(bare, block, current, 0, {}, [&](const Hash& parent) {
                 if (bare[0] == 7) {
                     auto locked = local.locked_block(parent);
@@ -490,7 +499,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 block = item->source.get().proposal_block(lookup_stream, parent);
                 return block;
             });
-            if (!jump) return {};
+            if (!jump) return drop_route(sender_peer);
             if (bare[0] == 7) return TimeoutResult{jump->view, {}, jump->finalized};
             if (jump->view == current && !proposal_qc.empty()) {
                 // AM48 §1.2: the handler persisted the highest proof. Keep collecting Timeout shares.
@@ -498,46 +507,46 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 high = std::move(proposal_qc);
                 continue;
             }
-            if (jump->view <= current) return {};
-            if (item->replay_after && jump->view != current + 1) return {};
+            if (jump->view <= current) return drop_route(sender_peer);
+            if (item->replay_after && jump->view != current + 1) return drop_route(sender_peer);
             if (!item->replay_after && jump->replay_after) {
                 item->replay_after = jump->replay_after;
-                if (!item->retain()) return {};
+                if (!item->retain()) return drop_route(sender_peer);
             }
             return TimeoutResult{jump->view, {}};
         }
-        if (!view) return {};
+        if (!view) return drop_route(sender_peer);
         Bytes qc, sig;
         uint32_t sender;
-        if (!read_timeout(bare, sender, qc, sig) || sender >= keys.size()) return {};
+        if (!read_timeout(bare, sender, qc, sig) || sender >= keys.size()) return drop_route(sender_peer);
         if (view == current) {
             auto& bits = tc[114 + sender / 8];
             auto bit = 1u << (sender % 8);
             // A retry can carry a newer HighQC without contributing another TC share.
             const bool counted = bits & bit;
             if (counted && (qc.size() < 8 || load_little_u64(qc.data()) <= highest)) continue;
-            if (!verify_bls_signature(keys[sender], reserved->message, sig)) return {};
+            if (!verify_bls_signature(keys[sender], reserved->message, sig)) return drop_route(sender_peer);
             if (!counted) {
-                if (blst_aggregate_in_g2(&aggregate, &aggregate, sig.data()) != BLST_SUCCESS) return {};
+                if (blst_aggregate_in_g2(&aggregate, &aggregate, sig.data()) != BLST_SUCCESS) return drop_route(sender_peer);
                 bits |= bit;
                 ++count;
             }
         } else {
             // AM48 §1.2: an out-of-view Timeout carries an independent QC, never a current TC share.
             auto message = vote_message(VotePhase::timeout, local.chain_id, local.genesis, view, {});
-            if (!verify_bls_signature(keys[sender], message, sig)) return {};
+            if (!verify_bls_signature(keys[sender], message, sig)) return drop_route(sender_peer);
         }
         if (std::ranges::equal(qc, start)) continue;
         VotePhase phase;
         auto cert = verify_high(qc, phase);
-        if (!cert) return {};
+        if (!cert) return drop_route(sender_peer);
         // Keep the verified share for its own TC even when we only adopt its QC in place.
-        if (view > current && !item->retain_timeout()) return {};
+        if (view > current && !item->retain_timeout()) return drop_route(sender_peer);
         if (view > current && cert->view >= current) {
             if (block.empty() && highest > finalized) block = local.locked_block(cert->block);
             if (block.empty()) block = item->source.get().proposal_block(lookup_stream, cert->block);
             auto next = adopt_high(current, *cert, qc, block, phase, view);
-            if (!next) return {};
+            if (!next) return drop_route(sender_peer);
             return TimeoutResult{*next, {}};
         }
         if (cert->view > highest) {
@@ -550,7 +559,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             if (count < quorum_size(keys.size())) {
                 if (block.empty()) block = source->proposal_block(lookup_stream, hash);
                 auto next = adopt_high(current, *cert, qc, block, phase);
-                if (!next) return {};
+                if (!next) return drop_route(sender_peer);
                 if (*next > current) return TimeoutResult{*next, {}};
             }
         }
@@ -561,7 +570,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     append(tc, high);
     if (source && block.empty()) block = source->proposal_block(lookup_stream, hash);
     auto next = enter_timeout(current, tc, block);
-    if (!next) return {};
+    if (!next) return drop_route(source);
     // AM48 names the scheduled view even when the HighQC moved us further.
     auto scheduled = after_timeout(tenure, epoch_length, current);
     if (scheduled && leader(keys.size(), tenure, *scheduled) == index) {
@@ -839,12 +848,15 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
 std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<const std::reference_wrapper<PeerSocket>> peers,
     Bytes local_vote, Bytes block, uint64_t finalized) const {
     const auto quorum = quorum_size(keys.size());
-    if (peers.empty() || peers.size() > std::max<size_t>(1, keys.size() - 1)) return {};
+    if (peers.empty()) return {};
     auto first = decode_consensus_gossip(local_vote);
     if (!is_vote(first) || refuses_message(first)) return {};
     auto index = boost::endian::load_little_u32(first.data() + 49);
     if (index >= keys.size() || keys[index] != local.voter_key) return {};
 
+    // Signature validation runs after collection. Preserve the route for each share.
+    std::vector<PeerSocket*> origins{nullptr};
+    PeerSocket* source = nullptr;
     std::vector<Data> votes;
     std::vector<size_t> positions(keys.size(), quorum);
     positions[index] = 0;
@@ -907,8 +919,9 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
             return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 5 && bare[0] != 7);
         });
         if (!packet) return {};
+        source = &packet->source.get();
         if (certificate) break;
-        if (packet->decisions) return {};
+        if (packet->decisions) return drop_route(source);
         if (proof_packet) {
             auto next = handle_gossip(packet->packet, [&](const Hash& hash) {
                 if (timeout_view) {
@@ -917,30 +930,35 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
                 }
                 return Data(block.begin(), block.end());
             }, view, 0, {});
-            if (!next || next->view < view) return {};
-            if (timeout_view >= next->view && !packet->retain_timeout()) return {};
+            if (!next || next->view < view) return drop_route(source);
+            if (timeout_view >= next->view && !packet->retain_timeout()) return drop_route(source);
             if (next->replay_after) {
                 packet->replay_after = next->replay_after;
-                if (!packet->retain()) return {};
+                if (!packet->retain()) return drop_route(source);
             }
             if (next->view == view) continue;
             return RoundResult{std::move(packet->packet), next->view, finalized};
         }
         auto vote = decode_consensus_gossip(packet->packet);
-        if (!is_vote(vote)) return {};
+        if (!is_vote(vote)) return drop_route(source);
         auto sender = boost::endian::load_little_u32(vote.data() + 49);
-        if (sender >= keys.size()) return {};
+        if (sender >= keys.size()) return drop_route(source);
         if (positions[sender] != quorum) {
-            if (votes[positions[sender]] != vote) return {};
+            if (votes[positions[sender]] != vote) return drop_route(source);
             continue;
         }
         positions[sender] = votes.size();
+        origins.push_back(source);
         votes.push_back(std::move(vote));
     }
     Data decisions;
     const bool from_peer = certificate.has_value();
-    if (!certificate) certificate = collect_votes(votes);
-    if (!certificate) return {};
+    if (!certificate) {
+        size_t checked = 0;
+        certificate = collect_votes(votes, &checked);
+        if (!certificate) return drop_route(checked < origins.size() ? origins[checked] : nullptr);
+        source = nullptr;
+    }
     auto active = view;
     if (from_peer || certificate->front() == 7) {
         using namespace boost::endian;
@@ -948,20 +966,20 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
         auto input = bare.subspan(49);
         if (bare.size() > 5 + 8192 || load_little_u32(bare.data() + 1) != bare.size() - 5 ||
             load_little_u32(bare.data() + 13) != 32 ||
-            !read_field(input, qc) || !input.empty()) return {};
+            !read_field(input, qc) || !input.empty()) return drop_route(source);
         auto cert = bare.front() == 4
             ? verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare)
             : decode_qc(qc);
         if (!cert || cert->view != load_little_u64(bare.data() + 5) ||
-            !std::ranges::equal(bare.subspan(17, 32), cert->block)) return {};
+            !std::ranges::equal(bare.subspan(17, 32), cert->block)) return drop_route(source);
         if (bare.front() == 4 && cert->view > view) {
             auto next = adopt_high(view, *cert, qc, block, VotePhase::prepare);
-            if (!next) return {};
+            if (!next) return drop_route(source);
             active = *next;
         } else if (bare.front() == 7) {
             if (preparing || cert->view > view) {
-                if (!enter_commit(view, qc, block)) return {};
-            } else if (!decide(qc)) return {};
+                if (!enter_commit(view, qc, block)) return drop_route(source);
+            } else if (!decide(qc)) return drop_route(source);
             finalized = cert->view;
             active = finalized + 1;
         }
@@ -971,11 +989,11 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
     bool sent = false;
     for (PeerSocket& socket : peers) {
         if (socket.can_publish()) {
-            if (!socket.publish_vote(*result)) return {};
+            if (!socket.publish_vote(*result)) return drop_route(&socket);
             sent = true;
         }
         if (!decisions.empty() && socket.can_publish(true)) {
-            if (!socket.publish_vote(decisions, true)) return {};
+            if (!socket.publish_vote(decisions, true)) return drop_route(&socket);
             sent = true;
         }
     }
@@ -996,8 +1014,9 @@ std::optional<Data> ProfileVoter::encode_certificate(Bytes certificate, Data* de
     return encode_consensus_gossip(certificate);
 }
 
-std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) const {
+std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes, size_t* checked) const {
     using namespace boost::endian;
+    if (checked) *checked = 0;
     if (votes.empty() || votes.size() > keys.size()) return {};
     Bytes first = votes.front();
     if (!is_vote(first) || load_little_u32(first.data() + 13) != 32)
@@ -1033,6 +1052,7 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes) con
         if ((bits & bit) || !verify_bls_signature(keys[index], message, signature) ||
             blst_aggregate_in_g2(&aggregate, &aggregate, signature.data()) != BLST_SUCCESS) return {};
         bits |= bit;
+        if (checked) ++*checked;
     }
     blst_p2_compress(qc.data() + 48, &aggregate);
     if (!verify_qc(qc, keys, local.chain_id, local.genesis, phase)) return {};

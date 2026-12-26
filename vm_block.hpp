@@ -136,7 +136,7 @@ public:
     std::optional<codec::Data> collect_gossip(std::span<const codec::Data> packets,
         codec::Data* decisions = nullptr) const;
     // A single batch of bare votes for one phase, view and block. Returns Prepared or Decide.
-    std::optional<codec::Data> collect_votes(std::span<const codec::Data> votes) const;
+    std::optional<codec::Data> collect_votes(std::span<const codec::Data> votes, size_t* checked = nullptr) const;
     // Decompressed E16 bare messages. Sign only after a durable reservation.
     std::optional<ConsensusResult> handle_consensus(codec::Bytes message, codec::Bytes block,
         uint64_t current, uint64_t now, const std::function<codec::Data(codec::Bytes)>& sign,

@@ -406,11 +406,13 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
                 dropped = true;
             }
         }
-        if (dropped) continue;
-        node_log() << "Restarting peer connections count=" << peers.size() << '\n';
-        for (auto& route : routes) route.link.reset();
-        stream = 5;
-        sleep(1);
+        if (stream == UINT32_MAX) {
+            for (auto& route : routes) route.link.reset();
+            stream = 5;
+        } else if (!dropped) {
+            // A local failure has no offending route. Keep authenticated connections.
+            std::this_thread::sleep_for(seconds(1));
+        }
     }
 }
 #endif

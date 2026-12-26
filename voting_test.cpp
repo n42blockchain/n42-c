@@ -1520,7 +1520,24 @@ int main(int argc, char** argv) {
                         PeerSocket bad_peer(bad_pair[0], genesis), bad_script(bad_pair[1]);
                         CHECK(!connect_peer(bad_peer, bad_script, bad_pair[1]));
                         std::array mixed{std::ref(client_peer), std::ref(bad_peer)};
+                        client_peer.disconnected = false;
                         auto forged = prepared;
+                        forged[90] ^= 1;
+                        CHECK(bad_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(forged)))));
+                        CHECK(!ProfileVoter(wire, g).collect_peers(mixed, first->vote, block));
+                        CHECK(bad_peer.disconnected && !client_peer.disconnected);
+                        bad_peer.disconnected = false;
+                        auto timed = wire;
+                        timed.directory = dir / "bad-timeout";
+                        CHECK(fs::create_directory(timed.directory) && timed.initialize({}));
+                        Data malformed{5, 8, 0, 0, 0, view};
+                        malformed.resize(13);
+                        CHECK(bad_script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(malformed)))));
+                        std::array timeout_routes{std::ref(other_peer), std::ref(bad_peer)};
+                        other_peer.disconnected = false;
+                        CHECK(!ProfileVoter(timed, g).timeout_peers(timeout_routes, first_stream, view, sign));
+                        CHECK(bad_peer.disconnected && !other_peer.disconnected);
+                        forged = prepared;
                         forged[17] ^= 1;
                         for (auto& bytes : {frame(2, 0, publication(topic, encode_consensus_gossip(forged))), frame(0, 0, {}, 9)}) {
                             client_peer.disconnected = bad_peer.disconnected = false;
