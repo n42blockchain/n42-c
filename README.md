@@ -692,6 +692,7 @@ Set `lock` to a `StateLock` to call `answer` from several threads, and hold it t
 | Traces | `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash` with the `callTracer` |
 | Pool | `txpool_status`, `txpool_content` |
 | Logs | `eth_getLogs` by range or block hash, address and topics; `eth_newFilter`, `eth_getFilterChanges`, `eth_uninstallFilter` |
+| Subscriptions, by WebSocket | `eth_subscribe`, `eth_unsubscribe` |
 
 - The tags `latest`, `safe`, `finalized` and `pending` all name the newest final block. `eth_getTransactionCount` with `pending` also counts pooled transactions.
 - `eth_syncing` is always false, since the caller has not yet a way to say otherwise. `eth_feeHistory` covers at most 1,024 blocks and takes the gas used from the headers, as the base fee does.
@@ -703,12 +704,15 @@ Set `lock` to a `StateLock` to call `answer` from several threads, and hold it t
 - `eth_call` runs in the context of the named block with at most 30 million gas and pays nothing without a price. A revert returns error 3 with its data and, for `Error(string)`, its text. State overrides, block overrides, authorizations and blobs are refused. `eth_estimateGas` returns at most 1/64 of the gas cap above the least sufficient gas.
 - A trace replays its block from the state before it and compares each result with the receipt, so it needs the undo data of that block. It lets a change in between two transactions. It takes `onlyTopCall`, but no `withLog` and no other tracer. A call inside a static call is named `STATICCALL`, and one that lacks the balance or exceeds the depth is left out, since evmone does not make it. `gas` and `gasUsed` of inner calls include state gas. A trace of more than 16 MiB is refused.
 - One request holds at most 100 calls and runs at most 240 million gas, where a call to a precompile and a replayed transaction count twice. Its log and fee queries look at most at one million blocks, receipts and logs together, where a transaction whose tip is asked for counts 16 times. One log query returns at most 10,000 logs.
+- `eth_subscribe` takes `newHeads` and `logs` with an address and topics, at most 32 on one connection. Every block after the subscription is told once and in order, with its own hash as `eth_getBlockByNumber` gives it. Blocks are final, so no log is ever removed.
 - A filter returns each log once, from the blocks added after its creation and within its `fromBlock` and `toBlock`. At most 256 filters are kept, and the one asked longest ago makes room for a new one. A filter whose next block is no longer kept returns error 4444. A refused query leaves the filter where it was.
 
 `HttpServer` in `http.hpp` is the transport: `HttpServer server([&](std::string_view text) { return rpc.answer(text); }, 8545);`. It listens on 127.0.0.1 unless given another address.
 
 - It takes `POST` with `Content-Type: application/json` only and sends no CORS header, so a web page can neither ask nor read. A `Host` that is a name must be listed in `HttpLimits::hosts`, by default only `localhost`.
 - The defaults are 64 connections, 4 threads that answer, 8 KiB of header and 2 MiB of body. A whole request, with the wait for it, has 10 seconds and an answer 30. A slow caller loses its own connection and does not hold up the others. Connections above the bound are closed at once.
+- With a function that makes an `HttpSession` as the last argument, it also takes WebSockets on the same port, and `eth_subscribe` works on them: `[&] { auto s = std::make_shared<RpcSession>(rpc); return HttpSession{[s](std::string_view text) { return s->answer(text); }, [s] { return s->news(); }}; }`. The `Rpc` must outlive the server.
+- A WebSocket request that names an `Origin` is refused, so no web page can open one. A connection counts towards the 64. It is pinged when nothing was sent on it for 30 seconds, since the client of Blockscout 9.0.2 fails at any ping. It is dropped when it gives no sign of life for 30 seconds after a ping, takes longer to read a message or falls behind the kept blocks. It looks for new blocks five times a second.
 - It has no authentication and no TLS. Put a proxy in front to serve other machines.
 
 Run `ctest --test-dir build -R '^rpc$' -V`. The test replays 40 recorded blocks, sends their transactions through the pool before each block and checks every block, receipt and log query. The `http` and `trace` tests need no sibling repository.

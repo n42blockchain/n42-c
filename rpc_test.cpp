@@ -513,6 +513,76 @@ int main(int argc, char** argv) {
         CHECK(code(again, "eth_getFilterChanges", quoted(old)) == 4444);
     }
 
+    // A session is told of each block after its subscription once, in order, with the block's own hash.
+    {
+        RpcLimits few;
+        few.blocks = 3;
+        few.subscriptions = 3;
+        Rpc live(chain, vm.accounts, nullptr, few);
+        CHECK(live.add({first, zero.size(), {}, {}, {}}));
+        RpcSession session(live), other(live), late(live);
+        auto call = [](RpcSession& at, const std::string& method, const std::string& params) {
+            return json::parse(at.answer(R"({"id":1,"method":")" + method + R"(","params":)" + params + "}")).as_object();
+        };
+        const auto heads = call(session, "eth_subscribe", R"(["newHeads"])").at("result"),
+                   every = call(session, "eth_subscribe", R"(["logs"])").at("result"),
+                   one = call(session, "eth_subscribe", R"(["logs",{"address":)" + address + R"(,"topics":[)" + topic + "]}]").at("result");
+        CHECK(heads != every && every != one && call(late, "eth_subscribe", R"(["newHeads"])").contains("result"));
+        CHECK(call(session, "eth_subscribe", R"(["newHeads"])").at("error").at("code") == -32000);
+        CHECK(call(other, "eth_subscribe", R"(["syncing"])").at("error").at("code") == -32602);
+        CHECK(call(other, "eth_subscribe", R"(["logs",{"address":"0x12"}])").at("error").at("code") == -32602);
+        CHECK(call(other, "eth_unsubscribe", quoted(heads)).at("result") == false); // Belongs to the other session.
+        CHECK(code(live, "eth_subscribe", R"(["newHeads"])") == -32601 && session.news().empty());
+        std::map<std::string, json::array> told;
+        for (size_t i = 0; i < added.size(); ++i) {
+            CHECK(live.add(added[i]));
+            if (i % 2 == 0 && i + 1 < added.size()) continue; // Two blocks at once.
+            for (auto news = session.news(); !news.empty(); news = session.news())
+                for (const auto& text : news) {
+                    const auto message = json::parse(text).as_object();
+                    CHECK(message.at("jsonrpc") == "2.0" && message.at("method") == "eth_subscription" && !message.contains("id"));
+                    told[std::string(message.at("params").at("subscription").as_string())].push_back(message.at("params").at("result"));
+                }
+        }
+        const auto& blocks = told[std::string(heads.as_string())];
+        CHECK(blocks.size() == added.size());
+        for (size_t i = 0; i < added.size(); ++i) {
+            const auto block = result(rpc, "eth_getBlockByNumber", R"([")" + std::string(blocks[i].at("number").as_string()) + R"(",false])");
+            CHECK(blocks[i].at("hash") == json::value(hex(added[i].header.hash)) && !blocks[i].as_object().contains("transactions"));
+            for (const auto& [name, value] : blocks[i].as_object()) CHECK(block.at(name) == value);
+        }
+        json::array wanted;
+        for (const auto& log : all)
+            if (log.at("address") == sample.at("address") && !log.at("topics").as_array().empty() && log.at("topics").at(0) == sample.at("topics").at(0))
+                wanted.push_back(log);
+        CHECK(told[std::string(every.as_string())] == all && told[std::string(one.as_string())] == wanted && !wanted.empty());
+        bool behind = false;
+        try { late.news(); } catch (const std::exception&) { behind = true; }
+        CHECK(behind);
+
+        // Many logs come in parts, none twice and none lost.
+        Rpc large(chain, vm.accounts);
+        CHECK(large.add({first, zero.size(), {}, {}, {}}));
+        RpcSession parts(large);
+        CHECK(call(parts, "eth_subscribe", R"(["logs"])").contains("result"));
+        auto block = added.front();
+        block.transactions = {Data{1}, Data{2}};
+        block.receipts.assign(2, {true, 1, {}});
+        for (int i = 0; i < 100; ++i) block.receipts[i % 2].logs.push_back({{}, {}, Data(32'768, 1)});
+        CHECK(large.add(std::move(block)));
+        size_t next = 0, rounds = 0;
+        for (auto news = parts.news(); !news.empty(); news = parts.news(), ++rounds) {
+            size_t bytes = 0;
+            for (const auto& text : news) {
+                CHECK(integer(json::parse(text).at("params").at("result").at("logIndex")) == next++);
+                bytes += text.size();
+            }
+            CHECK(bytes < 2 << 20);
+        }
+        CHECK(next == 100 && rounds > 3);
+        CHECK(call(session, "eth_unsubscribe", quoted(heads)).at("result") == true && call(session, "eth_unsubscribe", quoted(heads)).at("result") == false);
+    }
+
     // The fees are those of the headers, and the tips those that were paid.
     const auto fees = result(rpc, "eth_feeHistory", R"(["0x400","latest",[0,50.5,100]])").as_object();
     CHECK(fees.at("oldestBlock") == "0x0" && fees.at("baseFeePerGas").as_array().size() == added.size() + 2);

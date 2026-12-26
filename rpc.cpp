@@ -108,6 +108,14 @@ const json::object& object(const json::value& value) {
     return value.get_object();
 }
 
+// Not to be guessed, since anybody with the id of a filter may remove it.
+json::string random_id() {
+    Hash id;
+    std::random_device random;
+    for (auto& byte : id) byte = static_cast<unsigned char>(random());
+    return hex(id);
+}
+
 json::value address_or_null(const std::optional<Address>& address) {
     return address ? json::value(hex(*address)) : json::value();
 }
@@ -202,9 +210,20 @@ json::object receipt_json(const RpcBlock& block, uint64_t chain, size_t index) {
 }
 
 // Header fields keep their Profile 1 meaning, so the state root is the one before the block.
-json::object block_json(const RpcBlock& block, uint64_t chain, bool full) {
-    const auto& h = block.header;
+json::object header_json(const Header& h) {
     const Hash zero{};
+    return {{"number", number(h.number)}, {"hash", hex(h.hash)}, {"parentHash", hex(h.parent)},
+            {"nonce", "0x0000000000000000"}, {"mixHash", hex(zero)}, {"sha3Uncles", hex(zero)},
+            {"logsBloom", hex(h.bloom)}, {"transactionsRoot", hex(h.tx_root)}, {"stateRoot", hex(h.state_root)},
+            {"receiptsRoot", hex(h.receipts_root)}, {"miner", hex(h.maker)}, {"difficulty", "0x0"},
+            {"totalDifficulty", "0x0"}, {"extraData", hex(h.extra)}, {"gasLimit", number(h.limit)},
+            {"gasUsed", number(h.used)}, {"timestamp", number(h.time)}, {"baseFeePerGas", number(h.fee)},
+            {"withdrawalsRoot", hex(h.rewards_root)}, {"blobGasUsed", "0x0"}, {"excessBlobGas", "0x0"},
+            {"parentBeaconBlockRoot", hex(h.evidence_root)}, {"requestsHash", hex(h.requests_hash)},
+            {"mobileRegistryRoot", hex(h.mobile_registry_root)}, {"slotNumber", number(h.number)}};
+}
+
+json::object block_json(const RpcBlock& block, uint64_t chain, bool full) {
     json::array transactions, rewards;
     for (size_t i = 0; i < block.transactions.size(); ++i) {
         const auto& raw = block.transactions[i];
@@ -214,17 +233,12 @@ json::object block_json(const RpcBlock& block, uint64_t chain, bool full) {
     for (const auto& reward : block.rewards)
         rewards.push_back({{"index", number(rewards.size())}, {"validatorIndex", "0x0"},
                            {"address", hex(reward.address)}, {"amount", number(reward.wei)}});
-    return {{"number", number(h.number)}, {"hash", hex(h.hash)}, {"parentHash", hex(h.parent)},
-            {"nonce", "0x0000000000000000"}, {"mixHash", hex(zero)}, {"sha3Uncles", hex(zero)},
-            {"logsBloom", hex(h.bloom)}, {"transactionsRoot", hex(h.tx_root)}, {"stateRoot", hex(h.state_root)},
-            {"receiptsRoot", hex(h.receipts_root)}, {"miner", hex(h.maker)}, {"difficulty", "0x0"},
-            {"totalDifficulty", "0x0"}, {"extraData", hex(h.extra)}, {"gasLimit", number(h.limit)},
-            {"gasUsed", number(h.used)}, {"timestamp", number(h.time)}, {"baseFeePerGas", number(h.fee)},
-            {"withdrawalsRoot", hex(h.rewards_root)}, {"blobGasUsed", "0x0"}, {"excessBlobGas", "0x0"},
-            {"parentBeaconBlockRoot", hex(h.evidence_root)}, {"requestsHash", hex(h.requests_hash)},
-            {"mobileRegistryRoot", hex(h.mobile_registry_root)}, {"slotNumber", number(h.number)},
-            {"size", number(block.size)}, {"uncles", json::array()},
-            {"transactions", std::move(transactions)}, {"withdrawals", std::move(rewards)}};
+    auto out = header_json(block.header);
+    out["size"] = number(block.size);
+    out["uncles"] = json::array();
+    out["transactions"] = std::move(transactions);
+    out["withdrawals"] = std::move(rewards);
+    return out;
 }
 
 // evmone's transition drops the output, so keep that of the outermost frame.
@@ -367,7 +381,7 @@ bool Rpc::add(RpcBlock block) {
     return true;
 }
 
-std::string Rpc::answer(std::string_view request) {
+std::string Rpc::answer(std::string_view request, RpcSession* session) {
     auto error = [](int code, std::string_view message) {
         return json::serialize(json::object{{"jsonrpc", "2.0"}, {"id", nullptr},
                                             {"error", {{"code", code}, {"message", message}}}});
@@ -376,19 +390,19 @@ std::string Rpc::answer(std::string_view request) {
     const auto parsed = json::parse(request, failure);
     if (failure) return error(-32700, "invalid JSON");
     Budget left{limits.request_gas, limits.searched};
-    if (!parsed.is_array()) return json::serialize(answer_one(parsed, left));
+    if (!parsed.is_array()) return json::serialize(answer_one(parsed, left, session));
     const auto& all = parsed.get_array();
     if (all.empty() || all.size() > limits.batch) return error(-32600, "empty batch or too many calls");
     std::string out = "[";
     for (const auto& one : all) {
         if (out.size() > limits.answer) return error(-32000, "answer too large");
         if (out.size() > 1) out += ',';
-        out += json::serialize(answer_one(one, left));
+        out += json::serialize(answer_one(one, left, session));
     }
     return out + ']';
 }
 
-json::value Rpc::answer_one(const json::value& request, Budget& left) {
+json::value Rpc::answer_one(const json::value& request, Budget& left, RpcSession* session) {
     json::object out{{"jsonrpc", "2.0"}, {"id", nullptr}};
     try {
         const auto* fields = request.if_object();
@@ -400,7 +414,7 @@ json::value Rpc::answer_one(const json::value& request, Budget& left) {
             throw Error{-32600, "expected a method and a parameter list"};
         const Turn turn(lock);
         if (blocks.empty()) failed("no final block yet");
-        out["result"] = call(method->get_string(), params ? params->get_array() : json::array(), left);
+        out["result"] = call(method->get_string(), params ? params->get_array() : json::array(), left, session);
     } catch (const Error& e) {
         auto& error = out["error"].emplace_object();
         error = {{"code", e.code}, {"message", e.message}};
@@ -517,7 +531,7 @@ json::value Rpc::trace(uint64_t height, std::optional<size_t> only, const json::
     return out;
 }
 
-json::value Rpc::call(std::string_view method, const json::array& params, Budget& left) {
+json::value Rpc::call(std::string_view method, const json::array& params, Budget& left, RpcSession* session) {
     const auto& head = blocks.back().header;
     Accounts past;
     auto account = [&](size_t block) -> const Account& {
@@ -622,6 +636,21 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         filter.next = std::max(filter.next, head.number + 1);
         return found;
     }
+    if (method == "eth_subscribe" || method == "eth_unsubscribe") {
+        if (!session) throw Error{-32601, "subscriptions need a WebSocket"};
+        const auto name = text(param(params, 0));
+        if (method == "eth_unsubscribe") return session->all.erase(std::string(name)) > 0;
+        if (name != "newHeads" && name != "logs") bad("only newHeads and logs are supported");
+        if (session->all.size() >= limits.subscriptions) failed("too many subscriptions");
+        RpcSession::Subscription wanted{{}, head.number + 1};
+        if (name == "logs") {
+            const auto* filter = optional(params, 1);
+            wanted.logs = query(filter ? object(*filter) : json::object());
+        }
+        const auto id = random_id();
+        session->all.emplace(id, std::move(wanted));
+        return json::value(id);
+    }
     if (method == "eth_call" || method == "eth_estimateGas") {
         const auto& wanted = object(param(params, 0));
         if (params.size() > 2) bad("state and block overrides are not supported");
@@ -700,17 +729,20 @@ json::value Rpc::new_filter(const json::object& wanted) {
     Filter filter{query(wanted), next, numbered("toBlock").value_or(UINT64_MAX), ++asked};
     if (filters.size() >= limits.filters)
         filters.erase(std::ranges::min_element(filters, {}, [](const auto& one) { return one.second.asked; }));
-    // Not to be guessed, since anybody with the id may remove it.
-    Hash id;
-    std::random_device random;
-    for (auto& byte : id) byte = static_cast<unsigned char>(random());
-    const auto name = hex(id);
+    const auto name = random_id();
     filters.emplace(name, std::move(filter));
     return json::value(name);
 }
 
+bool Rpc::Query::matches(const Log& log) const {
+    if (!addresses.empty() && !addresses.contains(log.address)) return false;
+    if (topics.size() > log.topics.size()) return false;
+    for (size_t t = 0; t < topics.size(); ++t)
+        if (!topics[t].empty() && !topics[t].contains(log.topics[t])) return false;
+    return true;
+}
+
 json::value Rpc::logs(const Query& query, uint64_t first, uint64_t last, Budget& left) const {
-    const auto& [addresses, topics] = query;
     json::array found;
     size_t size = 0;
     const auto start = blocks.front().header.number;
@@ -724,12 +756,7 @@ json::value Rpc::logs(const Query& query, uint64_t first, uint64_t last, Budget&
             for (const auto& log : block.receipts[i].logs) {
                 left.look();
                 const auto index = log_index++;
-                if (!addresses.empty() && !addresses.contains(log.address)) continue;
-                if (topics.size() > log.topics.size()) continue;
-                bool match = true;
-                for (size_t t = 0; t < topics.size() && match; ++t)
-                    match = topics[t].empty() || topics[t].contains(log.topics[t]);
-                if (!match) continue;
+                if (!query.matches(log)) continue;
                 size += 800 + 2 * log.data.size();
                 if (found.size() == limits.logs || size > limits.answer) failed("too many logs, ask for fewer blocks");
                 if (!transaction) transaction = keccak(block.transactions[i]);
@@ -907,5 +934,40 @@ uint64_t Rpc::estimate(const json::object& call, const json::value* block, Budge
         (enough(middle) ? most : few) = middle;
     }
     return most;
+}
+
+std::vector<std::string> RpcSession::news() {
+    std::vector<std::string> out;
+    size_t size = 0;
+    const Turn turn(rpc.lock);
+    for (auto& [id, wanted] : all) {
+        auto tell = [&](json::value about) {
+            out.push_back(json::serialize(json::object{{"jsonrpc", "2.0"}, {"method", "eth_subscription"},
+                                                       {"params", {{"subscription", id}, {"result", std::move(about)}}}}));
+            size += out.back().size();
+        };
+        for (; wanted.block <= rpc.blocks.back().header.number; ++wanted.block, wanted.told = 0) {
+            const auto first = rpc.blocks.front().header.number;
+            if (wanted.block < first) throw std::runtime_error("the connection fell behind the kept blocks");
+            const auto& block = rpc.blocks[wanted.block - first];
+            size_t index = 0;
+            if (!wanted.logs) tell(header_json(block.header));
+            else for (size_t i = 0; i < block.receipts.size(); ++i) {
+                std::optional<Hash> transaction;
+                for (const auto& log : block.receipts[i].logs) {
+                    if (index++ < wanted.told || !wanted.logs->matches(log)) continue;
+                    if (!transaction) transaction = keccak(block.transactions[i]);
+                    tell(log_json(block, *transaction, i, index - 1, log));
+                    wanted.told = index;
+                    if (size > 1 << 20) return out;
+                }
+            }
+            if (size > 1 << 20) {
+                ++wanted.block, wanted.told = 0;
+                return out;
+            }
+        }
+    }
+    return out;
 }
 }

@@ -24,6 +24,7 @@ struct RpcLimits {
     size_t memory = size_t(2) << 30; // About, of the kept blocks with their undo data. The oldest ones leave first.
     size_t batch = 100;   // Calls in one request.
     size_t filters = 256; // The one asked longest ago makes room.
+    size_t subscriptions = 32; // Of one session.
     size_t pooled = 1000, pooled_bytes = 4 << 20; // Listed from the pool at once, and their encoded size.
     size_t logs = 10'000, answer = 16 << 20;
     size_t searched = 1'000'000; // Blocks, receipts and logs that the searches of one request look at.
@@ -59,6 +60,8 @@ public:
     }
 };
 
+class RpcSession;
+
 // JSON-RPC over final blocks. The accounts are those after the newest block. The caller supplies the transport.
 class Rpc {
 public:
@@ -68,7 +71,7 @@ public:
 
     // Start with genesis or a trusted final block, then add each final block once the accounts include it.
     bool add(RpcBlock block);
-    std::string answer(std::string_view request);
+    std::string answer(std::string_view request, RpcSession* session = {});
 
     // Held for each call of a request, and for each execution of an estimate. With it, several threads may call
     // `answer`. Hold it to change the accounts or the pool and to call `add`.
@@ -77,10 +80,12 @@ public:
     std::function<void(codec::Bytes)> publish;
 
 private:
+    friend class RpcSession;
     struct Execution;
     struct Query { // An empty place matches anything.
         std::set<Address> addresses;
         std::vector<std::set<codec::Hash>> topics;
+        bool matches(const Log& log) const;
     };
     struct Filter {
         Query query;
@@ -105,8 +110,8 @@ private:
     std::map<std::string, Filter, std::less<>> filters; // By id.
     uint64_t asked{};
 
-    boost::json::value answer_one(const boost::json::value& request, Budget& left);
-    boost::json::value call(std::string_view method, const boost::json::array& params, Budget& left);
+    boost::json::value answer_one(const boost::json::value& request, Budget& left, RpcSession* session);
+    boost::json::value call(std::string_view method, const boost::json::array& params, Budget& left, RpcSession* session);
     std::optional<uint64_t> height_of(const boost::json::value* block) const;
     const RpcBlock* find(const boost::json::value* block) const;
     // The header of a block and the accounts after it, which are in `past` unless it is the newest one.
@@ -121,6 +126,25 @@ private:
     boost::json::value fees(const boost::json::array& params, Budget& left) const;
     Execution execute(const boost::json::object& call, const boost::json::value* block, uint64_t gas, Budget& left);
     uint64_t estimate(const boost::json::object& call, const boost::json::value* block, Budget& left);
+};
+
+// One connection that can subscribe. Not for several threads at once. The Rpc outlives it.
+class RpcSession {
+    friend class Rpc;
+    struct Subscription {
+        std::optional<Rpc::Query> logs; // Or new heads.
+        uint64_t block; // The next one to tell of, and the logs of it that were told.
+        size_t told{};
+    };
+    Rpc& rpc;
+    std::map<std::string, Subscription, std::less<>> all; // By id.
+
+public:
+    explicit RpcSession(Rpc& rpc) : rpc(rpc) {}
+    std::string answer(std::string_view request) { return rpc.answer(request, this); }
+    // Some of the messages about blocks added since, or none when all were given. Ask again until then.
+    // Throws std::exception when a block to tell of is no longer kept.
+    std::vector<std::string> news();
 };
 
 // Decode a block without checking it against its header.

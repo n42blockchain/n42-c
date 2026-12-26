@@ -1,8 +1,10 @@
 #include "http.hpp"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -38,7 +40,7 @@ struct Client {
         std::string out;
         char part[4096];
         while (out.size() < size)
-            if (const auto n = recv(fd, part, sizeof part, 0); n > 0) out.append(part, n);
+            if (const auto n = recv(fd, part, std::min(sizeof part, size - out.size()), 0); n > 0) out.append(part, n);
             else break;
         return out;
     }
@@ -51,7 +53,142 @@ static std::string post(std::string_view body, std::string_view fields = "Conten
 }
 static const std::string closing = "Content-Type: application/json\r\nConnection: close\r\n";
 
+static const std::string upgrade = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                   "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+// Masked with zeros, so the text stays readable.
+static std::string frame(std::string_view text, unsigned char kind = 0x81) {
+    std::string out{char(kind)};
+    if (text.size() < 126) out += char(0x80 | text.size());
+    else out += {char(0x80 | 126), char(text.size() >> 8), char(text.size())};
+    return out + std::string(4, '\0') + std::string(text);
+}
+
+static int websocket() {
+    HttpLimits limits;
+    limits.connections = 4;
+    limits.threads = 2;
+    limits.body = 1000;
+    limits.read = limits.write = 700ms;
+    limits.news = 20ms;
+    std::atomic_int alive = 0, told = 0;
+    auto session = [&] {
+        ++alive;
+        const std::shared_ptr<int> count(new int(0), [&](int* n) { delete n; --alive; });
+        return HttpSession{[&, count](std::string_view text) -> std::string {
+            if (text == "throw") throw std::runtime_error("no");
+            if (text == "large") return std::string(64 << 20, 'x');
+            if (text == "slow") std::this_thread::sleep_for(100ms);
+            if (text == "news") *count = 2;
+            if (text == "often") *count = 80;
+            return "<" + std::string(text) + ">";
+        }, [&, count] {
+            std::vector<std::string> out;
+            if (*count > 2) std::this_thread::sleep_for(20ms);
+            if (*count) out.push_back("news" + std::to_string((*count)--)), ++told;
+            return out;
+        }};
+    };
+    auto answer = [](std::string_view text) { return "<" + std::string(text) + ">"; };
+    HttpServer server(answer, 0, "127.0.0.1", limits, session), plain(answer, 0);
+    const auto port = server.port();
+    auto until = [](auto done) {
+        for (int i = 0; i < 500 && !done(); ++i) std::this_thread::sleep_for(10ms);
+        return done();
+    };
+    auto start = [&](const Client& client) {
+        client.write(upgrade + "\r\n");
+        std::string head;
+        while (!head.ends_with("\r\n\r\n")) {
+            const auto next = client.read(1);
+            if (next.empty()) return false;
+            head += next;
+        }
+        return head.starts_with("HTTP/1.1 101 ") && head.find("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != head.npos; // RFC 6455.
+    };
+    // The server's frames are not masked.
+    auto next = [](const Client& client) {
+        const auto head = client.read(2);
+        return head.size() < 2 ? "closed" : client.read(static_cast<unsigned char>(head[1]));
+    };
+    auto refused = [](uint16_t to, const std::string& request) {
+        Client client(to);
+        client.write(request);
+        return client.read().substr(9, 3);
+    };
+    // A web page may not open one, neither by another name of this machine nor at all.
+    CHECK(refused(plain.port(), upgrade + "\r\n") == "405");
+    CHECK(refused(port, upgrade + "Origin: http://localhost\r\n\r\n") == "403");
+    auto foreign = upgrade;
+    CHECK(refused(port, foreign.replace(foreign.find("localhost"), 9, "example.org") + "\r\n") == "403" && alive == 0);
+    CHECK(refused(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") == "405");
+    {
+        // Answers come in order, and news after the answer that asked for them. Others go on meanwhile.
+        Client client(port), second(port);
+        CHECK(start(client) && start(second) && until([&] { return alive == 2; }));
+        client.write(frame("slow") + frame("2") + frame("news") + frame("4"));
+        second.write(frame("one"));
+        CHECK(next(second) == "<one>");
+        CHECK(next(client) == "<slow>" && next(client) == "<2>" && next(client) == "<news>");
+        std::multiset<std::string> rest{next(client), next(client), next(client)};
+        CHECK((rest == std::multiset<std::string>{"<4>", "news1", "news2"}) && told == 2);
+        Client http(port); // On the same port.
+        http.write(post("{}", closing));
+        CHECK(http.read().ends_with("<{}>"));
+        // Pieces of one message, then an orderly end.
+        client.write(frame("ab", 0x01) + frame("cd", 0x80));
+        CHECK(next(client) == "<abcd>");
+        client.write(frame("", 0x88));
+        CHECK(static_cast<unsigned char>(client.read(1).at(0)) == 0x88);
+        shutdown(client.fd, SHUT_RDWR);
+        CHECK(until([&] { return alive == 1; }));
+        second.write(frame("throw"));
+        CHECK(next(second) == "closed" && until([&] { return alive == 0; }));
+    }
+    {
+        // Too long a message, a caller that stops reading and one that answers no ping lose the connection.
+        Client longest(port), reader(port), silent(port);
+        CHECK(start(longest) && start(reader) && start(silent) && until([&] { return alive == 3; }));
+        longest.write(frame(std::string(1001, 'x')));
+        CHECK(static_cast<unsigned char>(longest.read(1).at(0)) == 0x88); // Before any ping.
+        reader.write(frame("large"));
+        CHECK(until([&] { return alive == 0; }));
+    }
+    {
+        // One that answers pings stays.
+        Client client(port);
+        CHECK(start(client));
+        int pings = 0;
+        for (const auto begin = std::chrono::steady_clock::now(); std::chrono::steady_clock::now() - begin < 2s;) {
+            const auto ping = client.read(2);
+            CHECK(ping.size() == 2 && static_cast<unsigned char>(ping[0]) == 0x89);
+            client.write(frame(client.read(static_cast<unsigned char>(ping[1])), 0x8a));
+            ++pings;
+        }
+        CHECK(pings < 5);
+        client.write(frame("still"));
+        CHECK(next(client) == "<still>");
+        // Some clients fail at a ping, so one that gets other messages gets none.
+        client.write(frame("often"));
+        CHECK(next(client) == "<often>");
+        const auto begin = std::chrono::steady_clock::now();
+        for (int i = 80; i; --i) CHECK(next(client) == "news" + std::to_string(i));
+        CHECK(std::chrono::steady_clock::now() - begin > 2 * limits.write);
+    }
+    {
+        // Ending with callers at every stage.
+        HttpServer ending(answer, 0, "127.0.0.1", limits, session);
+        Client idle(ending.port()), busy(ending.port()), reader(ending.port());
+        CHECK(start(idle) && start(busy) && start(reader));
+        busy.write(frame("slow") + frame("slow") + frame("slow"));
+        reader.write(frame("large"));
+        std::this_thread::sleep_for(50ms);
+    }
+    CHECK(until([&] { return alive == 0; }));
+    return 0;
+}
+
 int main() {
+    if (websocket()) return 1;
     HttpLimits limits;
     limits.connections = 8;
     limits.threads = 2;
