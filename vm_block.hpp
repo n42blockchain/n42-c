@@ -31,9 +31,10 @@ class ProfileVoter {
     std::optional<uint64_t> adopt_high(uint64_t current, const Certificate& cert, codec::Bytes qc,
         codec::Bytes block, VotePhase phase, uint64_t carrier = 0, bool allow_locked_parent = false) const;
     struct Confirmed;
+    std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct BuildContext;
     std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {},
-        Confirmed* confirmed = nullptr, bool recovering = false, BuildContext* build = nullptr) const;
+        Confirmed* confirmed = nullptr, uint64_t* persisted_view = nullptr, BuildContext* build = nullptr) const;
 
 public:
     // Throws on invalid trusted genesis or signer configuration.
@@ -66,7 +67,7 @@ public:
         uint32_t stream; // Fresh lookup or push stream. Zero disables leader push.
         bool timeout{}; // Collect timeouts instead of leading or following.
     };
-    // Stop at the current view when next(view, leading) returns no work.
+    // Pass zero to resume from disk. Stop at the current view when next(view, leading) returns no work.
     std::optional<uint64_t> run_views(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, const std::function<std::optional<Tick>(uint64_t, bool)>& next,
         const std::function<codec::Data(codec::Bytes)>& sign) const;

@@ -492,7 +492,7 @@ int main(int argc, char** argv) {
                             if (current != view || leading || ++events > 2) return {};
                             return ProfileVoter::Tick{h.time, {}, 2 * events + 1};
                         };
-                        auto stopped = ProfileVoter(node, g).run_views(routes, view, next,
+                        auto stopped = ProfileVoter(node, g).run_views(routes, 0, next,
                             [&](Bytes bytes) {
                                 ++signatures;
                                 return std::ranges::equal(bytes, *commit) ? sign(bytes) : Data{};
@@ -1275,63 +1275,65 @@ int main(int argc, char** argv) {
                 timeout0 = left_timeout;
                 timeout2 = own_timeout;
             }
-            for (bool expire : {false, true}) {
+            enum class Rotation { notice, timeout, saved };
+            for (auto mode : {Rotation::notice, Rotation::timeout, Rotation::saved}) {
                 if (view > 2 && view != 10) break;
                 // Reopen seat 1 at view 3 and rotate via NewView or local timeout.
+                bool expire = mode == Rotation::timeout;
+                bool saved = mode == Rotation::saved && view == 10;
                 auto node = b;
-                node.directory = dir / (expire ? "timeout-rotation" : "rotation");
+                node.directory = dir / (expire ? "timeout-rotation" : mode == Rotation::saved ? "saved-rotation" : "rotation");
                 if (view == 1) CHECK(fs::create_directory(node.directory) && node.initialize({}));
-                int sockets[2];
-                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
-                CHECK(!setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
-                PeerSocket client(sockets[0], genesis), remote(sockets[1]);
-                CHECK(!connect_peer(client, remote, sockets[1]));
-                auto send = [&](Bytes bare) {
-                    return remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bare))));
-                };
-                if (view == 10 && expire) {
-                    for (auto& packet : {timeout0, timeout2})
-                        CHECK(remote.send_all(frame(2, 0, publication(topic, packet))));
-                } else if (view == 10) {
-                    CHECK(send(announce(1, 10, network_tc)));
-                } else {
-                    Data response{0};
-                    append(response, Bytes(genesis).first(4));
-                    chunk(response, block);
-                    auto reply = [&](unsigned id) {
-                        return remote.send_all(frame(id, 2, hello)) &&
-                            remote.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
-                            remote.send_all(frame(id, 4, response));
-                    };
-                    CHECK(send(offer) && reply(3) && send(offer) && reply(5) && send(prepared) && reply(7));
-                }
-                CHECK(send(decide));
-                secret = secrets[1];
+                if (saved) CHECK(ProfileVoter(node, g).enter_timeout(3, network_tc) == 10);
                 auto run = [&] {
+                    int sockets[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets));
+                    CHECK(!setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof deadline));
+                    PeerSocket client(sockets[0], genesis), remote(sockets[1]);
+                    CHECK(!connect_peer(client, remote, sockets[1]));
+                    auto send = [&](Bytes bare) {
+                        return remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(bare))));
+                    };
+                    if (view == 10 && expire) {
+                        for (auto& packet : {timeout0, timeout2})
+                            CHECK(remote.send_all(frame(2, 0, publication(topic, packet))));
+                    } else if (view == 10 && !saved) {
+                        CHECK(send(announce(1, 10, network_tc)));
+                    } else {
+                        Data response{0};
+                        append(response, Bytes(genesis).first(4));
+                        chunk(response, block);
+                        auto reply = [&](unsigned id) {
+                            return remote.send_all(frame(id, 2, hello)) &&
+                                remote.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                                remote.send_all(frame(id, 4, response));
+                        };
+                        if (saved) {
+                            CHECK(send(decide) && reply(3));
+                        } else CHECK(send(offer) && reply(3) && send(offer) && reply(5) && send(prepared) && reply(7));
+                    }
+                    if (!saved) CHECK(send(decide));
+                    secret = secrets[1];
                     std::array routes{std::ref(client)};
                     unsigned signatures = 0, events = 0;
                     auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
-                        if (current > view) return {};
-                        if (++events > 4 || leading != (current == 10)) return {};
+                        if (current > view || (!events && current != (view == 10 && !saved ? 3 : view))) return {};
+                        if (++events > 4 || leading != (current == 10 && !saved)) return {};
                         return ProfileVoter::Tick{h.time, pending, leading ? 0u : 2 * events + 1, expire && current == 3};
                     };
-                    auto stopped = ProfileVoter(node, g).run_views(routes, view == 10 ? 3 : view, next,
+                    auto stopped = ProfileVoter(node, g).run_views(routes, 0, next,
                         [&](Bytes bytes) { ++signatures; return sign(bytes); });
-                    CHECK(stopped == view + 1 && events == (view == 10 ? 2 : 4));
-                    CHECK(signatures == (view == 10 ? (expire ? 5 : 3) : 2));
+                    CHECK(stopped == view + 1 && events == (saved ? 1 : view == 10 ? 2 : 4));
+                    CHECK(signatures == (saved ? 0 : view == 10 ? (expire ? 5 : 3) : 2));
                     return 0;
                 };
-                if (view == 10) {
-                    auto pid = fork();
-                    CHECK(pid >= 0);
-                    if (!pid) _exit(run());
-                    int status;
-                    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
-                } else CHECK(!run());
+                auto pid = fork();
+                CHECK(pid >= 0);
+                if (!pid) _exit(run());
+                int status;
+                CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
                 CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
                 CHECK(!ProfileVoter(node, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
-                close(sockets[0]);
-                close(sockets[1]);
                 secret = secrets[2];
             }
             if (view == 1) {

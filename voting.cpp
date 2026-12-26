@@ -460,7 +460,8 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {
     return recover(keys, nullptr);
 }
 
-std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* tip_qc) const {
+std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* tip_qc,
+    uint64_t* persisted_view) const {
     DirectoryLock guard(directory);
     if (!guard.acquire() || std::ranges::find(keys, voter_key) == keys.end()) return {};
     auto record = load(*this, true);
@@ -485,6 +486,13 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* t
     if (record->height && tip.block != record->tip) return {};
     if (record->lock && (!verify_qc(record->lock_qc, keys, chain_id, genesis, record->phase) ||
         (record->lock->block != tip.block && import_block(record->block) != record->lock->block))) return {};
+    if (persisted_view) {
+        const auto& marks = record->marks;
+        if (marks.floor == UINT64_MAX) return {};
+        // View entry saves target - 1. A vote or timeout alone does not advance the view.
+        *persisted_view = std::max({marks.voted, marks.committed, marks.timed_out,
+            marks.floor ? marks.floor + 1 : 0, record->lock ? record->lock->view : 0});
+    }
     return tip;
 }
 }

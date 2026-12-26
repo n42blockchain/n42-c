@@ -108,7 +108,7 @@ struct ProfileVoter::BuildContext {
 };
 
 std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate,
-    Confirmed* confirmed, bool recovering, BuildContext* build) const {
+    Confirmed* confirmed, uint64_t* persisted_view, BuildContext* build) const {
     if (candidate.size() > 64 << 20) return {};
     std::vector<Data> blocks;
     Hash head = local.genesis;
@@ -120,7 +120,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
         head = h->hash;
         return head;
     };
-    auto tip = voter.recover(keys, build ? build->tip_qc : nullptr);
+    auto tip = voter.recover(keys, build ? build->tip_qc : nullptr, persisted_view);
     voter.import_block = {};
     if (!tip) return {};
     const auto saved = blocks.size();
@@ -135,7 +135,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     if (build && head != tip->block) return {}; // Never rebuild over an outstanding lock.
     if (blocks.empty()) return tip;
     // Recovery may also replay an uncommitted lock above the published tip.
-    const auto target = recovering ? tip->block : head;
+    const auto target = persisted_view ? tip->block : head;
     ReplayVM vm(genesis, confirmed && target != local.genesis);
     if (!verify_local_chain(genesis, blocks, head, [&](const Header& h, const Header* child,
                 std::span<const Data> raw, std::span<const Reward> paid) {
@@ -1076,7 +1076,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto zero = decode_header(block_zero(genesis).value()).value();
     BuildContext build{zero, zero, {}, tip_qc}; // Block 1 carries genesis results.
     auto voter = local;
-    auto tip = replay(voter, {}, nullptr, false, &build);
+    auto tip = replay(voter, {}, nullptr, nullptr, &build);
     if (!tip || current <= tip->view) return {};
     if (tip_qc) {
         // Recovery already verified this decision against the same replayed parent.
@@ -1189,13 +1189,17 @@ std::optional<uint64_t> ProfileVoter::run_views(
     const std::function<std::optional<Tick>(uint64_t, bool)>& next,
     const std::function<Data(Bytes)>& sign) const {
     if (!next || !sign) return {};
-    auto tip = recover();
-    if (!tip) return {};
+    uint64_t persisted_view;
+    auto tip = recover_tip(persisted_view);
+    if (!tip || tip->view == UINT64_MAX) return {};
     auto finalized = tip->view;
+    // AM38 item 9: resume unfinished votes, but never propose in the saved view.
+    const auto proposal_floor = current ? 0 : persisted_view;
+    if (!current) current = std::max(finalized + 1, proposal_floor);
     while (current > finalized && current != UINT64_MAX) {
         auto index = leader(keys.size(), tenure, current);
         if (!index) return {};
-        bool leading = keys[*index] == local.voter_key;
+        bool leading = current > proposal_floor && keys[*index] == local.voter_key;
         if (leading) {
             auto available = local.may_propose(current);
             if (!available) return {};
@@ -1378,9 +1382,14 @@ bool ProfileVoter::decide(Bytes commit) const {
 }
 
 std::optional<Certificate> ProfileVoter::recover() const {
-    auto voter = local;
+    uint64_t persisted_view;
+    return recover_tip(persisted_view);
+}
+
+std::optional<Certificate> ProfileVoter::recover_tip(uint64_t& persisted_view) const {
     Confirmed confirmed;
-    auto tip = replay(voter, {}, &confirmed, true);
+    auto voter = local;
+    auto tip = replay(voter, {}, &confirmed, &persisted_view);
     if (!tip || (tip->view && !confirmed.save(voter))) return {};
     return tip;
 }
