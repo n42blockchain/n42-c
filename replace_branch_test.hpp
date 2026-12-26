@@ -73,6 +73,61 @@
     secret = keys[3];
     auto sig = sign(vote_message(VotePhase::proposal, 7742, zero.hash, 30, id));
     auto offer = packet(1, id, high, sig, {}, 30);
+    {
+        // Each kind of message can carry a genuine certificate for a block whose parent is missing here. The voter keeps
+        // the peer once and asks for a catch-up. Without a new block since then, the next one costs the route.
+        Hash next_id{9};
+        secret = keys[3];
+        auto grandchild = packet(1, next_id, prepared, sign(vote_message(VotePhase::proposal, 7742, zero.hash, 31, next_id)), {}, 31);
+        Data late_share(17);
+        late_share[0] = 5;
+        late_share[5] = 31;
+        late_share[13] = prepared.size() & 255;
+        late_share[14] = prepared.size() >> 8;
+        append(late_share, prepared);
+        append(late_share, Data{3, 0, 0, 0, 96, 0, 0, 0});
+        append(late_share, sign(vote_message(VotePhase::timeout, 7742, zero.hash, 31, {})));
+        append(late_share, Data(4));
+        late_share[1] = (late_share.size() - 5) & 255;
+        late_share[2] = (late_share.size() - 5) >> 8;
+        auto forged = packet(4, id, prepared, {}, {}, 30);
+        forged.back() ^= 1; // The certificate's bitmap.
+        const std::vector<Data> all{encode_consensus_gossip(grandchild), encode_consensus_gossip(late_share),
+            encode_consensus_gossip(packet(4, id, prepared, {}, {}, 30)), encode_consensus_gossip(packet(7, id, final, {}, {}, 30)),
+            new_view(40, timeout(31, prepared)), encode_consensus_gossip(forged)};
+        const auto name = "/n42/" + hex(Bytes(zero.hash).first(4)).substr(2) + "/hotstuff_consensus/ssz_snappy";
+        const Data topic(name.begin(), name.end()), hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
+        Data join{8, 1};
+        append(join, field(18, topic));
+        for (size_t i = 0; i < all.size(); ++i) {
+            const bool genuine = i + 1 < all.size();
+            auto member = seat(2, "gap-" + std::to_string(i));
+            CHECK(fs::create_directory(member.directory) && member.initialize({}));
+            ProfileVoter voter(member, chain);
+            for (bool again : {false, true}) {
+                int link[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                PeerSocket client(link[0], zero.hash), remote(link[1]);
+                for (const auto& part : {frame(2, 1, hello), frame(2, 0, mesh), frame(2, 0, field(0, field(10, join))),
+                                         frame(1, 2, hello), frame(1, 0, mesh)}) CHECK(remote.send_all(part));
+                CHECK(client.subscribe(1));
+                Data response{0};
+                append(response, Bytes(zero.hash).first(4));
+                chunk(response, child);
+                CHECK(remote.send_all(frame(2, 0, publication(topic, all[i]))) && remote.send_all(frame(7, 2, hello)) &&
+                      remote.send_all(frame(7, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) && remote.send_all(frame(7, 4, response)));
+                secret = keys[2];
+                unsigned signatures = 0;
+                auto result = voter.vote_peer(client, 7, 1, zero.time + 32, [&](Bytes bytes) { ++signatures; return sign(bytes); });
+                if (result || signatures || client.disconnected != (again || !genuine) || voter.behind() != genuine) {
+                    std::cerr << "Gap case " << i << ' ' << again << " result " << bool(result) << " dropped " << client.disconnected << '\n';
+                    return 1;
+                }
+                close(link[0]);
+                close(link[1]);
+            }
+        }
+    }
     for (unsigned mode = 0; mode < 9; ++mode) {
         auto member = seat(5 + mode % 2, std::to_string(mode));
         CHECK(fs::create_directory(member.directory) && member.initialize({}));

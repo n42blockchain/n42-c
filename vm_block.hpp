@@ -59,6 +59,12 @@ class ProfileVoter {
     mutable const char* vote_failure{};
     mutable uint64_t waiting_view{};
     mutable bool refused_child{}; // Scoped to one serialized gossip delivery.
+    mutable bool missing{}; // The last replay lacked ancestors of its block.
+    mutable bool gap{}; // A verified certificate names such a block.
+    mutable bool behind_{};
+    mutable std::optional<uint64_t> gap_height; // Where the last gap sent us to catch up.
+    bool excuse_gap() const;
+    std::nullopt_t drop_route(PeerSocket* peer) const;
     bool remember(Confirmed&& confirmed) const;
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct BuildContext;
@@ -108,6 +114,8 @@ public:
         uint64_t view{}, finalized{}, timeouts{};
         std::chrono::steady_clock::time_point deadline{};
     };
+    // The last run_views ended at a verified certificate for blocks that are missing here. Catch up before the next.
+    bool behind() const { return behind_; }
     // Pass zero to resume from disk. Stop at the current view when next(view, leading) returns no work.
     std::optional<uint64_t> run_views(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, const std::function<std::optional<Tick>(uint64_t, bool)>& next,

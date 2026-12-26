@@ -485,6 +485,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (relay_lock) peers.front().get().local_transactions = relay;
             auto stopped = voter.run_views(peers, 0, next, sign, !stop, &clock);
             peers.front().get().local_transactions = {};
+            refresh_heads = voter.behind(); // Ask the peers how far they are, then catch up.
             if (!retry) return stop && stopped && *stopped >= stop ? 0 : 1;
             if (stopped && stream != UINT32_MAX &&
                 std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
