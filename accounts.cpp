@@ -100,7 +100,7 @@ Undo undo(const Accounts& before, const Accounts& after) {
         const auto it = before.find(address);
         diff(address, it == before.end() ? empty : it->second, account);
     }
-    for (const auto& [address, account] : before)
+    if (!after.is_fork()) for (const auto& [address, account] : before)
         if (!after.contains(address)) diff(address, account, empty);
     return out;
 }

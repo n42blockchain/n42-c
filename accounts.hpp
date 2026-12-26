@@ -99,6 +99,7 @@ public:
         result.undone = std::move(blocks);
         return result;
     }
+    bool is_fork() const { return base; }
     void commit_to(Accounts& target) {
         for (auto& [key, value] : entries) target.entries.insert_or_assign(key, std::move(value));
     }
@@ -121,6 +122,6 @@ public:
 std::optional<Accounts> read_accounts(const boost::json::object& alloc);
 boost::json::object write_accounts(const Accounts& accounts);
 StateTree::Batch changes(const Accounts& before, const Accounts& after);
-// Like `changes`, the accounts of a fork are enough.
+// When `after` is a fork, only the accounts it has loaded are compared, and `before` may be what it is a fork of.
 Undo undo(const Accounts& before, const Accounts& after);
 }

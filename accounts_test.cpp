@@ -99,6 +99,10 @@ int main(int argc, char** argv) {
             if (!changes(*wanted, past).empty()) return 1;
         }
         if (first.size() != 2 || second.size() != 2 || !undo(later, later).empty() || undo(old, {}).size() != 1) return 1;
+        // The accounts that a fork has not loaded stay out of it.
+        auto fork = later.fork();
+        fork[Address{2}].nonce = 5;
+        if (undo(later, fork).size() != 1 || fork.size() != 1) return 1;
     }
     auto cleared = old;
     cleared[{}].storage.clear();

@@ -678,7 +678,7 @@ Run `ctest --test-dir build -R '^pool$' -V` for the fixed cases and 6,000 seeded
 
 ### Answer JSON-RPC queries
 
-`Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. It needs the VM build. It has no transport or threads and is not yet connected to the CLI. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it. Give each block its `undo(before, after)` from `accounts.hpp` as well, where the accounts of a fork are enough, to make the states before it available.
+`Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. It needs the VM build. It has no transport or threads and is not yet connected to the CLI. Call `add` with genesis or a trusted final block, then with each final block and its receipts once the accounts include it. Give each block its `undo(before, after)` from `accounts.hpp` as well, where `after` may be the working fork of `before`, to make the states before it available.
 
 Set `lock` to a `StateLock` to call `answer` from several threads, and hold it to change the accounts or the pool and to call `add`. Each call of a request takes the lock anew, and an estimate takes it anew for each execution. A change goes before all waiting queries, so it waits for one call or execution at most.
 
