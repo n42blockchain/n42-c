@@ -259,9 +259,19 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (route.pin.size() != 32 && route.pin.size() != 33) return 1;
     }
     if (follow && !retry) return 1;
+    std::mutex relay_mutex;
+    std::vector<codec::Data> submitted;
+    size_t submitted_bytes = 0;
     std::optional<HttpServer> server;
     if (port) {
         auto& rpc = voter.enable_rpc(limits, [&] { server.reset(); });
+        if (!follow) rpc.publish = [&](codec::Bytes raw) {
+            // Match the per-route output budget. Only the consensus thread touches peers.
+            std::lock_guard guard(relay_mutex);
+            if (submitted_bytes + raw.size() > 320 << 10) return;
+            submitted.emplace_back(raw.begin(), raw.end());
+            submitted_bytes += raw.size();
+        };
         server.emplace([&rpc](std::string_view text) { return rpc.answer(text); }, port, "127.0.0.1", HttpLimits{}, [&rpc] {
             auto session = std::make_shared<RpcSession>(rpc);
             return HttpSession{[session](std::string_view text) { return session->answer(text); },
@@ -411,6 +421,16 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             check_clock();
             if (retry && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
             if (stopping || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
+            if (port) {
+                std::vector<codec::Data> batch;
+                {
+                    std::lock_guard guard(relay_mutex);
+                    batch.swap(submitted);
+                    submitted_bytes = 0;
+                }
+                for (const auto& tx : batch)
+                    for (PeerSocket& peer : peers) peer.queue_transaction(tx);
+            }
             // A timeout may also request a view proof and its block.
             auto first = stream + 2;
             stream += !stop && peers.front().get().expired ? std::min(6u, UINT32_MAX - stream) : 2;
