@@ -14,6 +14,7 @@
 #include <charconv>
 #include <chrono>
 #include <future>
+#include <list>
 #include <thread>
 #include <arpa/inet.h>
 #include <poll.h>
@@ -113,34 +114,42 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         } else if ((fd = open_tcp(route)) < 0) return {};
         Link link;
         if (route.starts_with("listen:")) {
-            struct Pending {
-                std::vector<pollfd> sockets;
-                ~Pending() { for (auto p : sockets) close(p.fd); }
-            } pending{{{fd, POLLIN, 0}}};
-            auto& sockets = pending.sockets;
+            struct Attempt {
+                Link connection;
+                std::future<bool> authenticated;
+                // Wake the worker before its future joins and the descriptor closes.
+                ~Attempt() { if (connection) shutdown(connection->owned, SHUT_RDWR); }
+            };
+            std::list<Attempt> pending;
+            Connection listener{fd, PeerSocket(fd, hash)};
+            pollfd event{fd, POLLIN, 0};
             auto until = steady_clock::now() + seconds(5);
             while (!link) {
                 auto left = duration_cast<milliseconds>(until - steady_clock::now()).count();
-                if (left <= 0 || poll(sockets.data(), sockets.size(), left) <= 0) return {};
-                // The initiator speaks first. Leave silent sockets out of the handshake.
-                for (size_t i = sockets.size() - 1; i && !link; --i) {
-                    if (!sockets[i].revents) continue;
-                    int client = sockets[i].fd;
-                    sockets.erase(sockets.begin() + i);
-                    Link attempt(new Connection{client, PeerSocket(client, hash)});
-                    try {
-                        if (deadlines(client) && attempt->peer.noise(pin, sender, true)) link = std::move(attempt);
-                    } catch (const std::runtime_error&) { continue; }
-                }
-                if (!link && (sockets.front().revents & POLLIN)) {
-                    int client = accept(fd, nullptr, nullptr);
-                    if (client < 0) return {};
-                    if (sockets.size() > 32) {
-                        close(sockets[1].fd);
-                        sockets.erase(sockets.begin() + 1);
+                if (left <= 0 || poll(&event, 1, pending.empty() ? left : std::min<int64_t>(left, 10)) < 0)
+                    return {};
+                for (auto it = pending.begin(); it != pending.end();) {
+                    auto& attempt = *it;
+                    if (attempt.authenticated.wait_for(seconds(0)) != std::future_status::ready) {
+                        ++it;
+                        continue;
                     }
-                    sockets.push_back({client, POLLIN, 0});
+                    if (attempt.authenticated.get()) {
+                        link = std::move(attempt.connection);
+                        break;
+                    }
+                    it = pending.erase(it);
                 }
+                if (link || !(event.revents & POLLIN)) continue;
+                int client = accept(fd, nullptr, nullptr);
+                if (client < 0) return {};
+                if (pending.size() == 32) pending.pop_front();
+                auto& attempt = pending.emplace_back();
+                attempt.connection.reset(new Connection{client, PeerSocket(client, hash)});
+                attempt.authenticated = std::async(std::launch::async, [&, client, connection = attempt.connection.get()] {
+                    try { return deadlines(client) && connection->peer.noise(pin, sender, true); }
+                    catch (const std::runtime_error&) { return false; }
+                });
             }
         } else {
             link.reset(new Connection{pin.empty() ? -1 : fd, PeerSocket(fd, hash)});
