@@ -11,6 +11,8 @@
 #include "peer.hpp"
 #include "peer_test_chunk.hpp"
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <chrono>
 #include "genesis.hpp"
 #include "block_zero.hpp"
@@ -1390,6 +1392,36 @@ int main(int argc, char** argv) {
                 if (view == 1) {
                     CHECK(fs::create_directory(node.directory));
                     CHECK(std::ofstream(config_path) << boost::json::serialize(g));
+                    // Both routes must start before the first unresponsive handshake times out.
+                    int listener = socket(AF_INET, SOCK_STREAM, 0);
+                    sockaddr_in addr{};
+                    addr.sin_family = AF_INET;
+                    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    socklen_t size = sizeof addr;
+                    CHECK(!bind(listener, reinterpret_cast<sockaddr*>(&addr), size) && !listen(listener, 2));
+                    CHECK(!getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &size));
+                    auto route = "tcp:" + std::to_string(ntohs(addr.sin_port));
+                    auto stalled = dir / "stalled";
+                    CHECK(fs::create_directory(stalled));
+                    auto child = fork();
+                    CHECK(child >= 0);
+                    if (!child) {
+                        close(listener);
+                        auto pin = "noise:" + hex(genesis);
+                        auto second = "noise:" + hex(h.hash);
+                        execl(argv[2], argv[2], "peer-vote", config_path.c_str(), stalled.c_str(),
+                              hex(node.voter_key).c_str(), "forever", route.c_str(), pin.c_str(),
+                              route.c_str(), second.c_str(), "--new", nullptr);
+                        _exit(127);
+                    }
+                    pollfd waiting{listener, POLLIN, 0};
+                    int first = poll(&waiting, 1, 2000) == 1 ? accept(listener, nullptr, nullptr) : -1;
+                    bool parallel = first >= 0 && poll(&waiting, 1, 2000) == 1;
+                    kill(child, SIGTERM);
+                    CHECK(waitpid(child, nullptr, 0) == child);
+                    close(first);
+                    close(listener);
+                    CHECK(parallel);
                 }
                 int route[2], signer[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, route));
