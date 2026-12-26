@@ -51,6 +51,7 @@ struct RoundOne {
         const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
         std::span<const Address> validators, uint64_t tenure, codec::Bytes leader_key,
         codec::Bytes proposal_signature, uint64_t now) const;
+    std::optional<uint64_t> height() const;
 private:
     friend class ProfileVoter;
     bool publish_range(uint64_t height, std::span<const codec::Data> blocks, const Certificate& cert,
@@ -59,7 +60,6 @@ private:
         uint64_t* persisted_view = nullptr, uint64_t start = 1, codec::Data* high_qc = nullptr) const;
     std::optional<bool> may_propose(uint64_t current) const;
     std::optional<uint64_t> lock_view() const;
-    std::optional<uint64_t> height() const;
     std::optional<uint64_t> lock_time() const;
     codec::Data locked_block(const codec::Hash& hash) const;
     codec::Data locked_block(std::optional<uint64_t> view, bool require_commit_vote) const;

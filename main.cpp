@@ -107,7 +107,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         ~Connection() { if (owned >= 0) close(owned); }
     };
     using Link = std::unique_ptr<Connection>;
-    auto open_peer = [&](std::string_view route, const codec::Data& pin) -> Link {
+    auto open_peer = [&](std::string_view route, const codec::Data& pin, std::optional<uint64_t> committed) -> Link {
+        if (!committed) return {};
         int fd;
         if (pin.empty()) {
             if (!number(route.substr(6), fd) || fd < 3 || !deadlines(fd)) return {};
@@ -156,7 +157,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (!pin.empty() && !link->peer.noise(pin, sender)) return {};
         }
         auto& peer = link->peer;
-        auto height = peer_status(peer, hash, 0, true);
+        auto height = peer_status(peer, hash, *committed, true);
         if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5)) return {};
         link->height = *height;
         return link;
@@ -188,9 +189,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (route.link) continue;
             if (!route.pending.valid()) {
                 if (steady_clock::now() >= route.retry_at)
-                    route.pending = std::async(std::launch::async, [&, range = void_views] {
+                    route.pending = std::async(std::launch::async, [&, range = void_views, committed = local.height()] {
                         void_views = range;
-                        try { return open_peer(route.address, route.pin); }
+                        try { return open_peer(route.address, route.pin, committed); }
                         catch (const std::runtime_error&) { return Link{}; }
                     });
             } else if (route.pending.wait_for(seconds(0)) == std::future_status::ready) {
@@ -218,7 +219,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         std::vector<std::reference_wrapper<PeerSocket>> peers;
         std::vector<ProfileVoter::Source> sources;
         for (auto& route : routes) {
-            if (!retry && !(route.link = open_peer(route.address, route.pin))) return 1;
+            if (!retry && !(route.link = open_peer(route.address, route.pin, local.height()))) return 1;
             if (!route.link) continue;
             peers.emplace_back(route.link->peer);
             sources.push_back({&route.link->peer, route.link->height});

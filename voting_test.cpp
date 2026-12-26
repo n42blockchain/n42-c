@@ -1634,6 +1634,13 @@ int main(int argc, char** argv) {
                 close(signer[0]);
                 int result;
                 CHECK(waitpid(pid, &result, 0) == pid && WIFEXITED(result) && !WEXITSTATUS(result));
+                // Snappy's checksum covers the entire first status, including the durable height.
+                status[64] = view - 1;
+                Data encoded;
+                chunk(encoded, status);
+                unsigned char traffic[4096];
+                auto count = recv(route[1], traffic, sizeof traffic, 0);
+                CHECK(count > 0 && !std::ranges::search(Bytes(traffic, count), Bytes(encoded).subspan(15, 4)).empty());
                 auto expected = hex(*prepare) + "\n" + hex(*commit) + "\n";
                 std::string requests(expected.size() + 1, 0);
                 CHECK(recv(signer[1], requests.data(), requests.size(), MSG_WAITALL) == ssize_t(expected.size()));
