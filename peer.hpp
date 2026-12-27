@@ -92,6 +92,7 @@ public:
     // The first socket owns the absolute deadline for a serialized group read.
     Clock::time_point deadline = Clock::time_point::max();
     bool expired{}, disconnected{};
+    uint64_t deferred_evictions{};
     size_t next_read{}, next_write{}; // On the first socket: whose turn it is, kept across group reads.
     bool drop(std::string reason);
     std::string drop_details() const;

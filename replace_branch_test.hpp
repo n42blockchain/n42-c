@@ -108,6 +108,61 @@
         const Data topic(name.begin(), name.end()), hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
         Data join{8, 1};
         append(join, field(18, topic));
+        auto subscribe = [&](PeerSocket& client, PeerSocket& remote, int fd) {
+            // The fixture queues over 32 publications before the client reads.
+            int space = 65536;
+            CHECK(!setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &space, sizeof space));
+            for (const auto& part : {frame(2, 1, hello), frame(2, 0, mesh), frame(2, 0, field(0, field(10, join))),
+                                     frame(1, 2, hello), frame(1, 0, mesh)}) CHECK(remote.send_all(part));
+            CHECK(client.subscribe(1));
+            return 0;
+        };
+        {
+            // Six links stay open while a member at view 10 waits for the TC leading to view 40.
+            auto member = seat(6, "behind");
+            CHECK(fs::create_directory(member.directory) && member.initialize({}));
+            ProfileVoter voter(member, chain);
+            CHECK(voter.enter_timeout(1, timeout(1, start)) == 10);
+            auto block = build(40, 5, {}, {});
+            auto head = block_header(block).value().hash;
+            auto proposal = encode_consensus_gossip(packet(1, head, start,
+                sign(vote_message(VotePhase::proposal, 7742, zero.hash, 40, head)), {}, 40));
+            auto tc = timeout(31, start);
+            auto notice = new_view(40, tc);
+            std::vector<Data> traffic{encode_consensus_gossip(offer), all[2]};
+            secret = keys[2];
+            for (unsigned char at = 10; at <= 40; ++at)
+                traffic.push_back(encode_consensus_gossip(packet(2, head, {},
+                    sign(vote_message(VotePhase::prepare, 7742, zero.hash, at, head)), {}, at)));
+            traffic.push_back(proposal);
+            traffic.push_back(notice);
+            Data response{0};
+            append(response, Bytes(zero.hash).first(4));
+            chunk(response, block);
+            int links[6][2];
+            std::list<PeerSocket> clients;
+            std::vector<std::reference_wrapper<PeerSocket>> routes;
+            for (auto& link : links) {
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                auto& client = clients.emplace_back(link[0], zero.hash);
+                routes.emplace_back(client);
+                PeerSocket remote(link[1]);
+                CHECK(!subscribe(client, remote, link[1]));
+                for (const auto& msg : traffic) CHECK(remote.send_all(frame(2, 0, publication(topic, msg))));
+                CHECK(client.next_publication(zero.hash, [&](const auto& p) { return p.packet == notice; }));
+                CHECK(remote.send_all(frame(7, 2, hello)) && remote.send_all(frame(7, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                      remote.send_all(frame(7, 4, response)));
+            }
+            CHECK(voter.enter_timeout(10, tc) == 40);
+            secret = keys[6];
+            auto result = voter.vote_peers(routes, 7, 40, zero.time + 40, sign);
+            CHECK(result && result->view == 40 && !result->vote.empty());
+            for (auto& client : clients) CHECK(!client.disconnected && client.deferred_evictions == 2);
+            for (auto& link : links) {
+                close(link[0]);
+                close(link[1]);
+            }
+        }
         for (size_t i = 0; i < all.size(); ++i) {
           // Refusals only for the kinds that carry no vote of ours.
           for (bool refuse : {false, true}) {
@@ -120,9 +175,7 @@
                 int link[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
                 PeerSocket client(link[0], zero.hash), remote(link[1]);
-                for (const auto& part : {frame(2, 1, hello), frame(2, 0, mesh), frame(2, 0, field(0, field(10, join))),
-                                         frame(1, 2, hello), frame(1, 0, mesh)}) CHECK(remote.send_all(part));
-                CHECK(client.subscribe(1));
+                CHECK(!subscribe(client, remote, link[1]));
                 Data response{0};
                 append(response, Bytes(zero.hash).first(4));
                 chunk(response, child);
