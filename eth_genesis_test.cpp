@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <set>
 #include <stdexcept>
 
@@ -34,8 +35,8 @@ static int run_scripts(EthEngine& node, const std::string& directory) {
     size_t failed = 0, left_out = 0;
     for (const auto& file : files) {
         const auto method = file.parent_path().filename().string();
-        // Not there yet: traces, simulations and blob transactions.
-        if (method.starts_with("debug_trace") || method == "eth_simulateV1" || file.stem() == "send-blob-tx") {
+        // Not there yet: simulations and blob transactions.
+        if (method == "eth_simulateV1" || file.stem() == "send-blob-tx") {
             ++left_out;
             continue;
         }
@@ -90,6 +91,7 @@ static int import_history(const std::string& directory) {
     auto ask = [&](const std::string& method, const std::string& params) {
         return json::parse(node->answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":" + params + "}", false)).as_object();
     };
+    size_t logs_seen = 0;
     for (size_t i = 0; i < blocks.size(); ++i) {
         const auto number = "\"0x" + Fee(i + 1).str(0, std::ios::hex) + "\"";
         if (codec::unhex(ask("debug_getRawBlock", "[" + number + "]").at("result").as_string()) != blocks[i]) return 1;
@@ -98,7 +100,28 @@ static int import_history(const std::string& directory) {
         const auto receipts = ask("eth_getBlockReceipts", "[" + number + "]").at("result").as_array();
         for (const auto& receipt : receipts)
             if (receipt.as_object().contains("root") != (i + 1 < 9) || receipt.as_object().contains("status") == (i + 1 < 9)) return 1;
+        // The logs in the frames are those of the receipts, in order.
+        std::map<std::string, json::object> traced;
+        auto collect = [&](auto& self, const json::object& frame) -> void {
+            if (const auto* logs = frame.if_contains("logs")) for (const auto& log : logs->as_array()) {
+                const auto index = std::string(log.at("index").as_string());
+                traced[std::string(8 - index.size(), ' ') + index] = log.as_object();
+            }
+            if (const auto* calls = frame.if_contains("calls")) for (const auto& call : calls->as_array()) self(self, call.as_object());
+        };
+        const auto frames = ask("debug_traceBlockByNumber", "[" + number + ",{\"tracer\":\"callTracer\",\"tracerConfig\":{\"withLog\":true}}]").at("result").as_array();
+        for (const auto& one : frames)
+            collect(collect, one.at("result").as_object());
+        auto at = traced.begin();
+        for (const auto& receipt : receipts) for (const auto& log : receipt.at("logs").as_array()) {
+            if (at == traced.end() || at->second.at("index") != log.at("logIndex") || at->second.at("address") != log.at("address") ||
+                at->second.at("topics") != log.at("topics") || at->second.at("data") != log.at("data")) return std::cerr << "logs of block " << i + 1 << '\n', 1;
+            ++at;
+            ++logs_seen;
+        }
+        if (at != traced.end()) return std::cerr << "more logs in the trace\n", 1;
     }
+    std::cout << logs_seen << " logs in traces\n";
     // Only a test network lets anybody build blocks.
     if (ask("testing_commitBlockV1", "[{},[]]").at("error").at("code") != -32601) return 1;
     node->open_admin = true;

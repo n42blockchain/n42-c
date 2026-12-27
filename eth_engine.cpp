@@ -165,7 +165,7 @@ static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo 
     values.fee = h.fee;
     values.maker = h.maker;
     values.evidence_root = h.beacon_root;
-    BlockRules rules{.slot = h.slot, .prev_randao = h.prev_randao, .blob_fee = blob_fee};
+    BlockRules rules{.slot = h.slot, .prev_randao = h.prev_randao, .blob_limit = INT64_MAX, .blob_fee = blob_fee};
     rules.revision = revision;
     rules.empty_accounts = revision < EVMC_SPURIOUS_DRAGON;
     if (revision < EVMC_PARIS) rules.difficulty = static_cast<int64_t>(h.difficulty);
@@ -474,6 +474,7 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
     auto stored = query_block(*header, raw.size(), std::move(body), undo(*before, *state, !history.numbers.empty()), revision,
                               eth_blob_fee(blobs, *header));
     drop_later_fields(*stored.shown, *header, eth_rules(revision).layout);
+    stored.rules.deposits = history.deposits;
     blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before, !history.numbers.empty()), std::move(stored), Data(raw.begin(), raw.end())});
     keep(hash, std::move(state));
     refused.erase(hash); // A file may have had its header with another body.
@@ -848,7 +849,7 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
             out["result"] = build_given(params, method == "testing_commitBlockV1");
         else if (method == "eth_sendRawTransaction") out["result"] = send_transaction(params);
         else if (!method.starts_with("engine_") && !method.starts_with("admin_") && !method.starts_with("testing_") &&
-                 !method.starts_with("debug_trace") && method != "eth_subscribe" && method != "eth_unsubscribe") {
+                 method != "eth_subscribe" && method != "eth_unsubscribe") {
             const auto now = [&] { std::lock_guard lock(mutex); return queries; }();
             return now->rpc.answer(request); // Without the lock while code runs.
         } else fail(-32601, "Method not found");

@@ -68,7 +68,7 @@ int main() {
     bool full = false, same = false;
     auto trace = [&](unsigned char to, size_t room = 1 << 20, bool nested = true) {
         json::object frame{{"type", "CALL"}, {"to", "0x"}};
-        Tracer tracer(room, nested);
+        Tracer tracer(room, {.nested = nested});
         const auto receipt = run(&tracer, accounts, to), plain = run(create_vm(), accounts, to);
         full = tracer.full;
         same = receipt.status == plain.status && receipt.gas_used == plain.gas_used && receipt.logs.size() == plain.logs.size();
