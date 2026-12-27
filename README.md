@@ -398,6 +398,7 @@ The local four-seat `profile_voting` test launches two CLI processes on fresh sc
 
 - The proposal, both votes and the decision use one execution of a block. A kept result belongs to the exact block bytes, which include the parent hash, and to the state root before them. It is dropped when its branch loses.
 - Senders of a new block are recovered on up to `THREADS` threads, once per transaction in the voter. The pool still recovers its own on admission.
+- The transaction root is computed beside that recovery, and the receipts root and the bloom beside the state changes, on one more thread each.
 - The bytes of a block are synced once to `body-HASH`, named by their Keccak hash. Only then is the vote record or decision that names the hash synced. A record whose body is missing or damaged refuses the start. Without the option, records hold the bytes as before, and both forms are always read. Keep the `body-*` files when copying a directory. The bodies of locked blocks that lost their branch are not removed.
 
 `ctest --test-dir build/vm -R '^shared_work$'` compares this voter with a plain one over transfers, a contract, a replaced branch, restarts and crashes around the two writes.

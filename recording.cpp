@@ -9,6 +9,7 @@
 #include "transaction.hpp"
 #include <algorithm>
 #include <charconv>
+#include <future>
 #include <sstream>
 
 namespace n42 {
@@ -133,12 +134,13 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     std::vector<Reward> paid;
     std::vector<Data> raw;
     bool checked = false;
+    Hash shared_root; // Of the transactions in raw, with shared work.
     auto body_ok = [&](const Header* child) {
         const auto& h = chain.back();
         if (h.number && h.number <= headers_only) return child && (!visit || visit(h, child, {}, {}));
         if (checked) return visit(h, child, {}, {});
         return !h.number || (check_rewards(h, block_rewards(h.maker, faucet, reward), paid) &&
-                             transaction_root(raw) == h.tx_root && (!visit || visit(h, child, raw, paid)));
+                             (shared ? shared_root : transaction_root(raw)) == h.tx_root && (!visit || visit(h, child, raw, paid)));
     };
     auto accept_header = [&](Header h) {
         const auto& parent = chain.back();
@@ -202,11 +204,13 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         }
         if (shared) {
             shared->senders.clear();
+            auto root = std::async(std::launch::async, [&] { return transaction_root(raw); });
             for (auto& known : recover_all(raw, chain_id, chain.back().limit, shared->threads)) {
                 if (!known || !check_gas(known->tx, known->sender, chain.back().fee)) return false;
                 shared->senders.push_back(std::move(*known));
             }
             stats.transactions += raw.size();
+            shared_root = root.get();
         }
         while (!rewards.empty()) {
             auto entry = take(rewards, true).value();

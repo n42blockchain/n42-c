@@ -219,9 +219,10 @@ struct BlockResult {
 };
 
 // In offline replay, the next header commits this block's execution results. With `refused` the transactions that
-// cannot be in the block are left out and named there, instead of failing it. `senders` holds them all, or none.
+// cannot be in the block are left out and named there, instead of failing it. `senders` holds them all, or none. With `next` two more threads
+// compute the receipts root and the bloom beside the state, and it gets the fields that the next header repeats.
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child = nullptr, codec::Data* journal = nullptr, std::vector<size_t>* refused = nullptr,
-    std::span<const Signed> senders = {});
+    std::span<const Signed> senders = {}, Header* next = nullptr);
 }

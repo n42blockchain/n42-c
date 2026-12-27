@@ -19,6 +19,7 @@
 #include <boost/algorithm/hex.hpp>
 #include <iostream>
 #include <chrono>
+#include <future>
 #include <set>
 #include <thread>
 #include <blst.h>
@@ -56,7 +57,8 @@ static void log_failure(const Header& h, std::string_view transaction, std::stri
 
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
-    const Header* child, codec::Data* journal, std::vector<size_t>* refused, std::span<const Signed> senders) {
+    const Header* child, codec::Data* journal, std::vector<size_t>* refused, std::span<const Signed> senders,
+    Header* next) {
     if (!senders.empty() && senders.size() != raw.size()) throw std::logic_error("senders of another block");
     BlockResult result;
     auto fail = [&](const Header& offending, std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
@@ -91,6 +93,13 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         if (child->receipts_root != receipts_root(result.receipts)) return fail(*child, "receipts root mismatch");
         if (child->bloom != logs_bloom(result.receipts)) return fail(*child, "logs bloom mismatch");
     }
+    // The receipts are final here. Their root and bloom need nothing of the state.
+    std::future<Hash> receipts;
+    std::future<decltype(Header::bloom)> bloom;
+    if (next) {
+        receipts = std::async(std::launch::async, [&] { return receipts_root(result.receipts); });
+        bloom = std::async(std::launch::async, [&] { return logs_bloom(result.receipts); });
+    }
     auto writes = changes(accounts, staged);
     if (child) {
         auto undo = state.apply_reversible(writes);
@@ -100,6 +109,13 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         }
         if (journal) codec::append(*journal, encode_batch(writes));
     } else state.apply(writes);
+    if (next) {
+        next->state_root = state.root();
+        next->used = result.used;
+        next->requests_hash = result.requests;
+        next->receipts_root = receipts.get();
+        next->bloom = bloom.get();
+    }
     accounts = std::move(staged);
     return result;
 }
@@ -196,21 +212,15 @@ struct ProfileVoter::Executions {
             return one;
         }
         auto one = std::make_shared<One>(One{h, {}, accounts, state});
-        auto result = execute_block(one->accounts, one->state, h, chain, raw, paid, nullptr, nullptr, nullptr, senders);
+        auto result = execute_block(one->accounts, one->state, h, chain, raw, paid, nullptr, nullptr, nullptr, senders, &one->next);
         if (!result) return {};
         one->bytes.assign(bytes.begin(), bytes.end());
-        keep(one, std::move(*result));
+        one->receipts = std::move(result->receipts);
+        keep(one);
         return one;
     }
 
-    void keep(const std::shared_ptr<One>& one, BlockResult result) {
-        auto& next = one->next;
-        next.state_root = one->state.root();
-        next.used = result.used;
-        next.requests_hash = result.requests;
-        next.receipts_root = receipts_root(result.receipts);
-        next.bloom = logs_bloom(result.receipts);
-        one->receipts = std::move(result.receipts);
+    void keep(const std::shared_ptr<One>& one) {
         ++count.blocks;
         if (kept.size() == most) kept.erase(kept.begin());
         kept.push_back(one);
@@ -1847,6 +1857,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto block = list(body);
     if (block.size() > 64 << 20) return {};
     std::optional<BlockResult> done;
+    Header after; // Only the fields that the next header repeats.
     if (!transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
         std::vector<size_t> refused;
@@ -1857,7 +1868,8 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             }
         }
         done = execute_block(build.vm->accounts, build.vm->state, *header, local.chain_id, transactions,
-                             rewards, nullptr, nullptr, &refused, senders);
+                             rewards, nullptr, nullptr, &refused, senders,
+                             executions ? &after : nullptr);
         const bool valid = done.has_value();
         if (!valid || !refused.empty()) {
             if (picked.empty()) return {};
@@ -1887,7 +1899,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         executions->borrow(cached ? cached->id : 0);
         auto sealed = block_header(block).value();
         executions->keep(std::make_shared<Executions::One>(Executions::One{std::move(sealed), block,
-            std::move(build.vm->accounts), std::move(build.vm->state)}), std::move(*done));
+            std::move(build.vm->accounts), std::move(build.vm->state), std::move(done->receipts), std::move(after)}));
     }
     return block;
 }
