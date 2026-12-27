@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include "parallel.hpp"
 #include <algorithm>
 #include <bit>
 #include <blake3.h>
@@ -29,9 +30,9 @@ Hash StateTree::key(std::span<const unsigned char> name) {
     return result;
 }
 
-void StateTree::apply(const Batch& batch) {
+void StateTree::apply(const Batch& batch, unsigned threads) {
     version.reset();
-    write(batch, nullptr);
+    write(batch, nullptr, threads);
 }
 
 StateTree::Undo StateTree::apply_reversible(const Batch& batch) {
@@ -41,7 +42,7 @@ StateTree::Undo StateTree::apply_reversible(const Batch& batch) {
     undo.slots = next;
     undo.frontier = frontier;
     undo.previous.reserve(batch.size());
-    write(batch, &undo);
+    write(batch, &undo, 1);
     return undo;
 }
 
@@ -89,26 +90,65 @@ void StateTree::commit_to(StateTree& target) {
     if (proof) target.proof->insert(target.proof->end(), proof->begin(), proof->end());
 }
 
-void StateTree::write(const Batch& batch, Undo* undo) {
-    for (const auto& [key, value] : batch) {
-        auto old = active.find(key);
-        if (old == active.end() && base) {
-            auto saved = base->active.find(key);
-            if (saved != base->active.end()) old = active.insert(*saved).first;
-        }
-        auto slot = old == active.end() ? SIZE_MAX : old->second;
-        if (undo) undo->previous.emplace_back(key, slot);
-        if (slot != SIZE_MAX) clear_bit(slot);
-        if (!value) {
-            if (base) active[key] = SIZE_MAX; // Shadow a deletion until commit.
-            else active.erase(key);
-            continue;
-        }
+// Whole twigs do not depend on each other. Only the open one goes through the frontier.
+void StateTree::push_live(std::span<const Hash> leaves, unsigned threads) {
+    auto one = [&] {
         const size_t i = next % capacity;
-        active.insert_or_assign(key, next);
-        push({0, leaf_hash(key, *value)});
+        push({0, leaves.front()});
         twigs.back().bitmap[1 + i / 8] |= 1 << (i % 8);
+        leaves = leaves.subspan(1);
+    };
+    while (!leaves.empty() && next % capacity) one();
+    const auto whole = leaves.size() / capacity, first = twigs.size();
+    twigs.resize(first + whole);
+    in_parallel(whole, 1, threads, [&](size_t from, size_t to) {
+        for (size_t n = from; n < to; ++n) {
+            std::vector<Hash> level(leaves.begin() + n * capacity, leaves.begin() + (n + 1) * capacity);
+            for (size_t size = capacity / 2; size; size /= 2)
+                for (size_t i = 0; i < size; ++i) level[i] = pair_hash(level[2 * i], level[2 * i + 1]);
+            auto& twig = twigs[first + n];
+            twig.leaves_root = level.front();
+            std::fill(twig.bitmap.begin() + 1, twig.bitmap.end(), 255);
+        }
+    });
+    if (proof) for (const auto& leaf : leaves.first(whole * capacity)) proof->push_back({0, leaf});
+    next += whole * capacity;
+    leaves = leaves.subspan(whole * capacity);
+    while (!leaves.empty()) one();
+}
+
+void StateTree::write(const Batch& batch, Undo* undo, unsigned threads) {
+    struct Change {
+        const Batch::value_type* entry;
+        size_t slot = SIZE_MAX;
+        Hash leaf{};
+    };
+    std::vector<Change> all;
+    all.reserve(batch.size());
+    for (const auto& entry : batch) all.push_back({&entry});
+    in_parallel(all.size(), 64, threads, [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i) {
+            const auto& [key, value] = *all[i].entry;
+            if (auto old = active.find(key); old != active.end()) all[i].slot = old->second;
+            else if (base)
+                if (auto saved = base->active.find(key); saved != base->active.end()) all[i].slot = saved->second;
+            if (value) all[i].leaf = leaf_hash(key, *value);
+        }
+    });
+    std::vector<Hash> leaves;
+    leaves.reserve(all.size());
+    auto hint = active.begin(); // The batch is in the order of the keys.
+    for (const auto& change : all) {
+        const auto& [key, value] = *change.entry;
+        if (undo) undo->previous.emplace_back(key, change.slot);
+        if (change.slot != SIZE_MAX) clear_bit(change.slot);
+        if (value || base) {
+            // Without a value it shadows a deletion until commit.
+            hint = std::next(active.insert_or_assign(hint, key, value ? next + leaves.size() : SIZE_MAX));
+            if (value) leaves.push_back(change.leaf);
+        } else if (auto old = active.find(key); old != active.end()) hint = active.erase(old);
     }
+    push_live(leaves, threads);
 }
 
 bool StateTree::rollback(Undo&& undo) {
@@ -190,10 +230,10 @@ std::optional<StateTree> StateTree::restore(Bytes bytes, const Batch& live) {
     return tree;
 }
 
-Hash StateTree::root() const {
+Hash StateTree::root(unsigned threads) const {
     if (twigs.empty()) return {};
     std::vector<Hash> roots(std::bit_ceil(twigs.size()));
-    for (size_t i = 0; i < twigs.size(); ++i) {
+    in_parallel(twigs.size(), 256, threads, [&](size_t from, size_t to) { for (size_t i = from; i < to; ++i) {
         auto leaves = twigs[i].leaves_root;
         if (i + 1 == twigs.size() && next % capacity) {
             // Only the rightmost unpaired node needs an empty sibling at each height.
@@ -209,7 +249,7 @@ Hash StateTree::root() const {
                 leaves = (count >> j) & 1 ? pair_hash(frontier[j], leaves) : pair_hash(leaves, empty[j]);
         }
         roots[i] = pair_hash(leaves, digest(twigs[i].bitmap));
-    }
+    }});
     for (size_t n = roots.size(); n > 1; n /= 2)
         for (size_t i = 0; i < n; i += 2) roots[i / 2] = pair_hash(roots[i], roots[i + 1]);
     return roots.front();

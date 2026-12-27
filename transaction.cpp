@@ -1,7 +1,6 @@
 #include "transaction.hpp"
+#include "parallel.hpp"
 #include <algorithm>
-#include <atomic>
-#include <future>
 #include <secp256k1_recovery.h>
 
 namespace n42 {
@@ -148,22 +147,14 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
 
 std::vector<std::optional<Signed>> recover_all(std::span<const Data> raw, uint64_t chain, uint64_t block_limit,
                                                unsigned threads) {
-    constexpr size_t step = 64;
     std::vector<std::optional<Signed>> result(raw.size());
-    std::atomic<size_t> next{};
-    auto work = [&] {
-        for (size_t at; (at = next.fetch_add(step)) < raw.size();)
-            for (size_t i = at; i < std::min(at + step, raw.size()); ++i) {
-                auto tx = decode_transaction(raw[i], chain, block_limit);
-                auto sender = tx ? recover_sender(*tx) : std::nullopt;
-                if (sender) result[i].emplace(std::move(*tx), *sender);
-            }
-    };
-    std::vector<std::future<void>> others;
-    for (size_t i = 1; i < std::min<size_t>(threads, (raw.size() + step - 1) / step); ++i)
-        others.push_back(std::async(std::launch::async, work));
-    work();
-    for (auto& other : others) other.get();
+    in_parallel(raw.size(), 64, threads, [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i) {
+            auto tx = decode_transaction(raw[i], chain, block_limit);
+            auto sender = tx ? recover_sender(*tx) : std::nullopt;
+            if (sender) result[i].emplace(std::move(*tx), *sender);
+        }
+    });
     return result;
 }
 }

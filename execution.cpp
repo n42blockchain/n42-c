@@ -1,5 +1,7 @@
 #include "execution.hpp"
+#include "parallel.hpp"
 #include <algorithm>
+#include <mutex>
 
 namespace n42 {
 using namespace codec;
@@ -50,21 +52,27 @@ Hash receipts_root(std::span<const Receipt> receipts) {
     return keccak(encoded);
 }
 
-std::array<unsigned char, 256> logs_bloom(std::span<const Receipt> receipts) {
-    std::array<unsigned char, 256> bloom{};
-    auto add = [&](Bytes value) {
+std::array<unsigned char, 256> logs_bloom(std::span<const Receipt> receipts, unsigned threads) {
+    std::array<unsigned char, 256> all{};
+    std::mutex merging;
+    auto add = [](auto& bloom, Bytes value) {
         auto hash = keccak(value);
         for (int i : {0, 2, 4}) {
             const auto bit = ((hash[i] << 8) | hash[i + 1]) & 2047;
             bloom[255 - bit / 8] |= 1 << (bit % 8);
         }
     };
-    for (const auto& receipt : receipts) {
-        for (const auto& log : receipt.logs) {
-            add(log.address);
-            for (const auto& topic : log.topics) add(topic);
+    in_parallel(receipts.size(), 256, threads, [&](size_t from, size_t to) {
+        std::array<unsigned char, 256> bloom{};
+        for (const auto& receipt : receipts.subspan(from, to - from)) {
+            for (const auto& log : receipt.logs) {
+                add(bloom, log.address);
+                for (const auto& topic : log.topics) add(bloom, topic);
+            }
         }
-    }
-    return bloom;
+        std::lock_guard lock(merging);
+        for (size_t i = 0; i < all.size(); ++i) all[i] |= bloom[i];
+    });
+    return all;
 }
 }

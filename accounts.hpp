@@ -106,6 +106,19 @@ public:
         return result;
     }
     bool is_fork() const { return base || source; }
+    // Without history or a source, peek() changes nothing, and several threads may call it.
+    bool can_share() const { return !source && undone.empty(); }
+    // Like find(), but it does not copy a confirmed account into the fork. Null when absent.
+    const Account* peek(const Address& key) const {
+        if (!can_share()) {
+            const auto it = lookup(key);
+            return it == entries.end() ? nullptr : &it->second;
+        }
+        if (const auto it = entries.find(key); it != entries.end()) return &it->second;
+        if (!base) return nullptr;
+        const auto saved = base->find(key);
+        return saved == base->end() ? nullptr : &saved->second;
+    }
     void commit_to(Accounts& target) {
         for (auto& [key, value] : entries) target.entries.insert_or_assign(key, std::move(value));
     }
@@ -127,7 +140,7 @@ public:
 };
 std::optional<Accounts> read_accounts(const boost::json::object& alloc);
 boost::json::object write_accounts(const Accounts& accounts);
-StateTree::Batch changes(const Accounts& before, const Accounts& after);
+StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned threads = 1);
 // When `after` is a fork, only the accounts it has loaded are compared, and `before` may be what it is a fork of.
 Undo undo(const Accounts& before, const Accounts& after);
 }

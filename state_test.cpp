@@ -109,8 +109,38 @@ static bool snapshots() {
     return again && again->root() == state.root();
 }
 
+// One key at a time never completes a twig at once, so it checks the way over whole twigs.
+static bool threads() {
+    StateTree each(true), whole(true), many(true);
+    for (uint64_t round = 0; round < 4; ++round) {
+        StateTree::Batch batch;
+        for (uint64_t i = 0; i < 7000; ++i) {
+            auto hash = StateTree::key(little((i * 7919 + round * 3001) % 20'000));
+            if ((i + round) % 9) batch[hash] = Data(1 + i % 90, static_cast<unsigned char>(round + i));
+            else batch[hash] = std::nullopt;
+        }
+        for (const auto& change : batch) each.apply({change});
+        auto undo = whole.apply_reversible(batch);
+        const auto root = whole.root();
+        if (!whole.rollback(std::move(undo))) return false;
+        whole.apply(batch);
+        auto fork = many.fork();
+        fork.apply(batch, 8);
+        if (fork.root(8) != root) return false;
+        fork.commit_to(many);
+        if (each.root() != root || whole.root() != root || many.root(3) != root || each.slots() != many.slots() ||
+            each.live() != many.live() || each.live() != whole.live()) return false;
+        // Later batches start from compact proofs as well.
+        if (round % 2) {
+            const auto bytes = each.snapshot();
+            if (whole.snapshot() != bytes || many.snapshot() != bytes) return false;
+        }
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2 || !reversible_batches() || !snapshots()) return 1;
+    if (argc != 2 || !reversible_batches() || !threads() || !snapshots()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;

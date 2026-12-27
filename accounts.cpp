@@ -1,4 +1,5 @@
 #include "accounts.hpp"
+#include "parallel.hpp"
 #include <algorithm>
 #include <boost/algorithm/hex.hpp>
 
@@ -50,10 +51,15 @@ static Hash slot_key(const Address& address, const Hash& slot) {
     return StateTree::key(key);
 }
 
-StateTree::Batch changes(const Accounts& before, const Accounts& after) {
-    StateTree::Batch batch;
+StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned threads) {
     const Account empty;
-    auto diff = [&](const Address& address, const Account& old, const Account& now) {
+    std::vector<std::pair<const Address*, const Account*>> touched;
+    touched.reserve(after.size());
+    for (const auto& [address, account] : after) touched.emplace_back(&address, account.empty() ? &empty : &account);
+    for (const auto& [address, account] : before)
+        if (!after.contains(address)) touched.emplace_back(&address, &empty);
+    using Leaves = std::vector<std::pair<Hash, std::optional<Data>>>;
+    auto diff = [](Leaves& batch, const Address& address, const Account& old, const Account& now) {
         const auto start = batch.size();
         // Walk the two ordered slot maps once.
         auto prior = old.storage.begin();
@@ -64,21 +70,29 @@ StateTree::Batch changes(const Accounts& before, const Accounts& after) {
             const auto from = prior != old.storage.end() && prior->first == key ? (prior++)->second : Hash{};
             const auto to = current != now.storage.end() && current->first == key ? (current++)->second : Hash{};
             if (from == to) continue;
-            if (to == Hash{}) batch.emplace(slot_key(address, key), std::nullopt);
-            else batch.emplace(slot_key(address, key), Data(to.begin(), to.end()));
+            if (to == Hash{}) batch.emplace_back(slot_key(address, key), std::nullopt);
+            else batch.emplace_back(slot_key(address, key), Data(to.begin(), to.end()));
         }
         // V3 rewrites the account leaf even when only a slot changed.
         if (batch.size() == start && old.balance == now.balance &&
             old.nonce == now.nonce && old.code == now.code) return;
-        if (now.empty()) batch.emplace(StateTree::key(address), std::nullopt);
-        else batch.emplace(StateTree::key(address), encode(now));
+        if (now.empty()) batch.emplace_back(StateTree::key(address), std::nullopt);
+        else batch.emplace_back(StateTree::key(address), encode(now));
     };
-    for (const auto& [address, account] : after) {
-        auto it = before.find(address);
-        diff(address, it == before.end() ? empty : it->second, account.empty() ? empty : account);
-    }
-    for (const auto& [address, account] : before)
-        if (!after.contains(address)) diff(address, account, empty);
+    constexpr size_t step = 64;
+    std::vector<Leaves> parts((touched.size() + step - 1) / step);
+    in_parallel(touched.size(), step, before.can_share() ? threads : 1, [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i) {
+            const auto [address, now] = touched[i];
+            const auto* old = before.peek(*address);
+            diff(parts[from / step], *address, old ? *old : empty, *now);
+        }
+    });
+    Leaves all;
+    for (auto& part : parts) std::ranges::move(part, std::back_inserter(all));
+    std::ranges::sort(all, {}, &Leaves::value_type::first);
+    StateTree::Batch batch;
+    for (auto& leaf : all) batch.emplace_hint(batch.end(), std::move(leaf));
     return batch;
 }
 

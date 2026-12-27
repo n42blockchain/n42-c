@@ -58,7 +58,7 @@ static void log_failure(const Header& h, std::string_view transaction, std::stri
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child, codec::Data* journal, std::vector<size_t>* refused, std::span<const Signed> senders,
-    Header* next) {
+    Header* next, unsigned threads) {
     if (!senders.empty() && senders.size() != raw.size()) throw std::logic_error("senders of another block");
     BlockResult result;
     auto fail = [&](const Header& offending, std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
@@ -98,9 +98,9 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     std::future<decltype(Header::bloom)> bloom;
     if (next) {
         receipts = std::async(std::launch::async, [&] { return receipts_root(result.receipts); });
-        bloom = std::async(std::launch::async, [&] { return logs_bloom(result.receipts); });
+        bloom = std::async(std::launch::async, [&] { return logs_bloom(result.receipts, threads); });
     }
-    auto writes = changes(accounts, staged);
+    auto writes = changes(accounts, staged, threads);
     if (child) {
         auto undo = state.apply_reversible(writes);
         if (child->state_root != state.root()) {
@@ -108,9 +108,9 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
             return fail(*child, "state root mismatch");
         }
         if (journal) codec::append(*journal, encode_batch(writes));
-    } else state.apply(writes);
+    } else state.apply(writes, threads);
     if (next) {
-        next->state_root = state.root();
+        next->state_root = state.root(threads);
         next->used = result.used;
         next->requests_hash = result.requests;
         next->receipts_root = receipts.get();
@@ -206,13 +206,14 @@ struct ProfileVoter::Executions {
     // Empty raw data stands for a checked block.
     std::shared_ptr<const One> run(const Header& h, Bytes bytes, const Accounts& accounts, const StateTree& state,
         uint64_t chain, std::span<const Data> raw, std::span<const Reward> paid, std::span<const Signed> senders) {
-        if (h.state_root != state.root()) return {};
+        if (h.state_root != state.root(threads)) return {};
         if (auto one = find(bytes)) {
             ++count.reused;
             return one;
         }
         auto one = std::make_shared<One>(One{h, {}, accounts, state});
-        auto result = execute_block(one->accounts, one->state, h, chain, raw, paid, nullptr, nullptr, nullptr, senders, &one->next);
+        auto result = execute_block(one->accounts, one->state, h, chain, raw, paid, nullptr, nullptr, nullptr, senders,
+                                    &one->next, threads);
         if (!result) return {};
         one->bytes.assign(bytes.begin(), bytes.end());
         one->receipts = std::move(result->receipts);
@@ -1869,7 +1870,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         }
         done = execute_block(build.vm->accounts, build.vm->state, *header, local.chain_id, transactions,
                              rewards, nullptr, nullptr, &refused, senders,
-                             executions ? &after : nullptr);
+                             executions ? &after : nullptr, executions ? executions->threads : 1);
         const bool valid = done.has_value();
         if (!valid || !refused.empty()) {
             if (picked.empty()) return {};

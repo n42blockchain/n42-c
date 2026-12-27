@@ -99,6 +99,10 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < combined.size(); ++i) combined[i] |= expected[i];
     }
     if (transfers.size() != 2 || logs_bloom(transfers) != combined) return 1;
+    std::vector<Receipt> many(1000);
+    many[0] = transfers[0];
+    many[999] = transfers[1];
+    if (logs_bloom(many, 4) != combined) return 1;
     std::cout << roots << " V2 roots and 2 transfer blooms\n";
     return roots != 10 || !checked_body;
 }
