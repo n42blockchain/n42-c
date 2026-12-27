@@ -781,7 +781,7 @@ openssl rand -hex 32 > jwt.hex
 n42-c-eth genesis.json jwt.hex 127.0.0.1 8551 8545
 ```
 
-The genesis file has go-ethereum's layout with `amsterdamTime` and `blobSchedule`. The files of N42 chains are refused, and `n42-c` refuses Ethereum's. The first port takes the Engine API and needs the JWT secret. The second takes `eth_` queries and transactions without a token. `eth_call`, gas estimates and traces are not available.
+The genesis file has go-ethereum's layout with `amsterdamTime` and `blobSchedule`. The files of N42 chains are refused, and `n42-c` refuses Ethereum's. The first port takes the Engine API and needs the JWT secret. Files of encoded blocks can follow the ports. The program imports them before it opens the ports, and leaves out the rest of a file after a block that it refuses. The second takes `eth_` queries and transactions without a token. `eth_call`, gas estimates and traces are not available.
 
 The program has no peer-to-peer network and stores nothing on disk. All blocks and states are in memory and are gone when it stops.
 

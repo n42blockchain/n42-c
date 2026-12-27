@@ -121,8 +121,19 @@ static json::object status(std::string_view name, const Hash* valid = nullptr, s
     return out;
 }
 
-static RpcBlock query_block(const EthHeader& h, size_t size, std::vector<Data> transactions, std::vector<Receipt> receipts,
-                            json::array withdrawals, Undo undo, Fee blob_fee) {
+static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo undo, Fee blob_fee) {
+    json::array withdrawals;
+    for (Bytes item : body.withdrawals) {
+        auto fields = *take(item, true);
+        auto next = [&] {
+            Fee out = 0;
+            const auto digits = *take(fields);
+            for (auto byte : digits) out = (out << 8) | byte;
+            return text(out);
+        };
+        const auto index = next(), validator = next(), address = hex(*take(fields)), amount = next();
+        withdrawals.push_back({{"index", index}, {"validatorIndex", validator}, {"address", address}, {"amount", amount}});
+    }
     Header values{};
     values.hash = h.hash;
     values.parent = h.parent;
@@ -140,12 +151,12 @@ static RpcBlock query_block(const EthHeader& h, size_t size, std::vector<Data> t
         {"withdrawalsRoot", hex(h.withdrawals_root)}, {"blobGasUsed", text(h.blobs_used)}, {"excessBlobGas", text(h.excess_blobs)},
         {"parentBeaconBlockRoot", hex(h.beacon_root)}, {"requestsHash", hex(h.requests_hash)},
         {"blockAccessListHash", hex(h.access_hash)}, {"slotNumber", text(h.slot)}, {"withdrawals", std::move(withdrawals)}};
-    return {values, size, std::move(transactions), {}, std::move(receipts), std::move(undo), std::move(shown), blob_fee};
+    return {values, size, std::move(body.transactions), {}, std::move(body.receipts), std::move(undo), std::move(shown), blob_fee};
 }
 
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule)
   : chosen{genesis.hash, {}, {}}, chain(id), blobs(std::move(schedule)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
-    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), query_block(genesis, 0, {}, {}, {}, {}, 0)});
+    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), query_block(genesis, 0, {}, {}, 0)});
     show_head();
 }
 
@@ -206,14 +217,8 @@ json::object EthEngine::new_payload(const json::array& params) {
     for (const auto& item : params[1].get_array()) hashes.push_back(fixed(item));
 
     if (keccak(block) != hash) return status("INVALID", nullptr, "block hash");
-    std::vector<Hash> carried;
     Data body;
-    for (const auto& raw : transactions) {
-        append(body, !raw.empty() && raw.front() >= 0xc0 ? raw : rlp(raw));
-        if (raw.empty() || raw.front() != 3) continue;
-        if (const auto tx = decode_transaction(raw, chain, UINT64_MAX, true))
-            carried.insert(carried.end(), tx->blobs.begin(), tx->blobs.end());
-    }
+    for (const auto& raw : transactions) append(body, !raw.empty() && raw.front() >= 0xc0 ? raw : rlp(raw));
 
     std::lock_guard lock(mutex);
     if (blocks.contains(hash)) return status("VALID", &hash);
@@ -230,21 +235,50 @@ json::object EthEngine::new_payload(const json::array& params) {
     Data paid_items;
     for (const auto& item : withdrawals) append(paid_items, item);
     append(block, list(paid_items));
-    auto state = std::make_shared<Accounts>(*before->second.state);
+    return add_block(before->second, hash, list(block), &hashes);
+}
+
+json::object EthEngine::add_block(const Block& parent, const Hash& hash, Bytes raw, const std::vector<Hash>* blob_hashes) {
+    auto state = std::make_shared<Accounts>(*parent.state);
     std::string reason;
-    std::vector<Receipt> receipts;
-    const auto raw = list(block);
-    const auto header = import_eth_block(*state, before->second.header, chain, blobs, raw, reason, &receipts);
-    // The hashes are not part of the block. The same payload may come again with the right ones.
-    if (header && carried != hashes) return status("INVALID", nullptr, "blob hashes");
+    EthBody body;
+    const auto header = import_eth_block(*state, parent.header, chain, blobs, raw, reason, &body);
     if (!header) {
-        refused.emplace(hash, parent);
-        return status("INVALID", &parent, reason);
+        refused.emplace(hash, parent.header.hash);
+        return status("INVALID", &parent.header.hash, reason);
     }
-    auto stored = query_block(*header, raw.size(), std::move(transactions), std::move(receipts), p.at("withdrawals").get_array(),
-                            undo(*before->second.state, *state), eth_blob_fee(blobs, *header));
+    std::vector<Hash> carried;
+    for (const auto& one : body.transactions) {
+        if (one.front() != 3) continue;
+        const auto tx = decode_transaction(one, chain, UINT64_MAX, true);
+        carried.insert(carried.end(), tx->blobs.begin(), tx->blobs.end());
+    }
+    // The hashes are not part of the block. The same payload may come again with the right ones.
+    if (blob_hashes && carried != *blob_hashes) return status("INVALID", nullptr, "blob hashes");
+    auto stored = query_block(*header, raw.size(), std::move(body), undo(*parent.state, *state), eth_blob_fee(blobs, *header));
     blocks.emplace(hash, Block{*header, std::move(state), std::move(stored)});
     return status("VALID", &hash);
+}
+
+std::string EthEngine::import(Bytes raw) {
+    auto input = raw;
+    auto fields = take(input, true);
+    auto head = fields ? *fields : Bytes{};
+    if (!fields || !take(*fields, true)) return "block encoding";
+    head = head.first(head.size() - fields->size());
+    const auto header = read_eth_header(head, EthFork::Amsterdam);
+    if (!header) return "header encoding";
+    std::lock_guard lock(mutex);
+    if (blocks.contains(header->hash)) return {};
+    const auto parent = blocks.find(header->parent);
+    if (parent == blocks.end()) return "unknown parent";
+    const auto result = add_block(parent->second, header->hash, raw, nullptr);
+    if (result.at("status") != "VALID") return std::string(result.at("validationError").get_string());
+    if (header->number > blocks.at(chosen.head).header.number) {
+        chosen.head = header->hash;
+        show_head();
+    }
+    return {};
 }
 
 json::object EthEngine::update_forkchoice(const json::array& params, bool amsterdam) {

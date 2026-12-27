@@ -46,6 +46,9 @@ private:
     std::string start_payload(const boost::json::object& attributes);
     boost::json::object get_payload(const boost::json::array& params);
     boost::json::value send_transaction(const boost::json::array& params);
+    // Runs a block after a known parent and keeps it. The hashes are those of its blobs, when the caller names them.
+    boost::json::object add_block(const Block& parent, const codec::Hash& hash, codec::Bytes raw,
+                                  const std::vector<codec::Hash>* blob_hashes);
     void forget_final();
     void show_head();
     // Whether the first block is the second one or an ancestor of it.
@@ -55,6 +58,8 @@ public:
     EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t chain, EthSchedule blobs);
     // Without the Engine API on a public port.
     std::string answer(std::string_view request, bool trusted = true);
+    // Takes an encoded block without a consensus client. The highest one becomes the head. Returns why it is refused, or nothing.
+    std::string import(codec::Bytes raw);
     // As the last applied update left it.
     Forkchoice forkchoice();
     // The block of that height on the chain of the head.

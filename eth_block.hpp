@@ -15,12 +15,18 @@ using EthSchedule = std::vector<EthBlobs>; // Not empty, oldest first.
 // Keccak Merkle Patricia root of the whole state.
 codec::Hash eth_state_root(const Accounts& accounts);
 
+struct EthBody {
+    std::vector<codec::Data> transactions;
+    std::vector<codec::Data> withdrawals; // Encoded items.
+    std::vector<Receipt> receipts;
+};
+
 // Checks an Amsterdam block in full against its parent, executes it and commits the result to the accounts.
 // A refused block leaves them untouched and names the first rule it breaks.
 // Transaction errors have the names of the Ethereum execution specs.
 std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& parent, uint64_t chain,
                                           const EthSchedule& schedule, codec::Bytes raw, std::string& reason,
-                                          std::vector<Receipt>* receipts = nullptr);
+                                          EthBody* body = nullptr);
 
 SenderState eth_sender(const Accounts& accounts, const Address& address);
 

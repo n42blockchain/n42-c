@@ -26,8 +26,8 @@ static uint16_t port(std::string_view text) {
 
 // An Ethereum execution client. It shares no directory, port or key with n42-c, and keeps everything in memory.
 int main(int argc, char** argv) try {
-    if (argc != 6) {
-        std::cerr << "Usage: n42-c-eth GENESIS JWT_SECRET_FILE ADDRESS ENGINE_PORT RPC_PORT\n";
+    if (argc < 6) {
+        std::cerr << "Usage: n42-c-eth GENESIS JWT_SECRET_FILE ADDRESS ENGINE_PORT RPC_PORT [BLOCKS_FILE...]\n";
         return 2;
     }
     const auto document = parse_genesis_json(read_file(argv[1]));
@@ -48,6 +48,18 @@ int main(int argc, char** argv) try {
     sigaddset(&ends, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &ends, nullptr);
     EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs));
+    for (int i = 6; i < argc; ++i) {
+        const auto text = read_file(argv[i]);
+        codec::Bytes left(reinterpret_cast<const unsigned char*>(text.data()), text.size());
+        while (!left.empty()) {
+            const auto block = left;
+            const bool list = codec::take(left, true).has_value();
+            const auto wrong = list ? node.import(block.first(block.size() - left.size())) : "block encoding";
+            if (wrong.empty()) continue;
+            std::cerr << "refused a block of " << argv[i] << ": " << wrong << '\n';
+            break; // The rest of this file follows it.
+        }
+    }
     const HttpServer trusted([&](std::string_view text) { return node.answer(text); }, port(argv[4]), argv[3], engine);
     const HttpServer open([&](std::string_view text) { return node.answer(text, false); }, port(argv[5]), argv[3]);
     std::cout << "engine=" << trusted.port() << " rpc=" << open.port() << std::endl;
