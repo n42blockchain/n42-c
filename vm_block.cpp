@@ -638,7 +638,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     blst_p2 aggregate{};
     if (blst_aggregate_in_g2(&aggregate, &aggregate, signature.data()) != BLST_SUCCESS) return {};
     tc[114 + index / 8] |= 1u << (index % 8);
-    PeerSocket* source = nullptr;
+    PeerSocket* source = nullptr; // Of a highest certificate that is not locked yet.
     Hash hash{};
     Data block;
     for (unsigned count = 1; count < quorum_size(keys.size());) {
@@ -673,18 +673,15 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 (bare.size() >= 25 && load_little_u64(bare.data() + 17) > highest);
         });
         if (!item) return {};
+        block.clear(); // It belongs to the certificate of the last message.
         auto* sender_peer = &item->source.get();
         // B+ ends at local timeout. Recheck held proofs against the durable CommitVote body.
-        if (item->held_view == current && block.empty()) block = local.locked_block(current, true);
+        if (item->held_view == current) block = local.locked_block(current, true);
         auto decoded = decode_consensus_gossip(item->packet);
         Bytes bare = item->decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
         if (refuses_message(bare)) continue;
         auto view = load_little_u64(bare.data() + 5);
-        auto skip = [&] {
-            if (!skip_gap(sender_peer)) return false;
-            block.clear(); // It belongs to that certificate.
-            return true;
-        };
+        auto skip = [&] { return skip_gap(sender_peer); };
         if (!advancing_tc(bare, current, tenure, epoch_length).empty()) {
             auto next = handle_gossip(item->packet, [&](const Hash& parent) {
                 return sender_peer->proposal_block(lookup_stream, parent);
@@ -710,6 +707,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             if (!read_field(tail, high_qc) || high_qc.size() < 8) return drop_route(sender_peer);
             highest = load_little_u64(high_qc.data());
             high.assign(high_qc.begin(), high_qc.end());
+            source = nullptr;
             continue;
         }
         if (bare[0] == 4) {
@@ -729,6 +727,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             if (*next > current) return TimeoutResult{*next, {}};
             highest = view;
             high.assign(qc.begin(), qc.end());
+            source = nullptr;
             continue;
         }
         if (bare[0] == 1 || bare[0] == 7) {
@@ -749,6 +748,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 // AM48 §1.2: the handler persisted the highest proof. Keep collecting Timeout shares.
                 highest = load_little_u64(proposal_qc.data());
                 high = std::move(proposal_qc);
+                source = nullptr;
                 continue;
             }
             if (jump->view <= current) return drop_route(sender_peer);
@@ -799,7 +799,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             if (block.empty() && highest > finalized) block = local.locked_block(cert->block);
             highest = cert->view;
             high.assign(qc.begin(), qc.end());
-            source = &item->source.get();
+            source = sender_peer;
             hash = cert->block;
             // AM48 1.2: adopt a higher QC before waiting for another sender.
             if (count < quorum_size(keys.size())) {
@@ -808,6 +808,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 if (!next && skip()) continue;
                 if (!next) return drop_route(sender_peer);
                 if (*next > current) return keep() ? std::optional(TimeoutResult{*next, {}}) : drop_route(sender_peer);
+                source = nullptr;
             }
         }
         if (!keep()) return drop_route(sender_peer);

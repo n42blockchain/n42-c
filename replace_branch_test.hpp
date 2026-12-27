@@ -118,6 +118,45 @@
             return 0;
         };
         {
+            // After a cut, one peer brings Prepared for a block, then another a later certificate for a different one.
+            struct Later { const char* name; Data message; const Data &block, &qc; uint64_t next; };
+            const auto old_id = block_header(old)->hash;
+            for (const auto& [name, later, body, high_qc, next] : {
+                     Later{"prepared", encode_consensus_gossip(packet(4, old_id, old_qc, {}, {}, 10)), old, old_qc, 11},
+                     Later{"new-view", new_view(20, timeout(10, old_qc)), old, old_qc, 20},
+                     Later{"proposal", encode_consensus_gossip(offer), rival, high, 21}}) {
+                auto member = seat(2, std::string("after-prepared-") + name);
+                CHECK(fs::create_directory(member.directory) && member.initialize({}));
+                ProfileVoter voter(member, chain);
+                int links[2][2];
+                for (auto& link : links) CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                PeerSocket a(links[0][0], zero.hash), b(links[1][0], zero.hash);
+                auto send = [&](PeerSocket& client, int fd, const Data& message, const Data& block) {
+                    PeerSocket remote(fd);
+                    CHECK(!subscribe(client, remote, fd));
+                    Data response{0};
+                    append(response, Bytes(zero.hash).first(4));
+                    chunk(response, block);
+                    CHECK(remote.send_all(frame(2, 0, publication(topic, message))) && remote.send_all(frame(7, 2, hello)) &&
+                          remote.send_all(frame(7, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) && remote.send_all(frame(7, 4, response)));
+                    return 0;
+                };
+                CHECK(!send(a, links[0][1], encode_consensus_gossip(packet(4, first_hash, low, {}, {}, 1)), first));
+                CHECK(!send(b, links[1][1], later, body));
+                std::array routes{std::ref(a), std::ref(b)};
+                a.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                secret = keys[2];
+                auto jump = voter.timeout_peers(routes, 7, 1, sign);
+                CHECK(!a.disconnected && !b.disconnected);
+                CHECK(jump && jump->view == next);
+                CHECK(voter.reserve_timeout(next).value().high_qc == high_qc);
+                for (auto& link : links) {
+                    close(link[0]);
+                    close(link[1]);
+                }
+            }
+        }
+        {
             // Six links stay open while a member at view 10 waits for the TC leading to view 40.
             auto member = seat(6, "behind");
             CHECK(fs::create_directory(member.directory) && member.initialize({}));
