@@ -29,6 +29,7 @@ std::optional<Address> recover_authority(const Authorization& a);
 std::optional<Address> recover_sender(const Transaction& tx);
 
 // Decode the signed envelope and check C1-C6 shape and limits. Signatures are not verified.
-// Blob transactions are refused unless allowed.
-std::optional<Transaction> decode_transaction(codec::Bytes raw, uint64_t chain, uint64_t block_limit, bool blobs = false);
+// Blob transactions are refused unless allowed. A refusal gives its name in the Ethereum execution specs, if it has one.
+std::optional<Transaction> decode_transaction(codec::Bytes raw, uint64_t chain, uint64_t block_limit, bool blobs = false,
+                                              std::string_view* reason = nullptr);
 }

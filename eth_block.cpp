@@ -95,7 +95,7 @@ static bool read_withdrawals(Bytes input, std::vector<Data>& items, std::vector<
 }
 
 std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& parent, uint64_t chain,
-                                          const EthBlobs& blobs, Bytes raw, std::string_view& reason) {
+                                          const EthSchedule& schedule, Bytes raw, std::string& reason) {
     auto fail = [&](std::string_view why) -> std::optional<EthHeader> {
         reason = why;
         return {};
@@ -114,9 +114,11 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
     if (!eth_header_follows(parent, *h)) return fail(h->used > h->limit ? "gas used" : "header");
     if (next_fee(parent.fee, parent.used, parent.limit) != h->fee || h->fee > UINT64_MAX) return fail("base fee");
 
-    const state::BlobParams schedule{blobs.target, blobs.max, blobs.fraction};
-    if (h->excess_blobs != state::calc_excess_blob_gas(EVMC_AMSTERDAM, schedule, parent.blobs_used, parent.excess_blobs,
-            uint64_t(parent.fee), state::compute_blob_gas_price(schedule, parent.excess_blobs)))
+    auto blobs = schedule.front();
+    for (const auto& entry : schedule) if (entry.since <= h->time) blobs = entry;
+    const state::BlobParams limits{blobs.target, blobs.max, blobs.fraction};
+    if (h->excess_blobs != state::calc_excess_blob_gas(EVMC_AMSTERDAM, limits, parent.blobs_used, parent.excess_blobs,
+            uint64_t(parent.fee), state::compute_blob_gas_price(limits, parent.excess_blobs)))
         return fail("excess blob gas");
 
     std::vector<Data> transactions, items;
@@ -136,8 +138,8 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
     env.fee = h->fee;
     const WorldView before(accounts, env);
     BlockAccess access{before, {}, 0};
-    BlockRules rules{h->slot, h->prev_randao, true, state::max_blob_gas_per_block(schedule), {}, &access};
-    const auto blob_fee = state::compute_blob_gas_price(schedule, h->excess_blobs);
+    BlockRules rules{h->slot, h->prev_randao, true, state::max_blob_gas_per_block(limits), {}, &access};
+    const auto blob_fee = state::compute_blob_gas_price(limits, h->excess_blobs);
     import_bits(rules.blob_fee, &blob_fee[0], &blob_fee[0] + 4, 64, false);
 
     auto staged = accounts;
@@ -148,7 +150,7 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
         ++access.index;
         std::string why;
         auto receipt = execute_contract(staged, gas, env, chain, transaction, &why, nullptr, rules);
-        if (!receipt) return fail(why == "malformed deposit event" ? "deposit event" : "transaction");
+        if (!receipt) return fail(why == "malformed deposit event" ? "deposit event" : why.empty() ? "transaction" : why);
         receipts.push_back(std::move(*receipt));
     }
     ++access.index;

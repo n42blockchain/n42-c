@@ -76,7 +76,7 @@ static bool access_list(Bytes& input, Transaction& tx) {
 
 static bool blob_hashes(Bytes& input, Transaction& tx) {
     auto entries = take(input, true);
-    if (!entries || entries->empty()) return false;
+    if (!entries) return false;
     while (!entries->empty())
         if (!fixed(*entries, tx.blobs.emplace_back())) return false;
     return true;
@@ -84,7 +84,7 @@ static bool blob_hashes(Bytes& input, Transaction& tx) {
 
 static bool authorizations(Bytes& input, Transaction& tx) {
     auto entries = take(input, true);
-    if (!entries || entries->empty()) return false;
+    if (!entries) return false;
     while (!entries->empty()) {
         auto e = take(*entries, true);
         auto& a = tx.authorizations.emplace_back();
@@ -94,7 +94,11 @@ static bool authorizations(Bytes& input, Transaction& tx) {
     return true;
 }
 
-std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_t block_limit, bool blobs) {
+std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_t block_limit, bool blobs, std::string_view* reason) {
+    auto refuse = [&](std::string_view name) -> std::optional<Transaction> {
+        if (reason) *reason = name;
+        return {};
+    };
     if (raw.empty()) return {};
     Transaction tx{};
     if (raw.front() < 0xc0) {
@@ -106,21 +110,34 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
     if (!fields || !raw.empty()) return {};
     Bytes f = *fields;
     tx.chain = chain;
-    if (tx.type && (!integer(f, *tx.chain) || *tx.chain != chain)) return {};
-    if (!integer(f, tx.nonce) || tx.nonce == UINT64_MAX || !integer(f, tx.tip, 16)) return {};
+    if (tx.type && !integer(f, *tx.chain)) return {};
+    if (*tx.chain != chain) return refuse("TransactionException.INVALID_CHAINID");
+    if (!integer(f, tx.nonce)) return {};
+    if (tx.nonce == UINT64_MAX) return refuse("TransactionException.NONCE_IS_MAX");
+    if (!integer(f, tx.tip, 16)) return refuse("TransactionException.GASLIMIT_PRICE_PRODUCT_OVERFLOW");
     if (tx.type < 2) tx.fee = tx.tip;
-    else if (!integer(f, tx.fee, 16) || tx.fee < tx.tip) return {};
-    if (!integer(f, tx.gas, 4) || tx.gas > block_limit) return {};
+    else if (!integer(f, tx.fee, 16)) return refuse("TransactionException.GASLIMIT_PRICE_PRODUCT_OVERFLOW");
+    else if (tx.fee < tx.tip) return refuse("TransactionException.PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS");
+    if (!integer(f, tx.gas, 4)) return refuse("TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM");
+    if (tx.gas > block_limit) return refuse("TransactionException.GAS_ALLOWANCE_EXCEEDED");
 
     auto to = take(f);
     if (!to || (!to->empty() && to->size() != 20)) return {};
     if (!to->empty()) std::ranges::copy(*to, tx.to.emplace().begin());
     if (!integer(f, tx.value)) return {};
     auto data = take(f);
-    if (!data || (!tx.to && data->size() > 131072)) return {};
+    if (!data) return {};
+    if (!tx.to && data->size() > 131072) return refuse("TransactionException.INITCODE_SIZE_EXCEEDED");
     if (tx.type && !access_list(f, tx)) return {};
-    if (tx.type == 3 && (!tx.to || !integer(f, tx.blob_fee) || !blob_hashes(f, tx))) return {};
-    if (tx.type == 4 && (!tx.to || !authorizations(f, tx))) return {};
+    if (tx.type == 3) {
+        if (!tx.to) return refuse("TransactionException.TYPE_3_TX_CONTRACT_CREATION");
+        if (!integer(f, tx.blob_fee) || !blob_hashes(f, tx)) return {};
+        if (tx.blobs.empty()) return refuse("TransactionException.TYPE_3_TX_ZERO_BLOBS");
+    }
+    if (tx.type == 4) {
+        if (!tx.to) return refuse("TransactionException.TYPE_4_TX_CONTRACT_CREATION");
+        if (!authorizations(f, tx)) return {};
+    }
 
     const auto unsigned_fields = fields->first(fields->size() - f.size());
     Fee v;
@@ -131,11 +148,13 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
             v -= 27;
         } else {
             const Fee base = Fee(chain) * 2 + 35;
-            if (v < base) return {};
+            if (v >= 35 && (v < base || v > base + 1)) return refuse("TransactionException.INVALID_CHAINID");
+            if (v < base) return refuse("TransactionException.INVALID_SIGNATURE_VRS");
             v -= base;
         }
     }
-    if (v > 1 || !tx.r || !tx.s) return {};
+    if (v > 1 || !tx.r || !tx.s) return refuse("TransactionException.INVALID_SIGNATURE_VRS");
+    if (tx.type == 4 && tx.authorizations.empty()) return refuse("TransactionException.TYPE_4_EMPTY_AUTHORIZATION_LIST");
     tx.parity = static_cast<uint8_t>(v);
     // Preserve the canonical field bytes, replacing v,r,s with the EIP-155 suffix only for protected legacy.
     Data message;

@@ -25,7 +25,14 @@ int main(int argc, char** argv) {
                 std::cerr << failure << '\n';
             }};
             try {
-                if (test.contains("blocks")) {
+                if (test.contains("engineNewPayloads")) {
+                    if (!profile) throw UnsupportedTestFeature("engine");
+                    for (const auto& payload : test.at("engineNewPayloads")) {
+                        if (payload.contains("validationError")) ++invalid;
+                        else ++valid;
+                    }
+                    native::engine(test);
+                } else if (test.contains("blocks")) {
                     for (const auto& block : test.at("blocks")) {
                         if (block.contains("expectException")) ++invalid;
                         else ++valid;

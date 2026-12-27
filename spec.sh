@@ -13,25 +13,33 @@ if [ ! -f fixtures.tar.gz ]; then
 fi
 echo '46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24  fixtures.tar.gz' | shasum -a 256 -c -
 ulimit -s 65520
-tar -xzf fixtures.tar.gz fixtures/blockchain_tests/for_amsterdam fixtures/state_tests/for_amsterdam
-status=0
-if [ "${1-}" = --native ]; then
-    : >native.summary
-    : >native.cases
+if [ "${1-}" != --native ]; then
+    tar -xzf fixtures.tar.gz fixtures/blockchain_tests/for_amsterdam fixtures/state_tests/for_amsterdam
+    status=0
+    for suite in blockchain_tests state_tests; do
+        ./spec_test fixtures/$suite/for_amsterdam || status=$?
+    done
+    exit "$status"
 fi
-for suite in blockchain_tests state_tests; do
-    dir=fixtures/$suite/for_amsterdam
-    if [ "${1-}" = --native ]; then
-        ./spec_test "$dir" "$@" >>native.summary 2>>native.cases || [ "$?" -eq 1 ] || exit 1
-    else
-        ./spec_test "$dir" "$@" || status=$?
-    fi
+suites=
+for suite in state_tests blockchain_tests blockchain_tests_engine; do
+    networks=for_amsterdam
+    # Other blob schedules, and the one fork transition to Amsterdam, which is not supported.
+    [ $suite = state_tests ] || networks="for_amsterdam for_amsterdambpodecrease for_amsterdambpoincrease
+        for_amsterdamtobpodecreaseattime15k for_amsterdamtobpoincreaseattime15k for_bpo2toamsterdamattime15k"
+    for network in $networks; do suites="$suites $suite/$network"; done
 done
-if [ "${1-}" = --native ]; then
-    export LC_ALL=C
-    awk '$1 == "FAIL" {print $NF}' native.cases | sort | uniq -c | awk '{print "different=" $1 " reason=" $2}' >>native.summary
-    sort native.cases | shasum -a 256 | awk '{print "cases=" $1}' >>native.summary
-    cat native.summary
-    diff -u "$expected" native.summary
-fi
-exit "$status"
+tar -xzf fixtures.tar.gz $(printf 'fixtures/%s ' $suites)
+rm -f native.*.summary native.*.cases native.failed
+for suite in state_tests blockchain_tests blockchain_tests_engine; do
+    ./spec_test fixtures/$suite --native >native.$suite.summary 2>native.$suite.cases || [ "$?" -eq 1 ] || echo $suite >>native.failed &
+done
+wait
+[ ! -f native.failed ] || exit 1
+cat native.state_tests.summary native.blockchain_tests.summary native.blockchain_tests_engine.summary >native.summary
+cat native.state_tests.cases native.blockchain_tests.cases native.blockchain_tests_engine.cases >native.cases
+export LC_ALL=C
+awk '$1 == "FAIL" {print $NF}' native.cases | sort | uniq -c | awk '{print "different=" $1 " reason=" $2}' >>native.summary
+sort native.cases | shasum -a 256 | awk '{print "cases=" $1}' >>native.summary
+cat native.summary
+diff -u "$expected" native.summary

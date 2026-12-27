@@ -10,11 +10,16 @@ namespace vmstate = evmone::state;
 
 std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
                                         std::string* reason, evmc_vm* tracer, const BlockRules& rules) {
-    auto tx = decode_transaction(raw, chain, h.limit, rules.blob_limit);
+    std::string_view refusal;
+    auto tx = decode_transaction(raw, chain, h.limit, rules.blob_limit, &refusal);
+    if (!tx && reason) *reason = refusal;
     if (!tx || h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit ||
         gas.blob > rules.blob_limit) return {};
     auto sender = recover_sender(*tx);
-    if (!sender) return {};
+    if (!sender) {
+        if (reason) *reason = "TransactionException.INVALID_SIGNATURE_VRS";
+        return {};
+    }
 
     vmstate::Transaction input{};
     input.type = static_cast<vmstate::Transaction::Type>(tx->type);
