@@ -66,9 +66,18 @@ public:
     }
 };
 
+// Lets changes and other queries in for a while.
+struct Pause {
+    StateLock* lock;
+    explicit Pause(StateLock* l) : lock(l) { if (lock) lock->unlock(); }
+    ~Pause() { if (lock) lock->lock_query(); }
+    Pause(const Pause&) = delete;
+};
+
 class RpcSession;
 struct Touched;
 class Tracer;
+struct CallOutcome;
 
 // JSON-RPC over final blocks. The accounts are those after the newest block. The caller supplies the transport.
 class Rpc {
@@ -96,7 +105,6 @@ public:
 
 private:
     friend class RpcSession;
-    struct Execution;
     struct View;
     struct Query { // An empty place matches anything.
         std::set<Address> addresses;
@@ -140,10 +148,7 @@ private:
     boost::json::value logs(const Query& query, uint64_t first, uint64_t last, Budget& left) const;
     boost::json::value new_filter(const boost::json::object& wanted);
     boost::json::value fees(const boost::json::array& params, Budget& left) const;
-    Execution execute(const boost::json::object& call, const boost::json::value* block, uint64_t gas, Budget& left, Touched* list = {});
-    // On the state of the view, with the values of the header.
-    Execution run(const boost::json::object& call, const Header& head, const BlockRules& rules, View& view, uint64_t gas, Budget& left,
-                  Touched* list = {}, Tracer* tracer = {});
+    CallOutcome execute(const boost::json::object& call, const boost::json::value* block, uint64_t gas, Budget& left, Touched* list = {});
     boost::json::value trace_call(const boost::json::array& params, Budget& left);
     boost::json::value access_list(const boost::json::object& call, const boost::json::value* block, Budget& left);
     uint64_t estimate(const boost::json::object& call, const boost::json::value* block, Budget& left);

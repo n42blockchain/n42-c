@@ -35,8 +35,8 @@ static int run_scripts(EthEngine& node, const std::string& directory) {
     size_t failed = 0, left_out = 0;
     for (const auto& file : files) {
         const auto method = file.parent_path().filename().string();
-        // Not there yet: simulations and blob transactions.
-        if (method == "eth_simulateV1" || file.stem() == "send-blob-tx") {
+        // Not there yet: blob transactions.
+        if (file.stem() == "send-blob-tx") {
             ++left_out;
             continue;
         }
@@ -57,6 +57,21 @@ static int run_scripts(EthEngine& node, const std::string& directory) {
     }
     std::cout << files.size() - left_out - failed << " passed, " << failed << " failed, " << left_out << " left out\n";
     return failed || files.empty();
+}
+
+// The same block again, as calls without signatures.
+static json::object as_calls(const json::object& block) {
+    json::object overrides;
+    for (const auto& [name, field] : {std::pair{"time", "timestamp"}, {"gasLimit", "gasLimit"}, {"feeRecipient", "miner"}, {"prevRandao", "mixHash"},
+                                      {"beaconRoot", "parentBeaconBlockRoot"}, {"withdrawals", "withdrawals"}})
+        if (const auto* value = block.if_contains(field)) overrides[name] = *value;
+    json::array calls;
+    for (const auto& item : block.at("transactions").as_array()) {
+        auto call = item.as_object();
+        if (call.contains("maxFeePerGas")) call.erase("gasPrice");
+        calls.push_back(std::move(call));
+    }
+    return {{"validation", true}, {"blockStateCalls", json::array{json::object{{"blockOverrides", std::move(overrides)}, {"calls", std::move(calls)}}}}};
 }
 
 // The chain of ethereum/execution-apis goes through every fork up to Amsterdam.
@@ -91,7 +106,8 @@ static int import_history(const std::string& directory) {
     auto ask = [&](const std::string& method, const std::string& params) {
         return json::parse(node->answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":" + params + "}", false)).as_object();
     };
-    size_t logs_seen = 0;
+    size_t logs_seen = 0, simulated = 0;
+    const std::string no_ommers(json::string_view(ask("eth_getBlockByNumber", "[\"0x0\",false]").at("result").at("sha3Uncles").as_string()));
     for (size_t i = 0; i < blocks.size(); ++i) {
         const auto number = "\"0x" + Fee(i + 1).str(0, std::ios::hex) + "\"";
         if (codec::unhex(ask("debug_getRawBlock", "[" + number + "]").at("result").as_string()) != blocks[i]) return 1;
@@ -100,6 +116,17 @@ static int import_history(const std::string& directory) {
         const auto receipts = ask("eth_getBlockReceipts", "[" + number + "]").at("result").as_array();
         for (const auto& receipt : receipts)
             if (receipt.as_object().contains("root") != (i + 1 < 9) || receipt.as_object().contains("status") == (i + 1 < 9)) return 1;
+        // A simulation has no rewards for ommers, and no room for the second block.
+        if (i != 1 && shown.at("sha3Uncles") == json::string_view(no_ommers)) {
+            const auto parent = "\"0x" + Fee(i).str(0, std::ios::hex) + "\"";
+            const auto answer = ask("eth_simulateV1", "[" + json::serialize(as_calls(shown)) + "," + parent + "]");
+            if (!answer.contains("result")) return std::cerr << "block " << i + 1 << ' ' << json::serialize(answer) << '\n', 1;
+            const auto again = answer.at("result").at(0).as_object();
+            for (const auto* field : {"stateRoot", "receiptsRoot", "logsBloom", "gasUsed", "withdrawalsRoot", "baseFeePerGas", "blobGasUsed", "excessBlobGas", "blockAccessListHash", "requestsHash"})
+                if (again.contains(field) != shown.contains(field) || (again.contains(field) && again.at(field) != shown.at(field)))
+                    return std::cerr << "simulated block " << i + 1 << ' ' << field << '\n', 1;
+            ++simulated;
+        }
         // The logs in the frames are those of the receipts, in order.
         std::map<std::string, json::object> traced;
         auto collect = [&](auto& self, const json::object& frame) -> void {
@@ -121,7 +148,7 @@ static int import_history(const std::string& directory) {
         }
         if (at != traced.end()) return std::cerr << "more logs in the trace\n", 1;
     }
-    std::cout << logs_seen << " logs in traces\n";
+    std::cout << logs_seen << " logs in traces, " << simulated << " blocks simulated\n";
     // Only a test network lets anybody build blocks.
     if (ask("testing_commitBlockV1", "[{},[]]").at("error").at("code") != -32601) return 1;
     node->open_admin = true;

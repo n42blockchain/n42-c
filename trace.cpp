@@ -43,6 +43,8 @@ json::string number(int64_t value) {
     return number(bytes);
 }
 
+}
+
 const char* describe(evmc_status_code status) {
     switch (status) {
     case EVMC_REVERT: return "execution reverted";
@@ -58,6 +60,7 @@ const char* describe(evmc_status_code status) {
     }
 }
 
+namespace {
 // Logs of a failed call never happened, nor those of the calls inside.
 void drop_logs(json::array& calls) {
     for (auto& call : calls) {

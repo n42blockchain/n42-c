@@ -38,6 +38,35 @@ std::optional<codec::Hash> eth_header_hash(codec::Bytes raw, EthFork fork) {
     return codec::keccak(raw);
 }
 
+codec::Data write_eth_header(const EthHeader& h, EthFork fork) {
+    codec::Data out;
+    auto field = [&](const auto& value) { codec::append(out, codec::rlp(value)); };
+    for (const auto* hash : {&h.parent, &h.ommers}) field(*hash);
+    field(h.maker);
+    for (const auto* hash : {&h.state_root, &h.tx_root, &h.receipts_root}) field(*hash);
+    field(h.bloom);
+    for (auto value : {h.difficulty, h.number, h.limit, h.used, h.time}) field(value);
+    field(h.extra);
+    field(h.prev_randao);
+    field(h.nonce);
+    if (fork >= EthFork::London) {
+        codec::Data fee;
+        if (h.fee) export_bits(h.fee, std::back_inserter(fee), 8);
+        field(fee);
+    }
+    if (fork >= EthFork::Shanghai) field(h.withdrawals_root);
+    if (fork >= EthFork::Cancun) {
+        for (auto value : {h.blobs_used, h.excess_blobs}) field(value);
+        field(h.beacon_root);
+    }
+    if (fork >= EthFork::Prague) field(h.requests_hash);
+    if (fork >= EthFork::Amsterdam) {
+        field(h.access_hash);
+        field(h.slot);
+    }
+    return codec::list(out);
+}
+
 std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork) {
     EthFields fields{};
     if (!parse(raw, fork, &fields)) return {};

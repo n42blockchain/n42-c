@@ -1,10 +1,12 @@
 #pragma once
 #include "accounts.hpp"
 #include "execution.hpp"
+#include "transfer.hpp"
 #include <test/state/bal.hpp>
 #include <test/state/block.hpp>
 #include <test/state/state_diff.hpp>
 #include <test/state/state_view.hpp>
+#include <test/state/transaction.hpp>
 
 namespace n42 {
 inline intx::uint256 word(const Fee& value) {
@@ -73,6 +75,9 @@ struct BlockAccess {
     uint32_t index; // Zero for the first system calls, then the transaction from one, then the end of the block.
     void record(const evmone::state::StateDiff& diff) { builder.record_diff(index, diff, before); }
 };
+
+// Takes the outcome of a transaction into the accounts and the gas of its block.
+Receipt settle(Accounts& accounts, TransferGas& gas, const evmone::state::TransactionReceipt& result, uint64_t blob_gas, const BlockRules& rules);
 
 inline void apply_diff(Accounts& accounts, const evmone::state::StateDiff& diff, bool empty_accounts = false) {
     for (const auto& change : diff.modified_accounts) {

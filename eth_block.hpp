@@ -3,7 +3,9 @@
 #include "eth_header.hpp"
 #include "execution.hpp"
 #include "pool.hpp"
+#include "transfer.hpp"
 #include <evmc/evmc.h>
+#include <functional>
 #include <set>
 
 namespace n42 {
@@ -80,7 +82,7 @@ Fee eth_blob_fee(const EthSchedule& schedule, const EthHeader& h);
 Fee eth_next_blob_fee(const EthSchedule& schedule, const EthHeader& parent, uint64_t time, evmc_revision revision);
 
 struct EthPayload {
-    EthHeader header; // Without the hash and the roots of the lists.
+    EthHeader header;
     std::vector<codec::Data> transactions;
     codec::Data access_list; // From Amsterdam on, as the requests from Prague on.
     std::vector<codec::Data> requests;
@@ -92,4 +94,12 @@ struct EthPayload {
 EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, uint64_t chain, const EthSchedule& schedule,
                            EthHeader values, codec::Bytes withdrawals, const Pool& pool, const EthPast* past = nullptr,
                            const std::vector<codec::Data>* given = nullptr);
+
+// Gives the receipt of a further call in place of a transaction, whose encoding it adds to the body, or none after the last one.
+// The access list of the rules, if any, already has its index.
+using EthCalls = std::function<std::optional<Receipt>(Accounts& accounts, TransferGas& gas, const Header& h, const BlockRules& rules, EthBody& body)>;
+// Completes the header of a block that is only simulated, and commits it to the accounts. The caller sets everything that a block
+// does not get from what it runs. The body has the withdrawals. Throws std::runtime_error.
+void simulate_eth_block(Accounts& accounts, const EthHeader& parent, uint64_t chain, const EthSchedule& schedule, EthHeader& h,
+                        EthBody& body, const EthPast* past, const EthCalls& calls);
 }

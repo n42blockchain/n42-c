@@ -1,4 +1,6 @@
 #include "eth_engine.hpp"
+#include "call.hpp"
+#include "trace.hpp"
 #include "contract.hpp"
 #include "transaction.hpp"
 #include "trie.hpp"
@@ -551,7 +553,11 @@ void EthEngine::show_head() {
         if (!queries) {
             queries = std::make_shared<Queries>(chain, &pool);
             queries->rpc.lock = &mutex;
-            queries->rpc.more = [this](std::string_view method, const json::array& params, const RpcBlock* block) { return more(method, params, block); };
+            queries->rpc.more = [this](std::string_view method, const json::array& params, const RpcBlock* block) { 
+                try { return more(method, params, block); }
+                catch (const EngineError& e) { throw RpcError{e.code, e.text}; }
+                catch (const std::runtime_error& e) { throw RpcError{-32603, e.what()}; }
+            };
         }
         queries->accounts = *state_of(chosen.head);
         for (const auto* block : chain_of_head | std::views::reverse) queries->rpc.add(*block);
@@ -627,6 +633,16 @@ json::object EthEngine::get_payload(const json::array& params, int version) {
 }
 
 // The answer to a call for the payload, and the block.
+static Data encode_block(const EthHeader& h, EthFork layout, const std::vector<Data>& transactions, const Data& withdrawals) {
+    auto block = write_eth_header(h, layout);
+    Data body;
+    for (const auto& raw : transactions) append(body, raw.front() >= 0xc0 ? raw : rlp(raw));
+    append(block, list(body));
+    append(block, list({}));
+    if (layout >= EthFork::Shanghai) append(block, list(withdrawals));
+    return list(block);
+}
+
 std::pair<json::object, Data> EthEngine::build(const Job& job, const std::vector<Data>* given) {
     const auto layout = eth_rules(job.revision).layout;
     const auto withdrawals = encode_withdrawals(job.withdrawals);
@@ -654,21 +670,15 @@ std::pair<json::object, Data> EthEngine::build(const Job& job, const std::vector
         payload["blockAccessList"] = hex(built.access_list);
         payload["slotNumber"] = text(h.slot);
     }
-    const auto header = encode_header(payload, layout, transaction_root(built.transactions), transaction_root(withdrawals),
-                                                    h.beacon_root, h.requests_hash);
-    payload["blockHash"] = hex(keccak(header));
-    Data block = header, body;
-    for (const auto& raw : built.transactions) append(body, raw.front() >= 0xc0 ? raw : rlp(raw));
-    append(block, list(body));
-    append(block, list({}));
-    if (layout >= EthFork::Shanghai) append(block, list(paid));
+    payload["blockHash"] = hex(h.hash);
+    auto block = encode_block(h, layout, built.transactions, paid);
     json::object out{{"executionPayload", std::move(payload)}, {"blockValue", text(built.value)}};
     if (layout >= EthFork::Cancun) {
         out["blobsBundle"] = {{"commitments", json::array()}, {"proofs", json::array()}, {"blobs", json::array()}};
         out["shouldOverrideBuilder"] = false;
     }
     if (layout >= EthFork::Prague) out["executionRequests"] = std::move(requests);
-    return {std::move(out), list(block)};
+    return {std::move(out), std::move(block)};
 }
 
 // Builds a block of exactly these transactions, and takes it as the head when asked to.
@@ -746,6 +756,7 @@ std::optional<json::value> EthEngine::more(std::string_view method, const json::
             out.erase("withdrawals");
             return out;
         }
+        if (method == "eth_simulateV1") return simulate(params, blocks.at(named->header.hash).header);
         const auto& raw = blocks.at(named->header.hash).raw;
         if (method == "eth_getProof") {
             const auto state = state_of(named->header.hash);
@@ -804,6 +815,177 @@ std::optional<json::value> EthEngine::more(std::string_view method, const json::
         return out;
     }
     return {};
+}
+
+namespace {
+struct SimulatedView : CallView {
+    using CallView::CallView;
+    const evmone::state::BlockHashes* hashes{};
+    evmc::bytes32 get_block_hash(int64_t number) const noexcept override { return hashes->get_block_hash(number); }
+};
+
+// As a transaction leaves what it touched.
+void drop_empty(Accounts& accounts, const Address& address, evmc_revision revision) {
+    const auto it = accounts.find(address);
+    if (revision >= EVMC_SPURIOUS_DRAGON && it != accounts.end() && it->second.empty()) accounts.erase(address);
+}
+}
+
+json::array EthEngine::simulate(const json::array& params, EthHeader parent) {
+    constexpr uint64_t most_blocks = 256, spacing = 12;
+    constexpr size_t most_output = 16 << 20;
+    const auto* request = params.empty() ? nullptr : params[0].if_object();
+    if (!request) invalid("expected an object");
+    auto flag = [&](std::string_view name) {
+        const auto* value = request->if_contains(name);
+        if (value && !value->is_null() && !value->is_bool()) invalid("expected true or false");
+        return value && value->is_bool() && value->get_bool();
+    };
+    const bool validated = flag("validation"), full = flag("returnFullTransactions"), transfers = flag("traceTransfers");
+    const auto* wanted = request->if_contains("blockStateCalls");
+    if (!wanted || !wanted->is_array() || wanted->get_array().empty()) invalid("empty input");
+    static const json::object none;
+    static const json::array no_calls;
+    auto part = [](const json::object& from, std::string_view name) -> const json::object& {
+        const auto* value = from.if_contains(name);
+        if (!value || value->is_null()) return none;
+        if (!value->is_object()) invalid("expected an object");
+        return value->get_object();
+    };
+
+    const auto state = state_of(parent.hash);
+    std::map<uint64_t, Hash> known; // By number.
+    for (auto it = blocks.find(parent.hash); it != blocks.end() && known.size() < 256; it = blocks.find(it->second.header.parent))
+        known.emplace(it->second.header.number, it->first);
+    const Pause pause(&mutex);
+    auto accounts = *state;
+    const Ancestors hashes([&](uint64_t number) { const auto it = known.find(number); return it == known.end() ? Hash{} : it->second; });
+    const EthPast every{history, hashes};
+    const auto* past = history.numbers.empty() ? nullptr : &every;
+
+    // In order, with empty blocks where numbers are left out.
+    std::vector<std::pair<EthHeader, const json::object*>> all;
+    auto before = parent;
+    auto add = [&](const json::object* given) {
+        EthHeader h;
+        h.number = before.number + 1;
+        h.time = before.time + spacing;
+        h.slot = before.slot + 1;
+        h.limit = before.limit;
+        h.maker = before.maker;
+        const auto& changes = given ? part(*given, "blockOverrides") : none;
+        for (const auto& [name, value] : changes) {
+            if (value.is_null() || name == "number" || name == "blobBaseFee" || name == "withdrawals" || name == "baseFeePerGas") continue;
+            if (name == "time") h.time = number(value);
+            else if (name == "gasLimit") h.limit = number(value);
+            else if (name == "feeRecipient") h.maker = fixed<20>(value);
+            else if (name == "prevRandao") h.prev_randao = fixed(value);
+            else if (name == "beaconRoot") h.beacon_root = fixed(value);
+            else invalid("unknown or refused field " + std::string(name) + " in a block override");
+        }
+        if (h.time <= before.time) throw RpcError{-38021, "block timestamps must be in order"};
+        if (h.time > INT64_MAX || h.limit > INT64_MAX) invalid("block override too large");
+        before = h;
+        all.emplace_back(std::move(h), given);
+    };
+    for (const auto& entry : wanted->get_array()) {
+        if (!entry.is_object()) invalid("expected an object");
+        const auto& changes = part(entry.get_object(), "blockOverrides");
+        if (has(changes, "number")) {
+            const auto at = number(changes.at("number"));
+            if (at <= before.number) throw RpcError{-38020, "block numbers must be in order"};
+            if (at - parent.number > most_blocks) throw RpcError{-38026, "too many blocks"};
+            while (before.number + 1 < at) add(nullptr);
+        }
+        if (before.number - parent.number == most_blocks) throw RpcError{-38026, "too many blocks"};
+        add(&entry.get_object());
+    }
+
+    json::array out;
+    uint64_t left = RpcLimits{.gas = 50'000'000}.gas;
+    size_t output = 0;
+    for (auto& [h, given] : all) {
+        const auto revision = history.at(h.number, h.time);
+        const auto layout = eth_rules(revision).layout;
+        const auto& changes = given ? part(*given, "blockOverrides") : none;
+        if (transfers && revision < EVMC_AMSTERDAM) invalid("traceTransfers is only supported from Amsterdam on");
+        h.parent = parent.hash;
+        if (revision < EVMC_PARIS) h.difficulty = parent.difficulty;
+        if (layout >= EthFork::London) {
+            if (has(changes, "baseFeePerGas")) h.fee = number(changes.at("baseFeePerGas"));
+            else if (validated) {
+                const auto fee = eth_rules(history.at(parent.number, parent.time)).layout < EthFork::London ? Fee(1'000'000'000) : next_fee(parent.fee, parent.used, parent.limit);
+                if (!fee || *fee > UINT64_MAX) throw std::runtime_error("base fee");
+                h.fee = *fee;
+            }
+        }
+        Moved moved;
+        const auto& overrides = given ? part(*given, "stateOverrides") : none;
+        override_state(accounts, overrides, revision, &moved);
+        for (const auto& [name, ignored] : overrides) drop_empty(accounts, fixed<20>(json::value(name)), revision);
+
+        EthBody body;
+        if (layout >= EthFork::Shanghai && has(changes, "withdrawals")) body.withdrawals = encode_withdrawals(changes.at("withdrawals"));
+        const auto* listed = given ? given->if_contains("calls") : nullptr;
+        if (listed && !listed->is_null() && !listed->is_array()) invalid("expected an array");
+        const auto& calls = listed && listed->is_array() ? listed->get_array() : no_calls;
+        std::vector<Address> senders;
+        std::vector<CallOutcome> outcomes;
+        simulate_eth_block(accounts, parent, chain, blobs, h, body, past, [&](Accounts& staged, TransferGas& gas, const Header& env, const BlockRules& shared, EthBody& into) -> std::optional<Receipt> {
+            if (outcomes.size() == calls.size()) return {};
+            const auto* call = calls[outcomes.size()].if_object();
+            if (!call) invalid("expected an object");
+            auto rules = shared;
+            rules.revision = revision;
+            if (has(changes, "blobBaseFee")) rules.blob_fee = number(changes.at("blobBaseFee"));
+            rules.blob_limit -= gas.blob;
+            const auto room = env.limit - std::max(gas.regular, gas.state);
+            if (has(*call, "gas") && number(call->at("gas")) > room) throw RpcError{-38015, "block gas limit reached"};
+            SimulatedView view(staged, env, rules.empty_accounts);
+            view.hashes = &hashes;
+            if (!moved.off.empty()) view.moved = &moved;
+            auto done = run_call(*call, env, rules, view, chain, left, {.gas = std::min(left, room), .simulated = true, .validated = validated});
+            output += done.output.size();
+            for (const auto& log : done.receipt.logs) output += log.data.size();
+            if (output > most_output) throw RpcError{-32000, "the answer is too large"};
+            into.transactions.push_back(encode_unsigned(done.sent));
+            senders.push_back(std::bit_cast<Address>(done.sent.sender));
+            auto receipt = settle(staged, gas, done.receipt, done.sent.blob_gas_used(), rules);
+            for (const auto& [to, from] : moved.at) drop_empty(staged, to, revision);
+            for (const auto& address : moved.off) drop_empty(staged, address, revision);
+            outcomes.push_back(std::move(done));
+            return receipt;
+        });
+
+        Data paid;
+        for (const auto& item : body.withdrawals) append(paid, item);
+        const auto size = encode_block(h, layout, body.transactions, paid).size();
+        const auto block = query_block(h, size, std::move(body), {}, revision);
+        auto shown = block_json(block, chain, full, &senders);
+        drop_later_fields(shown, h, layout);
+        json::array results;
+        size_t index = 0;
+        for (size_t i = 0; i < outcomes.size(); ++i) {
+            const auto& done = outcomes[i];
+            json::array logs;
+            for (const auto& log : block.receipts[i].logs) logs.push_back(log_json(block, keccak(block.transactions[i]), i, index++, log));
+            json::object result{{"returnData", hex(done.reverted ? Data{} : done.output)}, {"logs", std::move(logs)}, {"gasUsed", text(done.used)},
+                                {"maxUsedGas", text(done.most)}, {"status", done.success ? "0x1" : "0x0"}};
+            if (!done.success) {
+                std::string why = describe(done.receipt.status);
+                if (const auto reason = done.reverted ? revert_reason(done.output) : ""; !reason.empty()) why += ": " + reason;
+                auto& error = result["error"].emplace_object();
+                error = {{"message", why}, {"code", done.reverted ? 3 : -32015}};
+                if (done.reverted) error["data"] = hex(done.output);
+            }
+            results.push_back(std::move(result));
+        }
+        shown["calls"] = std::move(results);
+        out.push_back(std::move(shown));
+        known.emplace(h.number, h.hash);
+        parent = h;
+    }
+    return out;
 }
 
 json::value EthEngine::send_transaction(const json::array& params) {

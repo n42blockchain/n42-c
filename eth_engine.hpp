@@ -74,6 +74,8 @@ private:
     std::pair<boost::json::object, codec::Data> build(const Job& job, const std::vector<codec::Data>* given);
     boost::json::value build_given(const boost::json::array& params, bool commit);
     std::optional<boost::json::value> more(std::string_view method, const boost::json::array& params, const RpcBlock* named);
+    // Blocks of calls after a known one, on copies of its accounts. Runs without the lock, which the caller holds.
+    boost::json::array simulate(const boost::json::array& params, EthHeader parent);
     boost::json::value send_transaction(const boost::json::array& params);
     // Runs a block after a known parent and keeps it. The hashes are those of its blobs, when the caller names them.
     boost::json::object add_block(const EthHeader& parent, const codec::Hash& hash, codec::Bytes raw,

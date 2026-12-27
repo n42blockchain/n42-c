@@ -77,12 +77,16 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
         if (reason) *reason = "malformed deposit event";
         return {};
     }
+    return settle(accounts, gas, result, input.blob_gas_used(), rules);
+}
+
+Receipt settle(Accounts& accounts, TransferGas& gas, const vmstate::TransactionReceipt& result, uint64_t blob_gas, const BlockRules& rules) {
     apply_diff(accounts, result.state_diff, rules.empty_accounts);
     if (rules.access) rules.access->record(result.state_diff);
     gas.paid += result.gas_used;
     gas.regular += result.block_gas_used - result.state_gas_used;
     gas.state += result.state_gas_used;
-    gas.blob += input.blob_gas_used();
+    gas.blob += blob_gas;
     Receipt receipt{result.status == EVMC_SUCCESS, gas.paid, {}};
     for (const auto& log : result.logs) {
         auto& entry = receipt.logs.emplace_back();

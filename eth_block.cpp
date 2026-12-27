@@ -210,7 +210,8 @@ struct Executed {
     // Takes the block values from the header, not its results.
     Executed(const Accounts& accounts, const EthHeader& h, uint64_t chain, const state::BlobParams& limits,
              std::vector<Data>& transactions, std::span<const state::Withdrawal> paid, bool building,
-             const EthRules& fork, const EthPast* past, std::span<const state::Ommer> ommers = {}) : staged(accounts) {
+             const EthRules& fork, const EthPast* past, std::span<const state::Ommer> ommers = {},
+             const std::function<std::optional<Receipt>(Accounts&, TransferGas&, const Header&, const BlockRules&)>& calls = {}) : staged(accounts) {
         Header env{};
         env.number = h.number;
         env.limit = h.limit;
@@ -236,8 +237,14 @@ struct Executed {
         }
 
         if (fork.layout >= EthFork::Cancun && !run_system_calls(staged, env, chain, nullptr, {}, rules)) throw Refusal("system call");
-        for (auto it = transactions.begin(); it != transactions.end();) {
+        auto took = [&](Receipt receipt) {
+            receipts.push_back(std::move(receipt));
+            if (!fork.outcome) roots.push_back(eth_state_root(staged, empties));
             access.index = receipts.size() + 1;
+        };
+        access.index = 1;
+        if (calls) while (auto receipt = calls(staged, gas, env, rules)) took(std::move(*receipt));
+        else for (auto it = transactions.begin(); it != transactions.end();) {
             std::string why;
             auto receipt = execute_contract(staged, gas, env, chain, *it, &why, nullptr, rules);
             if (!receipt && building) {
@@ -245,11 +252,9 @@ struct Executed {
                 continue;
             }
             if (!receipt) throw Refusal(why == "malformed deposit event" ? "deposit event" : why.empty() ? "transaction" : why);
-            receipts.push_back(std::move(*receipt));
-            if (!fork.outcome) roots.push_back(eth_state_root(staged, empties));
+            took(std::move(*receipt));
             ++it;
         }
-        access.index = receipts.size() + 1;
         std::optional<uint64_t> reward;
         if (fork.ether) reward = fork.ether * uint64_t(1'000'000'000'000'000'000);
         const auto credits = state::finalize(WorldView(staged, env, empties), fork.revision, std::bit_cast<evmc::address>(h.maker), reward, ommers, paid);
@@ -258,6 +263,21 @@ struct Executed {
         access.record(credits);
         if (!run_system_calls(staged, env, chain, &requests_hash, receipts, rules)) throw Refusal("system call");
         list = access.builder.build();
+    }
+
+    // Tells the header what came out.
+    void seal(EthHeader& h, const std::vector<Data>& transactions, const std::vector<Data>& withdrawals, const EthRules& fork, bool empties) const {
+        h.used = gas_used();
+        h.blobs_used = gas.blob;
+        h.requests_hash = requests_hash;
+        h.bloom = logs_bloom(receipts);
+        h.receipts_root = eth_receipts_root(receipts, transactions, roots);
+        h.state_root = eth_state_root(staged, empties);
+        h.tx_root = transaction_root(transactions);
+        h.ommers = keccak(codec::list({}));
+        if (fork.layout >= EthFork::Shanghai) h.withdrawals_root = transaction_root(withdrawals);
+        if (fork.layout >= EthFork::Amsterdam) h.access_hash = std::bit_cast<Hash>(list.hash());
+        h.hash = keccak(write_eth_header(h, fork.layout));
     }
 };
 }
@@ -371,12 +391,7 @@ EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, ui
     try { run.emplace(accounts, h, chain, limits, transactions, paid, !given, fork, past); }
     catch (const Refusal& e) { throw std::runtime_error(e.reason); }
     if (fork.layout >= EthFork::Amsterdam && run->list.exceeds_gas_limit(h.limit)) throw std::runtime_error("access list size");
-    h.used = run->gas_used();
-    h.blobs_used = run->gas.blob;
-    h.requests_hash = run->requests_hash;
-    h.bloom = logs_bloom(run->receipts);
-    h.receipts_root = eth_receipts_root(run->receipts, transactions);
-    h.state_root = eth_state_root(run->staged, past);
+    run->seal(h, transactions, items, fork, past);
     const auto list = run->list.rlp_encode();
     Fee value = 0;
     uint64_t before = 0;
@@ -387,5 +402,26 @@ EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, ui
         before = after;
     }
     return {h, std::move(transactions), {list.begin(), list.end()}, std::move(run->requests), value};
+}
+
+void simulate_eth_block(Accounts& accounts, const EthHeader& parent, uint64_t chain, const EthSchedule& schedule, EthHeader& h,
+                        EthBody& body, const EthPast* past, const EthCalls& calls) {
+    const auto& blobs = blobs_at(schedule, h.time);
+    const state::BlobParams limits{blobs.target, blobs.max, blobs.fraction};
+    const auto& fork = eth_rules(past ? past->forks.at(h.number, h.time) : EVMC_AMSTERDAM);
+    if (fork.layout >= EthFork::Cancun) h.excess_blobs = excess_blobs(limits, parent, fork.revision);
+    Data encoded;
+    for (const auto& item : body.withdrawals) append(encoded, item);
+    std::vector<Data> items;
+    std::vector<state::Withdrawal> paid;
+    if (!read_withdrawals(encoded, items, paid)) throw std::runtime_error("withdrawal encoding");
+    try {
+        Executed run(accounts, h, chain, limits, body.transactions, paid, false, fork, past, {},
+                     [&](Accounts& staged, TransferGas& gas, const Header& env, const BlockRules& rules) { return calls(staged, gas, env, rules, body); });
+        run.seal(h, body.transactions, items, fork, past);
+        body.receipts = std::move(run.receipts);
+        body.roots = std::move(run.roots);
+        accounts = std::move(run.staged);
+    } catch (const Refusal& e) { throw std::runtime_error(e.reason); }
 }
 }

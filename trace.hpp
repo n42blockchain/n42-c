@@ -7,6 +7,7 @@
 namespace n42 {
 // The text of Error(string), with only plain characters, or nothing.
 std::string revert_reason(codec::Bytes output);
+const char* describe(evmc_status_code status); // Why a call failed.
 
 struct TraceOptions {
     bool calls = true; // The frames of geth's callTracer, not each instruction.

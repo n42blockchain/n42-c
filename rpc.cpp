@@ -1,11 +1,10 @@
-#include "rpc.hpp"
+#include "call.hpp"
 #include "contract.hpp"
 #include "gas.hpp"
 #include "inclusion.hpp"
 #include "system_calls.hpp"
 #include "trace.hpp"
 #include "vm.hpp"
-#include "world.hpp"
 #include <algorithm>
 #include <boost/algorithm/hex.hpp>
 #include <boost/json.hpp>
@@ -13,6 +12,7 @@
 #include <random>
 #include <ranges>
 #include <set>
+#include <evmone/constants.hpp>
 #include <test/state/host.hpp>
 #include <test/state/precompiles.hpp>
 #include <test/state/state.hpp>
@@ -39,11 +39,7 @@ struct Touched {
 };
 
 namespace {
-struct Error {
-    int code;
-    std::string message;
-    std::optional<json::value> data{};
-};
+using Error = RpcError;
 [[noreturn]] void bad(std::string what) { throw Error{-32602, std::move(what)}; }
 [[noreturn]] void failed(std::string what) { throw Error{-32000, std::move(what)}; }
 
@@ -143,19 +139,20 @@ struct Signed {
     Fee v; // As encoded.
 };
 
-Signed read(Bytes raw, uint64_t chain) {
+Signed read(Bytes raw, uint64_t chain, const Address* unsigned_by = {}) {
     // It was checked before it was stored, with the rules of its block.
     const TransactionRules any{.low_s = false, .limits = false};
-    auto tx = decode_transaction(raw, chain, INT64_MAX, true, nullptr, any);
-    const auto sender = tx ? recover_sender(*tx, any) : std::nullopt;
+    auto tx = decode_transaction(raw, chain, INT64_MAX, true, nullptr, any, unsigned_by != nullptr);
+    const auto sender = !tx ? std::nullopt : unsigned_by ? std::optional(*unsigned_by) : recover_sender(*tx, any);
     if (!sender) failed("stored transaction is unreadable");
+    if (unsigned_by) return {std::move(*tx), *sender, 0};
     Fee v = tx->parity;
     if (!tx->type) v += tx->chain ? Fee(chain) * 2 + 35 : Fee(27);
     return {std::move(*tx), *sender, v};
 }
 
-json::object transaction_json(Bytes raw, uint64_t chain, const RpcBlock* block, size_t index) {
-    const auto [tx, sender, v] = read(raw, chain);
+json::object transaction_json(Bytes raw, uint64_t chain, const RpcBlock* block, size_t index, const Address* unsigned_by = {}) {
+    const auto [tx, sender, v] = read(raw, chain, unsigned_by);
     json::object out{
         {"hash", hex(keccak(raw))}, {"type", number(tx.type)}, {"nonce", number(tx.nonce)},
         {"blockHash", nullptr}, {"blockNumber", nullptr}, {"transactionIndex", nullptr},
@@ -196,6 +193,8 @@ json::object transaction_json(Bytes raw, uint64_t chain, const RpcBlock* block, 
     return out;
 }
 
+}
+
 json::object log_json(const RpcBlock& block, const Hash& tx, size_t index, size_t log_index, const Log& log) {
     json::array topics;
     for (const auto& topic : log.topics) topics.push_back(hex(topic));
@@ -205,6 +204,7 @@ json::object log_json(const RpcBlock& block, const Hash& tx, size_t index, size_
             {"transactionIndex", number(index)}, {"logIndex", number(log_index)}, {"removed", false}};
 }
 
+namespace {
 Address created(const Address& sender, uint64_t nonce) {
     auto fields = rlp(sender);
     append(fields, rlp(nonce));
@@ -257,11 +257,13 @@ json::object header_json(const Header& h) {
             {"mobileRegistryRoot", hex(h.mobile_registry_root)}, {"slotNumber", number(h.number)}};
 }
 
-json::object block_json(const RpcBlock& block, uint64_t chain, bool full) {
+}
+
+json::object block_json(const RpcBlock& block, uint64_t chain, bool full, const std::vector<Address>* senders) {
     json::array transactions, rewards;
     for (size_t i = 0; i < block.transactions.size(); ++i) {
         const auto& raw = block.transactions[i];
-        if (full) transactions.push_back(transaction_json(raw, chain, &block, i));
+        if (full) transactions.push_back(transaction_json(raw, chain, &block, i, senders ? &(*senders)[i] : nullptr));
         else transactions.push_back(hex(keccak(raw)));
     }
     // Explorers want an index once in the chain and amounts in gwei. A block has at most two rewards.
@@ -276,47 +278,97 @@ json::object block_json(const RpcBlock& block, uint64_t chain, bool full) {
     return out;
 }
 
+namespace {
 // evmone calls back with its own context only, so the interface it gets finds these here.
 thread_local Touched* touched;
 thread_local const evmc_host_interface* real;
 thread_local evmc_host_interface watched;
 
+thread_local const Moved* moved_now;
+thread_local std::optional<evmc::uint256be> fee_now;
+
 // evmone's transition drops the output, so keep that of the outermost frame, and what the code touches when wanted.
 struct OutputVM : evmc_vm {
     evmc::VM inner{create_vm()};
     Data output;
+    std::optional<int64_t> gas_left; // Of the outermost frame, without what is only for the state.
     Touched* wanted;
+    const CallView* view;
+    std::optional<evmc::uint256be> fee{}; // For the opcode, where the call does not pay it.
 
-    explicit OutputVM(Touched* wanted) : evmc_vm{EVMC_ABI_VERSION, "output", "", [](evmc_vm*) {}, run, nullptr}, wanted(wanted) {}
-    static void watch(const evmc_host_interface* host, Touched* into) {
-        touched = into;
+    OutputVM(Touched* wanted, const CallView* view)
+        : evmc_vm{EVMC_ABI_VERSION, "output", "", [](evmc_vm*) {}, run, nullptr}, wanted(wanted), view(view) {}
+    void watch(const evmc_host_interface* host) const {
+        touched = wanted;
+        moved_now = view->moved;
+        fee_now = fee;
         real = host;
         watched = *host;
-        watched.access_account = [](evmc_host_context* context, const evmc_address* account) {
-            touched->all[std::bit_cast<Address>(*account)];
-            return real->access_account(context, account);
+        if (fee) watched.get_tx_context = [](evmc_host_context* context) {
+            auto out = real->get_tx_context(context);
+            out.block_base_fee = *fee_now;
+            return out;
         };
-        watched.access_storage = [](evmc_host_context* context, const evmc_address* account, const evmc_bytes32* key) {
-            touched->all[std::bit_cast<Address>(*account)].insert(std::bit_cast<Hash>(*key));
-            return real->access_storage(context, account, key);
-        };
+        if (wanted) {
+            watched.access_account = [](evmc_host_context* context, const evmc_address* account) {
+                touched->all[std::bit_cast<Address>(*account)];
+                return real->access_account(context, account);
+            };
+            watched.access_storage = [](evmc_host_context* context, const evmc_address* account, const evmc_bytes32* key) {
+                touched->all[std::bit_cast<Address>(*account)].insert(std::bit_cast<Hash>(*key));
+                return real->access_storage(context, account, key);
+            };
+        }
         watched.call = [](evmc_host_context* context, const evmc_message* message) {
-            if (message->kind == EVMC_CREATE || message->kind == EVMC_CREATE2)
+            if (touched && (message->kind == EVMC_CREATE || message->kind == EVMC_CREATE2))
                 touched->warm.insert(std::bit_cast<Address>(message->recipient));
-            return real->call(context, message);
+            auto sent = *message;
+            // evmone runs the code of such an address, not a precompile.
+            if (moved_now && moved_now->off.contains(std::bit_cast<Address>(message->code_address))) sent.flags |= EVMC_DELEGATED;
+            return real->call(context, &sent);
         };
     }
     static evmc_result run(evmc_vm* vm, const evmc_host_interface* host, evmc_host_context* context,
                            evmc_revision rev, const evmc_message* message, const uint8_t* code, size_t size) {
         auto& self = *static_cast<OutputVM*>(vm);
-        auto* evmone = self.inner.get_raw_pointer();
-        if (self.wanted) {
-            if (!message->depth) watch(host, self.wanted);
+        const auto* moved = self.view->moved;
+        if (self.wanted || moved || self.fee) {
+            if (!message->depth) self.watch(host);
             host = &watched;
         }
-        auto result = evmone->execute(evmone, host, context, rev, message, code, size);
-        if (!message->depth) self.output.assign(result.output_data, result.output_data + result.output_size);
+        auto result = self.execute(host, context, rev, *message, {code, size}, moved);
+        if (!message->depth) {
+            self.output.assign(result.output_data, result.output_data + result.output_size);
+            self.gas_left = result.gas_left + result.state_gas.left;
+            // evmone charges for new code afterwards.
+            if (message->kind == EVMC_CREATE && result.status_code == EVMC_SUCCESS) {
+                const auto bytes = int64_t(result.output_size);
+                *self.gas_left -= rev >= EVMC_AMSTERDAM ? 6 * ((bytes + 31) / 32) + bytes * evmone::COST_PER_STATE_BYTE : bytes * 200;
+            }
+        }
         return result;
+    }
+    evmc_result execute(const evmc_host_interface* host, evmc_host_context* context, evmc_revision rev, evmc_message message, Bytes code, const Moved* moved) {
+        auto* evmone = inner.get_raw_pointer();
+        const auto place = std::bit_cast<Address>(message.code_address);
+        if (moved && message.kind != EVMC_CREATE && message.kind != EVMC_CREATE2) {
+            const bool off = moved->off.contains(place);
+            // The view shows a delegation of the address to itself, see there. That cost the access to a warm account.
+            if (off && rev >= (message.depth ? EVMC_PRAGUE : EVMC_AMSTERDAM)) message.gas += 100;
+            if (const auto from = moved->at.find(place); from != moved->at.end()) {
+                message.code_address = std::bit_cast<evmc::address>(from->second);
+                return vmstate::call_precompile(rev, message).release_raw();
+            }
+            if (off) {
+                const auto own = self_code(place);
+                return evmone->execute(evmone, host, context, rev, &message, own.data(), own.size());
+            }
+        }
+        return evmone->execute(evmone, host, context, rev, &message, code.data(), code.size());
+    }
+    Data self_code(const Address& place) const {
+        const auto it = view->world.find(place);
+        return it == view->world.end() ? Data{} : it->second.code.bytes();
     }
 };
 
@@ -352,18 +404,36 @@ struct Turn {
     ~Turn() { if (lock) lock->unlock(); }
     Turn(const Turn&) = delete;
 };
-// Lets changes and other queries in for a while.
-struct Pause {
-    StateLock* lock;
-    explicit Pause(StateLock* l) : lock(l) { if (lock) lock->unlock(); }
-    ~Pause() { if (lock) lock->lock_query(); }
-    Pause(const Pause&) = delete;
-};
+}
+
+// evmone always runs a precompile at its address, but for calls that come there by a delegation. So an address whose
+// precompile is off shows a delegation to itself, and one that got a precompile has code. OutputVM knows what to run.
+static Data shown_code(const Moved& moved, const Address& address) {
+    if (!moved.off.contains(address)) return moved.at.contains(address) ? Data{0xfe} : Data{};
+    Data out{0xef, 1, 0};
+    append(out, address);
+    return out;
+}
+
+std::optional<CallView::Account> CallView::get_account(const evmc::address& address) const noexcept {
+    auto out = WorldView::get_account(address);
+    const auto name = std::bit_cast<Address>(address);
+    if (out && caller == name) out->code_hash = std::bit_cast<evmc::bytes32>(Code().hash());
+    if (const auto code = moved ? shown_code(*moved, name) : Data{}; !code.empty()) {
+        if (!out) out.emplace().code_hash = std::bit_cast<evmc::bytes32>(Code().hash());
+        if (out->code_hash == std::bit_cast<evmc::bytes32>(Code().hash())) out->code_hash = std::bit_cast<evmc::bytes32>(keccak(code));
+    }
+    return out;
+}
+
+evmc::bytes CallView::get_account_code(const evmc::address& address) const noexcept {
+    const auto code = moved ? shown_code(*moved, std::bit_cast<Address>(address)) : Data{};
+    return code.empty() ? WorldView::get_account_code(address) : evmc::bytes{code.begin(), code.end()};
 }
 
 // The state after one block, also while others are added. Made under the lock. Then each read takes it and puts back
 // what the blocks since then changed.
-struct Rpc::View : WorldView {
+struct Rpc::View : CallView {
     // Of one account, oldest first, by the blocks before `next`.
     struct Changes {
         uint64_t next;
@@ -371,13 +441,12 @@ struct Rpc::View : WorldView {
     };
     const Rpc& rpc;
     static inline const n42::Account none;
-    std::optional<Address> caller; // Counts as an account without code.
     mutable std::map<Address, Changes> seen;
     mutable bool lost{}; // The undo data has gone, and all answers since then are wrong.
 
     // The header outlives the view.
-    View(const Rpc& r, const Header& h, bool empty_accounts = false) : WorldView(r.accounts, h, empty_accounts), rpc(r) { rpc.undone(h.number); }
-    void check() const { if (lost) throw Error{4444, "the state of the block was pruned during the call"}; }
+    View(const Rpc& r, const Header& h, bool empty_accounts = false) : CallView(r.accounts, h, empty_accounts), rpc(r) { rpc.undone(h.number); }
+    void check() const override { if (lost) throw Error{4444, "the state of the block was pruned during the call"}; }
 
     // Accounts to read instead, whose source is another view.
     const Accounts* changed{};
@@ -461,13 +530,6 @@ struct Rpc::View : WorldView {
         return std::bit_cast<evmc::bytes32>(rpc.blocks[number - first].header.hash);
     }
     uint64_t hashes_below{}; // Take those before this height from the blocks, not from the contract that has them since Prague.
-};
-
-struct Rpc::Execution {
-    bool success{}, reverted{}, no_gas{};
-    uint64_t used{};
-    Data output{};
-    vmstate::Transaction sent{};
 };
 
 void Rpc::Budget::look(size_t cost) {
@@ -941,6 +1003,14 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
             const auto index = quantity64(param(params, 1));
             return block && index < block->transactions.size() ? json::value(transaction_json(block->transactions[index], chain, block, index)) : json::value();
         }
+        if (method == "eth_simulateV1") {
+            const auto* block = find(optional(params, 1));
+            if (!block) failed("header not found");
+            // As much as it may use.
+            if (left.gas < limits.gas) failed("the calls of this request use too much gas");
+            left.gas -= limits.gas;
+            return *more(method, params, block);
+        }
         if (method == "eth_getProof") {
             const auto* block = find(optional(params, 2));
             if (!block) failed("unknown block");
@@ -1092,7 +1162,7 @@ json::value Rpc::fees(const json::array& params, Budget& left) const {
 }
 
 // Runs an unsigned call in the context of a block, on the state after it. Nothing is kept.
-Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, uint64_t gas, Budget& left, Touched* list) {
+CallOutcome Rpc::execute(const json::object& call, const json::value* name, uint64_t gas, Budget& left, Touched* list) {
     const auto* block_asked = find(name);
     if (!block_asked) failed("unknown block");
     const auto head = block_asked->header;
@@ -1100,11 +1170,27 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
     View view(*this, head, rules.empty_accounts);
     view.hashes_below = rules.revision ? head.number : 0;
     const Pause pause(lock);
-    return run(call, head, rules, view, gas, left, list);
+    return run_call(call, head, rules, view, chain, left.gas, {.gas = std::min(gas, limits.gas), .list = list});
 }
 
-Rpc::Execution Rpc::run(const json::object& call, const Header& head, const BlockRules& rules, View& view, uint64_t gas, Budget& left,
-                        Touched* list, Tracer* tracer) {
+namespace {
+// Why evmone refuses the transaction of a call.
+[[noreturn]] void refuse_call(const std::error_code& why, bool simulated) {
+    auto is = [&](vmstate::ErrorCode code) { return why == vmstate::make_error_code(code); };
+    const auto text = is(vmstate::INSUFFICIENT_ACCOUNT_FUNDS) ? "insufficient funds for gas * price + value" : why.message();
+    if (simulated) for (const auto& [name, code] : {std::pair{vmstate::NONCE_TOO_LOW, -38010}, {vmstate::NONCE_TOO_HIGH, -38011},
+            {vmstate::INSUFFICIENT_MAX_FEE_PER_GAS, -38012}, {vmstate::INTRINSIC_GAS_TOO_LOW, -38013}, {vmstate::INSUFFICIENT_ACCOUNT_FUNDS, -38014},
+            {vmstate::GAS_ALLOWANCE_EXCEEDED, -38015}, {vmstate::INITCODE_SIZE_EXCEEDED, -38025}, {vmstate::NONCE_IS_MAX, -32603}})
+        if (is(name)) throw Error{code, text};
+    failed(text);
+}
+}
+
+CallOutcome run_call(const json::object& call, const Header& head, const BlockRules& rules, CallView& view, uint64_t chain,
+                     uint64_t& left, const CallTerms& terms) {
+    auto* const list = terms.list;
+    auto* const tracer = terms.tracer;
+    auto gas = terms.gas;
     const bool ethereum = rules.revision.has_value();
     const auto revision = static_cast<evmc_revision>(rules.revision.value_or(EVMC_AMSTERDAM));
     const auto *authorizations = optional(call, "authorizationList"), *blobs = optional(call, "blobVersionedHashes");
@@ -1121,7 +1207,7 @@ Rpc::Execution Rpc::run(const json::object& call, const Header& head, const Bloc
     auto fee = amount("maxFeePerGas"), tip = amount("maxPriorityFeePerGas");
     const bool priced = optional(call, "maxFeePerGas") || optional(call, "maxPriorityFeePerGas");
     if (ethereum && priced && revision < EVMC_LONDON) failed("maxFeePerGas and maxPriorityFeePerGas are not valid before London is active");
-    if (ethereum && !blobs && optional(call, "maxFeePerBlobGas")) failed("maxFeePerBlobGas specified without blobVersionedHashes");
+    if (ethereum && !terms.simulated && !blobs && optional(call, "maxFeePerBlobGas")) failed("maxFeePerBlobGas specified without blobVersionedHashes");
     if (price && (fee || tip)) bad("gasPrice conflicts with EIP-1559 fees");
     if (price) fee = tip = price;
     if (tip > fee) bad("maxPriorityFeePerGas above maxFeePerGas");
@@ -1129,7 +1215,7 @@ Rpc::Execution Rpc::run(const json::object& call, const Header& head, const Bloc
 
     vmstate::Transaction input{};
     using Type = vmstate::Transaction::Type;
-    input.type = !ethereum || (priced && !authorizations && !blobs) ? Type::eip1559 : authorizations ? Type::set_code : blobs ? Type::blob :
+    input.type = !ethereum || (terms.simulated && revision >= EVMC_LONDON && !authorizations && !blobs && !optional(call, "gasPrice")) || (priced && !authorizations && !blobs) ? Type::eip1559 : authorizations ? Type::set_code : blobs ? Type::blob :
         list || optional(call, "accessList") ? Type::access_list : Type::legacy;
     const auto sender = who("from").value_or(Address{});
     input.sender = std::bit_cast<evmc::address>(sender);
@@ -1137,7 +1223,7 @@ Rpc::Execution Rpc::run(const json::object& call, const Header& head, const Bloc
     input.chain_id = chain;
     if (const auto account = view.get_account(input.sender)) input.nonce = account->nonce;
     if (const auto* wanted = optional(call, "gas")) gas = std::min(gas, quantity64(*wanted));
-    input.gas_limit = static_cast<int64_t>(std::min({gas, limits.gas, ethereum ? UINT64_MAX : head.limit}));
+    input.gas_limit = static_cast<int64_t>(std::min(gas, ethereum ? INT64_MAX : head.limit));
     input.max_gas_price = word(fee);
     input.max_priority_gas_price = word(tip);
     input.value = word(amount("value"));
@@ -1194,32 +1280,37 @@ Rpc::Execution Rpc::run(const json::object& call, const Header& head, const Bloc
 
     auto block = block_info(head, chain, rules);
     if (blobs && !input.max_blob_gas_price) block.blob_base_fee = 0;
-    if (!fee) block.base_fee = 0; // A call without a price pays nothing.
+    const auto listed_fee = block.base_fee;
+    if (!fee && !terms.validated) block.base_fee = 0; // A call without a price pays nothing.
+    const auto* nonce = terms.simulated ? optional(call, "nonce") : nullptr;
+    if (nonce && terms.validated) input.nonce = quantity64(*nonce);
+    if (terms.simulated && input.nonce == UINT64_MAX) refuse_call(vmstate::make_error_code(vmstate::NONCE_IS_MAX), true);
     view.caller = sender; // Calls may come from an account with code.
     // Ethereum's clients let a call have more gas than its block or, in Osaka, one transaction.
     const int64_t room = ethereum ? INT64_MAX : block.gas_limit;
     const auto check = vmstate::validate_transaction(view, block, input, revision == EVMC_OSAKA ? EVMC_PRAGUE : revision,
-                                                     room, room, ethereum ? room : 0);
+                                                     room, room, ethereum ? rules.blob_limit : 0);
     view.caller.reset();
     view.check();
     if (const auto* why = std::get_if<std::error_code>(&check)) {
-        if (*why == vmstate::make_error_code(vmstate::INTRINSIC_GAS_TOO_LOW)) return {.no_gas = true};
-        if (*why == vmstate::make_error_code(vmstate::INSUFFICIENT_ACCOUNT_FUNDS))
-            failed("insufficient funds for gas * price + value");
-        failed(why->message());
+        if (!terms.simulated && *why == vmstate::make_error_code(vmstate::INTRINSIC_GAS_TOO_LOW)) return {.no_gas = true};
+        refuse_call(*why, terms.simulated);
     }
-    const auto& props = std::get<vmstate::TransactionProperties>(check);
+    auto props = std::get<vmstate::TransactionProperties>(check);
+    if (terms.simulated) props.execution_gas_limit += std::exchange(props.state_gas_limit, 0); // Without the limit of a transaction.
     // Precompiles run outside the VM, so a second run gets their output.
-    const bool twice = input.to && builtin(rules.revision, std::bit_cast<Address>(*input.to));
-    if (uint64_t(input.gas_limit) * (1 + twice) > left.gas) failed("the calls of this request use too much gas");
+    const bool doubled = input.to && builtin(rules.revision, std::bit_cast<Address>(*input.to)) && !(view.moved && view.moved->off.contains(std::bit_cast<Address>(*input.to)));
+    const bool twice = doubled && !terms.simulated; // There, one call has no more than twice its gas.
+    if (uint64_t(input.gas_limit) * (1 + twice) > left) failed("the calls of this request use too much gas");
 
-    OutputVM capture(list);
+    OutputVM capture(list, &view);
+    if (terms.simulated && listed_fee != block.base_fee) capture.fee = intx::be::store<evmc::uint256be>(intx::uint256(listed_fee));
     evmc::VM vm{tracer ? static_cast<evmc_vm*>(tracer) : &capture};
     if (tracer) tracer->moved(revision, input.sender, input.to ? *input.to : std::bit_cast<evmc::address>(created(sender, input.nonce)), intx::be::store<evmc::bytes32>(input.value));
-    const auto receipt = vmstate::transition(view, block, view, input, revision, vm, props);
-    left.gas -= receipt.gas_used * (1 + twice);
+    auto receipt = vmstate::transition(view, block, view, input, revision, vm, props);
+    left -= receipt.gas_used * (1 + twice);
     if (list) list->tidy();
-    if (twice && receipt.status == EVMC_SUCCESS) {
+    if (doubled && receipt.status == EVMC_SUCCESS) {
         vmstate::State state{view};
         vmstate::Host host{revision, vm, state, block, view, input};
         evmc_message message{};
@@ -1233,23 +1324,86 @@ Rpc::Execution Rpc::run(const json::object& call, const Header& head, const Bloc
         (tracer ? tracer->output : capture.output).assign(result.output_data, result.output_data + result.output_size);
     }
     view.check();
-    return {receipt.status == EVMC_SUCCESS, receipt.status == EVMC_REVERT, false, uint64_t(receipt.gas_used),
-            std::move(capture.output), std::move(input)};
+    // What it took before refunds.
+    const auto most = std::max({receipt.gas_used, int64_t(capture.gas_left ? input.gas_limit - *capture.gas_left : 0)});
+    if (nonce) input.nonce = quantity64(*nonce);
+    return {receipt.status == EVMC_SUCCESS, receipt.status == EVMC_REVERT, false, uint64_t(receipt.gas_used), uint64_t(most),
+            std::move(capture.output), std::move(input), std::move(receipt)};
+}
+
+Data encode_unsigned(const vmstate::Transaction& tx) {
+    using Type = vmstate::Transaction::Type;
+    Data fields;
+    auto field = [&](const auto& value) { append(fields, rlp(value)); };
+    auto amount = [](const intx::uint256& value) {
+        const auto wide = intx::be::store<evmc::bytes32>(value);
+        return rlp(Bytes(wide.bytes).subspan(std::ranges::find_if(wide.bytes, [](auto b) { return b != 0; }) - wide.bytes));
+    };
+    auto add = [&](const intx::uint256& value) { append(fields, amount(value)); };
+    if (tx.type != Type::legacy) field(tx.chain_id);
+    field(tx.nonce);
+    if (tx.type != Type::legacy && tx.type != Type::access_list) add(tx.max_priority_gas_price);
+    add(tx.max_gas_price);
+    field(uint64_t(tx.gas_limit));
+    field(tx.to ? Bytes(tx.to->bytes) : Bytes{});
+    add(tx.value);
+    field(Bytes(tx.data));
+    if (tx.type != Type::legacy) {
+        Data all;
+        for (const auto& [address, keys] : tx.access_list) {
+            Data slots;
+            for (const auto& key : keys) append(slots, rlp(Bytes(key.bytes)));
+            auto entry = rlp(Bytes(address.bytes));
+            append(entry, list(slots));
+            append(all, list(entry));
+        }
+        append(fields, list(all));
+    }
+    if (tx.type == Type::blob) {
+        add(tx.max_blob_gas_price);
+        Data all;
+        for (const auto& hash : tx.blob_hashes) append(all, rlp(Bytes(hash.bytes)));
+        append(fields, list(all));
+    }
+    if (tx.type == Type::set_code) {
+        Data all;
+        for (const auto& given : tx.authorization_list) {
+            auto entry = amount(given.chain_id);
+            append(entry, rlp(Bytes(given.addr.bytes)));
+            append(entry, rlp(given.nonce));
+            for (const auto& value : {intx::uint256(given.y_parity), given.r, given.s}) append(entry, amount(value));
+            append(all, list(entry));
+        }
+        append(fields, list(all));
+    }
+    for (int i = 0; i < 3; ++i) add(0);
+    Data out;
+    if (tx.type != Type::legacy) out.push_back(uint8_t(tx.type));
+    append(out, list(fields));
+    return out;
 }
 
 // The accounts as the caller wants them to be before a call.
-static void override_state(Accounts& accounts, const json::object& wanted) {
+void override_state(Accounts& accounts, const json::object& wanted, int revision, Moved* moved) {
     for (const auto& [name, given] : wanted) {
         const auto address = fixed<20>(json::value(name));
         auto& account = accounts[address];
         const auto& fields = object(given);
         if (optional(fields, "state") && optional(fields, "stateDiff")) bad("both state and stateDiff");
+        if (moved && builtin(revision, address)) moved->off.insert(address);
         for (const auto& [field, value] : fields) {
             if (value.is_null()) continue;
             if (field == "nonce") account.nonce = quantity64(value);
             else if (field == "code") account.code = bytes(value);
             else if (field == "balance") account.balance = quantity256(value);
-            else if (field == "state" || field == "stateDiff") {
+            else if (field == "movePrecompileToAddress" && moved) {
+                const auto to = fixed<20>(value);
+                if (!builtin(revision, address)) failed("account " + std::string(name) + " is not a precompile");
+                if (to == address) throw Error{-38022, "a precompile cannot move to its own address"};
+                for (const auto& [other, ignored] : wanted) if (fixed<20>(json::value(other)) == to) failed("account " + std::string(hex(to)) + " is already overridden");
+                moved->at[to] = address;
+                if (builtin(revision, to)) moved->off.insert(to);
+            } else if (field == "state" || field == "stateDiff") {
                 if (field == "state") account.storage.clear();
                 for (const auto& [slot, held] : object(value)) {
                     const auto key = word32(json::value(slot)), word = word32(held);
@@ -1277,11 +1431,11 @@ json::value Rpc::trace_call(const json::array& params, Budget& left) {
     view.hashes_below = head.number;
     const Pause pause(lock);
     Accounts staged([&](const Address& address) { return base.account(address); });
-    if (state) override_state(staged, object(*state));
+    if (state) override_state(staged, object(*state), *rules.revision);
     view.changed = &staged;
     auto room = limits.answer;
     Tracer calls(room, options);
-    const auto result = run(call, head, rules, view, limits.gas, left, nullptr, &calls);
+    const auto result = run_call(call, head, rules, view, chain, left.gas, {.gas = limits.gas, .tracer = &calls});
     base.check();
     if (result.no_gas) failed("intrinsic gas too low");
     const auto& sent = result.sent;
@@ -1295,7 +1449,7 @@ json::value Rpc::trace_call(const json::array& params, Budget& left) {
 // Run with the list of the run before until it stays the same, since what a call touches can depend on it.
 json::value Rpc::access_list(const json::object& call, const json::value* block, Budget& left) {
     Touched list;
-    Execution result;
+    CallOutcome result;
     for (bool same = false; !same;) {
         const auto before = list.all;
         result = execute(call, block, limits.gas, left, &list);

@@ -94,7 +94,8 @@ static bool authorizations(Bytes& input, Transaction& tx) {
     return true;
 }
 
-std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_t block_limit, bool blobs, std::string_view* reason, const TransactionRules& rules) {
+std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_t block_limit, bool blobs, std::string_view* reason, const TransactionRules& rules,
+                                              bool without_signature) {
     auto refuse = [&](std::string_view name) -> std::optional<Transaction> {
         if (reason) *reason = name;
         return {};
@@ -147,6 +148,10 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
     const auto unsigned_fields = fields->first(fields->size() - f.size());
     Fee v;
     if (!integer(f, v) || !integer(f, tx.r) || !integer(f, tx.s) || !f.empty()) return {};
+    if (without_signature) {
+        tx.data.assign(data->begin(), data->end());
+        return tx;
+    }
     if (!tx.type) {
         if (v == 27 || v == 28) {
             tx.chain.reset();
