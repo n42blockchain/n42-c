@@ -76,7 +76,10 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
         add(numbers, "istanbulBlock", EVMC_ISTANBUL);
         add(numbers, "berlinBlock", EVMC_BERLIN);
         add(numbers, "londonBlock", EVMC_LONDON);
-        add(numbers, "mergeNetsplitBlock", EVMC_PARIS);
+        // Without that block, a terminal difficulty of 0 says that the network has had proof of stake from its start.
+        const auto* terminal = config.if_contains("terminalTotalDifficulty");
+        const bool merged = !config.contains("mergeNetsplitBlock") && terminal && number(*terminal) == 0;
+        add(numbers, merged ? "terminalTotalDifficulty" : "mergeNetsplitBlock", EVMC_PARIS);
         add(times_of, "shanghaiTime", EVMC_SHANGHAI);
         add(times_of, "cancunTime", EVMC_CANCUN);
         add(times_of, "pragueTime", EVMC_PRAGUE);

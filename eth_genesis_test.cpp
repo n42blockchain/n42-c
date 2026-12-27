@@ -251,6 +251,11 @@ int main(int argc, char** argv) {
     later.replace(later.find("\"BPO1\":"), 7, "\"cancun\":{\"target\":3,\"max\":6,\"baseFeeUpdateFraction\":3338477},\"BPO1\":");
     const auto before = read_eth_genesis(parse_genesis_json(later).value());
     if (before.history.at(0, 10) != EVMC_OSAKA || before.history.at(1, 11) != EVMC_AMSTERDAM || before.header.access_hash != codec::Hash{}) return 1;
+    // Proof of stake from the start, told by its difficulty.
+    auto merged = later;
+    merged.replace(merged.find("\"mergeNetsplitBlock\":0"), 22, "\"terminalTotalDifficulty\":0");
+    if (!accepts(merged) || read_eth_genesis(parse_genesis_json(merged).value()).history.numbers != before.history.numbers) return 1;
+    if (accepts(merged.replace(merged.find("Difficulty\":0"), 13, "Difficulty\":1"))) return 1;
     auto gap = later;
     gap.erase(gap.find("\"osakaTime\":0,"), 14);
     if (accepts(gap)) return 1;
