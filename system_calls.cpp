@@ -86,6 +86,9 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
         (!call(BUILDER_DEPOSIT_CONTRACT_ADDRESS, {}, Requests::Type::builder_deposit) ||
          !call(BUILDER_EXIT_CONTRACT_ADDRESS, {}, Requests::Type::builder_exit))) return false;
     if (shared) finish(*shared);
+    if (rules.requests)
+        for (const auto& request : requests)
+            if (request.raw_data.size() > 1) rules.requests->emplace_back(request.raw_data.begin(), request.raw_data.end());
     *requests_hash = std::bit_cast<codec::Hash>(calculate_requests_hash(requests));
     return true;
 }

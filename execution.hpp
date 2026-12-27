@@ -18,6 +18,7 @@ struct BlockRules {
     bool builder_requests{};      // EIP-8282.
     uint64_t blob_limit{};        // Blob gas of a block. Blob transactions are refused at zero.
     Fee blob_fee{1};
+    std::vector<codec::Data>* requests{}; // Takes the EIP-7685 requests of the block, without the empty ones.
     BlockAccess* access{}; // Records every state change where the network commits to an access list.
 };
 

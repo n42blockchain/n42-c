@@ -1,6 +1,7 @@
 #pragma once
 #include "accounts.hpp"
 #include "eth_header.hpp"
+#include "pool.hpp"
 
 namespace n42 {
 struct EthBlobs {
@@ -18,4 +19,18 @@ codec::Hash eth_state_root(const Accounts& accounts);
 // Transaction errors have the names of the Ethereum execution specs.
 std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& parent, uint64_t chain,
                                           const EthSchedule& schedule, codec::Bytes raw, std::string& reason);
+
+SenderState eth_sender(const Accounts& accounts, const Address& address);
+
+struct EthPayload {
+    EthHeader header; // Without the hash and the roots of the lists.
+    std::vector<codec::Data> transactions;
+    codec::Data access_list;
+    std::vector<codec::Data> requests;
+    Fee value; // The tips.
+};
+// Fills a block after the parent from the pool. The caller sets time, fee recipient, randao, beacon root, slot and the
+// wanted gas limit. The withdrawals are the encoded items. Throws std::runtime_error when even an empty block fails.
+EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, uint64_t chain, const EthSchedule& schedule,
+                           EthHeader values, codec::Bytes withdrawals, const Pool& pool);
 }

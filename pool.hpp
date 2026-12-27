@@ -22,6 +22,12 @@ enum class PoolResult {
     added, too_long, known, invalid, no_chain, has_code, used_nonce, too_far_ahead, too_cheap, too_much_gas,
     too_many_authorizations, own_authorization, balance, not_raised, gap, sender_full, full
 };
+inline constexpr const char* pool_reasons[] = {
+    "", "transaction too long", "already known", "invalid transaction", "transaction names no chain",
+    "sender has code", "nonce too low", "nonce too high", "transaction underpriced", "gas limit too high",
+    "too many authorizations", "authorization by the sender", "insufficient funds for gas * price + value",
+    "replacement transaction underpriced", "too many transactions behind nonce gaps",
+    "too many transactions from this sender", "transaction pool is full"};
 
 // Pending transactions without IO, clock or threads. The caller supplies the state and base fee.
 class Pool {

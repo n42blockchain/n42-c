@@ -2,6 +2,8 @@
 #include "transaction.hpp"
 #include "trie.hpp"
 #include <algorithm>
+#include <array>
+#include <stdexcept>
 #include <boost/algorithm/hex.hpp>
 #include <test/state/requests.hpp>
 
@@ -57,6 +59,60 @@ static Data quantity(const json::value& value, size_t width = 8) {
     return data;
 }
 
+static uint64_t number(const json::value& value) {
+    uint64_t out = 0;
+    for (auto byte : quantity(value)) out = (out << 8) | byte;
+    return out;
+}
+
+static std::string text(const Fee& value) { return "0x" + value.str(0, std::ios::hex); }
+
+// The encoded items.
+static std::vector<Data> encode_withdrawals(const json::value& paid) {
+    if (!paid.is_array()) invalid("expected an array");
+    std::vector<Data> out;
+    for (const auto& item : paid.get_array()) {
+        if (!item.is_object()) invalid("expected a withdrawal");
+        const auto& w = item.get_object();
+        auto fields = rlp(quantity(member(w, "index")));
+        append(fields, rlp(quantity(member(w, "validatorIndex"))));
+        append(fields, rlp(fixed<20>(member(w, "address"))));
+        append(fields, rlp(quantity(member(w, "amount"))));
+        out.push_back(list(fields));
+    }
+    return out;
+}
+
+static Data encode_header(const json::object& p, const Hash& tx_root, const Hash& withdrawals_root, const Hash& beacon_root,
+                          const Hash& requests_hash) {
+    Data fields;
+    auto field = [&](const auto& value) { append(fields, rlp(value)); };
+    field(fixed(member(p, "parentHash")));
+    field(keccak(list({})));
+    field(fixed<20>(member(p, "feeRecipient")));
+    field(fixed(member(p, "stateRoot")));
+    field(tx_root);
+    field(fixed(member(p, "receiptsRoot")));
+    field(fixed<256>(member(p, "logsBloom")));
+    field(Data{});
+    field(quantity(member(p, "blockNumber")));
+    field(quantity(member(p, "gasLimit")));
+    field(quantity(member(p, "gasUsed")));
+    field(quantity(member(p, "timestamp")));
+    field(bytes(member(p, "extraData")));
+    field(fixed(member(p, "prevRandao")));
+    field(Data(8));
+    field(quantity(member(p, "baseFeePerGas"), 32));
+    field(withdrawals_root);
+    field(quantity(member(p, "blobGasUsed")));
+    field(quantity(member(p, "excessBlobGas")));
+    field(beacon_root);
+    field(requests_hash);
+    field(keccak(bytes(member(p, "blockAccessList"))));
+    field(quantity(member(p, "slotNumber")));
+    return list(fields);
+}
+
 static json::object status(std::string_view name, const Hash* valid = nullptr, std::string_view error = {}) {
     json::object out{{"status", name}, {"latestValidHash", nullptr}, {"validationError", nullptr}};
     if (valid) out["latestValidHash"] = hex(*valid);
@@ -65,7 +121,7 @@ static json::object status(std::string_view name, const Hash* valid = nullptr, s
 }
 
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule)
-  : chosen{genesis.hash, {}, {}}, chain(id), blobs(std::move(schedule)) {
+  : chosen{genesis.hash, {}, {}}, chain(id), blobs(std::move(schedule)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
     blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts))});
 }
 
@@ -114,51 +170,17 @@ json::object EthEngine::new_payload(const json::array& params) {
     }
 
     const auto& listed = member(p, "transactions");
-    const auto& paid = member(p, "withdrawals");
-    if (!listed.is_array() || !paid.is_array()) invalid("expected an array");
-    std::vector<Data> transactions, withdrawals;
+    if (!listed.is_array()) invalid("expected an array");
+    std::vector<Data> transactions;
     for (const auto& item : listed.get_array()) transactions.push_back(bytes(item));
-    for (const auto& item : paid.get_array()) {
-        if (!item.is_object()) invalid("expected a withdrawal");
-        const auto& w = item.get_object();
-        auto fields = rlp(quantity(member(w, "index")));
-        append(fields, rlp(quantity(member(w, "validatorIndex"))));
-        append(fields, rlp(fixed<20>(member(w, "address"))));
-        append(fields, rlp(quantity(member(w, "amount"))));
-        withdrawals.push_back(list(fields));
-    }
-
-    Data fields;
-    auto field = [&](const auto& value) { append(fields, rlp(value)); };
+    const auto withdrawals = encode_withdrawals(member(p, "withdrawals"));
     const auto parent = fixed(member(p, "parentHash"));
-    field(parent);
-    field(keccak(list({})));
-    field(fixed<20>(member(p, "feeRecipient")));
-    field(fixed(member(p, "stateRoot")));
-    field(transaction_root(transactions));
-    field(fixed(member(p, "receiptsRoot")));
-    field(fixed<256>(member(p, "logsBloom")));
-    field(Data{});
-    field(quantity(member(p, "blockNumber")));
-    field(quantity(member(p, "gasLimit")));
-    field(quantity(member(p, "gasUsed")));
-    field(quantity(member(p, "timestamp")));
-    field(bytes(member(p, "extraData")));
-    field(fixed(member(p, "prevRandao")));
-    field(Data(8));
-    field(quantity(member(p, "baseFeePerGas"), 32));
-    field(transaction_root(withdrawals));
-    field(quantity(member(p, "blobGasUsed")));
-    field(quantity(member(p, "excessBlobGas")));
-    field(fixed(params[2]));
-    field(std::bit_cast<Hash>(evmone::state::calculate_requests_hash(requests)));
-    field(keccak(bytes(member(p, "blockAccessList"))));
-    field(quantity(member(p, "slotNumber")));
+    auto block = encode_header(p, transaction_root(transactions), transaction_root(withdrawals), fixed(params[2]),
+                               std::bit_cast<Hash>(evmone::state::calculate_requests_hash(requests)));
     const auto hash = fixed(member(p, "blockHash"));
     std::vector<Hash> hashes;
     for (const auto& item : params[1].get_array()) hashes.push_back(fixed(item));
 
-    auto block = list(fields);
     if (keccak(block) != hash) return status("INVALID", nullptr, "block hash");
     std::vector<Hash> carried;
     Data body;
@@ -197,7 +219,7 @@ json::object EthEngine::new_payload(const json::array& params) {
     return status("VALID", &hash);
 }
 
-json::object EthEngine::update_forkchoice(const json::array& params) {
+json::object EthEngine::update_forkchoice(const json::array& params, bool amsterdam) {
     if (params.empty() || params.size() > 2 || !params[0].is_object()) invalid("expected a forkchoice state");
     const auto& wanted = params[0].get_object();
     const auto next = fixed(member(wanted, "headBlockHash")), next_safe = fixed(member(wanted, "safeBlockHash")),
@@ -213,9 +235,94 @@ json::object EthEngine::update_forkchoice(const json::array& params) {
     if (next != chosen.finalized && leads_to(next, chosen.finalized)) return result(status("VALID", &next));
     for (const auto& hash : {next_safe, next_finalized})
         if (hash != Hash{} && !leads_to(hash, next)) throw EngineError{-38002, "Invalid forkchoice state"};
+    const bool finalized = next_finalized != chosen.finalized;
     chosen = {next, next_safe, next_finalized};
-    if (params.size() == 2 && !params[1].is_null()) throw EngineError{-38003, "payload building is not supported"};
-    return result(status("VALID", &next));
+    if (finalized) forget_final();
+    auto out = result(status("VALID", &next));
+    if (params.size() == 2 && !params[1].is_null()) {
+        // The head stays moved when the attributes are refused.
+        if (!amsterdam) throw EngineError{-38005, "Unsupported fork"};
+        if (!params[1].is_object()) invalid("expected payload attributes");
+        out["payloadId"] = start_payload(params[1].get_object());
+    }
+    return out;
+}
+
+// Drops the transactions that cannot run any more on the finalized state.
+void EthEngine::forget_final() {
+    const auto it = blocks.find(chosen.finalized);
+    if (it == blocks.end()) return;
+    std::map<Address, SenderState> senders;
+    for (const auto& entry : pool.list(SIZE_MAX, SIZE_MAX)) senders.try_emplace(entry.sender, eth_sender(*it->second.state, entry.sender));
+    const std::vector<std::pair<Address, SenderState>> changes(senders.begin(), senders.end());
+    pool.advance(changes);
+}
+
+std::string EthEngine::start_payload(const json::object& attributes) try {
+    Job job{{}, chosen.head, {}, {}};
+    auto& h = job.values;
+    h.time = number(member(attributes, "timestamp"));
+    h.prev_randao = fixed(member(attributes, "prevRandao"));
+    h.maker = fixed<20>(member(attributes, "suggestedFeeRecipient"));
+    h.beacon_root = fixed(member(attributes, "parentBeaconBlockRoot"));
+    h.slot = number(member(attributes, "slotNumber"));
+    h.limit = number(member(attributes, "targetGasLimit"));
+    encode_withdrawals(member(attributes, "withdrawals"));
+    job.withdrawals = attributes.at("withdrawals").get_array();
+    if (h.time <= blocks.at(chosen.head).header.time) invalid("timestamp");
+    Data name(chosen.head.begin(), chosen.head.end());
+    const auto written = json::serialize(attributes);
+    name.insert(name.end(), written.begin(), written.end());
+    job.id = hex(Bytes(keccak(name)).first(8));
+    jobs.push_front(std::move(job));
+    if (jobs.size() > 16) jobs.pop_back();
+    return jobs.front().id;
+} catch (const EngineError&) {
+    throw EngineError{-38003, "Invalid payload attributes"};
+}
+
+json::object EthEngine::get_payload(const json::array& params) {
+    if (params.size() != 1) invalid("expected a payload id");
+    const auto id = hex(fixed<8>(params[0]));
+    std::lock_guard lock(mutex);
+    const auto job = std::ranges::find(jobs, id, &Job::id);
+    if (job == jobs.end()) throw EngineError{-38001, "Unknown payload"};
+    if (!job->payload.empty()) return job->payload;
+
+    const auto withdrawals = encode_withdrawals(job->withdrawals);
+    Data paid;
+    for (const auto& item : withdrawals) append(paid, item);
+    const auto& parent = blocks.at(job->parent);
+    const auto built = build_eth_block(*parent.state, parent.header, chain, blobs, job->values, paid, pool);
+    const auto& h = built.header;
+    json::array transactions, requests;
+    for (const auto& raw : built.transactions) transactions.push_back(json::string(hex(raw)));
+    for (const auto& request : built.requests) requests.push_back(json::string(hex(request)));
+    json::object payload{
+        {"parentHash", hex(h.parent)}, {"feeRecipient", hex(h.maker)}, {"stateRoot", hex(h.state_root)},
+        {"receiptsRoot", hex(h.receipts_root)}, {"logsBloom", hex(h.bloom)}, {"prevRandao", hex(h.prev_randao)},
+        {"blockNumber", text(h.number)}, {"gasLimit", text(h.limit)}, {"gasUsed", text(h.used)}, {"timestamp", text(h.time)},
+        {"extraData", "0x"}, {"baseFeePerGas", text(h.fee)}, {"transactions", std::move(transactions)},
+        {"withdrawals", job->withdrawals}, {"blobGasUsed", text(h.blobs_used)}, {"excessBlobGas", text(h.excess_blobs)},
+        {"blockAccessList", hex(built.access_list)}, {"slotNumber", text(h.slot)}};
+    payload["blockHash"] = hex(keccak(encode_header(payload, transaction_root(built.transactions), transaction_root(withdrawals),
+                                                    h.beacon_root, h.requests_hash)));
+    job->payload = {{"executionPayload", std::move(payload)}, {"blockValue", text(built.value)},
+        {"blobsBundle", {{"commitments", json::array()}, {"proofs", json::array()}, {"blobs", json::array()}}},
+        {"shouldOverrideBuilder", false}, {"executionRequests", std::move(requests)}};
+    return job->payload;
+}
+
+json::value EthEngine::send_transaction(const json::array& params) {
+    if (params.size() != 1) invalid("expected a transaction");
+    const auto raw = bytes(params[0]);
+    std::lock_guard lock(mutex);
+    const auto& head = blocks.at(chosen.head);
+    const auto fee = next_fee(head.header.fee, head.header.used, head.header.limit);
+    if (!fee) throw EngineError{-32603, "base fee"};
+    const auto result = pool.add(raw, [&](const Address& a) { return eth_sender(*head.state, a); }, *fee);
+    if (result != PoolResult::added) throw EngineError{-32000, pool_reasons[static_cast<size_t>(result)]};
+    return json::string(hex(keccak(raw)));
 }
 
 std::string EthEngine::answer(std::string_view request) {
@@ -235,12 +342,19 @@ std::string EthEngine::answer(std::string_view request) {
         if (given && !given->is_array()) invalid("expected an array of parameters");
         const auto& params = given ? given->get_array() : none;
         if (method == "engine_newPayloadV5") out["result"] = new_payload(params);
-        else if (method == "engine_forkchoiceUpdatedV4") out["result"] = update_forkchoice(params);
+        else if (method == "engine_forkchoiceUpdatedV4" || method == "engine_forkchoiceUpdatedV3")
+            out["result"] = update_forkchoice(params, method.ends_with('4'));
+        else if (method == "engine_getPayloadV6") out["result"] = get_payload(params);
         else if (method == "engine_exchangeCapabilities")
-            out["result"] = json::array{"engine_newPayloadV5", "engine_forkchoiceUpdatedV4"};
+            out["result"] = json::array{"engine_newPayloadV5", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4", "engine_getPayloadV6"};
+        else if (method == "eth_sendRawTransaction") out["result"] = send_transaction(params);
+        else if (method.starts_with("engine_newPayloadV") || method.starts_with("engine_forkchoiceUpdatedV") ||
+                 method.starts_with("engine_getPayloadV")) throw EngineError{-38005, "Unsupported fork"};
         else fail(-32601, "Method not found");
     } catch (const EngineError& e) {
         fail(e.code, e.text);
+    } catch (const std::runtime_error& e) {
+        fail(-32603, e.what()); // From building a payload.
     }
     return json::serialize(out);
 }

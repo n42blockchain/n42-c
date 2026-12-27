@@ -21,9 +21,8 @@ tests=27040 passed=26847 failed=0 skipped=193 valid_blocks=28784 invalid_blocks=
 skipped=195 reason=network BPO2ToAmsterdamAtTime15k
 tests=27085 passed=26890 failed=0 skipped=195 valid_blocks=28784 invalid_blocks=6017
 skipped=1 reason=assertLogs
-skipped=1 reason=assertReceipt
+skipped=5 reason=assertReceipt
+skipped=1 reason=assertTxStatus
 skipped=3 reason=network BPO2ToAmsterdamAtTime15k
-skipped=3 reason=payload building
-skipped=6 reason=sendRawTransaction
-tests=86 passed=72 failed=0 skipped=14 valid_blocks=0 invalid_blocks=0
-cases=e30255bf7912512c80890e31eb9257645f37be7d20f141b67d55572b198681ea
+tests=86 passed=76 failed=0 skipped=10 valid_blocks=0 invalid_blocks=0
+cases=9a27b8cab94f57a6bc73c08120f327565ca9d2fc7e052099bee87707df661707

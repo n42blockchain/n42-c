@@ -1024,7 +1024,7 @@ On macOS, 16,907 state tests passed. Of 26,417 blockchain tests, 26,413 passed a
 
 Run `sh spec.sh build/vm --native` to replay the same archive through N42. Blockchain cases import each block from its RLP bytes with `import_eth_block`, which starts from the fixture's genesis. It checks the header against the parent, the blob gas, withdrawals and every root and hash in the header, including the Merkle Patricia state root and the block access list. A refused block must leave the state unchanged, and the reason must match a rule that the fixture names. State cases compare the logs hash, the full post-state and the reason of a refusal.
 
-Engine cases send `engine_newPayloadV5` and `engine_forkchoiceUpdatedV4` calls as JSON text to `EthEngine`. They compare the status or error code, the latest valid hash of valid payloads, the reason of a refusal, and the last block and its state. The reorg cases also follow the canonical chain, the safe and finalized blocks and account states. `EthEngine` accepts only Amsterdam payloads, keeps the state of every known block in memory and does not build payloads. The node has no HTTP port for it yet. These runs are in process and are not Hive results.
+Engine cases send `engine_newPayloadV5` and `engine_forkchoiceUpdatedV4` calls as JSON text to `EthEngine`. They compare the status or error code, the latest valid hash of valid payloads, the reason of a refusal, and the last block and its state. The reorg cases also follow the canonical chain, the safe and finalized blocks and account states. `EthEngine` accepts only Amsterdam payloads and keeps the state of every known block in memory. It builds a payload when `engine_getPayloadV6` first asks for it, from the pool that `eth_sendRawTransaction` fills. The pool takes no blob transactions, nor legacy ones without a chain id. The node has no HTTP port for it yet. These runs are in process and are not Hive results.
 
 Blockchain cases without a block-level error also run the node's transfer path with contract fallback and its system calls. The runner prints the others as `import-only`, with counts by reason.
 
@@ -1033,9 +1033,9 @@ Blockchain cases without a block-level error also run the node's transfer path w
 | State | 16,907 | 0 | 0 |
 | Blockchain | 26,847 | 0 | 193 |
 | Engine | 26,890 | 0 | 195 |
-| Engine reorg | 72 | 0 | 14 |
+| Engine reorg | 76 | 0 | 10 |
 
-The blockchain and engine suites include the four Amsterdam networks with other blob schedules. The skipped cases are the transition `BPO2ToAmsterdamAtTime15k`, whose first blocks belong to an older fork. Eleven reorg cases need payload building, a transaction pool, receipts or logs.
+The blockchain and engine suites include the four Amsterdam networks with other blob schedules. The skipped cases are the transition `BPO2ToAmsterdamAtTime15k`, whose first blocks belong to an older fork. Seven reorg cases need receipts, logs or the status of a transaction.
 
 Direct `spec_test DIRECTORY --native` runs return nonzero on differences. The full `spec.sh` command checks the counts by reason in `spec_native.expected` and the SHA-256 of the sorted case IDs and reasons. A new difference fails the check even if another disappears. The build directory retains `native.summary` and `native.cases` for inspection.
 

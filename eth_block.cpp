@@ -4,7 +4,9 @@
 #include "system_calls.hpp"
 #include "trie.hpp"
 #include "world.hpp"
+#include "transaction.hpp"
 #include <algorithm>
+#include <stdexcept>
 #include <test/state/state.hpp>
 
 namespace n42 {
@@ -94,6 +96,73 @@ static bool read_withdrawals(Bytes input, std::vector<Data>& items, std::vector<
     return true;
 }
 
+static const EthBlobs& blobs_at(const EthSchedule& schedule, uint64_t time) {
+    const auto* blobs = &schedule.front();
+    for (const auto& entry : schedule) if (entry.since <= time) blobs = &entry;
+    return *blobs;
+}
+
+static uint64_t excess_blobs(const state::BlobParams& limits, const EthHeader& parent) {
+    return state::calc_excess_blob_gas(EVMC_AMSTERDAM, limits, parent.blobs_used, parent.excess_blobs,
+        uint64_t(parent.fee), state::compute_blob_gas_price(limits, parent.excess_blobs));
+}
+
+namespace {
+struct Refusal {
+    std::string reason;
+};
+
+// What a block does to a copy of the accounts. Building leaves out the transactions that cannot run.
+struct Executed {
+    Accounts staged;
+    TransferGas gas;
+    std::vector<Receipt> receipts;
+    std::vector<Data> requests;
+    Hash requests_hash{};
+    state::BlockAccessList list;
+
+    uint64_t gas_used() const { return std::max(gas.regular, gas.state); }
+
+    // Takes the block values from the header, not its results.
+    Executed(const Accounts& accounts, const EthHeader& h, uint64_t chain, const state::BlobParams& limits,
+             std::vector<Data>& transactions, std::span<const state::Withdrawal> paid, bool building) : staged(accounts) {
+        Header env{};
+        env.number = h.number;
+        env.limit = h.limit;
+        env.time = h.time;
+        env.maker = h.maker;
+        env.parent = h.parent;
+        env.evidence_root = h.beacon_root;
+        env.fee = h.fee;
+        const WorldView before(accounts, env);
+        BlockAccess access{before, {}, 0};
+        BlockRules rules{h.slot, h.prev_randao, true, state::max_blob_gas_per_block(limits), {}, &requests, &access};
+        const auto blob_fee = state::compute_blob_gas_price(limits, h.excess_blobs);
+        import_bits(rules.blob_fee, &blob_fee[0], &blob_fee[0] + 4, 64, false);
+
+        if (!run_system_calls(staged, env, chain, nullptr, {}, rules)) throw Refusal("system call");
+        for (auto it = transactions.begin(); it != transactions.end();) {
+            access.index = receipts.size() + 1;
+            std::string why;
+            auto receipt = execute_contract(staged, gas, env, chain, *it, &why, nullptr, rules);
+            if (!receipt && building) {
+                it = transactions.erase(it);
+                continue;
+            }
+            if (!receipt) throw Refusal(why == "malformed deposit event" ? "deposit event" : why.empty() ? "transaction" : why);
+            receipts.push_back(std::move(*receipt));
+            ++it;
+        }
+        access.index = receipts.size() + 1;
+        const auto credits = state::finalize(WorldView(staged, env), EVMC_AMSTERDAM, {}, {}, {}, paid);
+        apply_diff(staged, credits);
+        access.record(credits);
+        if (!run_system_calls(staged, env, chain, &requests_hash, receipts, rules)) throw Refusal("system call");
+        list = access.builder.build();
+    }
+};
+}
+
 std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& parent, uint64_t chain,
                                           const EthSchedule& schedule, Bytes raw, std::string& reason) {
     auto fail = [&](std::string_view why) -> std::optional<EthHeader> {
@@ -114,12 +183,9 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
     if (!eth_header_follows(parent, *h)) return fail(h->used > h->limit ? "gas used" : "header");
     if (next_fee(parent.fee, parent.used, parent.limit) != h->fee || h->fee > UINT64_MAX) return fail("base fee");
 
-    auto blobs = schedule.front();
-    for (const auto& entry : schedule) if (entry.since <= h->time) blobs = entry;
+    const auto& blobs = blobs_at(schedule, h->time);
     const state::BlobParams limits{blobs.target, blobs.max, blobs.fraction};
-    if (h->excess_blobs != state::calc_excess_blob_gas(EVMC_AMSTERDAM, limits, parent.blobs_used, parent.excess_blobs,
-            uint64_t(parent.fee), state::compute_blob_gas_price(limits, parent.excess_blobs)))
-        return fail("excess blob gas");
+    if (h->excess_blobs != excess_blobs(limits, parent)) return fail("excess blob gas");
 
     std::vector<Data> transactions, items;
     std::vector<state::Withdrawal> paid;
@@ -128,48 +194,68 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
     if (transaction_root(transactions) != h->tx_root) return fail("transactions root");
     if (transaction_root(items) != h->withdrawals_root) return fail("withdrawals root");
 
-    Header env{};
-    env.number = h->number;
-    env.limit = h->limit;
-    env.time = h->time;
-    env.maker = h->maker;
-    env.parent = h->parent;
-    env.evidence_root = h->beacon_root;
-    env.fee = h->fee;
-    const WorldView before(accounts, env);
-    BlockAccess access{before, {}, 0};
-    BlockRules rules{h->slot, h->prev_randao, true, state::max_blob_gas_per_block(limits), {}, &access};
-    const auto blob_fee = state::compute_blob_gas_price(limits, h->excess_blobs);
-    import_bits(rules.blob_fee, &blob_fee[0], &blob_fee[0] + 4, 64, false);
-
-    auto staged = accounts;
-    if (!run_system_calls(staged, env, chain, nullptr, {}, rules)) return fail("system call");
-    TransferGas gas;
-    std::vector<Receipt> receipts;
-    for (const auto& transaction : transactions) {
-        ++access.index;
-        std::string why;
-        auto receipt = execute_contract(staged, gas, env, chain, transaction, &why, nullptr, rules);
-        if (!receipt) return fail(why == "malformed deposit event" ? "deposit event" : why.empty() ? "transaction" : why);
-        receipts.push_back(std::move(*receipt));
-    }
-    ++access.index;
-    const auto credits = state::finalize(WorldView(staged, env), EVMC_AMSTERDAM, {}, {}, {}, paid);
-    apply_diff(staged, credits);
-    access.record(credits);
-    Hash requests{};
-    if (!run_system_calls(staged, env, chain, &requests, receipts, rules)) return fail("system call");
-
-    if (gas.blob != h->blobs_used) return fail("blob gas used");
-    if (std::max(gas.regular, gas.state) != h->used) return fail("gas used");
-    if (requests != h->requests_hash) return fail("requests hash");
-    const auto list = access.builder.build();
-    if (list.exceeds_gas_limit(h->limit)) return fail("access list size");
-    if (std::bit_cast<Hash>(list.hash()) != h->access_hash) return fail("access list hash");
-    if (!std::ranges::equal(logs_bloom(receipts), h->bloom)) return fail("logs bloom");
-    if (eth_receipts_root(receipts, transactions) != h->receipts_root) return fail("receipts root");
-    if (eth_state_root(staged) != h->state_root) return fail("state root");
-    accounts = std::move(staged);
+    std::optional<Executed> run;
+    try { run.emplace(accounts, *h, chain, limits, transactions, paid, false); }
+    catch (const Refusal& e) { return fail(e.reason); }
+    if (run->gas.blob != h->blobs_used) return fail("blob gas used");
+    if (run->gas_used() != h->used) return fail("gas used");
+    if (run->requests_hash != h->requests_hash) return fail("requests hash");
+    if (run->list.exceeds_gas_limit(h->limit)) return fail("access list size");
+    if (std::bit_cast<Hash>(run->list.hash()) != h->access_hash) return fail("access list hash");
+    if (!std::ranges::equal(logs_bloom(run->receipts), h->bloom)) return fail("logs bloom");
+    if (eth_receipts_root(run->receipts, transactions) != h->receipts_root) return fail("receipts root");
+    if (eth_state_root(run->staged) != h->state_root) return fail("state root");
+    accounts = std::move(run->staged);
     return h;
+}
+
+SenderState eth_sender(const Accounts& accounts, const Address& address) {
+    const auto it = accounts.find(address);
+    if (it == accounts.end()) return {};
+    const auto& [nonce, balance, code, storage] = it->second;
+    // EIP-7702: an account with a delegation still sends.
+    const bool delegated = code.size() == 23 && code.bytes()[0] == 0xef && code.bytes()[1] == 1 && !code.bytes()[2];
+    return {nonce, balance, !code.empty() && !delegated};
+}
+
+EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, uint64_t chain, const EthSchedule& schedule,
+                           EthHeader h, Bytes withdrawals, const Pool& pool) {
+    h.parent = parent.hash;
+    h.number = parent.number + 1;
+    // Toward the wanted limit, as far as one block may go.
+    const auto step = parent.limit / 1024 - 1;
+    h.limit = std::clamp(h.limit, std::max<uint64_t>(5000, parent.limit - step), std::min<uint64_t>(INT64_MAX, parent.limit + step));
+    const auto fee = next_fee(parent.fee, parent.used, parent.limit);
+    if (!fee || *fee > UINT64_MAX) throw std::runtime_error("base fee");
+    h.fee = *fee;
+    const auto& blobs = blobs_at(schedule, h.time);
+    const state::BlobParams limits{blobs.target, blobs.max, blobs.fraction};
+    h.excess_blobs = excess_blobs(limits, parent);
+    std::vector<Data> items;
+    std::vector<state::Withdrawal> paid;
+    if (!read_withdrawals(withdrawals, items, paid)) throw std::runtime_error("withdrawal encoding");
+
+    // EIP-7934 allows 8 MiB. The rest of the block has more than enough room in one.
+    auto transactions = pool.pick([&](const Address& a) { return eth_sender(accounts, a); }, h.number, h.fee, h.limit, 7 << 20);
+    std::optional<Executed> run;
+    try { run.emplace(accounts, h, chain, limits, transactions, paid, true); }
+    catch (const Refusal& e) { throw std::runtime_error(e.reason); }
+    if (run->list.exceeds_gas_limit(h.limit)) throw std::runtime_error("access list size");
+    h.used = run->gas_used();
+    h.blobs_used = run->gas.blob;
+    h.requests_hash = run->requests_hash;
+    h.bloom = logs_bloom(run->receipts);
+    h.receipts_root = eth_receipts_root(run->receipts, transactions);
+    h.state_root = eth_state_root(run->staged);
+    const auto list = run->list.rlp_encode();
+    Fee value = 0;
+    uint64_t before = 0;
+    for (size_t i = 0; i < transactions.size(); ++i) {
+        const auto tx = decode_transaction(transactions[i], chain, h.limit);
+        const auto after = run->receipts[i].cumulative_gas;
+        value += std::min(tx->tip, Fee(tx->fee - h.fee)) * (after - before);
+        before = after;
+    }
+    return {h, std::move(transactions), {list.begin(), list.end()}, std::move(run->requests), value};
 }
 }

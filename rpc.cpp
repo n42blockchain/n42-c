@@ -815,14 +815,8 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
             const auto it = accounts.find(address);
             return it == accounts.end() ? SenderState{} : SenderState{it->second.nonce, it->second.balance, !it->second.code.empty()};
         }, *fee);
-        static constexpr const char* reasons[] = {
-            "", "transaction too long", "already known", "invalid transaction", "transaction names no chain",
-            "sender has code", "nonce too low", "nonce too high", "transaction underpriced", "gas limit too high",
-            "too many authorizations", "authorization by the sender", "insufficient funds for gas * price + value",
-            "replacement transaction underpriced", "too many transactions behind nonce gaps",
-            "too many transactions from this sender", "transaction pool is full"};
         if (result == PoolResult::invalid) failed(std::string(fault(raw, chain)));
-        if (result != PoolResult::added) failed(reasons[static_cast<size_t>(result)]);
+        if (result != PoolResult::added) failed(pool_reasons[static_cast<size_t>(result)]);
         if (publish) publish(raw);
         return hex(keccak(raw));
     }

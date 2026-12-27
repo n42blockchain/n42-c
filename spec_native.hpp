@@ -3,6 +3,7 @@
 #include "eth_engine.hpp"
 #include "system_calls.hpp"
 #include "world.hpp"
+#include <set>
 #include <test/utils/blockchaintest.hpp>
 #include <test/utils/mpt_hash.hpp>
 #include <test/utils/statetest.hpp>
@@ -314,8 +315,9 @@ inline void engine(const nlohmann::json& t) {
 
 // Follows the steps of a reorg fixture. Each call may have one of several outcomes, with steps of its own.
 struct Reorg {
-    const nlohmann::json& test;
+    nlohmann::json test; // Payloads of the node join its blocks.
     EthEngine& node;
+    nlohmann::json payload_id{}, built_on{}; // Of the last payload asked for, with its beacon root.
 
     std::string hash(const std::string& label) const {
         if (label == "zero") return "0x" + std::string(64, '0');
@@ -325,30 +327,59 @@ struct Reorg {
     bool same(const nlohmann::json& label, const nlohmann::json& got) const {
         return label.is_null() || label == "null" ? got.is_null() : got == hash(label);
     }
-    void outcome(const nlohmann::json& step, const nlohmann::json& got) const {
+    void outcome(const nlohmann::json& step, const nlohmann::json& got) {
         const auto* status = got.contains("error") ? nullptr : &got.at("result");
         if (status && status->contains("payloadStatus")) status = &status->at("payloadStatus");
         for (const auto& e : step.at("expect")) {
             if (e.contains("errorCode")) {
                 if (status || got.at("error").at("code") != std::stoi(e.at("errorCode").get<std::string>())) continue;
             } else if (!status || status->at("status") != e.at("status") || !same(e.at("latestValidHash"), status->at("latestValidHash"))) continue;
+            if (got.contains("result") && got.at("result").contains("payloadId")) {
+                payload_id = got.at("result").at("payloadId");
+                if (e.contains("payloadId") && (e.at("payloadId") == "null") != payload_id.is_null()) throw std::runtime_error("reorg-payload-id");
+            }
             const auto& branches = step.at("branches");
             if (const auto next = branches.find(e.at("id").get<std::string>()); next != branches.end()) run(*next);
             return;
         }
         throw std::runtime_error("reorg-outcome " + got.dump() + " for " + step.at("expect").dump());
     }
-    void run(const nlohmann::json& steps) const {
+    std::string raw(const nlohmann::json& tx) const {
+        return test.at("blocks").at(tx.at("block").get<std::string>()).at("payload").at("params").at(0).at("transactions")
+            .at(std::stoul(tx.at("index").get<std::string>(), nullptr, 0));
+    }
+    void run(const nlohmann::json& steps) {
         for (const auto& step : steps) {
             const auto type = step.at("type").get<std::string>();
             if (type == "newPayload") {
                 const auto& payload = test.at("blocks").at(step.at("block").get<std::string>()).at("payload");
                 outcome(step, call(node, "engine_newPayloadV" + payload.at("newPayloadVersion").get<std::string>(), payload.at("params")));
             } else if (type == "forkchoiceUpdated") {
-                if (step.contains("payloadAttributes")) throw test::UnsupportedTestFeature("payload building");
-                outcome(step, call(node, "engine_forkchoiceUpdatedV" + step.at("version").get<std::string>(),
-                    {{{"headBlockHash", hash(step.at("head"))}, {"safeBlockHash", hash(step.at("safe"))},
-                      {"finalizedBlockHash", hash(step.at("finalized"))}}}));
+                nlohmann::json params{{{"headBlockHash", hash(step.at("head"))}, {"safeBlockHash", hash(step.at("safe"))},
+                                       {"finalizedBlockHash", hash(step.at("finalized"))}}};
+                if (step.contains("payloadAttributes")) {
+                    params.push_back(step.at("payloadAttributes"));
+                    built_on = step.at("payloadAttributes").at("parentBeaconBlockRoot");
+                }
+                outcome(step, call(node, "engine_forkchoiceUpdatedV" + step.at("version").get<std::string>(), std::move(params)));
+            } else if (type == "sendRawTransaction") {
+                const auto text = raw(step.at("tx"));
+                const auto got = call(node, "eth_sendRawTransaction", {text});
+                if (step.at("expect") != nlohmann::json{"accepted"} ||
+                    got.value("result", "") != "0x" + evmc::hex(evmone::keccak256(*evmc::from_hex(text))))
+                    throw std::runtime_error("reorg-transaction " + got.dump());
+            } else if (type == "getPayload") {
+                const auto got = call(node, "engine_getPayloadV" + step.at("version").get<std::string>(), {payload_id});
+                if (!got.contains("result")) throw std::runtime_error("reorg-payload " + got.dump());
+                const auto& built = got.at("result");
+                const auto& payload = built.at("executionPayload");
+                const auto transactions = payload.at("transactions").get<std::set<std::string>>();
+                bool right = payload.at("parentHash") == hash(step.at("parent"));
+                for (const auto& tx : step.at("transactionsInclude")) right = right && transactions.contains(raw(tx));
+                for (const auto& tx : step.at("transactionsExclude")) right = right && !transactions.contains(raw(tx));
+                if (!right) throw std::runtime_error("reorg-built " + step.dump());
+                test["blocks"][step.at("bind").get<std::string>()]["payload"] = {{"newPayloadVersion", "5"},
+                    {"params", {payload, nlohmann::json::array(), built_on, built.at("executionRequests")}}};
             } else if (type == "assertHead") {
                 const auto now = node.forkchoice();
                 const std::pair<const char*, codec::Hash> all[]{{"latest", now.head}, {"safe", now.safe}, {"finalized", now.finalized}};

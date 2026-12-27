@@ -1,6 +1,7 @@
 #pragma once
 #include "eth_block.hpp"
 #include <boost/json.hpp>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -25,9 +26,22 @@ private:
     Forkchoice chosen;
     uint64_t chain;
     EthSchedule blobs;
+    Pool pool;
+    struct Job {
+        std::string id;
+        codec::Hash parent;
+        EthHeader values;
+        boost::json::array withdrawals;
+        boost::json::object payload{}; // Built when first asked for.
+    };
+    std::deque<Job> jobs; // The newest first.
 
     boost::json::object new_payload(const boost::json::array& params);
-    boost::json::object update_forkchoice(const boost::json::array& params);
+    boost::json::object update_forkchoice(const boost::json::array& params, bool amsterdam);
+    std::string start_payload(const boost::json::object& attributes);
+    boost::json::object get_payload(const boost::json::array& params);
+    boost::json::value send_transaction(const boost::json::array& params);
+    void forget_final();
     // Whether the first block is the second one or an ancestor of it.
     bool leads_to(const codec::Hash& ancestor, codec::Hash hash) const;
 
