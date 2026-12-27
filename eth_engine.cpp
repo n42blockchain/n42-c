@@ -1048,6 +1048,43 @@ static std::optional<BlobSidecar> split_blobs(Data& raw) {
     return out;
 }
 
+json::array EthEngine::get_bodies(const json::array& params, std::string_view method) {
+    constexpr uint64_t most = 1024;
+    auto check_count = [](uint64_t count) { if (count > most) throw EngineError{-38004, "Too large request"}; };
+    std::lock_guard lock(mutex);
+    std::vector<const Block*> found;
+    if (method.starts_with("engine_getPayloadBodiesByRange")) {
+        if (params.size() != 2) invalid("expected a block number and a count");
+        const auto first = number(params[0]), count = number(params[1]), head = blocks.at(chosen.head).header.number;
+        if (!first || !count) invalid("expected positive numbers");
+        check_count(count);
+        if (first <= head) found.resize(std::min(count, head - first + 1));
+        for (const auto* one = found.empty() ? nullptr : on_chain(first + found.size() - 1); one && one->header.number >= first;) {
+            found[one->header.number - first] = one;
+            const auto parent = blocks.find(one->header.parent);
+            one = parent == blocks.end() ? nullptr : &parent->second;
+        }
+    } else {
+        if (params.size() != 1 || !params[0].is_array()) invalid("expected block hashes");
+        check_count(params[0].get_array().size());
+        for (const auto& hash : params[0].get_array()) {
+            const auto it = blocks.find(fixed(hash));
+            found.push_back(it == blocks.end() ? nullptr : &it->second);
+        }
+    }
+    json::array out;
+    for (const auto* block : found) {
+        if (!block) { out.push_back(nullptr); continue; }
+        json::array transactions;
+        for (const auto& raw : block->body.transactions) transactions.push_back(json::string(hex(raw)));
+        const auto* paid = block->body.shown->if_contains("withdrawals");
+        json::object one{{"transactions", std::move(transactions)}, {"withdrawals", paid ? *paid : nullptr}};
+        if (method.ends_with("V2")) one["blockAccessList"] = nullptr; // Not kept.
+        out.push_back(std::move(one));
+    }
+    return out;
+}
+
 json::value EthEngine::get_blobs(const json::array& params, int version) {
     constexpr size_t most = 128;
     if (params.size() != 1 || !params[0].is_array()) invalid("expected blob hashes");
@@ -1154,12 +1191,14 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
             "engine_newPayloadV1", "engine_newPayloadV2", "engine_newPayloadV3", "engine_newPayloadV4", "engine_newPayloadV5",
             "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4",
             "engine_getPayloadV1", "engine_getPayloadV2", "engine_getPayloadV3", "engine_getPayloadV4", "engine_getPayloadV5", "engine_getPayloadV6",
+            "engine_getPayloadBodiesByHashV1", "engine_getPayloadBodiesByHashV2", "engine_getPayloadBodiesByRangeV1", "engine_getPayloadBodiesByRangeV2",
             "engine_getBlobsV1", "engine_getBlobsV2", "engine_getBlobsV3"};
         if (peers && (method == "net_peerCount" || (method == "admin_addPeer" && (trusted || open_admin)))) out["result"] = peers(method, params);
         else if (!trusted && method.starts_with("engine_")) fail(-32601, "Method not found");
         else if (const int version = method.empty() ? 0 : method.back() - '0'; std::ranges::count(calls, method)) {
             if (method.starts_with("engine_newPayload")) out["result"] = new_payload(params, version);
             else if (method.starts_with("engine_forkchoice")) out["result"] = update_forkchoice(params, version);
+            else if (method.starts_with("engine_getPayloadBodies")) out["result"] = get_bodies(params, method);
             else if (method.starts_with("engine_getBlobs")) out["result"] = get_blobs(params, version);
             else out["result"] = get_payload(params, version);
         } else if (method == "engine_exchangeCapabilities") out["result"] = json::array(std::begin(calls), std::end(calls));

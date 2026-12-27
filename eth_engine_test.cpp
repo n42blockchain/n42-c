@@ -62,6 +62,16 @@ static void cross_fork() {
         hashes.push_back(head);
     }
     call(node, "engine_forkchoiceUpdatedV3", {state(head)});
+    // Bodies by number end with the chain, and by hash an unknown one is null.
+    const auto by_number = call(node, "engine_getPayloadBodiesByRangeV1", {"0x1", "0x400"}).as_array();
+    check(by_number.size() == 40 && by_number[0].at("transactions").as_array().size() == 1 && by_number[0].at("transactions").at(0) == json::value(text_of(fits)) &&
+          by_number[1].at("transactions").as_array().empty() && by_number[1].at("withdrawals") == json::array{}, "bodies by number");
+    check(call(node, "engine_getPayloadBodiesByRangeV1", {"0x28", "0x2"}).as_array().size() == 1 && call(node, "engine_getPayloadBodiesByRangeV1", {"0x29", "0x2"}).as_array().empty(), "end of the chain");
+    check(call(node, "engine_getPayloadBodiesByHashV2", {json::array{hashes[1], zero, first}}) ==
+          json::array{{{"transactions", json::array{}}, {"withdrawals", json::array{}}, {"blockAccessList", nullptr}}, nullptr,
+                      {{"transactions", json::array{}}, {"withdrawals", json::array{}}, {"blockAccessList", nullptr}}}, "bodies by hash");
+    check(code("engine_getPayloadBodiesByRangeV1", {"0x0", "0x1"}) == -32602 && code("engine_getPayloadBodiesByRangeV1", {"0x1", "0x0"}) == -32602 &&
+          code("engine_getPayloadBodiesByRangeV1", {"0x1", "0x401"}) == -38004 && code("engine_getPayloadBodiesByHashV1", {json::array(1025, json::value(zero))}) == -38004, "range");
     // A batch has an answer for each call.
     std::map<int64_t, json::value> answers;
     const auto batch = R"([{"id":1,"method":"eth_blockNumber"},{"id":2,"method":"eth_sendRawTransaction","params":["0x00"]},{"id":3,"method":"engine_exchangeCapabilities"},{"id":4,"method":"eth_chainId"}])";
