@@ -33,6 +33,7 @@ std::string PeerSocket::drop_details() const {
         if (slot.progress != Clock::time_point{})
             waiting += slot.request.size() + (slot.outgoing ? slot.outgoing->size() : 0) - slot.sent;
     return std::string(" rule=") + rule + " waiting_bytes=" + std::to_string(waiting) +
+           " deferred_evictions=" + std::to_string(deferred_evictions) +
            " since_write_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - last_write).count());
 }
 
@@ -1169,7 +1170,10 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                 if (incomplete) break;
                 if (!packet) return fail(peer, "publication");
                 if (!accept || accept(*packet)) return packet;
-                if (std::ranges::count(peer.deferred, false, &Publication::put_back) == 32) return fail(peer, "deferred-full");
+                if (std::ranges::count(peer.deferred, false, &Publication::put_back) == 32) {
+                    peer.deferred.erase(std::ranges::find(peer.deferred, false, &Publication::put_back));
+                    ++peer.deferred_evictions;
+                }
                 peer.deferred.push_back(std::move(*packet));
             }
             buffered |= peer.offset < peer.pending.size();
