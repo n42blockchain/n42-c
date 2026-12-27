@@ -1919,7 +1919,10 @@ std::optional<uint64_t> ProfileVoter::recover_view(std::span<const std::referenc
     for (auto& [peer, request] : asked) {
         if (steady_clock::now() >= end) break;
         // An answer that came in time may still wait behind a silent peer.
-        auto proof = request.view_proof(std::max(answers, steady_clock::now() + milliseconds(20)), answers + milliseconds(500));
+        // A lookup in between can take longer than the time that all share for a frame that has begun.
+        const auto now = steady_clock::now();
+        auto proof = request.view_proof(std::max(answers, now + milliseconds(20)),
+                                        std::min(end, std::max(answers + milliseconds(500), now + milliseconds(200))));
         auto lookup = [&](const Hash& hash) { return peer->proposal_block(stream + 2, hash, nullptr, end); };
         std::optional<uint64_t> next;
         if (proof.kind == 3) next = adopt_timeout(current, proof.bytes, lookup);
