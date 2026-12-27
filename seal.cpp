@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 #include <blst.h>
+#include <boost/algorithm/hex.hpp>
 #include <boost/endian/conversion.hpp>
 
 namespace n42 {
@@ -91,6 +92,20 @@ codec::Data vote_message(VotePhase phase, uint64_t chain_id, const codec::Hash& 
     boost::endian::store_little_u64(message.data() + 48, view);
     if (!no_block) std::ranges::copy(block, message.begin() + 56);
     return message;
+}
+
+std::string describe_signature(codec::Bytes message) {
+    auto hash = [](codec::Bytes bytes) {
+        std::string text = "0x";
+        boost::algorithm::hex_lower(bytes.begin(), bytes.end(), std::back_inserter(text));
+        return text;
+    };
+    if (message.size() == 32) return "kind=seal hash=" + hash(message);
+    static constexpr std::array kinds{"proposal", "vote", "commit_vote", "timeout", "new_view"};
+    if (message.size() < 56 || message[7] < 1 || message[7] > kinds.size()) return "kind=unknown";
+    const auto view = boost::endian::load_little_u64(message.data() + 48);
+    return std::string("kind=") + kinds[message[7] - 1] + " view=" + std::to_string(view) +
+        " block=" + (message.size() < 88 ? "none" : hash(message.subspan(56, 32)));
 }
 
 static bool verify_joined(Bytes joined_bytes, std::span<const codec::Data> keys, Bytes message) {

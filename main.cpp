@@ -187,7 +187,10 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     if (fresh && !local.initialize({})) return 1;
     if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
     auto sign = [&](codec::Bytes message) {
-        if (internal) return key.sign(message);
+        if (internal) {
+            node_log() << "own signature " << describe_signature(message) << '\n';
+            return key.sign(message);
+        }
         std::cout << hex(message) << std::endl;
         std::string signature;
         if (!std::cout || !std::getline(std::cin, signature) || signature.size() != 194)

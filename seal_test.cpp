@@ -46,6 +46,15 @@ int main(int argc, char** argv) {
             ++good;
         }
     }
+    codec::Hash block{0xab};
+    const auto text = "0xab" + std::string(62, '0');
+    for (auto [phase, want] : {std::pair{VotePhase::proposal, "kind=proposal view=9 block=" + text},
+                               {VotePhase::prepare, "kind=vote view=9 block=" + text},
+                               {VotePhase::commit, "kind=commit_vote view=9 block=" + text},
+                               {VotePhase::timeout, "kind=timeout view=9 block=none"},
+                               {VotePhase::new_view, "kind=new_view view=9 block=none"}})
+        if (describe_signature(vote_message(phase, 7742, {}, 9, block)) != want) return 1;
+    if (describe_signature(block) != "kind=seal hash=" + text || describe_signature(codec::Data(60)) != "kind=unknown") return 1;
     std::cout << good << " seals verified, " << bad << " rejected, " << future << " future, "
               << vote << " wrong domain\n";
     return good != 2 || bad != 2 || future != 1 || vote != 1 || !live_time_ok(UINT64_MAX, UINT64_MAX - 1);

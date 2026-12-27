@@ -20,6 +20,7 @@
 #include "pool.hpp"
 #include "rpc.hpp"
 #include "peer_test_chunk.hpp"
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -2138,6 +2139,7 @@ int main(int argc, char** argv) {
                     close(route[1]);
                     close(signer[1]);
                     CHECK(dup2(signer[0], 0) == 0 && dup2(signer[0], 1) == 1);
+                    if (internal) dup2(open((dir / "run.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600), 2);
                     execl(argv[2], argv[2], internal ? "run" : "peer-vote", config_path.c_str(), node.directory.c_str(),
                           internal ? key_path.c_str() : hex(node.voter_key).c_str(), std::to_string(view + 1).c_str(),
                           ("yamux:" + std::to_string(route[0])).c_str(), view == 1 ? "--new" : nullptr, nullptr);
@@ -2159,6 +2161,14 @@ int main(int argc, char** argv) {
                 std::string requests(expected.size() + 1, 0);
                 CHECK(recv(signer[1], requests.data(), requests.size(), MSG_WAITALL) == ssize_t(expected.size()));
                 CHECK(requests.substr(0, expected.size()) == expected);
+                if (internal) {
+                    std::ifstream file(dir / "run.log");
+                    std::vector<std::string> signed_lines;
+                    for (std::string text; std::getline(file, text);)
+                        if (const auto at = text.find("own signature "); at != text.npos) signed_lines.push_back(text.substr(at));
+                    const auto at = " view=" + std::to_string(view) + " block=" + hex(h.hash);
+                    CHECK(signed_lines == std::vector({"own signature kind=vote" + at, "own signature kind=commit_vote" + at}));
+                }
                 close(signer[1]);
                 close(route[1]);
                 CHECK(ProfileVoter(node, g).recover().value().block == h.hash);

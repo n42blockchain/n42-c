@@ -10,6 +10,8 @@ bool verify_seal(const Header& h, std::span<const unsigned char> proposer_key);
 enum class VotePhase { proposal = 1, prepare = 2, commit = 3, timeout = 4, new_view = 5 };
 codec::Data vote_message(VotePhase phase, uint64_t chain_id, const codec::Hash& genesis_hash,
                          uint64_t view, const codec::Hash& block);
+// For the log: kind, view and block hash of a message of that function, or the hash of a seal.
+std::string describe_signature(codec::Bytes message);
 // Supply trusted keys in genesis order.
 struct VerifiedTimeout {
     uint64_t view;
