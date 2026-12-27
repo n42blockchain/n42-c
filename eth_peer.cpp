@@ -5,6 +5,7 @@
 #include <boost/algorithm/hex.hpp>
 #include <charconv>
 #include <chrono>
+#include <deque>
 #include <list>
 #include <netinet/tcp.h>
 #include <openssl/crypto.h>
@@ -30,7 +31,7 @@ using PublicKey = std::array<unsigned char, 64>;
 constexpr size_t most_peers = 16, most_strangers = 12, most_message = 10 << 20, most_hello = 2048, most_answer = 2 << 20;
 constexpr uint64_t most_items = 1024;
 // Message numbers. Those of eth follow the 16 of the base protocol.
-enum : uint64_t { hello, disconnect, ping, pong, status = 16, get_headers = 19, headers, get_bodies, bodies,
+enum : uint64_t { hello, disconnect, ping, pong, status = 16, transactions = 18, get_headers = 19, headers, get_bodies, bodies,
                   announced = 24, get_pooled = 25, pooled, get_receipts = 31, receipts };
 
 void require(bool ok, const char* what = "devp2p") {
@@ -41,6 +42,13 @@ Bytes need(Bytes& from, bool list = false) {
     const auto out = take(from, list);
     require(out.has_value(), "message encoding");
     return *out;
+}
+
+// With its prefix.
+Bytes next_item(Bytes& from) {
+    const auto before = from;
+    if (!take(from, true)) need(from);
+    return before.first(before.size() - from.size());
 }
 
 uint64_t number(Bytes& from) {
@@ -283,6 +291,7 @@ struct EthPeers::State {
         bool packed = false;
         uint64_t asked = 0;
         Clock::time_point heard{};
+        std::deque<Hash> offered; // Transactions that it announced.
         explicit Peer(int fd) : socket(fd) {}
     };
     EthEngine& node;
@@ -497,10 +506,36 @@ struct EthPeers::State {
         }
     }
 
+    void take_transaction(Bytes item) {
+        const auto typed = take(item, false);
+        require(node.offer(typed ? *typed : item), "blobs");
+    }
+
+    // Asks for announced transactions that the pool lacks.
+    void collect(Peer& peer) {
+        Data hashes;
+        for (int i = 0; i < 16 && !peer.offered.empty(); ++i, peer.offered.pop_front())
+            if (!node.pooled(peer.offered.front())) append(hashes, rlp(peer.offered.front()));
+        if (hashes.empty()) return;
+        for (const auto& item : ask(peer, get_pooled, list(hashes))) take_transaction(item);
+    }
+
     // Answers a request, or drops what this node does not use.
     void answer(Peer& peer, uint64_t code, Bytes message) {
         if (code == ping) return write(peer, pong, list({}));
         require(code != disconnect, "disconnected");
+        if (code == announced) {
+            auto fields = need(message, true);
+            need(fields), need(fields, true); // Types and sizes.
+            auto hashes = need(fields, true);
+            while (!hashes.empty()) if (const auto hash = fixed(hashes); peer.offered.size() < 4096) peer.offered.push_back(hash);
+            return;
+        }
+        if (code == transactions) {
+            auto items = need(message, true);
+            while (!items.empty()) take_transaction(next_item(items));
+            return;
+        }
         if (code != get_headers && code != get_bodies && code != get_pooled && code != get_receipts) return;
         auto fields = need(message, true);
         auto out = rlp(number(fields));
@@ -554,9 +589,7 @@ struct EthPeers::State {
             auto items = need(answered, true);
             std::vector<Data> out;
             while (!items.empty()) {
-                const auto before = items;
-                need(items, true);
-                const auto item = before.first(before.size() - items.size());
+                const auto item = next_item(items);
                 out.emplace_back(item.begin(), item.end());
             }
             return out;
@@ -605,17 +638,11 @@ struct EthPeers::State {
         return true;
     }
 
-    // Hashes of new transactions in the pool, which the peer may ask for.
-    static void announce(Peer& peer, const std::vector<EthEngine::Pooled>& news) {
-        Data types, sizes, hashes;
-        for (const auto& one : news) {
-            types.push_back(one.type);
-            append(sizes, rlp(one.size));
-            append(hashes, rlp(one.hash));
-        }
-        auto fields = rlp(types);
-        append(fields, list(sizes));
-        append(fields, list(hashes));
+    // Names a new transaction in the pool, which the peer may ask for.
+    static void announce(Peer& peer, const EthEngine::Pooled& one) {
+        auto fields = rlp(Data{one.type});
+        append(fields, list(rlp(one.size)));
+        append(fields, list(rlp(one.hash)));
         write(peer, announced, list(fields));
     }
 
@@ -637,10 +664,10 @@ struct EthPeers::State {
         }
         bool pinged = false;
         std::optional<Hash> lacks; // The peer did not have it.
-        Clock::time_point again{}, due{};
+        Clock::time_point again{};
         uint64_t told = 0;
         while (!stopping) {
-            if (peer.socket.wait(POLLIN, Clock::now() + 200ms)) {
+            if (peer.socket.wait(POLLIN, Clock::now() + (peer.offered.empty() ? 200ms : 0ms))) {
                 const auto [code, message] = read(peer, Clock::now() + 30s);
                 answer(peer, code, message);
                 pinged = false;
@@ -648,10 +675,8 @@ struct EthPeers::State {
             const auto now = Clock::now();
             require(now - peer.heard < 60s, "silent");
             if (now - peer.heard > 30s && !pinged) write(peer, ping, list({})), pinged = true;
-            auto seen = told;
-            if (const auto news = node.pooled(seen); news.empty()) told = seen;
-            else if (due == Clock::time_point{}) due = now + 500ms; // One message names those that come together.
-            else if (now >= due) announce(peer, news), told = seen, due = {};
+            for (const auto& one : node.pooled(told)) announce(peer, one);
+            collect(peer);
             const auto wanted = node.wanted();
             if (!wanted || (wanted == lacks && now < again)) continue;
             const std::unique_lock turn(fetching, std::try_to_lock);

@@ -1,6 +1,7 @@
 #pragma once
 #include "eth_engine.hpp"
 #include "eth_genesis.hpp"
+#include "transaction.hpp"
 #include <algorithm>
 #include <stdexcept>
 
@@ -45,13 +46,36 @@ inline codec::Hash hash_of(const json::value& text) {
     return out;
 }
 
+// Creates a contract with so many zero bytes of code. Whoever the signature belongs to sends it.
+inline codec::Data creation(size_t size) {
+    codec::Data fields;
+    for (uint64_t n : {1, 0, 1, 2'000'000'000, 2'000'000}) codec::append(fields, codec::rlp(n));
+    codec::append(fields, codec::rlp(codec::Data{}));
+    codec::append(fields, codec::rlp(uint64_t(0)));
+    codec::append(fields, codec::rlp(codec::Data(size)));
+    codec::append(fields, codec::list(codec::Bytes{}));
+    for (uint64_t n : {0, 1, 1}) codec::append(fields, codec::rlp(n));
+    codec::Data out{2};
+    codec::append(out, codec::list(fields));
+    return out;
+}
+
+inline std::string text_of(codec::Bytes raw) {
+    std::string out = "0x";
+    for (auto byte : raw) out += "0123456789abcdef"[byte >> 4], out += "0123456789abcdef"[byte & 15];
+    return out;
+}
+
+inline std::string sender_of(codec::Bytes raw) { return text_of(recover_sender(decode_transaction(raw, 1, INT64_MAX).value()).value()); }
+
 inline EthGenesis small_genesis(uint64_t chain = 1) {
     const json::object stop{{"code", "0x00"}};
     return read_eth_genesis(json::object{{"config", {{"chainId", chain}, {"amsterdamTime", 0},
         {"blobSchedule", {{"amsterdam", {{"target", 6}, {"max", 9}, {"baseFeeUpdateFraction", 5007716}}}}}}}, {"gasLimit", "0x1c9c380"},
         // The contracts that every block calls at its end.
         {"alloc", {{"00000961ef480eb55e80d19ad83579a64c007002", stop}, {"0000bbddc7ce488642fb579f8b00f3a590007251", stop},
-                   {"0000bff46984e3725691fa540a8c7589300d8282", stop}, {"000064d678505ad48f8ccb093bc65613800e8282", stop}}}});
+                   {"0000bff46984e3725691fa540a8c7589300d8282", stop}, {"000064d678505ad48f8ccb093bc65613800e8282", stop},
+                   {sender_of(creation(9)).substr(2), json::object{{"balance", "0xde0b6b3a7640000"}}}}}});
 }
 
 inline json::value root_of(const EthGenesis& genesis) {

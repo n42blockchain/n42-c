@@ -1,26 +1,5 @@
 #include "eth_node_test.hpp"
-#include "transaction.hpp"
 #include <iostream>
-
-// Creates a contract with so many zero bytes of code. Whoever the signature belongs to sends it.
-static codec::Data creation(size_t size) {
-    codec::Data fields;
-    for (uint64_t n : {1, 0, 1, 2'000'000'000, 2'000'000}) codec::append(fields, codec::rlp(n));
-    codec::append(fields, codec::rlp(codec::Data{}));
-    codec::append(fields, codec::rlp(uint64_t(0)));
-    codec::append(fields, codec::rlp(codec::Data(size)));
-    codec::append(fields, codec::list(codec::Bytes{}));
-    for (uint64_t n : {0, 1, 1}) codec::append(fields, codec::rlp(n));
-    codec::Data out{2};
-    codec::append(out, codec::list(fields));
-    return out;
-}
-
-static std::string text_of(codec::Bytes raw) {
-    std::string out = "0x";
-    for (auto byte : raw) out += "0123456789abcdef"[byte >> 4], out += "0123456789abcdef"[byte & 15];
-    return out;
-}
 
 // From Shanghai to Cancun: each fork has calls and fields of its own.
 static void cross_fork() {
@@ -30,7 +9,7 @@ static void cross_fork() {
     const auto fits = creation(49152), too_long = creation(49153); // The most that Shanghai allows, and more.
     json::object alloc{{std::string(40, 'e'), json::object{{"balance", "0x0"}}}}; // An empty account.
     for (const auto& raw : {fits, too_long})
-        alloc[text_of(recover_sender(decode_transaction(raw, 1, INT64_MAX).value()).value()).substr(2)] = json::object{{"balance", "0xde0b6b3a7640000"}};
+        alloc[sender_of(raw).substr(2)] = json::object{{"balance", "0xde0b6b3a7640000"}};
     auto genesis = read_eth_genesis(json::object{{"config", config}, {"gasLimit", "0x1c9c380"}, {"alloc", alloc}});
     const auto first = root_of(genesis);
     EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs), genesis.raw, genesis.history);

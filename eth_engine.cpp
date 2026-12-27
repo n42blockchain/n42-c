@@ -1164,10 +1164,10 @@ json::value EthEngine::get_blobs(const json::array& params, int version) {
     return out;
 }
 
-json::value EthEngine::send_transaction(const json::array& params) {
+static constexpr const char* wrong_blobs = "missing or invalid blobs";
+
+Hash EthEngine::add_transaction(Data raw) {
     constexpr size_t most_blobs = 6, most_sidecars = 1024; // Of one transaction (EIP-7594), and less than 1 GiB of them.
-    if (params.size() != 1) invalid("expected a transaction");
-    auto raw = bytes(params[0]);
     const auto size = raw.size();
     std::optional<BlobSidecar> sidecar;
     const bool with_blobs = !raw.empty() && raw.front() == 3;
@@ -1175,7 +1175,7 @@ json::value EthEngine::send_transaction(const json::array& params) {
     const auto tx = decode_transaction(raw, chain, INT64_MAX, true);
     const auto sender = tx ? recover_sender(*tx) : std::nullopt;
     if (with_blobs) {
-        if (!sidecar || !tx || tx->blobs.size() > most_blobs || !check_blobs || !check_blobs(*sidecar, tx->blobs)) throw EngineError{-32000, "missing or invalid blobs"};
+        if (!sidecar || !tx || tx->blobs.size() > most_blobs || !check_blobs || !check_blobs(*sidecar, tx->blobs)) throw EngineError{-32000, wrong_blobs};
     }
     std::lock_guard lock(mutex);
     const auto& head = blocks.at(chosen.head).header;
@@ -1194,7 +1194,14 @@ json::value EthEngine::send_transaction(const json::array& params) {
     std::erase_if(sidecars, [&](const auto& item) { return !pool.find(item.first); }); // One may have made room.
     sent.push_back({hash, raw.front() < 0xc0 ? raw.front() : uint8_t(0), size});
     if (sent.size() > 4096) sent.pop_front(), ++sent_before;
-    return json::string(hex(hash));
+    return hash;
+}
+
+bool EthEngine::offer(Bytes transaction) {
+    if (!transaction.empty() && transaction.front() != 3 && pooled(keccak(transaction))) return true; // Several peers send the same.
+    try { add_transaction({transaction.begin(), transaction.end()}); }
+    catch (const EngineError& e) { return e.text != wrong_blobs; }
+    return true;
 }
 
 std::string EthEngine::answer(std::string_view request, bool trusted) {
@@ -1252,7 +1259,10 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
         } else if (method == "engine_exchangeCapabilities") out["result"] = json::array(std::begin(calls), std::end(calls));
         else if (open_admin && (method == "testing_buildBlockV1" || method == "testing_commitBlockV1"))
             out["result"] = build_given(params, method == "testing_commitBlockV1");
-        else if (method == "eth_sendRawTransaction") out["result"] = send_transaction(params);
+        else if (method == "eth_sendRawTransaction") {
+            if (params.size() != 1) invalid("expected a transaction");
+            out["result"] = hex(add_transaction(bytes(params[0])));
+        }
         else if (!method.starts_with("engine_") && !method.starts_with("admin_") && !method.starts_with("testing_") &&
                  method != "eth_subscribe" && method != "eth_unsubscribe") {
             return query(request);

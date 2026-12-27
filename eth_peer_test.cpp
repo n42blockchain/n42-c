@@ -78,6 +78,10 @@ int main() try {
     check(a.add(b.enode()), "dial");
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     check(a.count() == 1 && b.count() == 1, "one connection to each peer");
+    // A transaction for one node reaches the other.
+    const auto made_for_all = creation(9);
+    call(*full, "eth_sendRawTransaction", {text_of(made_for_all)});
+    check(soon([&] { return empty->pooled(codec::keccak(made_for_all)) == made_for_all; }), "transaction");
     // The consensus client has the last block, and the peer the one before it.
     const auto late = small_node(), last = small_node();
     for (unsigned i = 1; i <= 3; ++i) extend(*last, hashes[i - 1], i, "0x1");
