@@ -43,7 +43,10 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     const auto& config = genesis.at("config").as_object();
     for (auto name : {"n42Profile", "hotstuff", "consensus"})
         if (config.contains(name)) refuse("this is the genesis of an N42 chain");
-    auto of = [&](std::string_view name) -> const json::value* { return genesis.if_contains(name); };
+    auto of = [&](std::string_view name) {
+        const auto* value = genesis.if_contains(name);
+        return value && !value->is_null() ? value : nullptr;
+    };
     EthGenesis out{small(config.at("chainId")), {}, {}, {}, {}, {}};
     auto& h = out.header;
     if (of("timestamp")) h.time = small(*of("timestamp"));

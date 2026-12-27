@@ -227,6 +227,8 @@ int main(int argc, char** argv) {
     if (genesis.chain != 1 || genesis.header.time != 10 || genesis.header.limit != 30'000'000 || genesis.blobs.size() != 2 ||
         genesis.blobs[0].max != 9 || genesis.blobs[1].since != 20 || address.back() != 0xaa || account.nonce != 1 ||
         account.balance != 16 || account.code.size() != 1 || account.storage.size() != 1 || account.storage.begin()->second.back() != 3) return 1;
+    // go-ethereum writes null for what a genesis lacks.
+    if (read_eth_genesis(parse_genesis_json(with("\"gasLimit\"", "\"baseFeePerGas\":null,\"mixHash\":null,\"gasLimit\"")).value()).header.hash != genesis.header.hash) return 1;
     // Another start, no proof of stake, no blob schedule at the start, or a value that does not fit.
     for (const auto& text : {with("\"amsterdamTime\":0,", ""), with("\"amsterdamTime\":0", "\"amsterdamTime\":11"), with("\"0x00\",\"time", "\"0x02\",\"time"),
                              with("\"amsterdam\":{", "\"prague\":{"), with("\"chainId\":1", "\"chainId\":\"0x10000000000000000\""),
