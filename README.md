@@ -401,6 +401,8 @@ The local four-seat `profile_voting` test launches two CLI processes on fresh sc
 - The transaction root is computed beside that recovery, and the receipts root and the bloom beside the state changes, on one more thread each.
 - The logs bloom, and the leaf hashes, whole 2,048-slot twigs and account encodings of the state, are computed on up to `THREADS` threads. The map updates stay on one. The result does not depend on the number.
 
+`--vote-unexecuted` directly after `THREADS` is for load tests in which one seat executes and the others vote on its result. It is off by default and refused except on chain 1220. Such a seat checks the seal, leader, view, justifying certificate, parent, number, time, base fee, gas limit and sizes, and the transactions root and rewards of the body. It syncs its vote records as before. It does not recover the senders and does not check the state root, receipts root, logs bloom, requests hash and gas used, so it votes for a wrong result. It logs that at its start, never builds a block, and refuses `--feed`, `--history` and `--rpc-port`. After a restart it checks its blocks again from the genesis. Without the option the same directory is executed.
+
 For load tests two more options can follow it, in this order. Both need `--share-executions`.
 
 - `--feed PORT COUNT` listens on 127.0.0.1 for frames of transactions from one program. Blocks take whole frames in the order in which they came, up to `COUNT` transactions each, and the pool is not asked. The node recovers every sender itself before it proposes. `feed.hpp` describes the frames and the answers. A transaction that the execution refuses is left out and lost.

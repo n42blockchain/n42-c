@@ -175,7 +175,11 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         local.bodies = std::make_shared<RoundOne::Bodies>(); // The voter gets a copy that shares it.
     }
     ProfileVoter voter(local, genesis, follow ? nullptr : &pool);
-    if (local.bodies) voter.share_executions(threads);
+    if (local.bodies && options < argc && std::string_view(argv[options]) == "--vote-unexecuted") {
+        ++options;
+        voter.vote_unexecuted(threads);
+        node_log() << "This seat votes WITHOUT executing blocks. It trusts the results of the leader.\n";
+    } else if (local.bodies) voter.share_executions(threads);
     // Both need shared executions, which only test chains allow.
     if (local.bodies && options < argc && std::string_view(argv[options]) == "--feed") {
         uint16_t door{};

@@ -205,7 +205,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         if (shared) {
             shared->senders.clear();
             auto root = std::async(std::launch::async, [&] { return transaction_root(raw); });
-            for (auto& known : recover_all(raw, chain_id, chain.back().limit, shared->threads)) {
+            if (!shared->unexecuted) for (auto& known : recover_all(raw, chain_id, chain.back().limit, shared->threads)) {
                 if (!known || !check_gas(known->tx, known->sender, chain.back().fee)) return false;
                 shared->senders.push_back(std::move(*known));
             }

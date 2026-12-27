@@ -223,8 +223,8 @@ struct ProfileVoter::Executions {
         return one;
     }
 
-    void keep(const std::shared_ptr<One>& one) {
-        ++count.blocks;
+    void keep(const std::shared_ptr<One>& one, bool executed = true) {
+        count.blocks += executed;
         if (kept.size() == most) kept.erase(kept.begin());
         kept.push_back(one);
     }
@@ -250,19 +250,27 @@ void ProfileVoter::share_executions(unsigned threads) {
     if (!local.bodies) local.bodies = std::make_shared<RoundOne::Bodies>();
 }
 
+void ProfileVoter::vote_unexecuted(unsigned threads) {
+    // The constructor has refused a genesis with other settings or with a fork after its start.
+    if (local.chain_id != 1220 || local.voter_key.empty())
+        throw std::invalid_argument("votes without execution are for load tests on chain 1220 only");
+    share_executions(threads);
+    unexecuted = true;
+}
+
 struct ProfileVoter::Fed {
     Hash block;
     Feed::Batch batch;
 };
 
 void ProfileVoter::load_from(std::shared_ptr<Feed> source, size_t limit) {
-    if (!executions || !source || !limit) throw std::invalid_argument("a feed needs shared executions");
+    if (!executions || unexecuted || !source || !limit) throw std::invalid_argument("a feed needs shared executions");
     feed = std::move(source);
     feed_limit = limit;
 }
 
 void ProfileVoter::keep_history(std::shared_ptr<History> history) {
-    if (!executions) throw std::invalid_argument("the history needs shared executions");
+    if (!executions || unexecuted) throw std::invalid_argument("the history needs shared executions");
     account_history = std::move(history);
 }
 
@@ -388,6 +396,7 @@ struct ProfileVoter::Queries {
 };
 
 Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> stop) {
+    if (unexecuted) throw std::invalid_argument("a seat that does not execute has no state for RPC");
     if (!recover()) throw std::runtime_error("Cannot recover RPC state");
     queries = std::make_shared<Queries>(genesis, pending_pool, limits);
     queries->stop = std::move(stop);
@@ -435,7 +444,7 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     const auto interval = std::clamp<size_t>(current.tree.live() / 96, 32, 256);
     if (!current.snapshot || (current.snapshot == 1 && current.height > 1) ||
         current.height - current.snapshot >= interval) {
-        if (!save_validator_state(local.directory / "confirmed.chk", current.height,
+        if (!unexecuted && !save_validator_state(local.directory / "confirmed.chk", current.height,
                                   current.accounts, current.tree)) return false;
         current.snapshot = current.height;
     }
@@ -457,7 +466,7 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
         return h->hash;
     };
     // The checkpoint stores state before its header. Only a certified decision can anchor it.
-    if (!cached) {
+    if (!cached && !unexecuted) {
         uint64_t start{};
         bool compact{};
         if (auto state = read_validator_state(voter.directory / "confirmed.chk", start, compact))
@@ -468,7 +477,8 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
         auto tip = voter.recover(keys, proof, persisted_view, cached->height, high);
         if (tip && !blocks.empty()) {
             auto h = block_header(blocks.front());
-            if (h && h->number == cached->height && h->state_root == cached->tree.root()) {
+            if (h && h->number == cached->height &&
+                (unexecuted ? h->hash == cached->block : h->state_root == cached->tree.root())) {
                 vm.accounts = cached->accounts.fork();
                 vm.state = cached->tree.fork();
                 anchor = h->hash;
@@ -479,7 +489,7 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
         cached.reset();
         blocks.clear();
     }
-    vm = ReplayVM(genesis, false, true);
+    if (!unexecuted) vm = ReplayVM(genesis, false, true);
     auto tip = voter.recover(keys, proof, persisted_view, 1, high);
     voter.import_block = {};
     return tip;
@@ -488,7 +498,7 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
 std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate,
     Confirmed* confirmed, uint64_t* persisted_view, BuildContext* build, Certificate* lock) const {
     missing = false;
-    if (candidate.size() > 64 << 20) return {};
+    if (candidate.size() > 64 << 20 || (unexecuted && build)) return {};
     std::vector<Data> blocks;
     ReplayVM vm(local.chain_id);
     std::optional<Hash> anchor;
@@ -528,10 +538,22 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     if (executions) {
         executions->borrow(cached ? cached->id : 0);
         work.threads = executions->threads;
+        work.unexecuted = unexecuted;
         work.checked = [&](Bytes block) { return executions->find(block) != nullptr; };
     }
     if (!verify_local_chain(genesis, genesis_header, blocks, head, [&](const Header& h, const Header* child,
                 std::span<const Data> raw, std::span<const Reward> paid) {
+            if (unexecuted) {
+                // The header, its seal and certificate, its place in the chain and the root of the body are checked.
+                const auto& block = blocks[visited++];
+                if (!executions->find(block))
+                    executions->keep(std::make_shared<Executions::One>(Executions::One{h, block, {}, {}}), false);
+                if (confirmed && h.hash == target) {
+                    confirmed->height = h.number;
+                    confirmed->block = h.hash;
+                }
+                return true;
+            }
             if (executions) {
                 const auto& accounts = last_run ? last_run->accounts : vm.accounts;
                 const auto& state = last_run ? last_run->state : vm.state;
@@ -2182,7 +2204,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
     auto index = leader(keys.size(), tenure, current);
     // Hash, justify, signer, signature, empty PrepareQC and zero transaction hint.
     if (push_stream && (!(push_stream & 1) || block.size() > 64 << 20)) return {};
-    if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key ||
+    if (unexecuted || !sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key ||
         block.empty() || block.size() > 64 << 20 || justify.size() > 8192 - (8 + 36 + 4 + 4 + 100 + 4 + 36) ||
         !std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
         !std::ranges::any_of(peers, publishing)) return {};
@@ -2249,7 +2271,7 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
     Certificate lock{};
     vote_failure = "proposal replay failed";
     if (!replay(voter, block, nullptr, nullptr, nullptr, &lock)) return {};
-    if (allow_repeat) node_log() << "Proposal executed view=" << view << " height=" << h.number << '\n';
+    if (allow_repeat) node_log() << (unexecuted ? "Proposal checked without execution view=" : "Proposal executed view=") << view << " height=" << h.number << '\n';
     vote_failure = "vote reservation rejected";
     return voter.reserve_round(h, view, view, parent, lock, {}, members, tenure,
                                keys[*leader(keys.size(), tenure, view)], signature, now, allow_repeat);
@@ -2363,6 +2385,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     Confirmed confirmed;
     fault = true;
     if (!verify_local_chain(genesis, genesis_header, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
+            if (unexecuted) return true;
             // The checkpoint precedes the tip. Execute the tip on a disposable fork before publishing.
             if (child) return vm.apply(h, child, raw, paid);
             auto probe = vm;
@@ -2376,6 +2399,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
         }, anchor ? &*anchor : nullptr)) return false;
     fault = false;
     confirmed.height = last->number;
+    confirmed.block = last->hash;
     confirmed.accounts = std::move(vm.accounts);
     confirmed.tree = std::move(vm.state);
     return local.publish_range(*height, std::span(blocks).subspan(prefix), *cert, proof) &&

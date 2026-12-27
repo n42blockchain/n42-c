@@ -41,7 +41,7 @@ static size_t bodies(const fs::path& dir) {
 int main(int, char** argv) {
     std::ifstream input(argv[1]);
     auto genesis = boost::json::parse(input).as_object();
-    constexpr uint64_t chain = 7742;
+    constexpr uint64_t chain = 1220;
     // Disposable keys of a chain that exists only here.
     std::array<blst_scalar, 4> signers;
     boost::json::array members;
@@ -114,13 +114,16 @@ int main(int, char** argv) {
 
     char name[] = "/tmp/n42-shared-XXXXXX";
     const fs::path root = mkdtemp(name);
-    RoundOne plain_seat{root / "plain", chain, zero.hash, own}, shared_seat{root / "shared", chain, zero.hash, own};
-    for (auto* seat : {&plain_seat, &shared_seat}) {
+    RoundOne plain_seat{root / "plain", chain, zero.hash, own}, shared_seat{root / "shared", chain, zero.hash, own},
+        trusting_seat{root / "trusting", chain, zero.hash, own};
+    for (auto* seat : {&plain_seat, &shared_seat, &trusting_seat}) {
         fs::create_directory(seat->directory);
         CHECK(seat->initialize({}));
     }
     ProfileVoter plain(plain_seat, genesis), shared(shared_seat, genesis);
     shared.share_executions(4);
+    ProfileVoter trusting(trusting_seat, genesis); // Votes on what the leader executed.
+    trusting.vote_unexecuted(4);
     CHECK(!plain.execution_count().blocks);
 
     auto certificate = [&](VotePhase phase, const Hash& block, uint64_t view) {
@@ -156,11 +159,12 @@ int main(int, char** argv) {
         const auto signature = proposal(*a, view);
         auto x = plain.reserve(*a, view, view, proof, signature, now);
         auto y = shared.reserve(*a, view, view, proof, signature, now);
-        if (!x || x != y) return false;
+        if (!x || x != y || x != trusting.reserve(*a, view, view, proof, signature, now)) return false;
         const auto prepare = certificate(VotePhase::prepare, hash, view), commit = certificate(VotePhase::commit, hash, view);
         x = plain.reserve_commit(view, prepare, *a);
         y = shared.reserve_commit(view, prepare, *a);
-        if (!x || x != y) return false;
+        if (!x || x != y || x != trusting.reserve_commit(view, prepare, *a)) return false;
+        if (trusting.enter_commit(view, commit, *a) != view + 1) return false;
         if (plain.enter_commit(view, commit, *a) != view + 1 || shared.enter_commit(view, commit, *a) != view + 1) return false;
         proof = commit;
         last = *a;
@@ -208,6 +212,69 @@ int main(int, char** argv) {
         const auto changed = proposal(*child, view);
         CHECK(!shared.reserve(*child, view, view, proof, changed, now + 8));
         CHECK(!plain.reserve(*child, view, view, proof, changed, now + 8));
+    }
+
+    // Without execution everything else of a block still counts. Each changed block gets a good seal and signature.
+    {
+        now += 8;
+        const auto good = plain.build_block(view, proof, now, transfers(3, 64), sign);
+        CHECK(!good); // The first sender is one nonce ahead.
+        auto list = transfers(3, 64);
+        list.erase(list.begin());
+        const auto block = plain.build_block(view, proof, now, list, sign).value();
+        const auto header = block_header(block).value();
+        auto seal = [&](Data changed) {
+            const auto h = block_header(changed).value();
+            auto at = std::ranges::search(changed, Bytes(h.extra).last(96)).begin();
+            std::ranges::copy(sign(h.seal_hash), at);
+            return changed;
+        };
+        CHECK(seal(block) == block);
+        auto votes = [&](const ProfileVoter& voter, const Data& changed) {
+            return voter.reserve(changed, view, view, proof, proposal(changed, view), now).has_value();
+        };
+        auto change = [&](Bytes field, size_t byte) {
+            auto changed = block;
+            auto at = std::ranges::search(changed, field).begin();
+            at[byte] ^= 1;
+            return changed;
+        };
+        const auto fields = [&] {
+            Bytes rest = block, outer = take(rest, true).value(), inner = take(outer, true).value();
+            std::vector<Bytes> list;
+            while (!inner.empty()) {
+                const auto begin = inner.data();
+                (void)take(inner, inner.front() >= 0xc0).value();
+                list.emplace_back(begin, inner.data());
+            }
+            return list;
+        }();
+        // Parent, maker, transactions root, number, gas limit, time, justifying certificate, base fee.
+        for (auto [field, byte] : {std::pair{0, 5}, {2, 5}, {4, 5}, {8, 0}, {9, 3}, {11, 4}, {12, 80}, {15, 1}}) {
+            auto changed = block;
+            changed[fields[field].data() - block.data() + byte] ^= 1;
+            if (field == 8) changed[fields[22].data() - block.data()] ^= 1; // The slot repeats the number.
+            CHECK(!votes(trusting, seal(changed)));
+        }
+        CHECK(!votes(trusting, change(Bytes(header.extra).last(96), 50))); // The seal.
+        auto forged = block;
+        forged[forged.size() - 60] ^= 1;
+        CHECK(!votes(trusting, forged)); // The body.
+        CHECK(!trusting.reserve(block, view, view, certificate(VotePhase::commit, header.hash, view - 1),
+                                proposal(block, view), now));
+        CHECK(!trusting.reserve(block, view, view, proof, sign(Data(88)), now));
+        // It neither builds nor proposes, and a wrong result is what it can't see.
+        CHECK(!trusting.build_block(view, proof, now, {}, sign));
+        const auto wrong = seal(change(header.state_root, 0));
+        CHECK(!votes(plain, wrong) && !votes(shared, wrong));
+        CHECK(votes(trusting, wrong) && !votes(trusting, block));
+        CHECK(!trusting.execution_count().blocks && !fs::exists(trusting_seat.directory / "confirmed.chk"));
+        // It goes on after a restart. Without the switch the same directory is executed from the genesis.
+        ProfileVoter again(trusting_seat, genesis);
+        again.vote_unexecuted(1);
+        CHECK(again.recover()->block == block_header(last)->hash && !votes(again, block));
+        CHECK(ProfileVoter(trusting_seat, genesis).recover()->block == block_header(last)->hash);
+        now -= 8;
     }
 
     // The bytes of the five decided blocks stand once. The lost one was never locked.
@@ -374,6 +441,25 @@ int main(int, char** argv) {
         ProfileVoter voter(RoundOne{root / "none", id, start, own}, other);
         bool refused = false;
         try { voter.share_executions(4); } catch (const std::invalid_argument&) { refused = true; }
+        CHECK(refused);
+    }
+    // Votes without execution are for one chain only, and a chain that took over an older history has no voter at all.
+    for (uint64_t id : {94, 1144, 1210, 1300, 7742}) {
+        auto other = genesis;
+        auto& settings = other.at("config").as_object();
+        settings["chainId"] = id;
+        other["extraData"] = hex(config_digest(settings).value());
+        ProfileVoter voter(RoundOne{root / "none", id, keccak(block_zero(other).value()), own}, other);
+        bool refused = false;
+        try { voter.vote_unexecuted(4); } catch (const std::invalid_argument&) { refused = true; }
+        CHECK(refused);
+    }
+    for (auto key : {"beijingBlock", "cancunTime"}) {
+        auto other = genesis;
+        other.at("config").as_object()[key] = 5000;
+        CHECK(!config_digest(other.at("config").as_object()));
+        bool refused = false;
+        try { ProfileVoter(RoundOne{root / "none", chain, zero.hash, own}, other); } catch (const std::exception&) { refused = true; }
         CHECK(refused);
     }
     fs::remove_all(root);
