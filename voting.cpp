@@ -307,10 +307,10 @@ std::optional<uint64_t> enter_view(const RoundOne& voter, uint64_t current, uint
         if (!voter.import_block || voter.import_block(block) != high->block) return {};
         return current;
     }
-    // A timeout quorum can advance the view without knowing our strongest QC. It can also name the other certificate
-    // of the locked block and view. The lock stays, and only a Decide publishes the block.
+    // A TC can advance past a weaker QC or name the same lock with another phase or signer set.
+    // Keep the lock. Only a Decide publishes the block.
     if (advancing_tc && record->lock && (!high || high->view < record->lock->view ||
-            (phase != record->phase && high->view == record->lock->view && high->block == record->lock->block))) {
+            (high->view == record->lock->view && high->block == record->lock->block))) {
         if (!verify_qc(record->lock_qc, keys, voter.chain_id, voter.genesis, record->phase)) return {};
     } else if (phase == VotePhase::commit && high &&
         ((record->height && record->tip == high->block) ||
