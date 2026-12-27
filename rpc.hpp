@@ -2,6 +2,7 @@
 #include "accounts.hpp"
 #include "execution.hpp"
 #include "pool.hpp"
+#include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
 #include <atomic>
 #include <condition_variable>
@@ -17,6 +18,9 @@ struct RpcBlock {
     std::vector<Reward> rewards;
     std::vector<Receipt> receipts;
     std::optional<Undo> undo{}; // Of the accounts. Without it, no state before this block is available.
+    // Header and withdrawals as shown, where they are not Profile 1's, and the price of blob gas.
+    std::optional<boost::json::object> shown{};
+    Fee blob_fee{};
 };
 
 struct RpcLimits {
@@ -79,6 +83,9 @@ public:
     // it, several threads may call `answer`. Hold it to change the accounts or the pool and to call `add`.
     StateLock* lock{};
     std::atomic<bool> ready{true};
+    // Heights of these names, or none yet. Without them every block is final.
+    struct Named { std::optional<uint64_t> safe, finalized; };
+    std::optional<Named> named;
     // Called with each transaction that the pool took from a caller, under the lock.
     std::function<void(codec::Bytes)> publish;
 

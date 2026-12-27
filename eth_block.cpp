@@ -107,6 +107,18 @@ static uint64_t excess_blobs(const state::BlobParams& limits, const EthHeader& p
         uint64_t(parent.fee), state::compute_blob_gas_price(limits, parent.excess_blobs));
 }
 
+static Fee blob_price(const state::BlobParams& limits, uint64_t excess) {
+    const auto price = state::compute_blob_gas_price(limits, excess);
+    Fee out;
+    import_bits(out, &price[0], &price[0] + 4, 64, false);
+    return out;
+}
+
+Fee eth_blob_fee(const EthSchedule& schedule, const EthHeader& h) {
+    const auto& blobs = blobs_at(schedule, h.time);
+    return blob_price({blobs.target, blobs.max, blobs.fraction}, h.excess_blobs);
+}
+
 namespace {
 struct Refusal {
     std::string reason;
@@ -137,8 +149,7 @@ struct Executed {
         const WorldView before(accounts, env);
         BlockAccess access{before, {}, 0};
         BlockRules rules{h.slot, h.prev_randao, true, state::max_blob_gas_per_block(limits), {}, &requests, &access};
-        const auto blob_fee = state::compute_blob_gas_price(limits, h.excess_blobs);
-        import_bits(rules.blob_fee, &blob_fee[0], &blob_fee[0] + 4, 64, false);
+        rules.blob_fee = blob_price(limits, h.excess_blobs);
 
         if (!run_system_calls(staged, env, chain, nullptr, {}, rules)) throw Refusal("system call");
         for (auto it = transactions.begin(); it != transactions.end();) {

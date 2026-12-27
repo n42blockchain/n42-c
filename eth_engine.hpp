@@ -29,6 +29,7 @@ private:
     uint64_t chain;
     EthSchedule blobs;
     Pool pool;
+    Accounts current;           // Those of the head, for the queries.
     std::optional<Rpc> queries; // Over the chain of the head.
     codec::Hash shown{};        // The last block in it.
     struct Job {
@@ -52,7 +53,8 @@ private:
 
 public:
     EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t chain, EthSchedule blobs);
-    std::string answer(std::string_view request);
+    // Without the Engine API on a public port.
+    std::string answer(std::string_view request, bool trusted = true);
     // As the last applied update left it.
     Forkchoice forkchoice();
     // The block of that height on the chain of the head.

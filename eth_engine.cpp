@@ -121,19 +121,31 @@ static json::object status(std::string_view name, const Hash* valid = nullptr, s
     return out;
 }
 
-static RpcBlock query_block(const EthHeader& h, size_t size, std::vector<Data> transactions, std::vector<Receipt> receipts) {
+static RpcBlock query_block(const EthHeader& h, size_t size, std::vector<Data> transactions, std::vector<Receipt> receipts,
+                            json::array withdrawals, Undo undo, Fee blob_fee) {
     Header values{};
     values.hash = h.hash;
     values.parent = h.parent;
     values.number = h.number;
+    values.limit = h.limit;
+    values.used = h.used;
     values.time = h.time;
     values.fee = h.fee;
-    return {values, size, std::move(transactions), {}, std::move(receipts)};
+    json::object shown{
+        {"number", text(h.number)}, {"hash", hex(h.hash)}, {"parentHash", hex(h.parent)}, {"nonce", "0x0000000000000000"},
+        {"mixHash", hex(h.prev_randao)}, {"sha3Uncles", hex(keccak(list({})))}, {"logsBloom", hex(h.bloom)},
+        {"transactionsRoot", hex(h.tx_root)}, {"stateRoot", hex(h.state_root)}, {"receiptsRoot", hex(h.receipts_root)},
+        {"miner", hex(h.maker)}, {"difficulty", "0x0"}, {"extraData", hex(h.extra)}, {"gasLimit", text(h.limit)},
+        {"gasUsed", text(h.used)}, {"timestamp", text(h.time)}, {"baseFeePerGas", text(h.fee)},
+        {"withdrawalsRoot", hex(h.withdrawals_root)}, {"blobGasUsed", text(h.blobs_used)}, {"excessBlobGas", text(h.excess_blobs)},
+        {"parentBeaconBlockRoot", hex(h.beacon_root)}, {"requestsHash", hex(h.requests_hash)},
+        {"blockAccessListHash", hex(h.access_hash)}, {"slotNumber", text(h.slot)}, {"withdrawals", std::move(withdrawals)}};
+    return {values, size, std::move(transactions), {}, std::move(receipts), std::move(undo), std::move(shown), blob_fee};
 }
 
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule)
   : chosen{genesis.hash, {}, {}}, chain(id), blobs(std::move(schedule)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
-    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), query_block(genesis, 0, {}, {})});
+    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), query_block(genesis, 0, {}, {}, {}, {}, 0)});
     show_head();
 }
 
@@ -229,7 +241,9 @@ json::object EthEngine::new_payload(const json::array& params) {
         refused.emplace(hash, parent);
         return status("INVALID", &parent, reason);
     }
-    blocks.emplace(hash, Block{*header, std::move(state), query_block(*header, raw.size(), std::move(transactions), std::move(receipts))});
+    auto stored = query_block(*header, raw.size(), std::move(transactions), std::move(receipts), p.at("withdrawals").get_array(),
+                            undo(*before->second.state, *state), eth_blob_fee(blobs, *header));
+    blocks.emplace(hash, Block{*header, std::move(state), std::move(stored)});
     return status("VALID", &hash);
 }
 
@@ -265,15 +279,21 @@ json::object EthEngine::update_forkchoice(const json::array& params, bool amster
 
 // Adds what follows the shown blocks. After a reorg it starts again.
 void EthEngine::show_head() {
-    static const Accounts none; // No query reads the accounts yet.
     std::vector<const RpcBlock*> chain_of_head;
     for (auto it = blocks.find(chosen.head); it != blocks.end() && (!queries || it->first != shown); it = blocks.find(it->second.header.parent))
         chain_of_head.push_back(&it->second.body);
-    if (chain_of_head.empty()) return;
-    if (chain_of_head.back()->header.parent != shown) queries.reset();
-    if (!queries) queries.emplace(chain, none, &pool);
-    for (const auto* block : chain_of_head | std::views::reverse) queries->add(*block);
-    shown = chosen.head;
+    if (!chain_of_head.empty()) {
+        if (chain_of_head.back()->header.parent != shown) queries.reset();
+        if (!queries) queries.emplace(chain, current, &pool);
+        current = *blocks.at(chosen.head).state;
+        for (const auto* block : chain_of_head | std::views::reverse) queries->add(*block);
+        shown = chosen.head;
+    }
+    auto height = [&](const Hash& hash) {
+        const auto it = blocks.find(hash);
+        return it == blocks.end() ? std::nullopt : std::optional(it->second.header.number);
+    };
+    queries->named = {height(chosen.safe), height(chosen.finalized)};
 }
 
 // Drops the transactions that cannot run any more on the finalized state.
@@ -353,7 +373,7 @@ json::value EthEngine::send_transaction(const json::array& params) {
     return json::string(hex(keccak(raw)));
 }
 
-std::string EthEngine::answer(std::string_view request) {
+std::string EthEngine::answer(std::string_view request, bool trusted) {
     json::object out{{"jsonrpc", "2.0"}, {"id", nullptr}};
     auto fail = [&](int code, std::string_view text) { out["error"] = json::object{{"code", code}, {"message", text}}; };
     boost::system::error_code bad;
@@ -369,14 +389,21 @@ std::string EthEngine::answer(std::string_view request) {
         const auto* given = call.if_contains("params");
         if (given && !given->is_array()) invalid("expected an array of parameters");
         const auto& params = given ? given->get_array() : none;
-        if (method == "engine_newPayloadV5") out["result"] = new_payload(params);
+        // These read only what the head's chain holds. Calls would need this network's block values.
+        static constexpr std::string_view reads[] = {
+            "eth_blockNumber", "eth_chainId", "eth_getBalance", "eth_getBlockByHash", "eth_getBlockByNumber", "eth_getBlockReceipts",
+            "eth_getBlockTransactionCountByHash", "eth_getBlockTransactionCountByNumber", "eth_getCode", "eth_getLogs",
+            "eth_getStorageAt", "eth_getTransactionByHash", "eth_getTransactionCount", "eth_getTransactionReceipt", "eth_syncing",
+            "net_version", "web3_clientVersion"};
+        if (!trusted && method.starts_with("engine_")) fail(-32601, "Method not found");
+        else if (method == "engine_newPayloadV5") out["result"] = new_payload(params);
         else if (method == "engine_forkchoiceUpdatedV4" || method == "engine_forkchoiceUpdatedV3")
             out["result"] = update_forkchoice(params, method.ends_with('4'));
         else if (method == "engine_getPayloadV6") out["result"] = get_payload(params);
         else if (method == "engine_exchangeCapabilities")
             out["result"] = json::array{"engine_newPayloadV5", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4", "engine_getPayloadV6"};
         else if (method == "eth_sendRawTransaction") out["result"] = send_transaction(params);
-        else if (method == "eth_getTransactionReceipt" || method == "eth_getTransactionByHash" || method == "eth_getLogs") {
+        else if (std::ranges::count(reads, method)) {
             std::lock_guard lock(mutex);
             return queries->answer(request);
         } else if (method.starts_with("engine_newPayloadV") || method.starts_with("engine_forkchoiceUpdatedV") ||

@@ -139,7 +139,7 @@ struct Signed {
 };
 
 Signed read(Bytes raw, uint64_t chain) {
-    auto tx = decode_transaction(raw, chain, UINT32_MAX);
+    auto tx = decode_transaction(raw, chain, INT64_MAX, true);
     const auto sender = tx ? recover_sender(*tx) : std::nullopt;
     if (!sender) failed("stored transaction is unreadable");
     Fee v = tx->parity;
@@ -173,6 +173,11 @@ json::object transaction_json(Bytes raw, uint64_t chain, const RpcBlock* block, 
     if (tx.type > 1) {
         out["maxFeePerGas"] = number(tx.fee);
         out["maxPriorityFeePerGas"] = number(tx.tip);
+    }
+    if (tx.type == 3) {
+        out["maxFeePerBlobGas"] = number(tx.blob_fee);
+        auto& hashes = out["blobVersionedHashes"].emplace_array();
+        for (const auto& hash : tx.blobs) hashes.push_back(hex(hash));
     }
     if (tx.type == 4) {
         auto& list = out["authorizationList"].emplace_array();
@@ -211,7 +216,7 @@ json::object receipt_json(const RpcBlock& block, uint64_t chain, size_t index) {
     json::array logs;
     for (const auto& log : receipt.logs) logs.push_back(log_json(block, hash, index, log_index++, log));
     const auto before = index ? block.receipts[index - 1].cumulative_gas : 0;
-    return {{"transactionHash", hex(hash)}, {"transactionIndex", number(index)},
+    json::object out{{"transactionHash", hex(hash)}, {"transactionIndex", number(index)},
             {"blockHash", hex(block.header.hash)}, {"blockNumber", number(block.header.number)},
             {"from", hex(sender)}, {"to", address_or_null(tx.to)},
             {"cumulativeGasUsed", number(receipt.cumulative_gas)}, {"gasUsed", number(receipt.cumulative_gas - before)},
@@ -219,6 +224,11 @@ json::object receipt_json(const RpcBlock& block, uint64_t chain, size_t index) {
             {"logsBloom", hex(logs_bloom({&receipt, 1}))}, {"status", number(receipt.success)},
             {"effectiveGasPrice", number(block.header.fee + std::min(tx.tip, Fee(tx.fee - block.header.fee)))},
             {"type", number(tx.type)}};
+    if (tx.type == 3) {
+        out["blobGasUsed"] = number(tx.blobs.size() * (1 << 17));
+        out["blobGasPrice"] = number(block.blob_fee);
+    }
+    return out;
 }
 
 // Header fields keep their Profile 1 meaning, so the state root is the one before the block.
@@ -246,11 +256,11 @@ json::object block_json(const RpcBlock& block, uint64_t chain, bool full) {
     for (const auto& reward : block.rewards)
         rewards.push_back({{"index", number(2 * block.header.number + rewards.size())}, {"validatorIndex", "0x0"},
                            {"address", hex(reward.address)}, {"amount", number(reward.wei / 1'000'000'000)}});
-    auto out = header_json(block.header);
+    auto out = block.shown ? *block.shown : header_json(block.header);
     out["size"] = number(block.size);
     out["uncles"] = json::array();
     out["transactions"] = std::move(transactions);
-    out["withdrawals"] = std::move(rewards);
+    if (!block.shown) out["withdrawals"] = std::move(rewards);
     return out;
 }
 
@@ -554,6 +564,8 @@ std::optional<uint64_t> Rpc::height_of(const json::value* block) const {
         return height_of(height ? height : hash);
     }
     const auto name = text(*block);
+    if (named && name == "safe") return named->safe;
+    if (named && name == "finalized") return named->finalized;
     if (name == "latest" || name == "pending" || name == "safe" || name == "finalized") return latest;
     if (name == "earliest") return 0;
     if (name.size() != 66) return quantity64(*block);

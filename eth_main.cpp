@@ -1,0 +1,60 @@
+#include "eth_engine.hpp"
+#include "eth_genesis.hpp"
+#include "http.hpp"
+#include "json_input.hpp"
+#include <charconv>
+#include <csignal>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+
+using namespace n42;
+
+static std::string read_file(const char* path) {
+    std::ifstream in(path, std::ios::binary);
+    std::string text{std::istreambuf_iterator<char>(in), {}};
+    if (!in) throw std::runtime_error(std::string("cannot read ") + path);
+    return text;
+}
+
+static uint16_t port(std::string_view text) {
+    uint16_t out = 0;
+    const auto [end, wrong] = std::from_chars(text.data(), text.data() + text.size(), out);
+    if (wrong != std::errc{} || end != text.data() + text.size()) throw std::invalid_argument("invalid port");
+    return out;
+}
+
+// An Ethereum execution client. It shares no directory, port or key with n42-c, and keeps everything in memory.
+int main(int argc, char** argv) try {
+    if (argc != 6) {
+        std::cerr << "Usage: n42-c-eth GENESIS JWT_SECRET_FILE ADDRESS ENGINE_PORT RPC_PORT\n";
+        return 2;
+    }
+    const auto document = parse_genesis_json(read_file(argv[1]));
+    if (!document) throw std::invalid_argument("the genesis is not a JSON object without duplicate keys");
+    auto genesis = read_eth_genesis(*document);
+    auto digits = read_file(argv[2]);
+    while (!digits.empty() && std::isspace(static_cast<unsigned char>(digits.back()))) digits.pop_back();
+    const auto secret = codec::unhex(digits.starts_with("0x") ? digits : "0x" + digits);
+    HttpLimits engine;
+    if (secret.size() != 32) throw std::invalid_argument("the secret needs 32 bytes in hexadecimal digits");
+    std::ranges::copy(secret, engine.secret.emplace().begin());
+    engine.body = 64 << 20; // A payload has up to 8 MiB, written with two digits a byte.
+    engine.read = std::chrono::minutes(2); // Consensus clients keep the connection between slots.
+
+    sigset_t ends;
+    sigemptyset(&ends);
+    sigaddset(&ends, SIGINT);
+    sigaddset(&ends, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &ends, nullptr);
+    EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs));
+    const HttpServer trusted([&](std::string_view text) { return node.answer(text); }, port(argv[4]), argv[3], engine);
+    const HttpServer open([&](std::string_view text) { return node.answer(text, false); }, port(argv[5]), argv[3]);
+    std::cout << "engine=" << trusted.port() << " rpc=" << open.port() << std::endl;
+    int ended;
+    sigwait(&ends, &ended);
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

@@ -55,6 +55,7 @@ std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork) {
     number(9, h.limit);
     number(10, h.used);
     number(11, h.time);
+    h.extra.assign(fields[12].begin(), fields[12].end());
     copy(13, h.prev_randao);
     number(15, h.fee);
     copy(16, h.withdrawals_root);

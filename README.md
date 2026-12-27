@@ -772,6 +772,19 @@ For this extra test, place [N42-gov5 at 368a569d1](https://github.com/n42blockch
 
 The consensus layer encodes and decodes the 112-byte SSZ `BeaconBlockHeader` and the 208-byte `SignedBeaconBlockHeader`. It verifies the decoded signature over the message signing root. Tests reject truncated and oversized headers. Three cases check SSZ roots, proposer domains and signing roots against fastssz and N42-gov5. The verifier accepts a Go blst test signature and rejects a changed slot, wrong fork domain, altered signature and truncated inputs. Callers must supply the trusted proposer key, fork version and genesis validators root from beacon state. The withdrawal list test uses the Ethereum SSZ limit of 16, including a case with eight entries from the Gnosis fixture. It checks Ethereum encoding of those entries. Fork choice and Ethereum block execution are pending.
 
+## Ethereum execution client
+
+`n42-c-eth` is a separate program, built with the VM. It runs an Ethereum network that starts at Amsterdam, under a consensus client:
+
+```sh
+openssl rand -hex 32 > jwt.hex
+n42-c-eth genesis.json jwt.hex 127.0.0.1 8551 8545
+```
+
+The genesis file has go-ethereum's layout with `amsterdamTime` and `blobSchedule`. The files of N42 chains are refused, and `n42-c` refuses Ethereum's. The first port takes the Engine API and needs the JWT secret. The second takes `eth_` queries and transactions without a token. `eth_call`, gas estimates and traces are not available.
+
+The program has no peer-to-peer network and stores nothing on disk. All blocks and states are in memory and are gone when it stops.
+
 ## Optional Amsterdam VM replay
 
 The VM uses evmone for Amsterdam instruction dispatch. The host supplies the transaction origin, effective gas price, block context and the recent block hashes from the parent and the EIP-2935 history contract. Profile 1 has no blobs and uses a blob base fee of one. An account keeps the hash of its code, so a cold access does not hash the code again. `ecrecover` runs on libsecp256k1 through evmone's own adapter. The `ecrecover` test compares it with evmone's implementation on 5,000 random and edge inputs. Run `build/precompile_test --ecrecover COUNT SEED` for more. Each contract is analyzed for jump destinations once per transaction, not in every call. The `vm_analysis` test compares the results with plain evmone. The `vm_chain` test includes a 37-byte constructor that returns the current block number as runtime code.
@@ -1024,7 +1037,7 @@ On macOS, 16,907 state tests passed. Of 26,417 blockchain tests, 26,413 passed a
 
 Run `sh spec.sh build/vm --native` to replay the same archive through N42. Blockchain cases import each block from its RLP bytes with `import_eth_block`, which starts from the fixture's genesis. It checks the header against the parent, the blob gas, withdrawals and every root and hash in the header, including the Merkle Patricia state root and the block access list. A refused block must leave the state unchanged, and the reason must match a rule that the fixture names. State cases compare the logs hash, the full post-state and the reason of a refusal.
 
-Engine cases send `engine_newPayloadV5` and `engine_forkchoiceUpdatedV4` calls as JSON text to `EthEngine`. They compare the status or error code, the latest valid hash of valid payloads, the reason of a refusal, and the last block and its state. The reorg cases also follow the canonical chain, the safe and finalized blocks, account states, receipts, logs and the status of transactions. `EthEngine` accepts only Amsterdam payloads and keeps the state of every known block in memory. It builds a payload when `engine_getPayloadV6` first asks for it, from the pool that `eth_sendRawTransaction` fills. The pool takes no blob transactions, nor legacy ones without a chain id. `eth_getTransactionReceipt`, `eth_getTransactionByHash` and `eth_getLogs` answer over the chain of the head, but not for blob transactions. The node has no HTTP port for it yet. These runs are in process and are not Hive results.
+Engine cases send `engine_newPayloadV5` and `engine_forkchoiceUpdatedV4` calls as JSON text to `EthEngine`. They compare the status or error code, the latest valid hash of valid payloads, the reason of a refusal, and the last block and its state. The reorg cases also follow the canonical chain, the safe and finalized blocks, account states, receipts, logs and the status of transactions. `EthEngine` accepts only Amsterdam payloads and keeps the state of every known block in memory. It builds a payload when `engine_getPayloadV6` first asks for it, from the pool that `eth_sendRawTransaction` fills. The pool takes no blob transactions, nor legacy ones without a chain id. The `eth_` queries for blocks, accounts, transactions, receipts and logs answer over the chain of the head. These runs are in process and are not Hive results.
 
 Blockchain cases without a block-level error also run the node's transfer path with contract fallback and its system calls. The runner prints the others as `import-only`, with counts by reason.
 

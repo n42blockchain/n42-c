@@ -24,6 +24,9 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
 
 SenderState eth_sender(const Accounts& accounts, const Address& address);
 
+// Of a block with that header.
+Fee eth_blob_fee(const EthSchedule& schedule, const EthHeader& h);
+
 struct EthPayload {
     EthHeader header; // Without the hash and the roots of the lists.
     std::vector<codec::Data> transactions;

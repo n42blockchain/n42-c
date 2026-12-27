@@ -1,6 +1,7 @@
 #pragma once
 #include "contract.hpp"
 #include "eth_engine.hpp"
+#include "eth_genesis.hpp"
 #include "system_calls.hpp"
 #include "world.hpp"
 #include <set>
@@ -245,36 +246,27 @@ inline void import(const nlohmann::json& t) {
         throw std::runtime_error("import-tip");
 }
 
+inline codec::Hash hash_of(const nlohmann::json& text) {
+    return std::bit_cast<codec::Hash>(test::from_json<evmc::bytes32>(text));
+}
+
 // The engine of a fixture. Calls go to it as text.
 inline std::unique_ptr<EthEngine> start(const nlohmann::json& t) {
     const auto& config = t.at("config");
     const auto blobs = schedule(t.at("network").get<std::string>(), config);
-    auto accounts = load(test::from_json<test::TestState>(t.at("pre")));
-    const auto& g = t.at("genesisBlockHeader");
-    codec::Data fields;
-    for (auto name : {"parentHash", "uncleHash", "coinbase", "stateRoot", "transactionsTrie", "receiptTrie", "bloom"})
-        codec::append(fields, codec::rlp(codec::unhex(g.at(name).get<std::string>())));
-    auto number = [&](const char* name) { codec::append(fields, codec::rlp(test::from_json<uint64_t>(g.at(name)))); };
-    for (auto name : {"difficulty", "number", "gasLimit", "gasUsed", "timestamp"}) number(name);
-    for (auto name : {"extraData", "mixHash", "nonce"}) codec::append(fields, codec::rlp(codec::unhex(g.at(name).get<std::string>())));
-    number("baseFeePerGas");
-    codec::append(fields, codec::rlp(codec::unhex(g.at("withdrawalsRoot").get<std::string>())));
-    for (auto name : {"blobGasUsed", "excessBlobGas"}) number(name);
-    for (auto name : {"parentBeaconBlockRoot", "requestsHash", "blockAccessListHash"})
-        codec::append(fields, codec::rlp(codec::unhex(g.at(name).get<std::string>())));
-    number("slotNumber");
-    const auto genesis = read_eth_header(codec::list(fields), EthFork::Amsterdam).value();
-    if (g.at("hash") != "0x" + evmc::hex({genesis.hash.data(), 32})) throw std::runtime_error("genesis");
-    return std::make_unique<EthEngine>(std::move(accounts), genesis, test::from_json<uint64_t>(config.at("chainid")), blobs);
+    // As the file that a node starts from.
+    auto file = t.at("genesisBlockHeader");
+    const auto hash = file.at("hash");
+    file["alloc"] = t.at("pre");
+    file["config"] = {{"chainId", config.at("chainid")}, {"amsterdamTime", 0}, {"blobSchedule", config.at("blobSchedule")}};
+    auto genesis = read_eth_genesis(boost::json::parse(file.dump()).as_object());
+    if (hash_of(hash) != genesis.header.hash) throw std::runtime_error("genesis");
+    return std::make_unique<EthEngine>(std::move(genesis.accounts), genesis.header, genesis.chain, blobs);
 }
 
 inline nlohmann::json call(EthEngine& node, const std::string& method, nlohmann::json params) {
     return nlohmann::json::parse(node.answer(nlohmann::json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", method},
                                                             {"params", std::move(params)}}.dump()));
-}
-
-inline codec::Hash hash_of(const nlohmann::json& text) {
-    return std::bit_cast<codec::Hash>(test::from_json<evmc::bytes32>(text));
 }
 
 // Every valid block becomes the head.

@@ -12,6 +12,7 @@ struct EthHeader {
     std::array<unsigned char, 256> bloom{};
     uint64_t number{}, limit{}, used{}, time{}, blobs_used{}, excess_blobs{}, slot{};
     Fee fee{};
+    codec::Data extra;
 };
 // Fields that the fork does not have stay zero.
 std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork);
