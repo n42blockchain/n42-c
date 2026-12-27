@@ -139,6 +139,8 @@ void Feed::recover() {
 }
 
 Feed::Batch Feed::take(size_t count, size_t bytes) {
+    std::this_thread::sleep_until(next);
+    next = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
     Batch result;
     std::vector<std::shared_ptr<Frame>> taken; // Its memory is freed without the lock.
     {

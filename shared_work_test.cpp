@@ -354,6 +354,14 @@ int main(int, char** argv) {
         auto door = std::make_shared<Feed>(0, chain, zero.limit, 2, 41);
         voter.load_from(door, 41);
         voter.keep_history(std::make_shared<History>(root / "history"));
+        {
+            // Peers may ask for 8 bodies a second. Faster blocks would leave them without one.
+            Feed pace(0, chain, zero.limit, 1, 1);
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 3; ++i) CHECK(pace.take(1, 1000).raw.empty());
+            const auto spent = std::chrono::steady_clock::now() - start;
+            CHECK(spent >= std::chrono::milliseconds(300) && spent < std::chrono::seconds(2));
+        }
         CHECK(voter.recover()); // Else the first decision only gives the state to compare the next one with.
         const int fd = socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in address{};

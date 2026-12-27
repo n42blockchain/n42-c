@@ -25,6 +25,7 @@ public:
     ~Feed();
     uint16_t port() const { return bound; }
     // Whole frames, the oldest first, up to that many transactions and encoded bytes.
+    // Returns at least 150 ms after the last call did, since peers may ask for 8 bodies a second.
     Batch take(size_t count, size_t bytes);
     // The block that got a batch did not become the parent of the next one.
     void give_back(Batch&& batch);
@@ -43,6 +44,7 @@ private:
 
     uint64_t chain, gas_limit;
     size_t room;
+    std::chrono::steady_clock::time_point next{}; // Of take.
     int listener{-1}, peer{-1};
     uint16_t bound{};
     bool closing{};
