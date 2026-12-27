@@ -185,6 +185,16 @@ class PeerStream {
     bool ended{}, failed{}, refused{}, silent{};
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     friend class PeerSocket;
+    // For one whole answer. No frame is awaited past `until`, and one that has begun must end by `last`.
+    struct Until {
+        PeerSocket& socket;
+        Until(PeerStream& stream, std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point last)
+            : socket(stream.socket) {
+            stream.deadline = until;
+            socket.read_until = std::max(until, last);
+        }
+        ~Until() { socket.read_until = std::chrono::steady_clock::time_point::max(); }
+    };
     bool next_frame(bool await_credit = false);
     bool ask(std::string_view protocol, codec::Bytes request);
     bool echoed(std::string_view protocol);
@@ -201,9 +211,11 @@ public:
     std::optional<uint64_t> status();
     // Ask several peers first and read the answers later, each on its own stream.
     bool ask_status();
-    std::optional<uint64_t> status(std::chrono::steady_clock::time_point until);
+    // Past `until` the peer was silent. A frame that has begun may still end by `last`, else the connection goes.
+    std::optional<uint64_t> status(std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point last = {});
     bool ask_view_proof(uint64_t view);
-    ViewProof view_proof(std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
+    ViewProof view_proof(std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max(),
+                         std::chrono::steady_clock::time_point last = {});
     codec::Data commit_proof();
     bool identify();
     bool push_block(const codec::Hash& genesis, codec::Bytes block);

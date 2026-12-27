@@ -1364,8 +1364,8 @@ bool PeerStream::ask_status() {
     return socket.local_status.size() == status_size && ask("/rpc/status/1/ssz_snappy", socket.local_status);
 }
 
-std::optional<uint64_t> PeerStream::status(std::chrono::steady_clock::time_point until) {
-    deadline = until;
+std::optional<uint64_t> PeerStream::status(std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point last) {
+    const Until limit(*this, until, last);
     return echoed("/rpc/status/1/ssz_snappy") ? read_status() : std::nullopt;
 }
 
@@ -1375,8 +1375,8 @@ bool PeerStream::ask_view_proof(uint64_t view) {
     return ask("/rpc/view_cert/1/ssz_snappy", query);
 }
 
-ViewProof PeerStream::view_proof(std::chrono::steady_clock::time_point until) {
-    deadline = until;
+ViewProof PeerStream::view_proof(std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point last) {
+    const Until limit(*this, until, last);
     if (!echoed("/rpc/view_cert/1/ssz_snappy")) return {};
     unsigned char code;
     if (!read({&code, 1})) return {};

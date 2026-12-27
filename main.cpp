@@ -435,7 +435,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         // Silent peers share one second. An answer that came in time may still wait behind them.
         const auto answers = steady_clock::now() + seconds(1);
         for (auto& [link, question] : asked) {
-            auto height = question.status(std::max(answers, steady_clock::now() + milliseconds(20)));
+            auto height = question.status(std::max(answers, steady_clock::now() + milliseconds(20)), answers + milliseconds(500));
             link->silent = question.was_silent() ? link->silent + 1 : 0;
             // Without an answer it is no source this time.
             link->height = height.value_or(0);

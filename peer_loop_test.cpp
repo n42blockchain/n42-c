@@ -199,7 +199,67 @@ static int statuses() {
     }
     const auto took = steady_clock::now() - begin;
     CHECK(took >= 300ms && took < 2s);
+    // A frame that has begun in time may end 200 ms late. The link stays. It is an answer, or the peer was silent.
+    for (int at : {0, 1}) {
+        PeerStream question(*nodes[at], 5);
+        CHECK(question.ask_status());
+        Data late;
+        if (at) late = frame(3, 0, Data(1000, 1)); // Still of the question before.
+        else {
+            Data body{0};
+            add(body, request(*remotes[at]));
+            late = frame(5, 4, body);
+            CHECK(remotes[at]->send_all(frame(5, 2, hello)) && remotes[at]->send_all(frame(5, 0, protocol)));
+        }
+        CHECK(remotes[at]->send_all(Bytes(late).first(20)));
+        const auto start = steady_clock::now();
+        auto rest = background([&] {
+            std::this_thread::sleep_until(start + 500ms);
+            return remotes[at]->send_all(Bytes(late).subspan(20));
+        });
+        const auto height = question.status(start + 300ms, start + 800ms);
+        const auto waited = steady_clock::now() - start;
+        CHECK(rest.get() && waited >= 500ms && waited < 750ms && !nodes[at]->disconnected);
+        CHECK(height == (at ? std::nullopt : std::optional<uint64_t>(5)) && question.was_silent() == bool(at));
+    }
     for (auto& pair : fd) for (int end : pair) close(end);
+    return 0;
+}
+
+// An answer that comes byte by byte inside one frame costs the link half a second after the time for all answers.
+// Peers share that half second.
+static int slow_answers() {
+    for (bool proof : {false, true}) {
+        std::array<Link, 2> links;
+        const auto protocol = line(proof ? "/rpc/view_cert/1/ssz_snappy" : "/rpc/status/1/ssz_snappy");
+        std::atomic_bool stop = false;
+        std::vector<std::future<void>> writing;
+        for (auto& link : links) {
+            link.remote->send_all(frame(3, 2, line("/multistream/1.0.0")));
+            link.remote->send_all(frame(3, 0, protocol));
+            writing.push_back(background([&] {
+                Data body(100);
+                body[1] = 72; // A good length, so that only the time can end it.
+                const auto reply = frame(3, 4, body);
+                for (size_t i = 0; i < reply.size() && !stop; ++i) {
+                    if (!link.remote->send_all(Bytes(reply).subspan(i, 1))) break;
+                    std::this_thread::sleep_for(100ms);
+                }
+            }));
+        }
+        const auto begin = steady_clock::now();
+        for (auto& link : links) {
+            PeerStream question(*link.node, 3);
+            const auto until = std::max(begin + 1s, steady_clock::now() + 20ms);
+            if (proof) CHECK(!question.view_proof(until, begin + 1500ms).kind);
+            else CHECK(!question.status(until, begin + 1500ms));
+            // Inside a frame the record order cannot be kept.
+            CHECK(link.node->disconnected);
+        }
+        const auto took = steady_clock::now() - begin;
+        stop = true;
+        CHECK(took >= 1500ms && took < 1900ms);
+    }
     return 0;
 }
 
@@ -432,7 +492,7 @@ static int turns() {
 
 int main() {
     std::vector<std::future<int>> all;
-    for (auto* one : {late_answer, statuses, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {late_answer, statuses, slow_answers, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;
