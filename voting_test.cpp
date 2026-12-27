@@ -3466,7 +3466,7 @@ int main(int argc, char** argv) {
                     return block;
                 }, 20, h.time, {}));
                 CHECK(!fetched);
-                for (auto name : {"prepare-lock", "commit-lock"})
+                for (auto name : {"prepare-lock", "commit-lock", "prepare-share", "commit-share"})
                     fs::copy(late.directory, dir / name, fs::copy_options::recursive);
                 CHECK(follower().enter_commit(view, decision, block) == 20);
                 CHECK(script.send_all(frame(2, 0, publication(topic, right_timeout))));
@@ -3498,6 +3498,16 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(copy, g).enter_timeout(20, carried, block) == 30);
                     CHECK(ProfileVoter(copy, g).reserve_timeout(30).value().high_qc == locked);
                     CHECK(ProfileVoter(copy, g).recover().value().block == parent.hash);
+                    // A Timeout share of the next view carries the same lock from other signers.
+                    copy.directory = dir / (phase == VotePhase::prepare ? "prepare-share" : "commit-share");
+                    CHECK(ProfileVoter(copy, g).adopt_prepare(view, qc, block));
+                    CHECK(ProfileVoter(copy, g).reserve_timeout(view));
+                    auto share = decode_consensus_gossip(right_timeout);
+                    std::ranges::copy(equivalent, share.begin() + 17);
+                    CHECK(script.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(share)))));
+                    auto moved = ProfileVoter(copy, g).vote_peer(client_peer, stream, view, h.time, {});
+                    CHECK(moved && moved->view == 20 && moved->vote.empty() && !client_peer.disconnected);
+                    CHECK(ProfileVoter(copy, g).reserve_timeout(20).value().high_qc == qc);
                 }
                 CHECK(voter().enter_timeout(20, next->tc, block) == 30); // Not yet decided here.
                 CHECK(voter().recover().value().block == parent.hash);
