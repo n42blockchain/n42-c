@@ -780,6 +780,7 @@ std::optional<json::value> EthEngine::more(std::string_view method, const json::
             const auto address = fixed<20>(params[0]);
             std::vector<Hash> keys;
             for (const auto& key : params[1].get_array()) keys.push_back(fixed(key));
+            const Pause pause(&mutex); // It hashes the whole state.
             const auto proof = eth_proof(*state, address, keys, !history.numbers.empty());
             const auto it = state->find(address);
             const auto account = it == state->end() ? Account{} : it->second;
