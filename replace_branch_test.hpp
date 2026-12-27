@@ -90,11 +90,20 @@
         append(late_share, Data(4));
         late_share[1] = (late_share.size() - 5) & 255;
         late_share[2] = (late_share.size() - 5) >> 8;
+        // The answer to a member behind: the last Timeout with the TC of its own view.
+        auto answer_share = late_share;
+        const auto own_tc = timeout(31, prepared);
+        answer_share.resize(answer_share.size() - 4);
+        append(answer_share, Data{static_cast<unsigned char>(own_tc.size()), static_cast<unsigned char>(own_tc.size() >> 8), 0, 0});
+        append(answer_share, own_tc);
+        answer_share[1] = (answer_share.size() - 5) & 255;
+        answer_share[2] = (answer_share.size() - 5) >> 8;
         auto forged = packet(4, id, prepared, {}, {}, 30);
         forged.back() ^= 1; // The certificate's bitmap.
         const std::vector<Data> all{encode_consensus_gossip(grandchild), encode_consensus_gossip(late_share),
             encode_consensus_gossip(packet(4, id, prepared, {}, {}, 30)), encode_consensus_gossip(packet(7, id, final, {}, {}, 30)),
-            new_view(40, timeout(31, prepared)), encode_consensus_gossip(forged)};
+            new_view(40, timeout(31, prepared)), encode_consensus_gossip(answer_share),
+            encode_consensus_gossip(forged)};
         const auto name = "/n42/" + hex(Bytes(zero.hash).first(4)).substr(2) + "/hotstuff_consensus/ssz_snappy";
         const Data topic(name.begin(), name.end()), hello = line("/multistream/1.0.0"), mesh = line("/meshsub/1.2.0");
         Data join{8, 1};

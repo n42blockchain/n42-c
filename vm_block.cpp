@@ -452,9 +452,9 @@ bool ProfileVoter::read_timeout(Bytes bare, uint32_t& sender, Bytes& qc, Bytes& 
     Bytes attached;
     if (!read_field(input, sig) || !read_field(input, attached) || !input.empty()) return false;
     if (attached.empty()) return true;
+    // A peer answers a member behind it with its last Timeout and its highest TC, which can be of that view or later.
     auto timeout = verify_timeout(attached, keys, local.chain_id, local.genesis);
-    return timeout && after_timeout(tenure, epoch_length, timeout->view).value_or(UINT64_MAX) <=
-        load_little_u64(bare.data() + 5);
+    return timeout && after_timeout(tenure, epoch_length, timeout->view);
 }
 
 // Route by the scheduled view or the E11 HighQC. handle_gossip verifies both.
