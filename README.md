@@ -793,7 +793,7 @@ Each call of the Engine API has the version that belongs to the fork of the bloc
 
 The program stores nothing on disk. All blocks are in memory and are gone when it stops. It keeps the full states of genesis and of 16 blocks, and makes the others again from the changes of each block.
 
-A public network needs more: a database on disk, discovery of peers, a way to the head without a consensus client that knows it, gossip of blocks and transactions, and checks of proof of work. Blocks stay in memory for ever. A peer that asks for headers by number makes the node walk back from the head under the lock of the engine, and one slow peer can hold the only turn to fetch for up to 15 seconds an answer.
+A public network needs more: a database on disk, discovery of peers, a way to the head without a consensus client that knows it, gossip of blocks and transactions, and checks of proof of work. Blocks stay in memory for ever. Each block of `eth_simulateV1`, also an empty one, hashes the whole state, and nothing counts that work. A peer that asks for headers by number makes the node walk back from the head under the lock of the engine, and one slow peer can hold the only turn to fetch for up to 15 seconds an answer.
 
 ## Optional Amsterdam VM replay
 
