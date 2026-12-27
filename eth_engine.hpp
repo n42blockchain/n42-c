@@ -37,7 +37,7 @@ private:
         RpcBlock body;
         codec::Data raw;
     };
-    std::mutex mutex;
+    StateLock mutex;
     std::map<codec::Hash, Block> blocks;
     std::map<codec::Hash, codec::Hash> refused; // With the newest valid ancestor.
     Forkchoice chosen;
@@ -47,8 +47,12 @@ private:
     EthSchedule blobs;
     const EthHistory history;
     Pool pool;
-    Accounts current;           // Those of the head, for the queries.
-    std::optional<Rpc> queries; // Over the chain of the head.
+    struct Queries { // Over the chain of the head, with its accounts.
+        Accounts accounts;
+        Rpc rpc;
+        Queries(uint64_t chain, Pool* pool) : rpc(chain, accounts, pool, RpcLimits{.answer = 64 << 20, .gas = 50'000'000}) {}
+    };
+    std::shared_ptr<Queries> queries;
     codec::Hash shown{};        // The last block in it.
     std::deque<codec::Hash> kept; // The blocks with a state besides genesis, oldest first.
     struct Job {

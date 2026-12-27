@@ -2,9 +2,11 @@
 #include "eth_genesis.hpp"
 #include "genesis.hpp"
 #include "json_input.hpp"
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <set>
 #include <stdexcept>
 
 using namespace n42;
@@ -14,6 +16,46 @@ static std::string read_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot read " + path);
     return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// Clients word their errors in their own way.
+static void drop_messages(json::value& value) {
+    if (auto* list = value.if_array()) for (auto& item : *list) drop_messages(item);
+    if (auto* fields = value.if_object()) for (auto& [name, item] : *fields) {
+        if (name == "error" && item.is_object()) item.get_object().erase("message");
+        else drop_messages(item);
+    }
+}
+
+// Requests with the answers of another client.
+static int run_scripts(EthEngine& node, const std::string& directory) {
+    std::set<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) if (entry.path().extension() == ".io") files.insert(entry.path());
+    size_t failed = 0, left_out = 0;
+    for (const auto& file : files) {
+        const auto method = file.parent_path().filename().string();
+        // Not there yet: traces, simulations and blob transactions.
+        if (method.starts_with("debug_trace") || method == "eth_simulateV1" || file.stem() == "send-blob-tx") {
+            ++left_out;
+            continue;
+        }
+        std::ifstream in(file);
+        json::value answer;
+        bool shape_only = false, good = true;
+        for (std::string line; std::getline(in, line) && !line.starts_with("--");) {
+            if (line.starts_with("//")) shape_only |= line.find("speconly") != line.npos;
+            if (line.starts_with(">>")) answer = json::parse(node.answer(line.substr(2), false));
+            if (!line.starts_with("<<") || (shape_only && !answer.as_object().contains("error"))) continue;
+            auto wanted = json::parse(line.substr(2));
+            drop_messages(wanted);
+            drop_messages(answer);
+            good &= answer == wanted;
+        }
+        if (!good) std::cerr << file << " differs: " << json::serialize(answer).substr(0, 300) << '\n';
+        failed += !good;
+    }
+    std::cout << files.size() - left_out - failed << " passed, " << failed << " failed, " << left_out << " left out\n";
+    return failed || files.empty();
 }
 
 // The chain of ethereum/execution-apis goes through every fork up to Amsterdam.
@@ -57,11 +99,11 @@ static int import_history(const std::string& directory) {
         for (const auto& receipt : receipts)
             if (receipt.as_object().contains("root") != (i + 1 < 9) || receipt.as_object().contains("status") == (i + 1 < 9)) return 1;
     }
-    if (ask("eth_config", "[]").at("result").at("current").at("forkId") != "0xf141e5fa") return 1;
-    if (ask("eth_getLogs", "[{\"fromBlock\":\"0x38\",\"toBlock\":\"0x3e\"}]").at("error").at("code") != -32602) return 1;
     // Only a test network lets anybody build blocks.
     if (ask("testing_commitBlockV1", "[{},[]]").at("error").at("code") != -32601) return 1;
-    return 0;
+    node->open_admin = true;
+    node->answer(read_file(directory + "/headfcu.json"));
+    return run_scripts(*node, directory);
 }
 
 int main(int argc, char** argv) {

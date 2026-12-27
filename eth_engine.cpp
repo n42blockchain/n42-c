@@ -142,7 +142,7 @@ static json::object status(std::string_view name, const Hash* valid = nullptr, s
     return out;
 }
 
-static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo undo, Fee blob_fee) {
+static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo undo, evmc_revision revision, Fee blob_fee = 0) {
     json::array withdrawals;
     for (Bytes item : body.withdrawals) {
         auto fields = *take(item, true);
@@ -163,6 +163,12 @@ static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo 
     values.used = h.used;
     values.time = h.time;
     values.fee = h.fee;
+    values.maker = h.maker;
+    values.evidence_root = h.beacon_root;
+    BlockRules rules{.slot = h.slot, .prev_randao = h.prev_randao, .blob_fee = blob_fee};
+    rules.revision = revision;
+    rules.empty_accounts = revision < EVMC_SPURIOUS_DRAGON;
+    if (revision < EVMC_PARIS) rules.difficulty = static_cast<int64_t>(h.difficulty);
     json::object shown{
         {"number", text(h.number)}, {"hash", hex(h.hash)}, {"parentHash", hex(h.parent)}, {"nonce", "0x0000000000000000"},
         {"mixHash", hex(h.prev_randao)}, {"sha3Uncles", hex(keccak(list({})))}, {"logsBloom", hex(h.bloom)},
@@ -172,7 +178,7 @@ static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo 
         {"withdrawalsRoot", hex(h.withdrawals_root)}, {"blobGasUsed", text(h.blobs_used)}, {"excessBlobGas", text(h.excess_blobs)},
         {"parentBeaconBlockRoot", hex(h.beacon_root)}, {"requestsHash", hex(h.requests_hash)},
         {"blockAccessListHash", hex(h.access_hash)}, {"slotNumber", text(h.slot)}, {"withdrawals", std::move(withdrawals)}};
-    return {values, size, std::move(body.transactions), {}, std::move(body.receipts), std::move(undo), std::move(shown), blob_fee, std::move(body.roots)};
+    return {values, size, std::move(body.transactions), {}, std::move(body.receipts), std::move(undo), std::move(shown), rules, std::move(body.roots)};
 }
 
 // Before Amsterdam a header lacks fields.
@@ -198,7 +204,7 @@ static Data joined(Bytes a, const Data& b) {
 
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule, Bytes raw, EthHistory forks)
   : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), history(std::move(forks)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
-    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0))).size(), {}, {}, 0),
+    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0))).size(), {}, {}, history.at(genesis.number, genesis.time)),
         list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0)))});
     drop_later_fields(*blocks.at(origin).body.shown, genesis, eth_rules(history.at(genesis.number, genesis.time)).layout);
     show_head();
@@ -456,16 +462,18 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
         refused.emplace(hash, parent.hash);
         return status("INVALID", &parent.hash, reason);
     }
+    const auto revision = history.at(header->number, header->time);
     std::vector<Hash> carried;
     for (const auto& one : body.transactions) {
         if (one.front() != 3) continue;
-        const auto tx = decode_transaction(one, chain, UINT64_MAX, true, nullptr, transaction_rules(history.at(header->number, header->time)));
+        const auto tx = decode_transaction(one, chain, UINT64_MAX, true, nullptr, transaction_rules(revision));
         carried.insert(carried.end(), tx->blobs.begin(), tx->blobs.end());
     }
     // The hashes are not part of the block. The same payload may come again with the right ones.
     if (blob_hashes && carried != *blob_hashes) return status("INVALID", nullptr, "blob hashes");
-    auto stored = query_block(*header, raw.size(), std::move(body), undo(*before, *state), eth_blob_fee(blobs, *header));
-    drop_later_fields(*stored.shown, *header, eth_rules(history.at(header->number, header->time)).layout);
+    auto stored = query_block(*header, raw.size(), std::move(body), undo(*before, *state, !history.numbers.empty()), revision,
+                              eth_blob_fee(blobs, *header));
+    drop_later_fields(*stored.shown, *header, eth_rules(revision).layout);
     blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before, !history.numbers.empty()), std::move(stored), Data(raw.begin(), raw.end())});
     keep(hash, std::move(state));
     refused.erase(hash); // A file may have had its header with another body.
@@ -538,20 +546,21 @@ void EthEngine::show_head() {
     for (auto it = blocks.find(chosen.head); it != blocks.end() && (!queries || it->first != shown); it = blocks.find(it->second.header.parent))
         chain_of_head.push_back(&it->second.body);
     if (!chain_of_head.empty()) {
-        if (chain_of_head.back()->header.parent != shown) queries.reset();
+        if (chain_of_head.back()->header.parent != shown) queries.reset(); // A call may still run on the old ones.
         if (!queries) {
-            queries.emplace(chain, current, &pool, RpcLimits{.answer = 64 << 20});
-            queries->more = [this](std::string_view method, const json::array& params, const RpcBlock* block) { return more(method, params, block); };
+            queries = std::make_shared<Queries>(chain, &pool);
+            queries->rpc.lock = &mutex;
+            queries->rpc.more = [this](std::string_view method, const json::array& params, const RpcBlock* block) { return more(method, params, block); };
         }
-        current = *state_of(chosen.head);
-        for (const auto* block : chain_of_head | std::views::reverse) queries->add(*block);
+        queries->accounts = *state_of(chosen.head);
+        for (const auto* block : chain_of_head | std::views::reverse) queries->rpc.add(*block);
         shown = chosen.head;
     }
     auto height = [&](const Hash& hash) {
         const auto it = blocks.find(hash);
         return it == blocks.end() ? std::nullopt : std::optional(it->second.header.number);
     };
-    queries->named = {height(chosen.safe), height(chosen.finalized)};
+    queries->rpc.named = {height(chosen.safe), height(chosen.finalized)};
 }
 
 // Drops the transactions that cannot run any more on the finalized state.
@@ -728,7 +737,7 @@ json::value EthEngine::fork_config(std::optional<uint64_t> since) const {
 }
 
 // What the shared queries do not know. The caller holds the lock.
-std::optional<json::value> EthEngine::more(std::string_view method, const json::array&, const RpcBlock* named) {
+std::optional<json::value> EthEngine::more(std::string_view method, const json::array& params, const RpcBlock* named) {
     const auto& head = blocks.at(chosen.head).header;
     if (named) {
         if (method.starts_with("eth_getHeaderBy")) {
@@ -737,6 +746,30 @@ std::optional<json::value> EthEngine::more(std::string_view method, const json::
             return out;
         }
         const auto& raw = blocks.at(named->header.hash).raw;
+        if (method == "eth_getProof") {
+            const auto state = state_of(named->header.hash);
+            const auto address = fixed<20>(params[0]);
+            std::vector<Hash> keys;
+            for (const auto& key : params[1].get_array()) keys.push_back(fixed(key));
+            const auto proof = eth_proof(*state, address, keys, !history.numbers.empty());
+            const auto it = state->find(address);
+            const auto account = it == state->end() ? Account{} : it->second;
+            auto nodes = [](const std::vector<Data>& all) {
+                json::array out;
+                for (const auto& node : all) out.push_back(json::string(hex(node)));
+                return out;
+            };
+            json::array slots;
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const auto held = account.storage.find(keys[i]);
+                Fee value = 0;
+                if (held != account.storage.end()) import_bits(value, held->second.begin(), held->second.end());
+                slots.push_back({{"key", hex(keys[i])}, {"value", text(value)}, {"proof", nodes(proof.slots[i])}});
+            }
+            return json::object{{"address", hex(address)}, {"accountProof", nodes(proof.account)}, {"balance", text(account.balance)},
+                {"codeHash", hex(it == state->end() ? Hash{} : account.code.hash())}, {"nonce", text(account.nonce)},
+                {"storageHash", hex(proof.storage_root)}, {"storageProof", std::move(slots)}};
+        }
         if (method == "debug_getRawBlock") return json::string(hex(raw));
         if (method == "debug_getRawHeader") return json::string(hex(parts(raw).first));
         if (method != "debug_getRawReceipts") return {};
@@ -766,8 +799,7 @@ std::optional<json::value> EthEngine::more(std::string_view method, const json::
         const RpcLimits limits;
         auto since = [&](uint64_t kept) { return json::object{{"disabled", false}, {"oldestBlock", text(head.number > kept ? head.number - kept : 0)}}; };
         json::object out{{"head", {{"number", text(head.number)}, {"hash", hex(head.hash)}}}, {"state", since(limits.states)}};
-        for (auto name : {"tx", "logs", "receipts", "blocks"}) out[name] = since(limits.blocks - 1);
-        out["stateproofs"] = {{"disabled", true}, {"oldestBlock", "0x0"}};
+        for (auto name : {"tx", "logs", "receipts", "blocks", "stateproofs"}) out[name] = since(limits.blocks - 1);
         return out;
     }
     return {};
@@ -780,7 +812,7 @@ json::value EthEngine::send_transaction(const json::array& params) {
     const auto& head = blocks.at(chosen.head).header;
     const auto fee = next_fee(head.fee, head.used, head.limit);
     if (!fee) throw EngineError{-32603, "base fee"};
-    const auto result = pool.add(raw, [&](const Address& a) { return eth_sender(current, a); }, *fee);
+    const auto result = pool.add(raw, [&](const Address& a) { return eth_sender(queries->accounts, a); }, *fee);
     if (result != PoolResult::added) throw EngineError{-32000, pool_reasons[static_cast<size_t>(result)]};
     return json::string(hex(keccak(raw)));
 }
@@ -801,8 +833,6 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
         const auto* given = call.if_contains("params");
         if (given && !given->is_array()) invalid("expected an array of parameters");
         const auto& params = given ? given->get_array() : none;
-        // These run code with the rules of Amsterdam's custom networks.
-        static constexpr std::string_view runs[] = {"eth_call", "eth_createAccessList", "eth_estimateGas", "eth_subscribe", "eth_unsubscribe"};
         static constexpr std::string_view calls[] = {
             "engine_newPayloadV1", "engine_newPayloadV2", "engine_newPayloadV3", "engine_newPayloadV4", "engine_newPayloadV5",
             "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4",
@@ -818,9 +848,9 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
             out["result"] = build_given(params, method == "testing_commitBlockV1");
         else if (method == "eth_sendRawTransaction") out["result"] = send_transaction(params);
         else if (!method.starts_with("engine_") && !method.starts_with("admin_") && !method.starts_with("testing_") &&
-                 !method.starts_with("debug_trace") && !std::ranges::count(runs, method)) {
-            std::lock_guard lock(mutex);
-            return queries->answer(request);
+                 !method.starts_with("debug_trace") && method != "eth_subscribe" && method != "eth_unsubscribe") {
+            const auto now = [&] { std::lock_guard lock(mutex); return queries; }();
+            return now->rpc.answer(request); // Without the lock while code runs.
         } else fail(-32601, "Method not found");
     } catch (const EngineError& e) {
         fail(e.code, e.text);

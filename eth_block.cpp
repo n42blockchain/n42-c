@@ -19,20 +19,39 @@ static Data integer(Bytes value) {
     return rlp(value);
 }
 
-Hash eth_state_root(const Accounts& accounts, bool empty_accounts) {
+static std::vector<std::pair<Hash, Data>> storage_leaves(const Account& account) {
+    std::vector<std::pair<Hash, Data>> slots;
+    for (const auto& [slot, value] : account.storage)
+        if (value != Hash{}) slots.emplace_back(keccak(slot), integer(value));
+    return slots;
+}
+
+static std::vector<std::pair<Hash, Data>> state_leaves(const Accounts& accounts, bool empty_accounts) {
     std::vector<std::pair<Hash, Data>> entries;
     for (const auto& [address, account] : accounts) {
         if (!empty_accounts && account.empty()) continue;
-        std::vector<std::pair<Hash, Data>> slots;
-        for (const auto& [slot, value] : account.storage)
-            if (value != Hash{}) slots.emplace_back(keccak(slot), integer(value));
         auto fields = rlp(account.nonce);
         append(fields, integer(std::bit_cast<Hash>(intx::be::store<evmc::bytes32>(word(account.balance)))));
-        append(fields, rlp(hashed_root(std::move(slots))));
+        append(fields, rlp(hashed_root(storage_leaves(account))));
         append(fields, rlp(account.code.hash()));
         entries.emplace_back(keccak(address), list(fields));
     }
-    return hashed_root(std::move(entries));
+    return entries;
+}
+
+Hash eth_state_root(const Accounts& accounts, bool empty_accounts) { return hashed_root(state_leaves(accounts, empty_accounts)); }
+
+EthProof eth_proof(const Accounts& accounts, const Address& address, std::span<const Hash> slots, bool empty_accounts) {
+    EthProof out;
+    const auto name = keccak(address);
+    out.account = std::move(hashed_proofs(state_leaves(accounts, empty_accounts), {&name, 1}).front());
+    const auto it = accounts.find(address);
+    const auto leaves = it == accounts.end() ? std::vector<std::pair<Hash, Data>>{} : storage_leaves(it->second);
+    if (it != accounts.end()) out.storage_root = hashed_root(leaves);
+    std::vector<Hash> keys;
+    for (const auto& slot : slots) keys.push_back(keccak(slot));
+    out.slots = hashed_proofs(leaves, keys);
+    return out;
 }
 
 Data eth_receipt(const Receipt& receipt, Bytes transaction, const Hash* root) {

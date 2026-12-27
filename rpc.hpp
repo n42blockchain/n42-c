@@ -18,9 +18,9 @@ struct RpcBlock {
     std::vector<Reward> rewards;
     std::vector<Receipt> receipts;
     std::optional<Undo> undo{}; // Of the accounts. Without it, no state before this block is available.
-    // Header and withdrawals as shown, where they are not Profile 1's, and the price of blob gas.
+    // Header and withdrawals as shown, where they are not Profile 1's.
     std::optional<boost::json::object> shown{};
-    Fee blob_fee{};
+    BlockRules rules{}; // For calls in its context. With a revision, they have the terms of Ethereum's clients.
     std::vector<codec::Hash> roots{}; // After each transaction, where receipts have them instead of the outcome.
 };
 

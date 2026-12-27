@@ -46,6 +46,14 @@ struct EthPast {
 // Keccak Merkle Patricia root of the whole state.
 codec::Hash eth_state_root(const Accounts& accounts, bool empty_accounts = false);
 
+// As eth_getProof gives them (EIP-1186).
+struct EthProof {
+    std::vector<codec::Data> account;
+    codec::Hash storage_root{};
+    std::vector<std::vector<codec::Data>> slots;
+};
+EthProof eth_proof(const Accounts& accounts, const Address& address, std::span<const codec::Hash> slots, bool empty_accounts = false);
+
 struct EthBody {
     std::vector<codec::Data> transactions;
     std::vector<codec::Data> withdrawals; // Encoded items.

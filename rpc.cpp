@@ -23,12 +23,17 @@ namespace json = boost::json;
 namespace vmstate = evmone::state;
 
 // The accounts and slots that a call touches, for its access list.
+static bool builtin(const std::optional<int>& revision, const Address& to) {
+    return revision ? vmstate::is_precompile(static_cast<evmc_revision>(*revision), std::bit_cast<evmc::address>(to)) : precompile(to);
+}
+
 struct Touched {
     std::map<Address, std::set<Hash>> all;
     std::set<Address> warm; // Without being named. To name them alone would only cost gas.
+    std::optional<int> revision{}; // As in BlockRules.
     void tidy() {
         std::erase_if(all, [&](const auto& one) {
-            return one.second.empty() && (warm.contains(one.first) || precompile(one.first));
+            return one.second.empty() && (warm.contains(one.first) || builtin(revision, one.first));
         });
     }
 };
@@ -233,7 +238,7 @@ json::object receipt_json(const RpcBlock& block, uint64_t chain, size_t index) {
     }
     if (tx.type == 3) {
         out["blobGasUsed"] = number(tx.blobs.size() * (1 << 17));
-        out["blobGasPrice"] = number(block.blob_fee);
+        out["blobGasPrice"] = number(block.rules.blob_fee);
     }
     return out;
 }
@@ -365,12 +370,13 @@ struct Rpc::View : WorldView {
         std::vector<const AccountUndo*> old;
     };
     const Rpc& rpc;
+    static inline const n42::Account none;
     std::optional<Address> caller; // Counts as an account without code.
     mutable std::map<Address, Changes> seen;
     mutable bool lost{}; // The undo data has gone, and all answers since then are wrong.
 
     // The header outlives the view.
-    View(const Rpc& r, const Header& h) : WorldView(r.accounts, h), rpc(r) { rpc.undone(h.number); }
+    View(const Rpc& r, const Header& h, bool empty_accounts = false) : WorldView(r.accounts, h, empty_accounts), rpc(r) { rpc.undone(h.number); }
     void check() const { if (lost) throw Error{4444, "the state of the block was pruned during the call"}; }
 
     void read(const evmc::address& name, auto take) const {
@@ -387,7 +393,6 @@ struct Rpc::View : WorldView {
             else if (const auto it = undo->find(address); it != undo->end()) old.push_back(&it->second);
         }
         if (lost) return;
-        static const n42::Account none;
         const auto it = world.find(address);
         take(it == world.end() ? none : it->second, old);
     }
@@ -395,7 +400,9 @@ struct Rpc::View : WorldView {
     // With all its slots.
     std::optional<n42::Account> account(const Address& address) const {
         n42::Account out;
+        bool gone = false;
         read(std::bit_cast<evmc::address>(address), [&](const auto& now, const auto& old) {
+            gone = old.empty() ? &now == &none : old[0]->none;
             out = now;
             if (!old.empty()) out.nonce = old[0]->nonce, out.balance = old[0]->balance, out.code = old[0]->code;
             for (const auto* change : old | std::views::reverse)
@@ -404,19 +411,20 @@ struct Rpc::View : WorldView {
                     else out.storage[slot] = value;
                 }
         });
-        return out.empty() && out.storage.empty() ? std::nullopt : std::optional(std::move(out));
+        return (empties ? gone : out.empty() && out.storage.empty()) ? std::nullopt : std::optional(std::move(out));
     }
 
     std::optional<Account> get_account(const evmc::address& address) const noexcept override {
         n42::Account then;
-        bool has_storage = false;
+        bool has_storage = false, gone = false;
         read(address, [&](const auto& now, const auto& old) {
             then.nonce = now.nonce, then.balance = now.balance, then.code = now.code;
             if (!old.empty()) then.nonce = old[0]->nonce, then.balance = old[0]->balance, then.code = old[0]->code;
+            gone = old.empty() ? &now == &none : old[0]->none;
             // Only asked of an account without nonce and code. With storage it can never get them, nor other storage.
             has_storage = !now.storage.empty() && !now.nonce && now.code.empty();
         });
-        if (then.empty()) return {};
+        if (empties ? gone : then.empty()) return {};
         const auto& code = caller == std::bit_cast<Address>(address) ? Code() : then.code;
         return Account{then.nonce, word(then.balance), std::bit_cast<evmc::bytes32>(code.hash()), has_storage};
     }
@@ -437,6 +445,15 @@ struct Rpc::View : WorldView {
         });
         return std::bit_cast<evmc::bytes32>(value);
     }
+
+    evmc::bytes32 get_block_hash(int64_t number) const noexcept override {
+        if (!hashes_kept) return WorldView::get_block_hash(number);
+        const Turn turn(rpc.lock);
+        const auto first = rpc.blocks.front().header.number;
+        if (number < int64_t(first) || uint64_t(number) >= header.number || header.number - number > 256) return {};
+        return std::bit_cast<evmc::bytes32>(rpc.blocks[number - first].header.hash);
+    }
+    bool hashes_kept{}; // Take them from the blocks, not from the contract that has them since Prague.
 };
 
 struct Rpc::Execution {
@@ -876,6 +893,22 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
             const auto index = quantity64(param(params, 1));
             return block && index < block->transactions.size() ? json::value(transaction_json(block->transactions[index], chain, block, index)) : json::value();
         }
+        if (method == "eth_getProof") {
+            const auto* block = find(optional(params, 2));
+            if (!block) failed("unknown block");
+            fixed<20>(param(params, 0));
+            const auto* keys = optional(params, 1);
+            if (keys && (!keys->is_array() || keys->get_array().size() > 1024)) bad("expected at most 1024 storage keys");
+            json::array slots;
+            if (keys) for (const auto& key : keys->get_array()) slots.push_back(text(key) == "0x" ? hex(Hash{}) : hex(word32(key)));
+            auto out = *more(method, {params[0], std::move(slots)}, block);
+            // Each key as it came if it is a full one, otherwise as a number.
+            if (keys) for (size_t i = 0; i < keys->get_array().size(); ++i) {
+                auto& key = out.at("storageProof").at(i).at("key");
+                if (text(keys->at(i)).size() < 65) key = number(quantity256(key));
+            }
+            return out;
+        }
         if (method == "debug_getRawTransaction") return call("eth_getRawTransactionByHash", params, left, session);
         const bool of_block = method.starts_with("debug_getRaw") || method.starts_with("eth_getHeaderBy");
         const auto* block = of_block ? find(&param(params, 0)) : nullptr;
@@ -1015,10 +1048,14 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
     const auto* block_asked = find(name);
     if (!block_asked) failed("unknown block");
     const auto head = block_asked->header;
-    View view(*this, head);
+    const auto rules = block_asked->rules;
+    const bool ethereum = rules.revision.has_value();
+    const auto revision = static_cast<evmc_revision>(rules.revision.value_or(EVMC_AMSTERDAM));
+    View view(*this, head, rules.empty_accounts);
+    view.hashes_kept = ethereum;
     const Pause pause(lock);
-    for (auto name : {"authorizationList", "blobVersionedHashes"})
-        if (optional(call, name)) bad(std::string(name) + " is not supported");
+    const auto *authorizations = optional(call, "authorizationList"), *blobs = optional(call, "blobVersionedHashes");
+    if (!ethereum && (authorizations || blobs)) bad(std::string(authorizations ? "authorizationList" : "blobVersionedHashes") + " is not supported");
     auto amount = [&](std::string_view name) {
         const auto* value = optional(call, name);
         return value ? quantity256(*value) : Fee(0);
@@ -1029,20 +1066,25 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
     };
     const auto price = amount("gasPrice");
     auto fee = amount("maxFeePerGas"), tip = amount("maxPriorityFeePerGas");
+    const bool priced = optional(call, "maxFeePerGas") || optional(call, "maxPriorityFeePerGas");
+    if (ethereum && priced && revision < EVMC_LONDON) failed("maxFeePerGas and maxPriorityFeePerGas are not valid before London is active");
+    if (ethereum && !blobs && optional(call, "maxFeePerBlobGas")) failed("maxFeePerBlobGas specified without blobVersionedHashes");
     if (price && (fee || tip)) bad("gasPrice conflicts with EIP-1559 fees");
     if (price) fee = tip = price;
     if (tip > fee) bad("maxPriorityFeePerGas above maxFeePerGas");
     if (fee >> 128) bad("fee too large");
 
     vmstate::Transaction input{};
-    input.type = vmstate::Transaction::Type::eip1559;
+    using Type = vmstate::Transaction::Type;
+    input.type = !ethereum || (priced && !authorizations && !blobs) ? Type::eip1559 : authorizations ? Type::set_code : blobs ? Type::blob :
+        list || optional(call, "accessList") ? Type::access_list : Type::legacy;
     const auto sender = who("from").value_or(Address{});
     input.sender = std::bit_cast<evmc::address>(sender);
     if (const auto to = who("to")) input.to = std::bit_cast<evmc::address>(*to);
     input.chain_id = chain;
     if (const auto account = view.get_account(input.sender)) input.nonce = account->nonce;
     if (const auto* wanted = optional(call, "gas")) gas = std::min(gas, quantity64(*wanted));
-    input.gas_limit = static_cast<int64_t>(std::min({gas, limits.gas, head.limit}));
+    input.gas_limit = static_cast<int64_t>(std::min({gas, limits.gas, ethereum ? UINT64_MAX : head.limit}));
     input.max_gas_price = word(fee);
     input.max_priority_gas_price = word(tip);
     input.value = word(amount("value"));
@@ -1063,7 +1105,26 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
         }
     }
 
+    if (blobs) {
+        if (!blobs->is_array()) bad("expected blob hashes");
+        for (const auto& hash : blobs->get_array()) input.blob_hashes.push_back(std::bit_cast<evmc::bytes32>(fixed<32>(hash)));
+        input.max_blob_gas_price = word(amount("maxFeePerBlobGas"));
+    }
+    if (authorizations) {
+        if (!authorizations->is_array()) bad("expected an authorization list");
+        for (const auto& entry : authorizations->get_array()) {
+            auto field = [&](std::string_view name) -> const json::value& {
+                const auto* value = optional(object(entry), name);
+                if (!value) bad("incomplete authorization");
+                return *value;
+            };
+            input.authorization_list.push_back({word(quantity256(field("chainId"))), std::bit_cast<evmc::address>(fixed<20>(field("address"))),
+                quantity64(field("nonce")), uint8_t(std::min<uint64_t>(quantity64(field("yParity")), 2)), word(quantity256(field("r"))), word(quantity256(field("s")))});
+        }
+    }
+
     if (list) {
+        list->revision = rules.revision;
         list->warm = {sender, input.to ? std::bit_cast<Address>(*input.to) : created(sender, input.nonce)};
         for (const auto& [account, slots] : input.access_list) {
             auto& keys = list->all[std::bit_cast<Address>(account)];
@@ -1078,11 +1139,14 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
         }
     }
 
-    auto block = block_info(head, chain);
+    auto block = block_info(head, chain, rules);
+    if (!input.max_blob_gas_price) block.blob_base_fee = 0;
     if (!fee) block.base_fee = 0; // A call without a price pays nothing.
     view.caller = sender; // Calls may come from an account with code.
-    const auto check = vmstate::validate_transaction(view, block, input, EVMC_AMSTERDAM,
-                                                     block.gas_limit, block.gas_limit, 0);
+    // Ethereum's clients let a call have more gas than its block or, in Osaka, one transaction.
+    const int64_t room = ethereum ? INT64_MAX : block.gas_limit;
+    const auto check = vmstate::validate_transaction(view, block, input, revision == EVMC_OSAKA ? EVMC_PRAGUE : revision,
+                                                     room, room, ethereum ? room : 0);
     view.caller.reset();
     view.check();
     if (const auto* why = std::get_if<std::error_code>(&check)) {
@@ -1093,17 +1157,17 @@ Rpc::Execution Rpc::execute(const json::object& call, const json::value* name, u
     }
     const auto& props = std::get<vmstate::TransactionProperties>(check);
     // Precompiles run outside the VM, so a second run gets their output.
-    const bool twice = input.to && precompile(std::bit_cast<Address>(*input.to));
+    const bool twice = input.to && builtin(rules.revision, std::bit_cast<Address>(*input.to));
     if (uint64_t(input.gas_limit) * (1 + twice) > left.gas) failed("the calls of this request use too much gas");
 
     OutputVM capture(list);
     evmc::VM vm{&capture};
-    const auto receipt = vmstate::transition(view, block, view, input, EVMC_AMSTERDAM, vm, props);
+    const auto receipt = vmstate::transition(view, block, view, input, revision, vm, props);
     left.gas -= receipt.gas_used * (1 + twice);
     if (list) list->tidy();
     if (twice && receipt.status == EVMC_SUCCESS) {
         vmstate::State state{view};
-        vmstate::Host host{EVMC_AMSTERDAM, vm, state, block, view, input};
+        vmstate::Host host{revision, vm, state, block, view, input};
         evmc_message message{};
         message.gas = props.execution_gas_limit;
         message.state_gas = props.state_gas_limit;
@@ -1143,7 +1207,10 @@ json::value Rpc::access_list(const json::object& call, const json::value* block,
 
 // The least gas that succeeds, or at most 1/64 more.
 uint64_t Rpc::estimate(const json::object& call, const json::value* block, Budget& left) {
-    auto most = std::min(limits.gas, blocks.back().header.limit);
+    const auto* asked = find(block);
+    const auto revision = asked ? asked->rules.revision : std::nullopt;
+    auto most = std::min(limits.gas, (revision ? *asked : blocks.back()).header.limit);
+    if (revision == EVMC_OSAKA) most = std::min<uint64_t>(most, vmstate::MAX_TX_GAS_LIMIT);
     if (const auto* gas = optional(call, "gas")) most = std::min(most, quantity64(*gas));
     const auto result = execute(call, block, most, left);
     if (result.no_gas) failed("intrinsic gas too low");
