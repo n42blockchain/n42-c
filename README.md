@@ -1049,6 +1049,26 @@ Run `sh spec.sh build/vm --native` to replay every network of the same archive, 
 
 Engine cases send the `engine_newPayload` and `engine_forkchoiceUpdated` calls of their fork as JSON text to `EthEngine`. They compare the status or error code, the latest valid hash of valid payloads, the reason of a refusal, and the last block and its state. The reorg cases also follow the canonical chain, the safe and finalized blocks, account states, receipts, logs and the status of transactions. `EthEngine` takes the payloads of every fork from Paris on. It builds a payload when `engine_getPayloadV6` first asks for it, from the pool that `eth_sendRawTransaction` fills. The pool takes no legacy transactions without a chain id. The `eth_` queries for blocks, accounts, transactions, receipts and logs answer over the chain of the head. These runs are in process and are not Hive results.
 
+Hive runs `n42-c-eth` as a client, at Hive commit `28abc34d`. These groups ran whole. `ethereum/engine` covers Paris, Shanghai and Cancun, `ethereum/sync` a Cancun chain, and `rpc-compat` one chain through every fork:
+
+| Simulator | n42-c commit | Passed | Failed |
+|---|---|---|---|
+| `ethereum/engine` | `fbdb1f5` | 383 | 0 |
+| `ethereum/rpc-compat`, execution-apis `074c220c` | `fbdb1f5` | 471 | 0 |
+| `ethereum/sync`, from n42-c to n42-c | `fbdb1f5` | 2 | 0 |
+
+These used the fixtures of `tests@v21.0.3` for Amsterdam only, on older commits. They compare whether a block is refused, not the text of the refusal:
+
+| Simulator | n42-c commit | Passed | Failed |
+|---|---|---|---|
+| `eels/consume-engine` | `9eb8cfe` | 26,890 | 0 |
+| `eels/consume-enginex` | `093e627` | 26,894 | 0 |
+| `eels/consume-reorg` | `9eb8cfe` | 83 | 0 |
+| `eels/consume-rlp` | `7310c6a` | 26,417 | 0 |
+| `eels/consume-sync` | `2cb553f` | 36 | 0 |
+
+`7310c6a` and `2cb553f` are not on `main`. The first has the Ethereum code of `9eb8cfe`, and `2cb553f` differs from `3f49706` only in this file. Not run: the `eels` simulators for the networks before Amsterdam, `eels/consume-wirex` and `eels/execute-blobs`.
+
 Amsterdam's blockchain cases without a block-level error also run the node's transfer path with contract fallback and its system calls. The runner prints the others as `import-only`, with counts by reason.
 
 | Native suite | Passed | Differences | Skipped |
