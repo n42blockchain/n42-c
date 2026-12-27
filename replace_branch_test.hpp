@@ -225,6 +225,78 @@
                 }
         }
         {
+            // After a restart with a child locked, certificates for its ancestors arrive late. Prepared changes nothing,
+            // Decide publishes its block and leaves the lock.
+            const auto old_id = block_header(old)->hash;
+            auto maker = seat(1, "late-maker");
+            CHECK(fs::create_directory(maker.directory) && maker.initialize({}));
+            CHECK(ProfileVoter(maker, chain).adopt_prepare(1, low, first) && ProfileVoter(maker, chain).adopt_prepare(10, old_qc, old));
+            secret = keys[1];
+            const auto tip = ProfileVoter(maker, chain).build_empty_block(12, old_qc, zero.time + 24, sign).value();
+            const auto tip_id = block_header(tip)->hash;
+            const auto tip_qc = cert(VotePhase::prepare, 12, tip_id);
+            const auto again = cert(VotePhase::prepare, 14, tip_id);
+            auto forged = low;
+            forged[50] ^= 1;
+            struct Late { const char* name; unsigned char kind, view; const Hash& block; Data qc; uint64_t height; bool dropped; };
+            for (const auto& [name, kind, view, block, qc, height, dropped] : {
+                     Late{"prepared", 4, 1, first_hash, low, 0, false},
+                     Late{"unknown", 4, 9, hash, cert(VotePhase::prepare, 9, hash), 0, false},
+                     Late{"forged", 4, 1, first_hash, forged, 0, true},
+                     Late{"decide-1", 7, 1, first_hash, cert(VotePhase::commit, 1, first_hash), 1, false},
+                     Late{"decide-2", 7, 10, old_id, cert(VotePhase::commit, 10, old_id), 2, false},
+                     Late{"decide-3", 7, 12, tip_id, cert(VotePhase::commit, 12, tip_id), 3, false},
+                     Late{"decide-late", 7, 13, old_id, cert(VotePhase::commit, 13, old_id), 2, false},
+                     Late{"decide-blocked", 7, 11, first_hash, cert(VotePhase::commit, 11, first_hash), 0, false},
+                     Late{"decide-forged", 7, 1, first_hash, low, 0, true}}) {
+                auto member = seat(2, std::string("late-") + name);
+                CHECK(fs::create_directory(member.directory) && member.initialize({}));
+                CHECK(ProfileVoter(member, chain).adopt_prepare(1, low, first));
+                CHECK(ProfileVoter(member, chain).adopt_prepare(10, old_qc, old));
+                CHECK(ProfileVoter(member, chain).adopt_prepare(12, tip_qc, tip));
+                CHECK(ProfileVoter(member, chain).adopt_prepare(14, again, tip));
+                int link[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                PeerSocket client(link[0], zero.hash), remote(link[1]);
+                CHECK(!subscribe(client, remote, link[1]));
+                CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(packet(kind, block, qc, {}, {}, view))))));
+                client.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                secret = keys[2];
+                ProfileVoter voter(member, chain);
+                auto result = voter.vote_peer(client, 7, 15, zero.time + 32, sign);
+                CHECK(client.disconnected == dropped && result.has_value() == !dropped);
+                CHECK(!result || (result->view == 15 && result->vote.empty() && result->finalized == (height ? view : 0)));
+                ProfileVoter restarted(member, chain);
+                CHECK(member.height() == height && restarted.recover().value().block == (height ? block : zero.hash));
+                CHECK(restarted.reserve_timeout(15).value().high_qc == again);
+                CHECK(restarted.enter_commit(15, cert(VotePhase::commit, 15, tip_id), tip) == (height == 3 ? std::nullopt : std::optional<uint64_t>(16)));
+                CHECK(height == 3 || (member.height() == 3 && ProfileVoter(member, chain).recover().value().block == tip_id));
+                close(link[0]);
+                close(link[1]);
+            }
+            for (const char* file : {"decision-1", "decision-2", "round1"}) {
+                // Power fails while the late Decide is written. The restarted member repeats it.
+                auto member = seat(2, std::string("late-crash-") + file);
+                CHECK(fs::create_directory(member.directory) && member.initialize({}));
+                CHECK(ProfileVoter(member, chain).adopt_prepare(1, low, first));
+                CHECK(ProfileVoter(member, chain).adopt_prepare(10, old_qc, old));
+                CHECK(ProfileVoter(member, chain).adopt_prepare(12, tip_qc, tip));
+                const auto late = cert(VotePhase::commit, 1, first_hash);
+                const auto pid = fork();
+                if (pid == 0) {
+                    if (!setenv("N42_TEST_KILL_AFTER_RENAME", file, 1)) ProfileVoter(member, chain).enter_commit(15, late, first);
+                    _exit(1);
+                }
+                int status{};
+                CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+                const bool published = std::string_view(file) == "round1";
+                CHECK(ProfileVoter(member, chain).recover().value().block == (published ? first_hash : zero.hash));
+                CHECK(ProfileVoter(member, chain).reserve_timeout(15).value().high_qc == tip_qc);
+                CHECK(published || ProfileVoter(member, chain).enter_commit(15, late, first) == 15);
+                CHECK(member.height() == 1 && ProfileVoter(member, chain).recover().value().block == first_hash);
+            }
+        }
+        {
             // Six links stay open while a member at view 10 waits for the TC leading to view 40.
             auto member = seat(6, "behind");
             CHECK(fs::create_directory(member.directory) && member.initialize({}));

@@ -1524,6 +1524,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         auto cert = learn ? verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare)
                           : decode_qc(qc);
         if (!cert || cert->view != view || !std::ranges::equal(hash, cert->block)) return {};
+        // Below our lock it changes nothing.
+        if (learn && view < current && local.lock_view() > view) return ConsensusResult{current, {}};
         // A newer PrepareQC can certify the same block across views.
         if (kind == 4 && block.empty()) {
             fetched = local.locked_block(requested);
@@ -1537,7 +1539,12 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             // A late Prepared can repeat the unpublished lock while we wait for Decide.
             auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare, 0, view < current)
                               : enter_commit(current, qc, block);
-            if (!next) return {};
+            if (!next) {
+                // A true Decide below our lock costs no route, even if it cannot be published on this branch.
+                if (kind == 7 && !gap && view < current && local.lock_view() > view &&
+                    verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::commit)) return ConsensusResult{current, {}};
+                return {};
+            }
             return ConsensusResult{*next, {}, 0, false, learn ? 0 : view};
         }
         if (!sign) return {};
