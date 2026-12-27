@@ -3476,6 +3476,8 @@ int main(int argc, char** argv) {
                     return block;
                 }, 20, h.time, {}));
                 CHECK(!fetched);
+                for (auto name : {"prepare-lock", "commit-lock"})
+                    fs::copy(late.directory, dir / name, fs::copy_options::recursive);
                 CHECK(follower().enter_commit(view, decision, block) == 20);
                 CHECK(script.send_all(frame(2, 0, publication(topic, right_timeout))));
                 std::array routes{std::ref(client_peer)};
@@ -3486,6 +3488,27 @@ int main(int argc, char** argv) {
                 CHECK(follower().recover().value().block == h.hash);
                 CHECK(!follower().enter_commit(29, decision, block));
                 CHECK(follower().reserve_timeout(30).value().high_qc == decision);
+                // Different quorums certify the same block. A TC advances the view without replacing either lock.
+                auto others = secrets;
+                std::swap(others[2], others[3]);
+                for (auto phase : {VotePhase::prepare, VotePhase::commit}) {
+                    auto copy = late;
+                    copy.directory = dir / (phase == VotePhase::prepare ? "prepare-lock" : "commit-lock");
+                    const auto& locked = phase == VotePhase::prepare ? qc : decision;
+                    auto prior = tc;
+                    std::ranges::copy(locked, prior.end() - locked.size());
+                    CHECK(ProfileVoter(copy, g).enter_timeout(18, prior, block) == 20);
+                    auto carried = next->tc;
+                    auto different = quorum(vote_message(phase, vm.chain_id, genesis, view, other.hash), other.hash);
+                    std::ranges::copy(different, carried.end() - different.size());
+                    CHECK(!ProfileVoter(copy, g).enter_timeout(20, carried, conflict));
+                    auto equivalent = quorum(vote_message(phase, vm.chain_id, genesis, view, h.hash), h.hash, others);
+                    equivalent.back() = 0x0b; // Signers 0, 1, 3 instead of 0, 1, 2.
+                    std::ranges::copy(equivalent, carried.end() - equivalent.size());
+                    CHECK(ProfileVoter(copy, g).enter_timeout(20, carried, block) == 30);
+                    CHECK(ProfileVoter(copy, g).reserve_timeout(30).value().high_qc == locked);
+                    CHECK(ProfileVoter(copy, g).recover().value().block == parent.hash);
+                }
                 CHECK(voter().enter_timeout(20, next->tc, block) == 30); // Not yet decided here.
                 CHECK(voter().recover().value().block == parent.hash);
                 auto damaged = next->tc;
