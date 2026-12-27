@@ -1,6 +1,8 @@
 #pragma once
 #include "codec.hpp"
+#include <algorithm>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -57,13 +59,13 @@ class PeerSocket {
     unsigned controls{}, pushes{}, fields{};
     uint32_t gossip_in{}, gossip_out{};
     bool wants_blocks{}, transactions{};
-    std::vector<codec::Data> tx_in;
+    std::deque<codec::Data> tx_in, tx_left; // Packets, and the transactions of the first one.
     codec::Data tx_out;
     void queue_transactions(codec::Bytes frame);
     Clock::time_point tx_reset{};
     size_t tx_bytes{}, attempts{}, refused{};
     codec::Data unsent;
-    Clock::time_point last_write = Clock::now(), vote_wait{}, read_until = Clock::time_point::max();
+    Clock::time_point last_write = Clock::now(), vote_wait{}, paused{}, read_until = Clock::time_point::max();
     bool drain();
     std::string rule = "protocol";
     bool send_gossip(codec::Bytes rpc);
@@ -90,6 +92,7 @@ public:
     // The first socket owns the absolute deadline for a serialized group read.
     Clock::time_point deadline = Clock::time_point::max();
     bool expired{}, disconnected{};
+    size_t next_read{}, next_write{}; // On the first socket: whose turn it is, kept across group reads.
     bool drop(std::string reason);
     std::string drop_details() const;
     std::function<codec::Data(uint64_t, const codec::Hash*)> lookup;
@@ -98,9 +101,14 @@ public:
     explicit PeerSocket(int socket) : fd(socket) {}
     PeerSocket(int socket, const codec::Hash& genesis);
     bool subscribe(uint32_t stream, bool enable_transactions = false);
-    bool has_transactions() const { return !tx_in.empty(); }
-    // Offers a local transaction to this peer. It is dropped if the topic is off or the queue is full.
-    void queue_transaction(codec::Bytes raw);
+    // Runs while no message waits and a peer has transactions left, until it returns false. Set on the first socket.
+    std::function<bool()> background;
+    std::function<void()> local_transactions;
+    bool has_transactions() const { return !tx_in.empty() || !tx_left.empty(); }
+    // Encode once for all subscribed peers with room in their queues.
+    static void publish_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
+                                     std::span<const codec::Data> batch);
+    // Takes some of the transactions of each peer. The others wait.
     static void relay_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
                                    const std::function<PoolResult(codec::Bytes)>& add);
     struct Publication {
@@ -111,13 +119,20 @@ public:
         uint64_t replay_after{};
         uint64_t held_view{};
         bool held_for_collection{};
+        bool put_back{};
         bool retain_timeout() {
             inspected_timeout = true;
             return retain();
         }
         bool retain() {
             auto& queue = source.get().deferred;
-            if (queue.size() == 32) return false;
+            // It was taken before, so it is not counted with those that wait unread. The oldest one gives way.
+            auto again = [](const Publication& item) { return item.put_back; };
+            if (std::ranges::count_if(queue, again) == 32) {
+                auto oldest = std::ranges::find_if(queue.rbegin(), queue.rend(), again);
+                queue.erase(std::next(oldest).base());
+            }
+            put_back = true;
             queue.insert(queue.begin(), *this);
             return true;
         }
@@ -133,6 +148,8 @@ public:
     // Past the deadline it resets the stream and sets refused. The connection stays, unless it is inside a frame.
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* refused = nullptr,
                                Clock::time_point until = Clock::time_point::max());
+    bool lookup_refused{}; // The last proposal_block brought no answer, or a refusal.
+    size_t route{}; // For the log.
     bool subscribed_to(const codec::Hash& genesis) const {
         return gossip_out && gossip_genesis == genesis;
     }
@@ -175,7 +192,9 @@ public:
     bool read(std::span<unsigned char> bytes);
     bool finished();
     std::optional<uint64_t> status();
-    ViewProof view_proof(uint64_t view);
+    // Ask several peers first and read the answers later, each on its own stream.
+    bool ask_view_proof(uint64_t view);
+    ViewProof view_proof(std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
     codec::Data commit_proof();
     bool identify();
     bool push_block(const codec::Hash& genesis, codec::Bytes block);

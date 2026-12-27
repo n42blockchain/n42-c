@@ -433,12 +433,17 @@ bool PeerStream::read(std::span<unsigned char> bytes) {
     return true;
 }
 
+static Data protocol_line(std::string_view name) {
+    Data message{static_cast<unsigned char>(name.size() + 1)};
+    message.insert(message.end(), name.begin(), name.end());
+    message.push_back('\n');
+    return message;
+}
+
 bool PeerStream::negotiate(std::string_view protocol) {
     if (id && !send_header(socket, update, syn, id, 0)) return false;
     for (auto line : {std::string_view("/multistream/1.0.0"), protocol}) {
-        Data message{static_cast<unsigned char>(line.size() + 1)};
-        message.insert(message.end(), line.begin(), line.end());
-        message.push_back('\n');
+        const auto message = protocol_line(line);
         unsigned char length;
         bool echo_only = !id && socket.responder;
         if ((!echo_only && !write(message)) || !read({&length, 1}) || length != message.front()) return false;
@@ -723,6 +728,7 @@ static Data raw_snappy(Bytes bare) {
 }
 
 static constexpr size_t batch_bytes = 256 << 10, batch_count = 256;
+static constexpr size_t most_transactions = 1 << 20, packet_cost = 64; // Waiting from one peer, in bytes.
 
 Data encode_tx_gossip(std::span<const Data> transactions) {
     if (transactions.empty() || transactions.size() > batch_count) return {};
@@ -956,40 +962,57 @@ static Data publication(Bytes topic, Bytes packet) {
     return frame;
 }
 
-// Called between views. Do not recover transaction signers in the gossip reader.
+static constexpr size_t relay_step = 64, relay_rate = 4096; // At once from all peers, and from one in a second.
+
+// Do not recover transaction signers in the gossip reader.
 void PeerSocket::relay_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
                                     const std::function<PoolResult(Bytes)>& add) {
-    size_t budget = batch_count;
-    auto now = Clock::now();
+    const auto now = Clock::now();
+    const size_t waiting = std::ranges::count_if(peers, [](PeerSocket& p) { return p.has_transactions(); });
     for (PeerSocket& source : peers) {
-        if (source.tx_in.empty()) continue;
+        if (!source.has_transactions()) continue;
         if (now >= source.tx_reset) {
             source.tx_reset = now + std::chrono::seconds(1);
             source.attempts = source.refused = 0;
         }
-        for (const auto& packet : source.tx_in) {
-            if (!budget || source.refused >= 16 || source.attempts >= batch_count) break;
-            auto decoded = decode_tx_gossip(packet);
-            if (decoded.empty()) { ++source.refused; --budget; continue; }
-            std::vector<Data> accepted;
-            for (auto& tx : decoded) {
-                if (!budget || source.refused >= 16 || source.attempts >= batch_count) break;
-                --budget;
-                ++source.attempts;
-                auto result = add(tx);
-                if (result == PoolResult::added) accepted.push_back(std::move(tx));
-                else if (result != PoolResult::known) ++source.refused;
+        std::vector<Data> accepted;
+        size_t bytes = 0;
+        auto pass_on = [&] {
+            const auto encoded = encode_tx_gossip(accepted);
+            if (!encoded.empty()) {
+                const auto frame = publication(source.tx_topic, encoded);
+                for (PeerSocket& peer : peers)
+                    if (&peer != &source) peer.queue_transactions(frame);
             }
-            if (accepted.empty()) continue;
-            auto encoded = encode_tx_gossip(accepted);
-            if (encoded.empty()) continue;
-            auto frame = publication(source.tx_topic, encoded);
-            for (PeerSocket& peer : peers) {
-                if (&peer != &source) peer.queue_transactions(frame);
+            accepted.clear();
+            bytes = 0;
+        };
+        for (size_t budget = std::max<size_t>(1, relay_step / waiting); budget && source.attempts < relay_rate; --budget) {
+            if (source.tx_left.empty()) {
+                if (source.tx_in.empty()) break;
+                std::ranges::move(decode_tx_gossip(source.tx_in.front()), std::back_inserter(source.tx_left));
+                source.tx_bytes -= source.tx_in.front().size() + packet_cost;
+                source.tx_in.pop_front();
             }
+            // An empty one stands for a packet that no honest peer sends.
+            auto tx = source.tx_left.empty() ? Data{} : std::move(source.tx_left.front());
+            if (!source.tx_left.empty()) source.tx_left.pop_front();
+            ++source.attempts;
+            const auto result = tx.empty() ? PoolResult::invalid : add(tx);
+            if (result == PoolResult::added) {
+                if (bytes + tx.size() > batch_bytes / 2) pass_on();
+                bytes += tx.size();
+                accepted.push_back(std::move(tx));
+            }
+            // Used nonces and low prices come from honest peers too.
+            else if (result == PoolResult::invalid && ++source.refused == 16) break;
         }
-        source.tx_in.clear();
-        source.tx_bytes = 0;
+        if (source.refused >= 16) {
+            source.tx_in.clear();
+            source.tx_left.clear();
+            source.tx_bytes = 0;
+        }
+        pass_on();
     }
 }
 
@@ -998,10 +1021,12 @@ void PeerSocket::queue_transactions(Bytes frame) {
         append(tx_out, frame);
 }
 
-void PeerSocket::queue_transaction(Bytes raw) {
-    const Data one(raw.begin(), raw.end());
-    auto packet = encode_tx_gossip({&one, 1});
-    if (!packet.empty()) queue_transactions(publication(tx_topic, packet));
+void PeerSocket::publish_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,
+                                      std::span<const Data> batch) {
+    auto packet = encode_tx_gossip(batch);
+    if (packet.empty() || peers.empty()) return;
+    auto frame = publication(peers.front().get().tx_topic, packet);
+    for (PeerSocket& peer : peers) peer.queue_transactions(frame);
 }
 
 bool PeerSocket::publish_vote(Bytes packet, bool decision) {
@@ -1043,8 +1068,17 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
     }
     auto& timer = peers.front().get();
     timer.expired = false;
+    // A vote waits only while this loop runs, not while the caller executes a block.
+    struct Pause {
+        std::span<const std::reference_wrapper<PeerSocket>> peers;
+        explicit Pause(std::span<const std::reference_wrapper<PeerSocket>> all) : peers(all) {
+            for (PeerSocket& peer : peers)
+                if (peer.vote_wait != Clock::time_point{})
+                    peer.vote_wait += Clock::now() - std::max(peer.vote_wait, peer.paused);
+        }
+        ~Pause() { for (PeerSocket& peer : peers) peer.paused = Clock::now(); }
+    } pause{peers};
     bool check_queue = true;
-    size_t start = 0;
     // The caller drops only the failed route.
     auto fail = [](PeerSocket& peer, const char* reason) {
         peer.drop(reason);
@@ -1052,6 +1086,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
     };
     auto ready_slot = [](const Inbound& slot) { return slot.progress != Clock::time_point{} && slot.credit; };
     auto idle = Clock::now();
+    auto relay_at = idle + std::chrono::milliseconds(100);
     for (;;) {
         auto now = Clock::now();
         if (now >= timer.deadline) {
@@ -1059,6 +1094,13 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             return {};
         }
         auto wake = Clock::time_point::max();
+        if (timer.local_transactions) {
+            if (now >= relay_at) {
+                timer.local_transactions();
+                relay_at = now + std::chrono::milliseconds(100);
+            }
+            wake = relay_at;
+        }
         bool active = false;
         for (size_t i = 0; i < peers.size(); ++i) {
             PeerSocket& peer = peers[i];
@@ -1127,7 +1169,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                 if (incomplete) break;
                 if (!packet) return fail(peer, "publication");
                 if (!accept || accept(*packet)) return packet;
-                if (peer.deferred.size() == 32) return fail(peer, "deferred-full");
+                if (std::ranges::count(peer.deferred, false, &Publication::put_back) == 32) return fail(peer, "deferred-full");
                 peer.deferred.push_back(std::move(*packet));
             }
             buffered |= peer.offset < peer.pending.size();
@@ -1135,36 +1177,48 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         auto limit = timeout < 0 ? Clock::time_point::max() : idle + std::chrono::milliseconds(timeout);
         if (timer.deadline != Clock::time_point::max()) limit = timer.deadline;
         wake = std::min(wake, limit);
+        bool work = false;
+        if (timer.background) for (PeerSocket& peer : peers) {
+            if (peer.disconnected || !peer.has_transactions()) continue;
+            if (peer.attempts < relay_rate || now >= peer.tx_reset) work = true;
+            else wake = std::min(wake, peer.tx_reset);
+        }
         int wait = -1;
         if (wake != Clock::time_point::max())
             wait = std::clamp<int64_t>(std::chrono::ceil<std::chrono::milliseconds>(wake - Clock::now()).count(), 0, INT_MAX);
-        int ready = poll(sockets.data(), sockets.size(), buffered ? 0 : wait);
+        int ready = poll(sockets.data(), sockets.size(), buffered || work ? 0 : wait);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) return {};
         if (!ready && !buffered) {
+            if (work) {
+                if (!timer.background()) timer.background = {};
+                continue;
+            }
             if (wake == limit && timer.deadline == Clock::time_point::max()) return {};
             continue;
         }
-        // Drain incoming votes before writing one ready body fragment.
-        bool reading = buffered || std::ranges::any_of(sockets, [](const pollfd& p) { return p.revents & ~POLLOUT; });
+        // Read one frame, then write one fragment. Neither side can wait for the other to run dry.
         for (size_t i = 0; i < peers.size(); ++i) {
-            auto index = (start + i) % peers.size();
+            auto index = (timer.next_read + i) % peers.size();
             PeerSocket& peer = peers[index];
-            if (peer.disconnected) continue;
-            if (reading) {
-                if (!(sockets[index].revents & ~POLLOUT) && peer.offset == peer.pending.size()) continue;
-                if (!PeerStream(peer).next_frame()) return fail(peer, "yamux");
-            } else {
-                if (!(sockets[index].revents & POLLOUT)) continue;
-                if (!peer.unsent.empty()) {
-                    peer.drain(); // It drops a route that fails.
-                } else if (auto slot = std::ranges::find_if(peer.inbound, ready_slot);
-                           slot != std::end(peer.inbound) && !peer.flush_blocks(*slot, true)) {
-                    peer.drop("body-write");
-                }
+            if (peer.disconnected || (!(sockets[index].revents & ~POLLOUT) && peer.offset == peer.pending.size())) continue;
+            if (!PeerStream(peer).next_frame()) return fail(peer, "yamux");
+            idle = Clock::now();
+            timer.next_read = index + 1;
+            break;
+        }
+        for (size_t i = 0; i < peers.size(); ++i) {
+            auto index = (timer.next_write + i) % peers.size();
+            PeerSocket& peer = peers[index];
+            if (peer.disconnected || !(sockets[index].revents & POLLOUT)) continue;
+            if (!peer.unsent.empty()) {
+                peer.drain(); // It drops a route that fails.
+            } else if (auto slot = std::ranges::find_if(peer.inbound, ready_slot);
+                       slot != std::end(peer.inbound) && !peer.flush_blocks(*slot, true)) {
+                peer.drop("body-write");
             }
             idle = Clock::now();
-            start = (index + 1) % peers.size();
+            timer.next_write = index + 1;
             break;
         }
     }
@@ -1206,9 +1260,10 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
         }
         if (transactions && std::ranges::equal(topic, tx_topic)) {
             fields = 0;
-            if (tx_in.size() < batch_count && packet.size() <= (320 << 10) - tx_bytes) {
+            const auto cost = packet.size() + packet_cost;
+            if (cost <= most_transactions - tx_bytes && (refused < 16 || Clock::now() >= tx_reset)) {
                 tx_in.emplace_back(packet.begin(), packet.end());
-                tx_bytes += packet.size();
+                tx_bytes += cost;
             }
             continue;
         }
@@ -1275,13 +1330,23 @@ std::optional<uint64_t> PeerStream::status() {
     return head;
 }
 
-ViewProof PeerStream::view_proof(uint64_t view) {
-    if (id && view) deadline = PeerSocket::Clock::now() + std::chrono::milliseconds(200);
+bool PeerStream::ask_view_proof(uint64_t view) {
+    // Do not wait for the echoes, so that the answer takes one round trip.
     Data query(8);
     boost::endian::store_little_u64(query.data(), view);
+    return (!id || send_header(socket, update, syn, id, 0)) && write(protocol_line("/multistream/1.0.0")) &&
+           write(protocol_line("/rpc/view_cert/1/ssz_snappy")) && write(frame(query), true);
+}
+
+ViewProof PeerStream::view_proof(std::chrono::steady_clock::time_point until) {
+    deadline = until;
+    for (auto line : {"/multistream/1.0.0", "/rpc/view_cert/1/ssz_snappy"}) {
+        const auto message = protocol_line(line);
+        Data echo(message.size());
+        if (!read(echo) || echo != message) return {};
+    }
     unsigned char code;
-    if (!negotiate("/rpc/view_cert/1/ssz_snappy") || !write(frame(query), true) ||
-        !read({&code, 1})) return {};
+    if (!read({&code, 1})) return {};
     if (code) {
         Data reason(remaining);
         if (!reason.empty()) read(reason);
@@ -1296,17 +1361,19 @@ ViewProof PeerStream::view_proof(uint64_t view) {
 }
 
 Data PeerStream::commit_proof() {
-    auto proof = view_proof(0);
+    auto proof = ask_view_proof(0) ? view_proof() : ViewProof{};
     return proof.kind == 2 ? std::move(proof.bytes) : Data{};
 }
 
 Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused, Clock::time_point until) {
+    lookup_refused = false;
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
     PeerStream request(*this, stream);
     request.deadline = read_until = until;
     auto body = request.block_by_hash(*gossip_genesis, hash);
     read_until = Clock::time_point::max();
+    lookup_refused = request.refused;
     if (refused) *refused = request.refused;
     return body;
 }

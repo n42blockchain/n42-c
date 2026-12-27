@@ -2,6 +2,7 @@
 #include "transaction.hpp"
 #include "vm.hpp"
 #include "world.hpp"
+#include <test/state/requests.hpp>
 #include <test/state/state.hpp>
 
 namespace n42 {
@@ -47,6 +48,11 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
     if (!vm || !vm.is_abi_compatible()) return {};
     auto result = vmstate::transition(view, block, view, input, EVMC_AMSTERDAM, vm, *props);
     if (result.status < 0 || gas.paid > UINT64_MAX - result.gas_used) return {};
+    // It would make the block invalid.
+    if (!vmstate::collect_deposit_requests({&result, 1})) {
+        if (reason) *reason = "malformed deposit event";
+        return {};
+    }
     apply_diff(accounts, result.state_diff);
     gas.paid += result.gas_used;
     gas.regular += result.block_gas_used - result.state_gas_used;

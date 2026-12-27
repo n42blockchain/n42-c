@@ -22,6 +22,7 @@
 #include <charconv>
 #include <chrono>
 #include <csignal>
+#include <deque>
 #include <future>
 #include <list>
 #include <map>
@@ -259,18 +260,20 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (route.pin.size() != 32 && route.pin.size() != 33) return 1;
     }
     if (follow && !retry) return 1;
-    std::mutex relay_mutex;
-    std::vector<codec::Data> submitted;
-    size_t submitted_bytes = 0;
+    StateLock* relay_lock = nullptr;
+    std::deque<codec::Hash> submitted;
+    std::deque<std::pair<codec::Hash, uint64_t>> retries;
     std::optional<HttpServer> server;
     if (port) {
-        auto& rpc = voter.enable_rpc(limits, [&] { server.reset(); });
+        auto& rpc = voter.enable_rpc(limits, [&] { server.reset(); relay_lock = nullptr; });
+        relay_lock = rpc.lock;
         if (!follow) rpc.publish = [&](codec::Bytes raw) {
-            // Match the per-route output budget. Only the consensus thread touches peers.
-            std::lock_guard guard(relay_mutex);
-            if (submitted_bytes + raw.size() > 320 << 10) return;
-            submitted.emplace_back(raw.begin(), raw.end());
-            submitted_bytes += raw.size();
+            // Called under the pool lock. The pool already owns the bytes.
+            if (submitted.size() + retries.size() == PoolLimits{zero.limit}.count) {
+                if (retries.empty()) submitted.pop_front();
+                else retries.pop_front();
+            }
+            submitted.push_back(codec::keccak(raw));
         };
         server.emplace([&rpc](std::string_view text) { return rpc.answer(text); }, port, "127.0.0.1", HttpLimits{}, [&rpc] {
             auto session = std::make_shared<RpcSession>(rpc);
@@ -390,6 +393,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     };
     ProfileVoter::ViewClock clock;
     uint32_t stream = 5;
+    uint64_t relay_view = 0;
+    size_t messages = 0;
     bool refresh_heads = false;
     for (;;) {
         if (stopping) {
@@ -400,6 +405,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (retry) refresh();
         std::vector<std::reference_wrapper<PeerSocket>> peers;
         std::vector<ProfileVoter::Source> sources;
+        bool behind = false;
         for (auto& route : routes) {
             if (!retry && route.address.starts_with("listen:")) {
                 auto until = steady_clock::now() + seconds(5);
@@ -411,6 +417,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             } else if (!retry && !(route.link = open_peer(route, local.height()))) return 1;
             if (!route.link) continue;
             voter.serve(route.link->peer);
+            route.link->peer.route = &route - routes.data();
             peers.emplace_back(route.link->peer);
             // The commit proof may have moved past the height advertised at handshake.
             if (follow || refresh_heads) {
@@ -424,23 +431,46 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             std::this_thread::sleep_for(milliseconds(10));
             continue;
         }
+        auto relay = [&] {
+            if (!relay_lock || messages == 16) return;
+            std::vector<codec::Data> batch;
+            {
+                std::lock_guard guard(*relay_lock);
+                // n42-ra queues 16 messages per peer. Retry pending hashes at most once per view.
+                size_t bytes = 5; // Tag and outer RLP list prefix.
+                for (size_t checked = 0; checked < 4096 && batch.size() < (16 - messages) * 256; ++checked) {
+                    if (submitted.empty() && (retries.empty() || retries.front().second == relay_view)) break;
+                    auto hash = submitted.empty() ? retries.front().first : submitted.front();
+                    auto tx = pool.find(hash);
+                    // Each transaction needs at most four bytes for its RLP prefix.
+                    if (tx && tx->size() + 9 <= 256 << 10) {
+                        if (bytes + tx->size() + 4 > 256 << 10) break;
+                        bytes += tx->size() + 4;
+                        batch.push_back(*tx);
+                        retries.emplace_back(hash, relay_view);
+                    }
+                    if (submitted.empty()) retries.pop_front();
+                    else submitted.pop_front();
+                }
+            }
+            for (size_t i = 0; i < batch.size(); i += 256) {
+                const auto count = std::min<size_t>(256, batch.size() - i);
+                PeerSocket::publish_transactions(peers, std::span(batch).subspan(i, count));
+                ++messages;
+            }
+        };
         auto next = [&](uint64_t view, bool) -> std::optional<ProfileVoter::Tick> {
             check_clock();
             if (retry && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
             if (stopping || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
-            if (port) {
-                std::vector<codec::Data> batch;
-                {
-                    std::lock_guard guard(relay_mutex);
-                    batch.swap(submitted);
-                    submitted_bytes = 0;
-                }
-                for (const auto& tx : batch)
-                    for (PeerSocket& peer : peers) peer.queue_transaction(tx);
+            if (relay_view != view) {
+                relay_view = view;
+                messages = 0;
             }
+            relay();
             // A timeout may also request a view proof and its block.
             auto first = stream + 2;
-            stream += !stop && peers.front().get().expired ? std::min(6u, UINT32_MAX - stream) : 2;
+            stream += std::min(!stop && peers.front().get().expired ? 6u : 4u, UINT32_MAX - stream);
             return ProfileVoter::Tick{std::nullopt, {}, first};
         };
         if (follow) {
@@ -454,7 +484,10 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (timer.expired && std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
         } else if (!retry || voter.catch_up(sources, stream)) {
             refresh_heads = false;
+            if (relay_lock) peers.front().get().local_transactions = relay;
             auto stopped = voter.run_views(peers, 0, next, sign, !stop, &clock);
+            peers.front().get().local_transactions = {};
+            behind = refresh_heads = voter.behind(); // Ask the peers how far they are, then catch up.
             if (!retry) return stop && stopped && *stopped >= stop ? 0 : 1;
             if (stopped && stream != UINT32_MAX &&
                 std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
@@ -472,7 +505,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (stream == UINT32_MAX) {
             for (auto& route : routes) route.link.reset();
             stream = 5;
-        } else if (!dropped) {
+        } else if (!dropped && !behind) {
             // A local failure has no offending route. Keep authenticated connections.
             std::this_thread::sleep_for(seconds(1));
         }

@@ -59,6 +59,16 @@ class ProfileVoter {
     mutable const char* vote_failure{};
     mutable uint64_t waiting_view{};
     mutable bool refused_child{}; // Scoped to one serialized gossip delivery.
+    mutable bool missing{}; // The last replay lacked ancestors of its block.
+    mutable uint64_t gap{}; // View of a verified certificate that names such a block.
+    mutable uint64_t unfetched{}; // View of a verified certificate whose block didn't come.
+    mutable bool behind_{};
+    mutable std::optional<uint64_t> gap_height; // Where the last gap sent us to catch up.
+    mutable std::chrono::milliseconds gap_wait{}; // Before another catch-up there.
+    mutable std::chrono::steady_clock::time_point gap_until{};
+    bool excuse_gap(const PeerSocket* bearer) const;
+    bool skip_gap(const PeerSocket* bearer) const;
+    std::nullopt_t drop_route(PeerSocket* peer) const;
     bool remember(Confirmed&& confirmed) const;
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct BuildContext;
@@ -108,6 +118,8 @@ public:
         uint64_t view{}, finalized{}, timeouts{};
         std::chrono::steady_clock::time_point deadline{};
     };
+    // The last run_views ended at a verified certificate for blocks that are missing here. Catch up before the next.
+    bool behind() const { return behind_; }
     // Pass zero to resume from disk. Stop at the current view when next(view, leading) returns no work.
     std::optional<uint64_t> run_views(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, const std::function<std::optional<Tick>(uint64_t, bool)>& next,
@@ -175,7 +187,7 @@ public:
     bool decide(codec::Bytes commit) const;
     struct Source { PeerSocket* peer; uint64_t height; };
     bool catch_up(std::span<Source> sources, uint32_t& stream) const;
-    bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) const;
+    bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed = nullptr) const;
     std::optional<Certificate> recover() const;
 private:
     struct RoundResult {
@@ -199,8 +211,9 @@ struct BlockResult {
     codec::Hash requests{};
 };
 
-// In offline replay, the next header commits this block's execution results.
+// In offline replay, the next header commits this block's execution results. With `refused` the transactions that
+// cannot be in the block are left out and named there, instead of failing it.
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
-    const Header* child = nullptr, codec::Data* journal = nullptr);
+    const Header* child = nullptr, codec::Data* journal = nullptr, std::vector<size_t>* refused = nullptr);
 }

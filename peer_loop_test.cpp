@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#include <ctime>
 #include <future>
 #include <iostream>
 #include <sys/socket.h>
@@ -56,8 +57,10 @@ static Data publication(const std::string& topic, Bytes packet) {
 struct Link {
     int fd[2];
     std::unique_ptr<PeerSocket> node, remote;
-    explicit Link(bool with_transactions = false, uint32_t first_grant = 0) {
+    explicit Link(bool with_transactions = false, uint32_t first_grant = 0, bool small = false) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) std::abort();
+        const int capacity = 8192;
+        if (small) setsockopt(fd[0], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof capacity);
         const timeval limit{5, 0};
         for (int option : {SO_RCVTIMEO, SO_SNDTIMEO}) setsockopt(fd[0], SOL_SOCKET, option, &limit, sizeof limit);
         node = std::make_unique<PeerSocket>(fd[0], genesis);
@@ -96,6 +99,17 @@ struct Link {
         Frame out{ntohl(words[1]), header[1], header[3], Data(header[1] ? 0 : ntohl(words[2]))};
         if (!remote->receive(out.body)) return {};
         return out;
+    }
+    void request_block(uint32_t stream) const {
+        remote->send_all(frame(stream, 1, line("/multistream/1.0.0")));
+        remote->send_all(frame(stream, 0, line("/rpc/block_by_hash/1/ssz_snappy")));
+        remote->send_all(frame(stream, 4, Hash{}));
+    }
+    // Leaves part of a block unsent, because the peer reads nothing.
+    void fill(uint32_t stream) {
+        node->lookup = [](uint64_t, const Hash*) { return Data(1 << 20, 42); };
+        request_block(stream);
+        run(300ms);
     }
 };
 static auto background(auto work) { return std::async(std::launch::async, std::move(work)); }
@@ -170,20 +184,27 @@ static int lost_route() {
     return 0;
 }
 
-// The loop sends a local transaction on its topic. The queue is bounded and closed without a subscription.
+// The idle loop sends a local batch on its topic. The queue is bounded and closed without a subscription.
 static int local_transaction() {
     Link on(true), off;
     const Data raw{2, 1, 2, 3};
-    on.node->queue_transaction(raw);
-    on.node->queue_transaction({});
-    off.node->queue_transaction(raw);
-    on.run(50ms);
+    std::array peers{std::ref(*on.node), std::ref(*off.node)};
+    std::vector<Data> batch(256, raw);
+    bool sent = false;
+    on.node->local_transactions = [&] {
+        if (!sent) PeerSocket::publish_transactions(peers, batch);
+        sent = true;
+    };
+    PeerSocket::publish_transactions(peers, {});
+    on.run(300ms);
+    on.node->local_transactions = {};
+    CHECK(sent);
     off.run(50ms);
     auto got = on.next();
-    CHECK(got && got->stream == 1 && got->body == publication(transactions, encode_tx_gossip({&raw, 1})));
+    CHECK(got && got->stream == 1 && got->body == publication(transactions, encode_tx_gossip(batch)));
     unsigned char extra;
     CHECK(recv(on.fd[1], &extra, 1, MSG_DONTWAIT) < 0 && recv(off.fd[1], &extra, 1, MSG_DONTWAIT) < 0);
-    for (int i = 0; i < 100'000; ++i) on.node->queue_transaction(raw);
+    for (int i = 0; i < 100'000; ++i) PeerSocket::publish_transactions(peers, {&raw, 1});
     const auto details = on.node->drop_details();
     const auto queued = std::stoul(details.substr(details.find("waiting_bytes=") + 14));
     CHECK(queued > 319 << 10 && queued <= 320 << 10);
@@ -238,9 +259,111 @@ static int gossip_window() {
     return 0;
 }
 
+// A peer that takes no vote for five seconds is dropped, and costs no time from then on.
+static int stalled() {
+    Link slow(false, 0, true), live;
+    slow.fill(4);
+    CHECK(slow.node->publish_vote(Data(100, 1)));
+    std::array both{std::ref(*live.node), std::ref(*slow.node)};
+    live.node->deadline = steady_clock::now() + 7s;
+    auto used = [] {
+        timespec t;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+        return t.tv_sec * 1000 + t.tv_nsec / 1'000'000;
+    };
+    const auto before = used();
+    CHECK(!PeerSocket::next_from(both, genesis, {}) && live.node->expired && !live.node->disconnected);
+    CHECK(slow.node->disconnected && slow.node->drop_details().find("rule=vote-stalled") != std::string::npos);
+    CHECK(used() - before < 500);
+    return 0;
+}
+
+// The time in which the node does something else is not the peer's.
+static int busy() {
+    Link link(false, 0, true);
+    link.fill(4);
+    CHECK(link.node->publish_vote(Data(100, 1)));
+    std::atomic_bool arrived = false;
+    auto reading = background([&] {
+        while (auto got = link.next())
+            if (got->stream == 1 && got->body == publication(votes, Data(100, 1))) arrived = true;
+    });
+    std::this_thread::sleep_for(5500ms);
+    link.run(500ms);
+    CHECK(arrived && !link.node->disconnected);
+    link.hang_up();
+    return 0;
+}
+
+// A peer that always has something to say does not keep the others from their blocks and votes.
+static int flood() {
+    Link loud(true), quiet;
+    quiet.node->lookup = [](uint64_t, const Hash*) { return Data(300'000, 5); };
+    std::array both{std::ref(*loud.node), std::ref(*quiet.node)};
+    PeerSocket::queue_push(std::span(both).last(1), 3, genesis, Data(20'000'000, 9));
+    std::atomic_bool stop = false, vote = false, reply = false;
+    auto reading = background([&] {
+        Data end;
+        while (auto got = quiet.next()) {
+            if (got->kind) continue;
+            if (got->stream == 4 && got->body.size() > 1000) reply = true;
+            if (got->stream == 1) {
+                add(end, got->body);
+                if (end.size() > 400) end.erase(end.begin(), end.end() - 400);
+                if (!std::ranges::search(end, Data(100, 201)).empty()) vote = true;
+            }
+            quiet.remote->send_all(frame(got->stream, 0, {}, 1, got->body.size()));
+        }
+    });
+    quiet.run(5ms); // Enough to begin with the block, so that the vote has to wait for its end.
+    auto replies = background([&] { while (loud.next()) {} });
+    auto writing = background([&] {
+        Data many;
+        while (many.size() < 1 << 20) add(many, frame(2, 0, publication(transactions, Data(60, 1))));
+        while (!stop && loud.remote->send_all(many)) {}
+    });
+    std::this_thread::sleep_for(100ms);
+    quiet.request_block(4);
+    CHECK(quiet.node->publish_vote(Data(100, 201)));
+    loud.node->deadline = steady_clock::now() + 4s;
+    PeerSocket::next_from(both, genesis, {});
+    stop = true;
+    loud.hang_up();
+    CHECK(vote && reply && !quiet.node->disconnected);
+    quiet.hang_up();
+    return 0;
+}
+
+// The turn goes on in the next call, although each call ends with a publication from another peer.
+static int turns() {
+    Link first, second, voter;
+    std::array all{std::ref(*first.node), std::ref(*second.node), std::ref(*voter.node)};
+    std::array<std::atomic<size_t>, 2> taken{};
+    std::vector<std::future<void>> reading;
+    int at = 0;
+    for (Link* link : {&first, &second}) {
+        link->node->lookup = [](uint64_t, const Hash*) { return Data(200'000, 5); };
+        link->request_block(4);
+        link->run(5ms); // Takes the request, and may write some of the block.
+        reading.push_back(background([link, &sum = taken[at++]] { while (auto got = link->next()) sum += got->body.size(); }));
+    }
+    std::this_thread::sleep_for(50ms);
+    const std::array before{taken[0].load(), taken[1].load()};
+    for (int i = 0; i < 8; ++i) {
+        voter.remote->send_all(frame(2, 0, publication(votes, Data(100, i))));
+        first.node->deadline = steady_clock::now() + 2s;
+        CHECK(PeerSocket::next_from(all, genesis, {}));
+    }
+    std::this_thread::sleep_for(50ms);
+    const auto one = taken[0] - before[0], two = taken[1] - before[1];
+    for (Link* link : {&first, &second}) link->hang_up();
+    CHECK(one && two && std::max(one, two) - std::min(one, two) <= 20'000);
+    return 0;
+}
+
 int main() {
     std::vector<std::future<int>> all;
-    for (auto* one : {late_answer, busy_lookup, lost_route, local_transaction, gossip_window}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {late_answer, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;
