@@ -9,6 +9,12 @@
 namespace n42 {
 // The Engine API for Amsterdam payloads: JSON-RPC text in, JSON-RPC text out. Every known block keeps its state in memory.
 class EthEngine {
+public:
+    struct Forkchoice {
+        codec::Hash head, safe, finalized; // Zero when not given yet.
+    };
+
+private:
     struct Block {
         EthHeader header;
         std::shared_ptr<const Accounts> state;
@@ -16,7 +22,7 @@ class EthEngine {
     std::mutex mutex;
     std::map<codec::Hash, Block> blocks;
     std::map<codec::Hash, codec::Hash> refused; // With the newest valid ancestor.
-    codec::Hash head, safe{}, finalized{};
+    Forkchoice chosen;
     uint64_t chain;
     EthSchedule blobs;
 
@@ -28,7 +34,10 @@ class EthEngine {
 public:
     EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t chain, EthSchedule blobs);
     std::string answer(std::string_view request);
-    // The block that the last applied forkchoice made the head.
-    EthHeader head_block();
+    // As the last applied update left it.
+    Forkchoice forkchoice();
+    // The block of that height on the chain of the head.
+    std::optional<EthHeader> canonical(uint64_t number);
+    std::shared_ptr<const Accounts> state(const codec::Hash& hash);
 };
 }

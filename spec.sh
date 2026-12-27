@@ -21,23 +21,31 @@ if [ "${1-}" != --native ]; then
     done
     exit "$status"
 fi
+all="state_tests blockchain_tests blockchain_tests_engine blockchain_tests_engine_reorg"
 suites=
-for suite in state_tests blockchain_tests blockchain_tests_engine; do
-    networks=for_amsterdam
+for suite in $all; do
     # Other blob schedules, and the one fork transition to Amsterdam, which is not supported.
-    [ $suite = state_tests ] || networks="for_amsterdam for_amsterdambpodecrease for_amsterdambpoincrease
-        for_amsterdamtobpodecreaseattime15k for_amsterdamtobpoincreaseattime15k for_bpo2toamsterdamattime15k"
+    case $suite in
+        state_tests) networks=for_amsterdam ;;
+        *_reorg) networks="for_amsterdam for_bpo2toamsterdamattime15k" ;;
+        *) networks="for_amsterdam for_amsterdambpodecrease for_amsterdambpoincrease
+            for_amsterdamtobpodecreaseattime15k for_amsterdamtobpoincreaseattime15k for_bpo2toamsterdamattime15k" ;;
+    esac
     for network in $networks; do suites="$suites $suite/$network"; done
 done
 tar -xzf fixtures.tar.gz $(printf 'fixtures/%s ' $suites)
 rm -f native.*.summary native.*.cases native.failed
-for suite in state_tests blockchain_tests blockchain_tests_engine; do
+for suite in $all; do
     ./spec_test fixtures/$suite --native >native.$suite.summary 2>native.$suite.cases || [ "$?" -eq 1 ] || echo $suite >>native.failed &
 done
 wait
 [ ! -f native.failed ] || exit 1
-cat native.state_tests.summary native.blockchain_tests.summary native.blockchain_tests_engine.summary >native.summary
-cat native.state_tests.cases native.blockchain_tests.cases native.blockchain_tests_engine.cases >native.cases
+: >native.summary
+: >native.cases
+for suite in $all; do
+    cat native.$suite.summary >>native.summary
+    cat native.$suite.cases >>native.cases
+done
 export LC_ALL=C
 awk '$1 == "FAIL" {print $NF}' native.cases | sort | uniq -c | awk '{print "different=" $1 " reason=" $2}' >>native.summary
 sort native.cases | shasum -a 256 | awk '{print "cases=" $1}' >>native.summary

@@ -244,8 +244,8 @@ inline void import(const nlohmann::json& t) {
         throw std::runtime_error("import-tip");
 }
 
-// Sends the calls of a fixture as text. Every valid block becomes the head.
-inline void engine(const nlohmann::json& t) {
+// The engine of a fixture. Calls go to it as text.
+inline std::unique_ptr<EthEngine> start(const nlohmann::json& t) {
     const auto& config = t.at("config");
     const auto blobs = schedule(t.at("network").get<std::string>(), config);
     auto accounts = load(test::from_json<test::TestState>(t.at("pre")));
@@ -264,22 +264,31 @@ inline void engine(const nlohmann::json& t) {
     number("slotNumber");
     const auto genesis = read_eth_header(codec::list(fields), EthFork::Amsterdam).value();
     if (g.at("hash") != "0x" + evmc::hex({genesis.hash.data(), 32})) throw std::runtime_error("genesis");
-    EthEngine node(std::move(accounts), genesis, test::from_json<uint64_t>(config.at("chainid")),
-                   blobs);
-    auto call = [&](const std::string& method, nlohmann::json params) {
-        return nlohmann::json::parse(node.answer(nlohmann::json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", method},
-                                                                {"params", std::move(params)}}.dump()));
-    };
+    return std::make_unique<EthEngine>(std::move(accounts), genesis, test::from_json<uint64_t>(config.at("chainid")), blobs);
+}
+
+inline nlohmann::json call(EthEngine& node, const std::string& method, nlohmann::json params) {
+    return nlohmann::json::parse(node.answer(nlohmann::json{{"jsonrpc", "2.0"}, {"id", 1}, {"method", method},
+                                                            {"params", std::move(params)}}.dump()));
+}
+
+inline codec::Hash hash_of(const nlohmann::json& text) {
+    return std::bit_cast<codec::Hash>(test::from_json<evmc::bytes32>(text));
+}
+
+// Every valid block becomes the head.
+inline void engine(const nlohmann::json& t) {
+    const auto node = start(t);
     auto choose = [&](const nlohmann::json& hash) {
         const std::string none = "0x" + std::string(64, '0');
-        const auto got = call("engine_forkchoiceUpdatedV4", {{{"headBlockHash", hash}, {"safeBlockHash", none}, {"finalizedBlockHash", none}}, nullptr});
+        const auto got = call(*node, "engine_forkchoiceUpdatedV4", {{{"headBlockHash", hash}, {"safeBlockHash", none}, {"finalizedBlockHash", none}}, nullptr});
         if (!got.contains("result") || got["result"]["payloadStatus"]["status"] != "VALID" ||
             got["result"]["payloadStatus"]["latestValidHash"] != hash) throw std::runtime_error("engine-forkchoice");
     };
-    choose(g.at("hash"));
+    choose(t.at("genesisBlockHeader").at("hash"));
     for (const auto& p : t.at("engineNewPayloads")) {
         const auto& hash = p.at("params").at(0).at("blockHash");
-        const auto got = call("engine_newPayloadV" + p.at("newPayloadVersion").get<std::string>(), p.at("params"));
+        const auto got = call(*node, "engine_newPayloadV" + p.at("newPayloadVersion").get<std::string>(), p.at("params"));
         if (const auto code = p.find("errorCode"); code != p.end()) {
             if (!got.contains("error") || got["error"]["code"] != std::stoi(code->get<std::string>()))
                 throw std::runtime_error("engine-code");
@@ -297,10 +306,84 @@ inline void engine(const nlohmann::json& t) {
             choose(hash);
         }
     }
-    const auto tip = node.head_block();
-    if (tip.hash != std::bit_cast<codec::Hash>(test::from_json<evmc::bytes32>(t.at("lastblockhash"))))
-        throw std::runtime_error("engine-tip");
-    if (tip.state_root != std::bit_cast<codec::Hash>(eth::mpt_hash(test::from_json<test::TestState>(t.at("postState")))))
+    const auto tip = node->forkchoice().head;
+    if (tip != hash_of(t.at("lastblockhash"))) throw std::runtime_error("engine-tip");
+    if (eth_state_root(*node->state(tip)) != std::bit_cast<codec::Hash>(eth::mpt_hash(test::from_json<test::TestState>(t.at("postState")))))
         throw std::runtime_error("engine-post");
+}
+
+// Follows the steps of a reorg fixture. Each call may have one of several outcomes, with steps of its own.
+struct Reorg {
+    const nlohmann::json& test;
+    EthEngine& node;
+
+    std::string hash(const std::string& label) const {
+        if (label == "zero") return "0x" + std::string(64, '0');
+        if (label == "genesis") return test.at("genesisBlockHeader").at("hash");
+        return test.at("blocks").at(label).at("payload").at("params").at(0).at("blockHash");
+    }
+    bool same(const nlohmann::json& label, const nlohmann::json& got) const {
+        return label.is_null() || label == "null" ? got.is_null() : got == hash(label);
+    }
+    void outcome(const nlohmann::json& step, const nlohmann::json& got) const {
+        const auto* status = got.contains("error") ? nullptr : &got.at("result");
+        if (status && status->contains("payloadStatus")) status = &status->at("payloadStatus");
+        for (const auto& e : step.at("expect")) {
+            if (e.contains("errorCode")) {
+                if (status || got.at("error").at("code") != std::stoi(e.at("errorCode").get<std::string>())) continue;
+            } else if (!status || status->at("status") != e.at("status") || !same(e.at("latestValidHash"), status->at("latestValidHash"))) continue;
+            const auto& branches = step.at("branches");
+            if (const auto next = branches.find(e.at("id").get<std::string>()); next != branches.end()) run(*next);
+            return;
+        }
+        throw std::runtime_error("reorg-outcome " + got.dump() + " for " + step.at("expect").dump());
+    }
+    void run(const nlohmann::json& steps) const {
+        for (const auto& step : steps) {
+            const auto type = step.at("type").get<std::string>();
+            if (type == "newPayload") {
+                const auto& payload = test.at("blocks").at(step.at("block").get<std::string>()).at("payload");
+                outcome(step, call(node, "engine_newPayloadV" + payload.at("newPayloadVersion").get<std::string>(), payload.at("params")));
+            } else if (type == "forkchoiceUpdated") {
+                if (step.contains("payloadAttributes")) throw test::UnsupportedTestFeature("payload building");
+                outcome(step, call(node, "engine_forkchoiceUpdatedV" + step.at("version").get<std::string>(),
+                    {{{"headBlockHash", hash(step.at("head"))}, {"safeBlockHash", hash(step.at("safe"))},
+                      {"finalizedBlockHash", hash(step.at("finalized"))}}}));
+            } else if (type == "assertHead") {
+                const auto now = node.forkchoice();
+                const std::pair<const char*, codec::Hash> all[]{{"latest", now.head}, {"safe", now.safe}, {"finalized", now.finalized}};
+                for (const auto& [name, got] : all)
+                    if (step.contains(name) && hash_of(hash(step.at(name))) != got) throw std::runtime_error("reorg-head " + step.dump());
+            } else if (type == "assertCanonical") {
+                for (const auto& [number, label] : step.at("blocks").items()) {
+                    const auto got = node.canonical(std::stoull(number, nullptr, 0));
+                    if (label.is_null() ? got.has_value() : !got || got->hash != hash_of(hash(label)))
+                        throw std::runtime_error("reorg-canonical " + step.dump());
+                }
+            } else if (type == "assertState") {
+                const auto at = step.at("at") == "latest" ? node.forkchoice().head : hash_of(hash(step.at("at")));
+                const auto state = node.state(at);
+                for (const auto& [address, want] : step.at("accounts").items()) {
+                    const auto found = state->find(std::bit_cast<Address>(test::from_json<evmc::address>(address)));
+                    const auto account = found == state->end() ? Account{} : found->second;
+                    if (want.is_null() ? !account.empty() :
+                        (want.contains("balance") && word(account.balance) != intx::from_string<intx::uint256>(want.at("balance").get<std::string>())) ||
+                        (want.contains("nonce") && account.nonce != test::from_json<uint64_t>(want.at("nonce"))) ||
+                        (want.contains("code") && account.code.bytes() != codec::unhex(want.at("code").get<std::string>())))
+                        throw std::runtime_error("reorg-state " + address);
+                    if (want.contains("storage")) for (const auto& [slot, value] : want.at("storage").items()) {
+                        const auto held = account.storage.find(hash_of(slot));
+                        if ((held == account.storage.end() ? codec::Hash{} : held->second) != hash_of(value))
+                            throw std::runtime_error("reorg-storage " + address);
+                    }
+                }
+            } else throw test::UnsupportedTestFeature(type);
+        }
+    }
+};
+
+inline void reorg(const nlohmann::json& t) {
+    const auto node = start(t);
+    Reorg{t, *node}.run(t.at("steps"));
 }
 }

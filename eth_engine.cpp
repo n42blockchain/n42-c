@@ -65,13 +65,27 @@ static json::object status(std::string_view name, const Hash* valid = nullptr, s
 }
 
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule)
-  : head(genesis.hash), chain(id), blobs(std::move(schedule)) {
+  : chosen{genesis.hash, {}, {}}, chain(id), blobs(std::move(schedule)) {
     blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts))});
 }
 
-EthHeader EthEngine::head_block() {
+EthEngine::Forkchoice EthEngine::forkchoice() {
     std::lock_guard lock(mutex);
-    return blocks.at(head).header;
+    return chosen;
+}
+
+std::optional<EthHeader> EthEngine::canonical(uint64_t number) {
+    std::lock_guard lock(mutex);
+    for (auto it = blocks.find(chosen.head); it != blocks.end() && it->second.header.number >= number;
+         it = blocks.find(it->second.header.parent))
+        if (it->second.header.number == number) return it->second.header;
+    return {};
+}
+
+std::shared_ptr<const Accounts> EthEngine::state(const Hash& hash) {
+    std::lock_guard lock(mutex);
+    const auto it = blocks.find(hash);
+    return it == blocks.end() ? nullptr : it->second.state;
 }
 
 bool EthEngine::leads_to(const Hash& ancestor, Hash hash) const {
@@ -196,12 +210,10 @@ json::object EthEngine::update_forkchoice(const json::array& params) {
         return result(status("INVALID", &it->second, "invalid block"));
     if (!blocks.contains(next)) return result(status("SYNCING"));
     // The head never goes back behind the finalized block.
-    if (next != finalized && leads_to(next, finalized)) return result(status("VALID", &next));
+    if (next != chosen.finalized && leads_to(next, chosen.finalized)) return result(status("VALID", &next));
     for (const auto& hash : {next_safe, next_finalized})
         if (hash != Hash{} && !leads_to(hash, next)) throw EngineError{-38002, "Invalid forkchoice state"};
-    head = next;
-    safe = next_safe;
-    finalized = next_finalized;
+    chosen = {next, next_safe, next_finalized};
     if (params.size() == 2 && !params[1].is_null()) throw EngineError{-38003, "payload building is not supported"};
     return result(status("VALID", &next));
 }

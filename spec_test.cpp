@@ -25,7 +25,10 @@ int main(int argc, char** argv) {
                 std::cerr << failure << '\n';
             }};
             try {
-                if (test.contains("engineNewPayloads")) {
+                if (test.contains("steps")) {
+                    if (!profile) throw UnsupportedTestFeature("engine");
+                    native::reorg(test);
+                } else if (test.contains("engineNewPayloads")) {
                     if (!profile) throw UnsupportedTestFeature("engine");
                     for (const auto& payload : test.at("engineNewPayloads")) {
                         if (payload.contains("validationError")) ++invalid;
