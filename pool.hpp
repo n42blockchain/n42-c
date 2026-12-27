@@ -45,7 +45,7 @@ public:
     // Best tips first within the block's declared gas and bytes, then earlier arrivals. The state precedes the block
     // on any branch. The block number rotates who goes first when an authority also sends.
     std::vector<codec::Data> pick(const State& state, uint64_t number, const Fee& base_fee, uint64_t gas,
-                                  size_t bytes) const;
+                                  size_t bytes, uint64_t blobs = 0, const Fee& blob_fee = 0) const;
 
     // Call only for final blocks, with the accounts they changed. Entries of replaced blocks are still here.
     void advance(Changes changed);

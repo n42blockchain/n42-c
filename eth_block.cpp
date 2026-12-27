@@ -386,7 +386,8 @@ EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, ui
     if (!read_withdrawals(withdrawals, items, paid)) throw std::runtime_error("withdrawal encoding");
 
     // EIP-7934 allows 8 MiB. The rest of the block has more than enough room in one.
-    auto transactions = given ? *given : pool.pick([&](const Address& a) { return eth_sender(accounts, a); }, h.number, h.fee, h.limit, 7 << 20);
+    auto transactions = given ? *given : pool.pick([&](const Address& a) { return eth_sender(accounts, a); }, h.number, h.fee, h.limit, 7 << 20,
+                                                       fork.layout >= EthFork::Cancun ? blobs.max : 0, blob_price(limits, h.excess_blobs));
     std::optional<Executed> run;
     try { run.emplace(accounts, h, chain, limits, transactions, paid, !given, fork, past); }
     catch (const Refusal& e) { throw std::runtime_error(e.reason); }

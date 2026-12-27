@@ -161,7 +161,14 @@ int main() {
         Data wide(32);
         for (size_t i = 0; i < 32; ++i) wide[i] = static_cast<unsigned char>((fee >> (8 * (31 - i))) & 0xff);
         CHECK(pool.add(make(9, {.gas = 131'072, .type = 3, .blob_fee = wide}), state, base) == balance);
-        CHECK(pool.add(make(0, {.gas = 131'072, .type = 3, .blob_fee = {1}}), state, base) == added);
+        // The first of a sender with too many blobs or too low a fee for them leaves the room to others.
+        const auto first = make(0, {.gas = 131'072, .type = 3, .blob_fee = {1}}), other = make(1, {.tip = 2 * gwei, .gas = 131'072, .type = 3, .blob_fee = {3}});
+        const auto next = make(0, {.nonce = 1}), plain = make(2, {.gas = usual.gas - 131'072});
+        for (const auto& raw : {first, next, other, plain}) CHECK(pool.add(raw, state, base) == added);
+        CHECK((pool.pick(state, 2, base, usual.gas, room, 1, 1) == List{other, plain}));
+        CHECK((pool.pick(state, 2, base, usual.gas, room, 2, 2) == List{other, plain}));
+        CHECK((pool.pick(state, 2, base, usual.gas, room, 2, 1) == List{other, first, next}));
+        CHECK(pick(pool) == List{plain});
     }
 
     { // The balance covers the whole queue. A replacement releases what it replaces.
