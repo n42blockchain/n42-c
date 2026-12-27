@@ -297,26 +297,72 @@
                 close(link[0]);
                 close(link[1]);
             }
-            for (const char* file : {"decision-1", "decision-2", "round1"}) {
-                // Power fails while the late Decide is written. The restarted member repeats it.
-                auto member = seat(2, std::string("late-crash-") + file);
-                CHECK(fs::create_directory(member.directory) && member.initialize({}));
-                CHECK(ProfileVoter(member, chain).adopt_prepare(1, low, first));
-                CHECK(ProfileVoter(member, chain).adopt_prepare(10, old_qc, old));
-                CHECK(ProfileVoter(member, chain).adopt_prepare(12, tip_qc, tip));
-                const auto late = cert(VotePhase::commit, 1, first_hash);
-                const auto pid = fork();
-                if (pid == 0) {
-                    if (!setenv("N42_TEST_KILL_AFTER_RENAME", file, 1)) ProfileVoter(member, chain).enter_commit(15, late, first);
-                    _exit(1);
+            const auto late = cert(VotePhase::commit, 1, first_hash);
+            const auto committed = cert(VotePhase::commit, 12, tip_id);
+            secret = keys[1];
+            const auto proposal = sign(vote_message(VotePhase::proposal, 7742, zero.hash, 12, tip_id));
+            auto publish = [&](const RoundOne& member, bool range) {
+                ProfileVoter voter(member, chain);
+                if (!range) return voter.enter_commit(15, late, first) == 15;
+                int link[2];
+                if (socketpair(AF_UNIX, SOCK_STREAM, 0, link)) return false;
+                PeerSocket client(link[0], zero.hash), remote(link[1]);
+                Data bodies, answer{0}, proof(37);
+                for (Bytes block : {Bytes(first), Bytes(old), Bytes(tip)}) {
+                    bodies.push_back(0);
+                    append(bodies, Bytes(zero.hash).first(4));
+                    chunk(bodies, block);
                 }
-                int status{};
-                CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
-                const bool published = std::string_view(file) == "round1";
-                CHECK(ProfileVoter(member, chain).recover().value().block == (published ? first_hash : zero.hash));
-                CHECK(ProfileVoter(member, chain).reserve_timeout(15).value().high_qc == tip_qc);
-                CHECK(published || ProfileVoter(member, chain).enter_commit(15, late, first) == 15);
-                CHECK(member.height() == 1 && ProfileVoter(member, chain).recover().value().block == first_hash);
+                proof[0] = 2;
+                proof[33] = committed.size();
+                append(proof, committed);
+                chunk(answer, proof);
+                auto reply = [&](unsigned char stream, std::string_view method, Bytes data) {
+                    return remote.send_all(frame(stream, 2, hello)) && remote.send_all(frame(stream, 0, line(method))) &&
+                           remote.send_all(frame(stream, 4, data));
+                };
+                uint32_t stream = 5;
+                bool ok = reply(7, "/rpc/bodies_by_range/1/ssz_snappy", bodies) &&
+                          reply(9, "/rpc/view_cert/1/ssz_snappy", answer) && voter.catch_up(client, stream, 3);
+                close(link[0]);
+                close(link[1]);
+                return ok;
+            };
+            // Late Decide writes 2, 1, 2, 1 and round1. Range writes 1, 2, 3 and round1.
+            unsigned trial = 0;
+            for (bool range : {false, true}) {
+                const unsigned writes = range ? 4 : 5;
+                for (unsigned at = 1; at <= writes; ++at) {
+                    for (auto fault : {JournalFault::full, JournalFault::file_sync, JournalFault::renamed,
+                                       JournalFault::dir_sync, JournalFault::synced}) {
+                        auto member = seat(2, "journal-" + std::to_string(++trial));
+                        CHECK(fs::create_directory(member.directory) && member.initialize({}));
+                        auto open = [&] { return ProfileVoter(member, chain); };
+                        CHECK(open().adopt_prepare(1, low, first) && open().adopt_prepare(10, old_qc, old));
+                        CHECK(open().reserve(tip, 12, 12, old_qc, proposal, zero.time + 24));
+                        CHECK(open().reserve_commit(12, tip_qc, tip));
+                        const auto pid = fork();
+                        if (pid == 0) {
+                            journal_write = at;
+                            journal_fault = fault;
+                            if (!publish(member, range) && !journal_write && fault != JournalFault::renamed &&
+                                fault != JournalFault::synced) raise(SIGKILL);
+                            _exit(1);
+                        }
+                        int status{};
+                        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+                        const bool visible = at == writes && fault != JournalFault::full && fault != JournalFault::file_sync;
+                        const auto height = range ? 3 : 1;
+                        const auto& head = range ? tip_id : first_hash;
+                        CHECK(member.height() == (visible ? height : 0));
+                        CHECK(open().recover().value().block == (visible ? head : zero.hash));
+                        CHECK(!open().reserve(tip, 12, 12, old_qc, proposal, zero.time + 24));
+                        CHECK(!open().reserve_commit(12, tip_qc, tip));
+                        CHECK(open().reserve_timeout(15).value().high_qc == (visible && range ? committed : tip_qc));
+                        CHECK(visible || publish(member, range));
+                        CHECK(member.height() == height && open().recover().value().block == head);
+                    }
+                }
             }
         }
         {
