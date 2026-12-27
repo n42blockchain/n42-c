@@ -182,7 +182,7 @@ class PeerStream {
     PeerSocket& socket;
     uint32_t id;
     uint32_t remaining{}, consumed{}, credit{256 << 10};
-    bool ended{}, failed{}, refused{};
+    bool ended{}, failed{}, refused{}, silent{};
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     friend class PeerSocket;
     bool next_frame(bool await_credit = false);
@@ -193,6 +193,7 @@ public:
     PeerStream(PeerSocket& connection, uint32_t stream = 0) : socket(connection), id(stream) {}
     // The peer answered with a code or reset the stream, or the deadline passed. The connection can go on.
     bool was_refused() const { return refused; }
+    bool was_silent() const { return silent; } // Only the deadline.
     bool negotiate(std::string_view protocol);
     bool write(codec::Bytes bytes, bool finish = false);
     bool read(std::span<unsigned char> bytes);

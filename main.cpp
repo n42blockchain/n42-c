@@ -436,7 +436,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         const auto answers = steady_clock::now() + seconds(1);
         for (auto& [link, question] : asked) {
             auto height = question.status(std::max(answers, steady_clock::now() + milliseconds(20)));
-            link->silent = height ? 0 : link->silent + 1;
+            link->silent = question.was_silent() ? link->silent + 1 : 0;
             // Without an answer it is no source this time.
             link->height = height.value_or(0);
             if (!height && (!question.was_refused() || link->silent == 3)) link->peer.drop("status");

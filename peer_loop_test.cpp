@@ -195,7 +195,7 @@ static int statuses() {
     const std::array<std::optional<uint64_t>, 3> expected{std::nullopt, std::nullopt, 5};
     for (int at = 0; at < 3; ++at) {
         CHECK(asked[at].status(std::max(begin + 300ms, steady_clock::now() + 20ms)) == expected[at]);
-        CHECK(asked[at].was_refused() == (at < 2) && !nodes[at]->disconnected);
+        CHECK(asked[at].was_refused() == (at < 2) && asked[at].was_silent() == !at && !nodes[at]->disconnected);
     }
     const auto took = steady_clock::now() - begin;
     CHECK(took >= 300ms && took < 2s);

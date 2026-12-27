@@ -333,7 +333,7 @@ bool PeerStream::next_frame(bool await_credit) {
                 ready = !left ? 0 : buffered ? 1 : poll(&input, 1, left);
             } while (ready < 0 && errno == EINTR);
             if (ready <= 0) {
-                refused = send_header(socket, update, reset, id, 0);
+                silent = refused = send_header(socket, update, reset, id, 0);
                 return false;
             }
         }
