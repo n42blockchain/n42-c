@@ -21,6 +21,7 @@ struct RpcBlock {
     // Header and withdrawals as shown, where they are not Profile 1's, and the price of blob gas.
     std::optional<boost::json::object> shown{};
     Fee blob_fee{};
+    std::vector<codec::Hash> roots{}; // After each transaction, where receipts have them instead of the outcome.
 };
 
 struct RpcLimits {
@@ -86,6 +87,9 @@ public:
     // Heights of these names, or none yet. Without them every block is final.
     struct Named { std::optional<uint64_t> safe, finalized; };
     std::optional<Named> named;
+    // Answers debug_getRaw*, eth_baseFee and other methods of the client that this class does not know, given the block
+    // that the first parameter names, if any. Without it they are unknown.
+    std::function<std::optional<boost::json::value>(std::string_view method, const boost::json::array& params, const RpcBlock* block)> more;
     // Called with each transaction that the pool took from a caller, under the lock.
     std::function<void(codec::Bytes)> publish;
 

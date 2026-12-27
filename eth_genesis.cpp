@@ -59,7 +59,8 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
             if (ended || (!to.empty() && small(*at) < to.back().first)) refuse("each fork is needed, in order");
             to.emplace_back(small(*at), revision);
         };
-        auto& [numbers, times_of] = out.history;
+        auto& numbers = out.history.numbers;
+        auto& times_of = out.history.times;
         numbers.emplace_back(0, EVMC_FRONTIER);
         add(numbers, "homesteadBlock", EVMC_HOMESTEAD);
         add(numbers, "eip150Block", EVMC_TANGERINE_WHISTLE);
@@ -79,6 +80,9 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
         add(times_of, "osakaTime", EVMC_OSAKA);
         add(times_of, "amsterdamTime", EVMC_AMSTERDAM);
     }
+
+    for (const auto& [name, at] : config) if (name.ends_with("Block") && !at.is_null()) out.history.points.insert(small(at));
+    if (const auto* contract = config.if_contains("depositContractAddress")) out.history.deposits = padded<20>(*contract);
 
     // Each entry of the schedule holds from the time of the fork with its name.
     std::map<std::string, uint64_t> times;

@@ -139,8 +139,10 @@ struct Signed {
 };
 
 Signed read(Bytes raw, uint64_t chain) {
-    auto tx = decode_transaction(raw, chain, INT64_MAX, true);
-    const auto sender = tx ? recover_sender(*tx) : std::nullopt;
+    // It was checked before it was stored, with the rules of its block.
+    const TransactionRules any{.low_s = false, .limits = false};
+    auto tx = decode_transaction(raw, chain, INT64_MAX, true, nullptr, any);
+    const auto sender = tx ? recover_sender(*tx, any) : std::nullopt;
     if (!sender) failed("stored transaction is unreadable");
     Fee v = tx->parity;
     if (!tx->type) v += tx->chain ? Fee(chain) * 2 + 35 : Fee(27);
@@ -159,6 +161,7 @@ json::object transaction_json(Bytes raw, uint64_t chain, const RpcBlock* block, 
         out["blockHash"] = hex(block->header.hash);
         out["blockNumber"] = number(block->header.number);
         out["transactionIndex"] = number(index);
+        if (block->shown) out["blockTimestamp"] = number(block->header.time);
         out["gasPrice"] = number(block->header.fee + std::min(tx.tip, Fee(tx.fee - block->header.fee)));
     }
     if (tx.chain) out["chainId"] = number(*tx.chain);
@@ -224,6 +227,10 @@ json::object receipt_json(const RpcBlock& block, uint64_t chain, size_t index) {
             {"logsBloom", hex(logs_bloom({&receipt, 1}))}, {"status", number(receipt.success)},
             {"effectiveGasPrice", number(block.header.fee + std::min(tx.tip, Fee(tx.fee - block.header.fee)))},
             {"type", number(tx.type)}};
+    if (!block.roots.empty()) {
+        out.erase("status");
+        out["root"] = hex(block.roots[index]);
+    }
     if (tx.type == 3) {
         out["blobGasUsed"] = number(tx.blobs.size() * (1 << 17));
         out["blobGasPrice"] = number(block.blob_fee);
@@ -761,6 +768,9 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         const auto wanted = query(filter);
         const auto* first = find(hash ? hash : from);
         const auto last = height_of(hash ? hash : to);
+        // Ethereum's clients refuse ranges that are not all there.
+        if (this->named && !hash && first && last && (*last > head.number || *last < first->header.number)) bad("invalid block range");
+        if (this->named && !hash && !first && from && last) bad("block range extends beyond the head");
         if (!first || !last) failed("unknown block");
         return logs(wanted, first->header.number, *last, left);
     }
@@ -831,6 +841,46 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         if (result != PoolResult::added) failed(pool_reasons[static_cast<size_t>(result)]);
         if (publish) publish(raw);
         return hex(keccak(raw));
+    }
+    if (more) {
+        if (method == "txpool_contentFrom") {
+            const auto wanted = hex(fixed<20>(param(params, 0)));
+            auto all = call("txpool_content", {}, left, session).get_object();
+            for (auto& [state, senders] : all) {
+                auto* own = senders.get_object().if_contains(wanted);
+                senders = own ? json::object(own->get_object()) : json::object();
+            }
+            return all;
+        }
+        if (method == "eth_getStorageValues") {
+            const auto& wanted = object(param(params, 0));
+            const auto& then = state(height_of(optional(params, 1)), past).second;
+            json::object out;
+            size_t asked = 0;
+            for (const auto& [name, slots] : wanted) {
+                if (!slots.is_array()) bad("expected lists of slots");
+                const auto it = then.find(fixed<20>(json::value(name)));
+                auto& values = out[name].emplace_array();
+                for (const auto& slot : slots.get_array()) {
+                    if (++asked > 1024) bad("too many slots");
+                    const auto key = word32(slot);
+                    const auto held = it == then.end() ? codec::Hash{} : it->second.storage.contains(key) ? it->second.storage.at(key) : codec::Hash{};
+                    values.push_back(hex(held));
+                }
+            }
+            if (!asked) bad("empty request");
+            return out;
+        }
+        if (method == "eth_getTransactionByBlockHashAndIndex" || method == "eth_getTransactionByBlockNumberAndIndex") {
+            const auto* block = find(&param(params, 0));
+            const auto index = quantity64(param(params, 1));
+            return block && index < block->transactions.size() ? json::value(transaction_json(block->transactions[index], chain, block, index)) : json::value();
+        }
+        if (method == "debug_getRawTransaction") return call("eth_getRawTransactionByHash", params, left, session);
+        const bool of_block = method.starts_with("debug_getRaw") || method.starts_with("eth_getHeaderBy");
+        const auto* block = of_block ? find(&param(params, 0)) : nullptr;
+        if (of_block && !block) return nullptr;
+        if (auto answer = more(method, params, block)) return *answer;
     }
     throw Error{-32601, "unknown method"};
 }
@@ -934,10 +984,9 @@ json::value Rpc::fees(const json::array& params, Budget& left) const {
         uint64_t before = 0;
         for (size_t i = 0; i < block.transactions.size(); ++i) {
             left.look(16); // Decoding costs more than a look at a log.
-            const auto tx = decode_transaction(block.transactions[i], chain, UINT32_MAX);
-            if (!tx) failed("stored transaction is unreadable");
+            const auto tx = read(block.transactions[i], chain).tx;
             const auto total = block.receipts[i].cumulative_gas;
-            tips.emplace_back(std::min(tx->tip, Fee(tx->fee - h.fee)), total - before);
+            tips.emplace_back(std::min(tx.tip, Fee(tx.fee - h.fee)), total - before);
             before = total;
         }
         std::ranges::sort(tips);

@@ -26,6 +26,7 @@ struct BlockRules {
     std::optional<int> revision;  // Of the EVM, as evmc_revision. Amsterdam unless given.
     bool empty_accounts{};        // They exist, as before EIP-161, where the map has them. Otherwise none does.
     int64_t difficulty{};         // Before proof of stake.
+    std::optional<Address> deposits{}; // The contract whose events are deposit requests, where it is not Ethereum's own.
     const evmone::state::BlockHashes* hashes{}; // Of the ancestors, where the history contract does not hold them all.
 };
 

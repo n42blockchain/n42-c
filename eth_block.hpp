@@ -4,6 +4,7 @@
 #include "execution.hpp"
 #include "pool.hpp"
 #include <evmc/evmc.h>
+#include <set>
 
 namespace n42 {
 struct EthBlobs {
@@ -30,6 +31,8 @@ const EthRules& eth_rules(evmc_revision revision);
 struct EthHistory {
     // Each fork with its first block number or time, oldest first. Empty for a network that starts at Amsterdam.
     std::vector<std::pair<uint64_t, evmc_revision>> numbers, times;
+    std::set<uint64_t> points{};       // Every number of a fork in the genesis file, for the fork id.
+    std::optional<Address> deposits{}; // Another contract than Ethereum's own.
     evmc_revision at(uint64_t number, uint64_t time) const;
     // Of a block at that point of the network, with its fields.
     std::optional<EthHeader> read(codec::Bytes raw) const;
@@ -47,7 +50,10 @@ struct EthBody {
     std::vector<codec::Data> transactions;
     std::vector<codec::Data> withdrawals; // Encoded items.
     std::vector<Receipt> receipts;
+    std::vector<codec::Hash> roots; // After each transaction, before Byzantium.
 };
+// A receipt as it is under the root of the block.
+codec::Data eth_receipt(const Receipt& receipt, codec::Bytes transaction, const codec::Hash* root = nullptr);
 
 // Checks a block in full against its parent, executes it and commits the result to the accounts.
 // A refused block leaves them untouched and names the first rule it breaks.
@@ -61,8 +67,9 @@ bool eth_body_matches(const EthHeader& h, codec::Bytes lists);
 
 SenderState eth_sender(const Accounts& accounts, const Address& address);
 
-// Of a block with that header.
+// Of a block with that header, and of one after it at that time.
 Fee eth_blob_fee(const EthSchedule& schedule, const EthHeader& h);
+Fee eth_next_blob_fee(const EthSchedule& schedule, const EthHeader& parent, uint64_t time, evmc_revision revision);
 
 struct EthPayload {
     EthHeader header; // Without the hash and the roots of the lists.
@@ -72,7 +79,9 @@ struct EthPayload {
     Fee value; // The tips.
 };
 // Fills a block of proof of stake after the parent from the pool. The caller sets time, fee recipient, randao, beacon root, slot and the
-// wanted gas limit. The withdrawals are the encoded items. Throws std::runtime_error when even an empty block fails.
+// wanted gas limit. The withdrawals are the encoded items. Throws std::runtime_error when even an empty block fails, or
+// when one of the given transactions, which replace the pool, does.
 EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, uint64_t chain, const EthSchedule& schedule,
-                           EthHeader values, codec::Bytes withdrawals, const Pool& pool, const EthPast* past = nullptr);
+                           EthHeader values, codec::Bytes withdrawals, const Pool& pool, const EthPast* past = nullptr,
+                           const std::vector<codec::Data>* given = nullptr);
 }

@@ -65,6 +65,11 @@ private:
     boost::json::object update_forkchoice(const boost::json::array& params, int version);
     std::string start_payload(const boost::json::object& attributes, int version);
     boost::json::object get_payload(const boost::json::array& params, int version);
+    // Without a version, that of the fork.
+    Job job(const codec::Hash& parent, const boost::json::object& attributes, std::optional<int> version) const;
+    std::pair<boost::json::object, codec::Data> build(const Job& job, const std::vector<codec::Data>* given);
+    boost::json::value build_given(const boost::json::array& params, bool commit);
+    std::optional<boost::json::value> more(std::string_view method, const boost::json::array& params, const RpcBlock* named);
     boost::json::value send_transaction(const boost::json::array& params);
     // Runs a block after a known parent and keeps it. The hashes are those of its blobs, when the caller names them.
     boost::json::object add_block(const EthHeader& parent, const codec::Hash& hash, codec::Bytes raw,
@@ -76,7 +81,9 @@ private:
     void show_head();
     codec::Hash ancestor(codec::Hash parent, uint64_t number) const; // Zero when it is unknown.
     const Block* on_chain(uint64_t number) const;
-    std::pair<std::vector<Forks>, size_t> forks() const; // From genesis on, and which one the head is in.
+    std::set<uint64_t> fork_times() const;
+    std::vector<Forks> forks(uint64_t until) const; // From genesis on, to the one that a block of that time is in.
+    boost::json::value fork_config(std::optional<uint64_t> since) const;
     // Whether the first block is the second one or an ancestor of it.
     bool leads_to(const codec::Hash& ancestor, codec::Hash hash) const;
 
@@ -89,7 +96,7 @@ public:
     std::string import(codec::Bytes raw, bool lead = true);
     // Answers net_peerCount and admin_addPeer. Set before the first request.
     std::function<boost::json::value(std::string_view method, const boost::json::array& params)> peers;
-    bool open_admin{}; // Whether anybody may use admin_addPeer.
+    bool open_admin{}; // Whether anybody may use admin_addPeer and the methods testing_*, for test networks.
 
     // For other clients. A list may end before the wanted amount.
     Network network();

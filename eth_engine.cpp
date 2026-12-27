@@ -11,6 +11,7 @@
 #include <boost/crc.hpp>
 #include <test/state/requests.hpp>
 #include <test/state/state_view.hpp>
+#include <test/state/system_contracts.hpp>
 
 namespace n42 {
 using namespace codec;
@@ -18,9 +19,9 @@ namespace json = boost::json;
 
 struct EngineError {
     int code;
-    std::string_view text;
+    std::string text;
 };
-[[noreturn]] static void invalid(std::string_view text) { throw EngineError{-32602, text}; }
+[[noreturn]] static void invalid(std::string_view text) { throw EngineError{-32602, std::string(text)}; }
 
 static std::string hex(Bytes bytes) {
     std::string out = "0x";
@@ -171,7 +172,7 @@ static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo 
         {"withdrawalsRoot", hex(h.withdrawals_root)}, {"blobGasUsed", text(h.blobs_used)}, {"excessBlobGas", text(h.excess_blobs)},
         {"parentBeaconBlockRoot", hex(h.beacon_root)}, {"requestsHash", hex(h.requests_hash)},
         {"blockAccessListHash", hex(h.access_hash)}, {"slotNumber", text(h.slot)}, {"withdrawals", std::move(withdrawals)}};
-    return {values, size, std::move(body.transactions), {}, std::move(body.receipts), std::move(undo), std::move(shown), blob_fee};
+    return {values, size, std::move(body.transactions), {}, std::move(body.receipts), std::move(undo), std::move(shown), blob_fee, std::move(body.roots)};
 }
 
 // Before Amsterdam a header lacks fields.
@@ -197,8 +198,8 @@ static Data joined(Bytes a, const Data& b) {
 
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule, Bytes raw, EthHistory forks)
   : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), history(std::move(forks)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
-    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, 0, {}, {}, 0),
-        list(joined(raw, {0xc0, 0xc0, 0xc0}))});
+    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0))).size(), {}, {}, 0),
+        list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0)))});
     drop_later_fields(*blocks.at(origin).body.shown, genesis, eth_rules(history.at(genesis.number, genesis.time)).layout);
     show_head();
 }
@@ -234,41 +235,54 @@ const EthEngine::Block* EthEngine::on_chain(uint64_t number) const {
     return nullptr;
 }
 
-std::pair<std::vector<EthEngine::Forks>, size_t> EthEngine::forks() const {
+// After genesis, in order. The forks by number are over at genesis on a network that has peers.
+std::set<uint64_t> EthEngine::fork_times() const {
+    std::set<uint64_t> times;
+    for (const auto& entry : blobs) times.insert(entry.since);
+    for (const auto& entry : history.times) times.insert(entry.first);
+    std::erase_if(times, [&](auto time) { return time <= blocks.at(origin).header.time; });
+    return times;
+}
+
+std::vector<EthEngine::Forks> EthEngine::forks(uint64_t until) const {
     std::vector<Forks> out;
-    size_t now = 0;
     boost::crc_32_type sum;
     sum.process_bytes(origin.data(), origin.size());
     auto add = [&](uint64_t next) {
         const uint32_t value = sum.checksum();
         out.push_back({{uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)}, next});
     };
-    // Those by number are over at genesis on a network that has peers.
-    std::set<uint64_t> times;
-    for (const auto& entry : blobs) times.insert(entry.since);
-    for (const auto& entry : history.times) times.insert(entry.first);
-    for (const auto time : times) {
-        if (time <= blocks.at(origin).header.time) continue;
+    auto pass = [&](uint64_t point) { for (int shift = 56; shift >= 0; shift -= 8) sum.process_byte(uint8_t(point >> shift)); };
+    for (const auto number : history.points) {
+        if (number <= blocks.at(origin).header.number) continue;
+        add(number);
+        pass(number);
+    }
+    for (const auto time : fork_times()) {
+        if (time > until) {
+            add(time);
+            return out;
+        }
         add(time);
-        for (int shift = 56; shift >= 0; shift -= 8) sum.process_byte(uint8_t(time >> shift));
-        if (time <= blocks.at(chosen.head).header.time) ++now;
+        pass(time);
     }
     add(0);
-    return {std::move(out), now};
+    return out;
 }
 
 EthEngine::Network EthEngine::network() {
     std::lock_guard lock(mutex);
-    const auto [all, now] = forks();
-    return {chain, origin, all[now], blocks.at(chosen.head).header.number, chosen.head};
+    return {chain, origin, forks(blocks.at(chosen.head).header.time).back(), blocks.at(chosen.head).header.number, chosen.head};
 }
 
 bool EthEngine::same_forks(const Forks& other) {
     std::lock_guard lock(mutex);
-    const auto [all, now] = forks();
+    const auto head = blocks.at(chosen.head).header.time;
+    const auto all = forks(UINT64_MAX);
+    const auto now = forks(head).size() - 1;
     for (size_t i = 0; i < all.size(); ++i) {
         if (all[i].hash != other.hash) continue;
-        if (i == now) return !other.next || blocks.at(chosen.head).header.time < other.next;
+        if (i == now) return !other.next || head < other.next;
         return i > now || other.next == all[i].next; // It is ahead, or behind and knows what follows.
     }
     return false;
@@ -485,7 +499,8 @@ std::string EthEngine::import(Bytes raw, bool lead) {
 }
 
 json::object EthEngine::update_forkchoice(const json::array& params, int version) {
-    if (params.empty() || params.size() > 2 || !params[0].is_object()) invalid("expected a forkchoice state");
+    // The third one of the fourth version names columns of blobs, which this node does not keep.
+    if (params.empty() || params.size() > (version == 4 ? 3 : 2) || !params[0].is_object()) invalid("expected a forkchoice state");
     const auto& wanted = params[0].get_object();
     const auto next = fixed(member(wanted, "headBlockHash")), next_safe = fixed(member(wanted, "safeBlockHash")),
         next_finalized = fixed(member(wanted, "finalizedBlockHash"));
@@ -509,7 +524,7 @@ json::object EthEngine::update_forkchoice(const json::array& params, int version
     if (finalized) forget_final();
     show_head();
     auto out = result(status("VALID", &next));
-    if (params.size() == 2 && !params[1].is_null()) {
+    if (params.size() > 1 && !params[1].is_null()) {
         // The head stays moved when the attributes are refused.
         if (!params[1].is_object()) invalid("expected payload attributes");
         out["payloadId"] = start_payload(params[1].get_object(), version);
@@ -524,7 +539,10 @@ void EthEngine::show_head() {
         chain_of_head.push_back(&it->second.body);
     if (!chain_of_head.empty()) {
         if (chain_of_head.back()->header.parent != shown) queries.reset();
-        if (!queries) queries.emplace(chain, current, &pool);
+        if (!queries) {
+            queries.emplace(chain, current, &pool, RpcLimits{.answer = 64 << 20});
+            queries->more = [this](std::string_view method, const json::array& params, const RpcBlock* block) { return more(method, params, block); };
+        }
         current = *state_of(chosen.head);
         for (const auto* block : chain_of_head | std::views::reverse) queries->add(*block);
         shown = chosen.head;
@@ -546,11 +564,11 @@ void EthEngine::forget_final() {
     pool.advance(changes);
 }
 
-std::string EthEngine::start_payload(const json::object& attributes, int version) {
-    const auto& head = blocks.at(chosen.head).header;
-    Job job{{}, chosen.head, {}, {}};
+EthEngine::Job EthEngine::job(const Hash& parent, const json::object& attributes, std::optional<int> given) const {
+    const auto& head = blocks.at(parent).header;
+    Job job{{}, parent, {}, {}};
     auto& h = job.values;
-    int wanted;
+    int wanted, version;
     try {
         h.time = number(member(attributes, "timestamp"));
         h.prev_randao = fixed(member(attributes, "prevRandao"));
@@ -558,6 +576,7 @@ std::string EthEngine::start_payload(const json::object& attributes, int version
         // The third version has those of all forks from Cancun to Osaka.
         job.revision = history.at(head.number + 1, h.time);
         wanted = std::min(version_of(job.revision), 3) + (job.revision >= EVMC_AMSTERDAM);
+        version = given.value_or(wanted);
         const int fields = version == 2 && wanted == 1 ? 1 : version;
         for (const auto& [name, since] : {std::pair{"withdrawals", 2}, {"parentBeaconBlockRoot", 3}, {"slotNumber", 4}, {"targetGasLimit", 4}})
             if (has(attributes, name) != (fields >= since)) invalid("missing field or one of another fork");
@@ -571,11 +590,16 @@ std::string EthEngine::start_payload(const json::object& attributes, int version
         throw EngineError{-38003, "Invalid payload attributes"};
     }
     if (version != wanted && !(version == 2 && wanted == 1)) throw EngineError{-38005, "Unsupported fork"};
+    return job;
+}
+
+std::string EthEngine::start_payload(const json::object& attributes, int version) {
+    auto next = job(chosen.head, attributes, version);
     Data name(chosen.head.begin(), chosen.head.end());
     const auto written = json::serialize(attributes);
     name.insert(name.end(), written.begin(), written.end());
-    job.id = hex(Bytes(keccak(name)).first(8));
-    jobs.push_front(std::move(job));
+    next.id = hex(Bytes(keccak(name)).first(8));
+    jobs.push_front(std::move(next));
     if (jobs.size() > 16) jobs.pop_back();
     return jobs.front().id;
 }
@@ -588,16 +612,20 @@ json::object EthEngine::get_payload(const json::array& params, int version) {
     if (job == jobs.end()) throw EngineError{-38001, "Unknown payload"};
     const int wanted = version_of(job->revision) + (job->revision >= EVMC_OSAKA);
     if (version != wanted && !(version == 2 && wanted == 1)) throw EngineError{-38005, "Unsupported fork"};
-    if (!job->payload.empty()) return job->payload;
-    const auto layout = eth_rules(job->revision).layout;
+    if (job->payload.empty()) job->payload = build(*job, nullptr).first;
+    return version == 1 ? job->payload.at("executionPayload").get_object() : job->payload;
+}
 
-    const auto withdrawals = encode_withdrawals(job->withdrawals);
+// The answer to a call for the payload, and the block.
+std::pair<json::object, Data> EthEngine::build(const Job& job, const std::vector<Data>* given) {
+    const auto layout = eth_rules(job.revision).layout;
+    const auto withdrawals = encode_withdrawals(job.withdrawals);
     Data paid;
     for (const auto& item : withdrawals) append(paid, item);
-    const auto& parent = blocks.at(job->parent);
-    const Ancestors hashes([&](uint64_t number) { return ancestor(job->parent, number); });
+    const auto& parent = blocks.at(job.parent);
+    const Ancestors hashes([&](uint64_t number) { return ancestor(job.parent, number); });
     const EthPast past{history, hashes};
-    const auto built = build_eth_block(*state_of(job->parent), parent.header, chain, blobs, job->values, paid, pool, history.numbers.empty() ? nullptr : &past);
+    const auto built = build_eth_block(*state_of(job.parent), parent.header, chain, blobs, job.values, paid, pool, history.numbers.empty() ? nullptr : &past, given);
     const auto& h = built.header;
     json::array transactions, requests;
     for (const auto& raw : built.transactions) transactions.push_back(json::string(hex(raw)));
@@ -606,8 +634,8 @@ json::object EthEngine::get_payload(const json::array& params, int version) {
         {"parentHash", hex(h.parent)}, {"feeRecipient", hex(h.maker)}, {"stateRoot", hex(h.state_root)},
         {"receiptsRoot", hex(h.receipts_root)}, {"logsBloom", hex(h.bloom)}, {"prevRandao", hex(h.prev_randao)},
         {"blockNumber", text(h.number)}, {"gasLimit", text(h.limit)}, {"gasUsed", text(h.used)}, {"timestamp", text(h.time)},
-        {"extraData", "0x"}, {"baseFeePerGas", text(h.fee)}, {"transactions", std::move(transactions)}};
-    if (layout >= EthFork::Shanghai) payload["withdrawals"] = job->withdrawals;
+        {"extraData", hex(job.values.extra)}, {"baseFeePerGas", text(h.fee)}, {"transactions", std::move(transactions)}};
+    if (layout >= EthFork::Shanghai) payload["withdrawals"] = job.withdrawals;
     if (layout >= EthFork::Cancun) {
         payload["blobGasUsed"] = text(h.blobs_used);
         payload["excessBlobGas"] = text(h.excess_blobs);
@@ -616,17 +644,133 @@ json::object EthEngine::get_payload(const json::array& params, int version) {
         payload["blockAccessList"] = hex(built.access_list);
         payload["slotNumber"] = text(h.slot);
     }
-    payload["blockHash"] = hex(keccak(encode_header(payload, layout, transaction_root(built.transactions), transaction_root(withdrawals),
-                                                    h.beacon_root, h.requests_hash)));
-    if (version == 1) return job->payload = std::move(payload);
+    const auto header = encode_header(payload, layout, transaction_root(built.transactions), transaction_root(withdrawals),
+                                                    h.beacon_root, h.requests_hash);
+    payload["blockHash"] = hex(keccak(header));
+    Data block = header, body;
+    for (const auto& raw : built.transactions) append(body, raw.front() >= 0xc0 ? raw : rlp(raw));
+    append(block, list(body));
+    append(block, list({}));
+    if (layout >= EthFork::Shanghai) append(block, list(paid));
     json::object out{{"executionPayload", std::move(payload)}, {"blockValue", text(built.value)}};
-    if (version > 2) {
+    if (layout >= EthFork::Cancun) {
         out["blobsBundle"] = {{"commitments", json::array()}, {"proofs", json::array()}, {"blobs", json::array()}};
         out["shouldOverrideBuilder"] = false;
     }
-    if (version > 3) out["executionRequests"] = std::move(requests);
-    job->payload = std::move(out);
-    return job->payload;
+    if (layout >= EthFork::Prague) out["executionRequests"] = std::move(requests);
+    return {std::move(out), list(block)};
+}
+
+// Builds a block of exactly these transactions, and takes it as the head when asked to.
+json::value EthEngine::build_given(const json::array& params, bool commit) {
+    const size_t first = commit ? 0 : 1;
+    if (params.size() < first + 2 || params.size() > first + 3 || !params[first].is_object()) invalid("expected payload attributes and transactions");
+    std::lock_guard lock(mutex);
+    const auto parent = commit ? chosen.head : fixed(params[0]);
+    if (!blocks.contains(parent)) throw EngineError{-32000, "unknown parent"};
+    auto next = job(parent, params[first].get_object(), {});
+    if (params.size() == first + 3 && !params[first + 2].is_null()) next.values.extra = bytes(params[first + 2]);
+    if (next.values.extra.size() > 32) invalid("extra data too long");
+    std::vector<Data> given;
+    const auto& listed = params[first + 1];
+    if (!listed.is_null() && !listed.is_array()) invalid("expected transactions");
+    if (listed.is_array()) for (const auto& item : listed.get_array()) {
+        given.push_back(bytes(item));
+        if (given.back().empty()) invalid("empty transaction");
+    }
+    std::pair<json::object, Data> built;
+    try {
+        built = build(next, listed.is_null() ? nullptr : &given);
+    } catch (const std::runtime_error& e) {
+        throw EngineError{-32000, e.what()};
+    }
+    if (!commit) return std::move(built.first);
+    const auto hash = fixed(built.first.at("executionPayload").at("blockHash"));
+    if (!blocks.contains(hash) && add_block(blocks.at(parent).header, hash, built.second, nullptr).at("status") != "VALID") throw EngineError{-32000, "invalid block"};
+    chosen.head = hash;
+    show_head();
+    return json::string(hex(hash));
+}
+
+// EIP-7910: what a fork activates.
+json::value EthEngine::fork_config(std::optional<uint64_t> since) const {
+    if (!since) return nullptr;
+    const auto revision = history.at(blocks.at(chosen.head).header.number, *since);
+    const auto* blob = &blobs.front();
+    for (const auto& entry : blobs) if (entry.since <= *since) blob = &entry;
+    json::object precompiles, contracts;
+    static constexpr std::tuple<std::string_view, unsigned, evmc_revision> all[] = {
+        {"ECREC", 1, EVMC_FRONTIER}, {"SHA256", 2, EVMC_FRONTIER}, {"RIPEMD160", 3, EVMC_FRONTIER}, {"ID", 4, EVMC_FRONTIER},
+        {"MODEXP", 5, EVMC_BYZANTIUM}, {"BN254_ADD", 6, EVMC_BYZANTIUM}, {"BN254_MUL", 7, EVMC_BYZANTIUM}, {"BN254_PAIRING", 8, EVMC_BYZANTIUM},
+        {"BLAKE2F", 9, EVMC_ISTANBUL}, {"KZG_POINT_EVALUATION", 10, EVMC_CANCUN}, {"BLS12_G1ADD", 11, EVMC_PRAGUE}, {"BLS12_G1MSM", 12, EVMC_PRAGUE},
+        {"BLS12_G2ADD", 13, EVMC_PRAGUE}, {"BLS12_G2MSM", 14, EVMC_PRAGUE}, {"BLS12_PAIRING_CHECK", 15, EVMC_PRAGUE},
+        {"BLS12_MAP_FP_TO_G1", 16, EVMC_PRAGUE}, {"BLS12_MAP_FP2_TO_G2", 17, EVMC_PRAGUE}, {"P256VERIFY", 256, EVMC_OSAKA}};
+    for (const auto& [name, number, from] : all) {
+        Address address{};
+        address[18] = number >> 8, address[19] = uint8_t(number);
+        if (revision >= from) precompiles[name] = hex(address);
+    }
+    namespace system = evmone::state;
+    auto add = [&](std::string_view name, evmc_revision from, const evmc::address& address) {
+        if (revision >= from) contracts[name] = hex(std::bit_cast<Address>(address));
+    };
+    add("BEACON_ROOTS_ADDRESS", EVMC_CANCUN, system::BEACON_ROOTS_ADDRESS);
+    add("BUILDER_DEPOSIT_CONTRACT_ADDRESS", EVMC_AMSTERDAM, system::BUILDER_DEPOSIT_CONTRACT_ADDRESS);
+    add("BUILDER_EXIT_CONTRACT_ADDRESS", EVMC_AMSTERDAM, system::BUILDER_EXIT_CONTRACT_ADDRESS);
+    add("CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS", EVMC_PRAGUE, system::CONSOLIDATION_REQUEST_ADDRESS);
+    add("DEPOSIT_CONTRACT_ADDRESS", EVMC_PRAGUE, history.deposits ? std::bit_cast<evmc::address>(*history.deposits) : system::DEPOSIT_CONTRACT_ADDRESS);
+    add("HISTORY_STORAGE_ADDRESS", EVMC_PRAGUE, system::HISTORY_STORAGE_ADDRESS);
+    add("WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS", EVMC_PRAGUE, system::WITHDRAWAL_REQUEST_ADDRESS);
+    json::object out{{"activationTime", *since}, {"chainId", text(chain)}, {"forkId", hex(forks(*since).back().hash)},
+                     {"precompiles", std::move(precompiles)}, {"systemContracts", std::move(contracts)}, {"blobSchedule", nullptr}};
+    if (revision >= EVMC_CANCUN) out["blobSchedule"] = {{"target", blob->target}, {"max", blob->max}, {"baseFeeUpdateFraction", blob->fraction}};
+    return out;
+}
+
+// What the shared queries do not know. The caller holds the lock.
+std::optional<json::value> EthEngine::more(std::string_view method, const json::array&, const RpcBlock* named) {
+    const auto& head = blocks.at(chosen.head).header;
+    if (named) {
+        if (method.starts_with("eth_getHeaderBy")) {
+            auto out = *named->shown;
+            out.erase("withdrawals");
+            return out;
+        }
+        const auto& raw = blocks.at(named->header.hash).raw;
+        if (method == "debug_getRawBlock") return json::string(hex(raw));
+        if (method == "debug_getRawHeader") return json::string(hex(parts(raw).first));
+        if (method != "debug_getRawReceipts") return {};
+        json::array out;
+        for (size_t i = 0; i < named->receipts.size(); ++i)
+            out.push_back(json::string(hex(eth_receipt(named->receipts[i], named->transactions[i], named->roots.empty() ? nullptr : &named->roots[i]))));
+        return out;
+    }
+    if (method == "eth_baseFee" || method == "eth_blobBaseFee") {
+        const auto revision = history.at(head.number + 1, head.time + 1);
+        if (method == "eth_blobBaseFee") return revision < EVMC_CANCUN ? json::value() : json::value(text(eth_next_blob_fee(blobs, head, head.time + 1, revision)));
+        const auto fee = head.fee ? next_fee(head.fee, head.used, head.limit) : std::nullopt;
+        return fee ? json::value(text(*fee)) : json::value();
+    }
+    if (method == "net_listening") return true;
+    if (method == "net_peerCount") return "0x0"; // Without devp2p. With it, that answers.
+    if (method == "eth_config") {
+        uint64_t current = blocks.at(origin).header.time;
+        std::optional<uint64_t> next, last;
+        for (const auto time : fork_times()) {
+            if (time <= head.time) current = time;
+            else if (last = time; !next) next = time;
+        }
+        return json::object{{"current", fork_config(current)}, {"next", fork_config(next)}, {"last", fork_config(last)}};
+    }
+    if (method == "eth_capabilities") {
+        const RpcLimits limits;
+        auto since = [&](uint64_t kept) { return json::object{{"disabled", false}, {"oldestBlock", text(head.number > kept ? head.number - kept : 0)}}; };
+        json::object out{{"head", {{"number", text(head.number)}, {"hash", hex(head.hash)}}}, {"state", since(limits.states)}};
+        for (auto name : {"tx", "logs", "receipts", "blocks"}) out[name] = since(limits.blocks - 1);
+        out["stateproofs"] = {{"disabled", true}, {"oldestBlock", "0x0"}};
+        return out;
+    }
+    return {};
 }
 
 json::value EthEngine::send_transaction(const json::array& params) {
@@ -657,12 +801,8 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
         const auto* given = call.if_contains("params");
         if (given && !given->is_array()) invalid("expected an array of parameters");
         const auto& params = given ? given->get_array() : none;
-        // These read only what the head's chain holds. Calls would need this network's block values.
-        static constexpr std::string_view reads[] = {
-            "eth_blockNumber", "eth_chainId", "eth_getBalance", "eth_getBlockByHash", "eth_getBlockByNumber", "eth_getBlockReceipts",
-            "eth_getBlockTransactionCountByHash", "eth_getBlockTransactionCountByNumber", "eth_getCode", "eth_getLogs",
-            "eth_getStorageAt", "eth_getTransactionByHash", "eth_getTransactionCount", "eth_getTransactionReceipt", "eth_syncing",
-            "net_version", "web3_clientVersion"};
+        // These run code with the rules of Amsterdam's custom networks.
+        static constexpr std::string_view runs[] = {"eth_call", "eth_createAccessList", "eth_estimateGas", "eth_subscribe", "eth_unsubscribe"};
         static constexpr std::string_view calls[] = {
             "engine_newPayloadV1", "engine_newPayloadV2", "engine_newPayloadV3", "engine_newPayloadV4", "engine_newPayloadV5",
             "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4",
@@ -674,8 +814,11 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
             else if (method.starts_with("engine_forkchoice")) out["result"] = update_forkchoice(params, version);
             else out["result"] = get_payload(params, version);
         } else if (method == "engine_exchangeCapabilities") out["result"] = json::array(std::begin(calls), std::end(calls));
+        else if (open_admin && (method == "testing_buildBlockV1" || method == "testing_commitBlockV1"))
+            out["result"] = build_given(params, method == "testing_commitBlockV1");
         else if (method == "eth_sendRawTransaction") out["result"] = send_transaction(params);
-        else if (std::ranges::count(reads, method)) {
+        else if (!method.starts_with("engine_") && !method.starts_with("admin_") && !method.starts_with("testing_") &&
+                 !method.starts_with("debug_trace") && !std::ranges::count(runs, method)) {
             std::lock_guard lock(mutex);
             return queries->answer(request);
         } else fail(-32601, "Method not found");

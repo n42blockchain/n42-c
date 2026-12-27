@@ -72,9 +72,10 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
         return call(BEACON_ROOTS_ADDRESS, h.evidence_root) && (revision < EVMC_PRAGUE || call(HISTORY_STORAGE_ADDRESS, h.parent)) &&
             (!shared || finish(*shared));
     TransactionReceipt events;
+    const auto deposits_from = rules.deposits ? std::bit_cast<evmc::address>(*rules.deposits) : DEPOSIT_CONTRACT_ADDRESS;
     for (const auto& receipt : receipts)
         for (const auto& log : receipt.logs) {
-            if (std::bit_cast<evmc::address>(log.address) != DEPOSIT_CONTRACT_ADDRESS) continue;
+            if (std::bit_cast<evmc::address>(log.address) != deposits_from) continue;
             auto& event = events.logs.emplace_back(DEPOSIT_CONTRACT_ADDRESS, evmc::bytes(log.data.begin(), log.data.end()));
             for (const auto& topic : log.topics) event.topics.push_back(std::bit_cast<evmc::bytes32>(topic));
         }

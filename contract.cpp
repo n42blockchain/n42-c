@@ -65,7 +65,15 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
     auto result = vmstate::transition(view, block, rules.hashes ? *rules.hashes : view, input, revision, vm, *props);
     if (result.status < 0 || gas.paid > UINT64_MAX - result.gas_used) return {};
     // It would make the block invalid.
-    if (!vmstate::collect_deposit_requests({&result, 1})) {
+    auto named = vmstate::TransactionReceipt{};
+    if (rules.deposits) {
+        named.logs = result.logs;
+        for (auto& log : named.logs) {
+            const bool same = log.addr == std::bit_cast<evmc::address>(*rules.deposits);
+            log.addr = same ? vmstate::DEPOSIT_CONTRACT_ADDRESS : evmc::address{};
+        }
+    }
+    if (!vmstate::collect_deposit_requests({rules.deposits ? &named : &result, 1})) {
         if (reason) *reason = "malformed deposit event";
         return {};
     }

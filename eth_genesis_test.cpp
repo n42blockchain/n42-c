@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 using namespace n42;
+namespace json = boost::json;
 
 static std::string read_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
@@ -43,6 +44,23 @@ static int import_history(const std::string& directory) {
     const auto head = parse_genesis_json(read_file(directory + "/headfcu.json"))->at("params").at(0).at("headBlockHash");
     const auto now = node->network();
     if (now.height != blocks.size() || codec::Data(now.head.begin(), now.head.end()) != codec::unhex(head.as_string())) return 1;
+    // What the queries say of the old blocks. Raw ones are those of the file.
+    auto ask = [&](const std::string& method, const std::string& params) {
+        return json::parse(node->answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":" + params + "}", false)).as_object();
+    };
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto number = "\"0x" + Fee(i + 1).str(0, std::ios::hex) + "\"";
+        if (codec::unhex(ask("debug_getRawBlock", "[" + number + "]").at("result").as_string()) != blocks[i]) return 1;
+        const auto shown = ask("eth_getBlockByNumber", "[" + number + ",true]").at("result").as_object();
+        if (shown.contains("withdrawals") != (i + 1 >= 39) || shown.contains("baseFeePerGas") != (i + 1 >= 27)) return 1;
+        const auto receipts = ask("eth_getBlockReceipts", "[" + number + "]").at("result").as_array();
+        for (const auto& receipt : receipts)
+            if (receipt.as_object().contains("root") != (i + 1 < 9) || receipt.as_object().contains("status") == (i + 1 < 9)) return 1;
+    }
+    if (ask("eth_config", "[]").at("result").at("current").at("forkId") != "0xf141e5fa") return 1;
+    if (ask("eth_getLogs", "[{\"fromBlock\":\"0x38\",\"toBlock\":\"0x3e\"}]").at("error").at("code") != -32602) return 1;
+    // Only a test network lets anybody build blocks.
+    if (ask("testing_commitBlockV1", "[{},[]]").at("error").at("code") != -32601) return 1;
     return 0;
 }
 
