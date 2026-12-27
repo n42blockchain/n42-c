@@ -9,7 +9,7 @@ namespace n42 {
 namespace vmstate = evmone::state;
 
 std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
-                                        std::string* reason, evmc_vm* tracer) {
+                                        std::string* reason, evmc_vm* tracer, const BlockRules& rules) {
     auto tx = decode_transaction(raw, chain, h.limit);
     if (!tx || h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit) return {};
     auto sender = recover_sender(*tx);
@@ -36,7 +36,7 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
                                             a.nonce, a.parity, word(a.r), word(a.s)});
 
     WorldView view(accounts, h);
-    auto block = block_info(h, chain);
+    auto block = block_info(h, chain, rules);
     auto check = vmstate::validate_transaction(view, block, input, EVMC_AMSTERDAM,
                                               h.limit - gas.regular, h.limit - gas.state, 0);
     auto props = std::get_if<vmstate::TransactionProperties>(&check);

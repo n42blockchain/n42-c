@@ -15,11 +15,11 @@ struct SystemHost : evmone::state::Host {
 };
 
 bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
-                      codec::Hash* requests_hash, std::span<const Receipt> receipts) {
+                      codec::Hash* requests_hash, std::span<const Receipt> receipts, const BlockRules& rules) {
     using namespace evmone::state;
     evmc::VM vm{evmc_create_evmone()};
     if (!vm || !vm.is_abi_compatible()) return false;
-    const auto block = block_info(h, chain);
+    const auto block = block_info(h, chain, rules);
     const WorldView world{accounts, h};
     evmone::state::Transaction tx{};
     tx.sender = SYSTEM_ADDRESS;
@@ -32,7 +32,8 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
         host.context.tx_origin = SYSTEM_ADDRESS;
         host.context.block_coinbase = block.coinbase;
         host.context.block_number = h.number;
-        host.context.block_slot_number = h.number;
+        host.context.block_slot_number = *block.slot_number;
+        host.context.block_prev_randao = block.prev_randao;
         host.context.block_timestamp = h.time;
         host.context.block_gas_limit = h.limit;
         host.context.chain_id = evmc::bytes32{chain};
@@ -67,6 +68,9 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
     requests.push_back(std::move(*deposits));
     if (!call(WITHDRAWAL_REQUEST_ADDRESS, {}, Requests::Type::withdrawal) ||
         !call(CONSOLIDATION_REQUEST_ADDRESS, {}, Requests::Type::consolidation)) return false;
+    if (rules.builder_requests &&
+        (!call(BUILDER_DEPOSIT_CONTRACT_ADDRESS, {}, Requests::Type::builder_deposit) ||
+         !call(BUILDER_EXIT_CONTRACT_ADDRESS, {}, Requests::Type::builder_exit))) return false;
     *requests_hash = std::bit_cast<codec::Hash>(calculate_requests_hash(requests));
     return true;
 }

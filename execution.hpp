@@ -10,6 +10,13 @@ struct Reward {
     bool operator==(const Reward&) const = default;
 };
 
+// Block values and requests that differ between networks. The defaults are Profile 1.
+struct BlockRules {
+    std::optional<uint64_t> slot; // The block number unless given.
+    codec::Hash prev_randao{};
+    bool builder_requests{};      // EIP-8282.
+};
+
 struct Log {
     Address address;
     std::vector<codec::Hash> topics;

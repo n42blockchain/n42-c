@@ -51,11 +51,15 @@ inline Header header(const eth::BlockInfo& b) {
     return h;
 }
 
+inline BlockRules rules(const eth::BlockInfo& b) {
+    return {b.slot_number, std::bit_cast<codec::Hash>(b.prev_randao), true};
+}
+
 inline std::optional<Receipt> execute(Accounts& accounts, TransferGas& gas, const Header& h,
-                                      uint64_t chain, codec::Bytes raw) {
+                                      uint64_t chain, codec::Bytes raw, const BlockRules& rules) {
     auto receipt = execute_transfer(accounts, gas, h, chain, raw);
     if (receipt) return receipt;
-    return execute_contract(accounts, gas, h, chain, raw);
+    return execute_contract(accounts, gas, h, chain, raw, nullptr, nullptr, rules);
 }
 
 inline std::vector<eth::Log> logs(const Receipt& receipt) {
@@ -78,7 +82,7 @@ inline void run(const test::StateTransitionTest& t) {
             if (!raw.empty() && raw.front() == 3) throw test::UnsupportedTestFeature("blob");
             auto accounts = load(t.pre_state);
             TransferGas gas;
-            auto r = execute(accounts, gas, h, c.block.chain_id, raw);
+            auto r = execute(accounts, gas, h, c.block.chain_id, raw, rules(c.block));
             if (bool(r) != e.exception.empty()) throw std::runtime_error(r ? "accepted" : "rejected");
             if (root(accounts) != e.state_hash) throw std::runtime_error("state");
             if (test::logs_hash(r ? logs(*r) : std::vector<eth::Log>{}) != e.logs_hash)
@@ -102,7 +106,7 @@ inline void run(const test::BlockchainTest& t) {
         if (!bi.withdrawals.empty() || !bi.ommers.empty()) throw test::UnsupportedTestFeature("rewards");
         auto h = header(bi);
         auto staged = accounts;
-        if (!run_system_calls(staged, h, bi.chain_id)) throw std::runtime_error("pre-call");
+        if (!run_system_calls(staged, h, bi.chain_id, nullptr, {}, rules(bi))) throw std::runtime_error("pre-call");
         TransferGas gas;
         std::vector<eth::TransactionReceipt> receipts;
         std::vector<Receipt> results;
@@ -118,7 +122,7 @@ inline void run(const test::BlockchainTest& t) {
                 bytes = bytes.first(bytes.size() - txs.size());
             } else bytes = codec::take(txs).value();
             if (!bytes.empty() && bytes.front() == 3) throw test::UnsupportedTestFeature("blob");
-            auto r = execute(staged, gas, h, bi.chain_id, bytes);
+            auto r = execute(staged, gas, h, bi.chain_id, bytes, rules(bi));
             if (!r) {
                 if (!invalid_tx) throw std::runtime_error("rejected");
                 rejected = true;
@@ -137,7 +141,7 @@ inline void run(const test::BlockchainTest& t) {
             continue;
         }
         codec::Hash requests{};
-        bool success = run_system_calls(staged, h, bi.chain_id, &requests, results);
+        bool success = run_system_calls(staged, h, bi.chain_id, &requests, results, rules(bi));
         if (invalid_call) {
             if (success) throw std::runtime_error("accepted-system-call");
             continue;

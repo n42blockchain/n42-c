@@ -1,5 +1,6 @@
 #pragma once
 #include "accounts.hpp"
+#include "execution.hpp"
 #include <test/state/block.hpp>
 #include <test/state/state_diff.hpp>
 #include <test/state/state_view.hpp>
@@ -44,10 +45,11 @@ struct WorldView : evmone::state::StateView, evmone::state::BlockHashes {
     }
 };
 
-inline evmone::state::BlockInfo block_info(const Header& h, uint64_t chain) {
+inline evmone::state::BlockInfo block_info(const Header& h, uint64_t chain, const BlockRules& rules = {}) {
     evmone::state::BlockInfo block{};
     block.number = h.number;
-    block.slot_number = h.number;
+    block.slot_number = rules.slot.value_or(h.number);
+    block.prev_randao = std::bit_cast<evmc::bytes32>(rules.prev_randao);
     block.timestamp = h.time;
     block.gas_limit = h.limit;
     block.coinbase = std::bit_cast<evmc::address>(h.maker);
