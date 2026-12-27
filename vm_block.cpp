@@ -1228,7 +1228,9 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
         auto sender = boost::endian::load_little_u32(vote.data() + 49);
         if (sender >= keys.size()) return drop_route(source);
         if (positions[sender] != quorum) {
-            if (votes[positions[sender]] != vote) return drop_route(source);
+            // The same signature is the same vote. A signer can repeat it with another TC attached.
+            if (!std::ranges::equal(Bytes(votes[positions[sender]]).subspan(53, 100), Bytes(vote).subspan(53, 100)))
+                return drop_route(source);
             continue;
         }
         positions[sender] = votes.size();

@@ -1733,6 +1733,7 @@ int main(int argc, char** argv) {
                     // Keep all three remote routes in view 14, even though only two votes are needed.
                     std::array routes{std::ref(client_peer), std::ref(other_peer), std::ref(idle_peer)};
                     auto peers = std::span(routes).first(view == 14 ? 3 : 2);
+                    const auto plain = right->vote;
                     if (view == 10 || view == 11) {
                         // n42-ra also relays the last TC in subsequent views.
                         auto attached = decode_consensus_gossip(right->vote);
@@ -1748,6 +1749,8 @@ int main(int argc, char** argv) {
                     }
                     // Reuse the scripted connection after the rejected certificates and shares.
                     client_peer.disconnected = false;
+                    // A signer may repeat its vote with a TC attached, before the next signer. It counts once.
+                    if (view == 11 && (!send(topic, plain) || !send(topic, right->vote))) return Data{};
                     // The same vote may arrive on both routes before the next signer.
                     if (view == 10 && !other_script.send_all(frame(2, 0, publication(topic, left->vote))))
                         return Data{};
