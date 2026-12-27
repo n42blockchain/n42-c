@@ -234,8 +234,10 @@ int main(int argc, char** argv) {
     if (read_eth_genesis(parse_genesis_json(with("\"gasLimit\"", "\"baseFeePerGas\":null,\"mixHash\":null,\"gasLimit\"")).value()).header.hash != genesis.header.hash) return 1;
     // Unlike other blocks, that of a network with a history of signers has more extra data than 32 bytes.
     if (read_eth_genesis(parse_genesis_json(with("\"gasLimit\"", "\"extraData\":\"0x" + std::string(234, '1') + "\",\"gasLimit\"")).value()).header.extra.size() != 117) return 1;
-    // Another start, no proof of stake, no blob schedule at the start, or a value that does not fit.
-    for (const auto& text : {with("\"amsterdamTime\":0,", ""), with("\"amsterdamTime\":0", "\"amsterdamTime\":11"), with("\"0x00\",\"time", "\"0x02\",\"time"),
+    // The first block may be one of proof of work on a network that has proof of stake after it.
+    if (read_eth_genesis(parse_genesis_json(with("\"0x00\",\"time", "\"0x02\",\"time")).value()).header.difficulty != 2) return 1;
+    // Another start, no blob schedule at the start, or a value that does not fit.
+    for (const auto& text : {with("\"amsterdamTime\":0,", ""), with("\"amsterdamTime\":0", "\"amsterdamTime\":11"), 
                              with("\"amsterdam\":{", "\"prague\":{"), with("\"chainId\":1", "\"chainId\":\"0x10000000000000000\""),
                              with("\"0x02\":\"0x03\"", "\"0x02\":\"3\""), with("\"gasLimit\"", "\"limit\""), with("\"max\":15", "\"max\":9")})
         if (accepts(text)) return std::cerr << "accepted " << text << '\n', 1;

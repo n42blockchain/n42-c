@@ -172,10 +172,10 @@ static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo 
     rules.empty_accounts = revision < EVMC_SPURIOUS_DRAGON;
     if (revision < EVMC_PARIS) rules.difficulty = static_cast<int64_t>(h.difficulty);
     json::object shown{
-        {"number", text(h.number)}, {"hash", hex(h.hash)}, {"parentHash", hex(h.parent)}, {"nonce", "0x0000000000000000"},
+        {"number", text(h.number)}, {"hash", hex(h.hash)}, {"parentHash", hex(h.parent)}, {"nonce", hex(h.nonce)},
         {"mixHash", hex(h.prev_randao)}, {"sha3Uncles", hex(keccak(list({})))}, {"logsBloom", hex(h.bloom)},
         {"transactionsRoot", hex(h.tx_root)}, {"stateRoot", hex(h.state_root)}, {"receiptsRoot", hex(h.receipts_root)},
-        {"miner", hex(h.maker)}, {"difficulty", "0x0"}, {"extraData", hex(h.extra)}, {"gasLimit", text(h.limit)},
+        {"miner", hex(h.maker)}, {"difficulty", text(h.difficulty)}, {"extraData", hex(h.extra)}, {"gasLimit", text(h.limit)},
         {"gasUsed", text(h.used)}, {"timestamp", text(h.time)}, {"baseFeePerGas", text(h.fee)},
         {"withdrawalsRoot", hex(h.withdrawals_root)}, {"blobGasUsed", text(h.blobs_used)}, {"excessBlobGas", text(h.excess_blobs)},
         {"parentBeaconBlockRoot", hex(h.beacon_root)}, {"requestsHash", hex(h.requests_hash)},
@@ -186,8 +186,6 @@ static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo 
 // Before Amsterdam a header lacks fields.
 static void drop_later_fields(json::object& shown, const EthHeader& h, EthFork layout) {
     if (layout < EthFork::Shanghai) {
-        shown["difficulty"] = text(h.difficulty);
-        shown["nonce"] = hex(h.nonce);
         shown["sha3Uncles"] = hex(h.ommers);
         shown.erase("withdrawalsRoot");
         shown.erase("withdrawals");

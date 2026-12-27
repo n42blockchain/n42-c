@@ -16,7 +16,8 @@ struct EthHeader {
     codec::Data extra;
 };
 // Fields that the fork does not have stay zero.
-std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork, size_t longest_extra = 32);
+// That of a genesis block may have long extra data and, at any fork, a difficulty and a nonce.
+std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork, bool genesis = false);
 // The encoded fields of that fork. The hash is not one.
 codec::Data write_eth_header(const EthHeader& h, EthFork fork);
 // Ancestry, time and gas, without the base fee.

@@ -119,8 +119,6 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
 
     auto amount = [&](std::string_view name, uint64_t otherwise = 0) { return of(name) ? small(*of(name)) : otherwise; };
     const auto layout = eth_rules(out.history.at(amount("number"), h.time)).layout;
-    const auto difficulty = amount("difficulty");
-    if (layout >= EthFork::Shanghai && difficulty) refuse("only proof of stake is supported");
     Hash no_requests;
     if (!SHA256(nullptr, 0, no_requests.data())) refuse("SHA256 unavailable");
     auto word = [&](std::string_view name, const Hash& otherwise = {}) { return of(name) ? padded<32>(*of(name)) : otherwise; };
@@ -134,7 +132,7 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     field(empty);
     field(empty);
     field(Data(256));
-    field(difficulty);
+    field(amount("difficulty"));
     field(amount("number"));
     field(small(genesis.at("gasLimit")));
     field(amount("gasUsed"));
@@ -155,7 +153,7 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
         field(amount("slotNumber"));
     }
     out.raw = list(fields);
-    const auto header = read_eth_header(out.raw, layout, SIZE_MAX);
+    const auto header = read_eth_header(out.raw, layout, true);
     if (!header) refuse("genesis header");
     h = *header;
     return out;
