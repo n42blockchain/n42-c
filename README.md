@@ -707,7 +707,7 @@ Run `ctest --test-dir build -R '^pool$' -V` for the fixed cases and 6,000 seeded
 
 The listener binds to `127.0.0.1`. Voting or following can start while RPC rebuilds its index in a separate copy of the state. Until the index catches up, requests return JSON-RPC error `-32000` with the message `not ready`. Retry after a delay.
 
-The index alternates between `rpc-0.chk` and `rpc-1.chk` every 4,096 committed blocks. Startup uses the checkpoint before the retained history and checks its state root against the next committed header. If that checkpoint is missing or invalid, RPC replays from genesis. The voter uses its own `confirmed.chk`.
+The index alternates between `rpc-0.chk` and `rpc-1.chk` every 4,096 committed blocks. Startup uses the newest valid checkpoint that leaves at least one full window of history. Its state root must match the next committed header. If neither file qualifies, RPC replays from genesis. The voter uses its own `confirmed.chk`.
 
 A follower serves queries without a transaction pool. A voter offers transactions from its pool to connected peers in up to 16 messages per peer per view. Each message carries at most 256 transactions and 256 KiB before compression. It keeps pending hashes for later views, up to the pool count limit. Relay is best effort. A transaction too large for a single gossip message stays local. For transaction traces use `debug_traceTransaction` with `callTracer`.
 

@@ -1964,6 +1964,18 @@ int main(int argc, char** argv) {
                     CHECK(fs::exists(a.directory / "rpc-0.chk") && fs::exists(a.directory / "rpc-1.chk"));
                 }
             }
+            if (h.number == 9) {
+                // RPC stopped at height 5. Only the newer of the saved heights (2 and 4) skips block 3.
+                auto third = a.directory / "decision-3";
+                auto backup = a.directory / "saved-third";
+                fs::rename(third, backup);
+                ProfileVoter restart(a, g);
+                auto& restored = restart.enable_rpc({2, 1}, [] {});
+                CHECK(ready(restored));
+                CHECK(query(restored, "eth_blockNumber", "[]") == "0x9");
+                CHECK(balance(restored, "latest") == balance(rpc, "latest"));
+                fs::rename(backup, third);
+            }
             CHECK(ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
             // E17 repeats the bare decision inside a chain-bound v4 envelope.
             Data envelope{'N','4','2','H','2','V','4'};

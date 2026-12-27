@@ -173,16 +173,19 @@ struct ProfileVoter::Queries {
             // Keep at least one full window after the checkpoint. The next header binds its root.
             if (window && tip.height / window >= 2) {
                 const auto generation = tip.height / window - 1;
-                uint64_t saved{};
-                bool compact{};
-                auto state = read_validator_state(snapshot(local, generation), saved, compact);
-                if (state && compact && saved == generation * window) {
+                const auto limit = generation * window;
+                for (auto slot : {generation, generation - 1}) {
+                    if (cancel.stop_requested()) return;
+                    uint64_t saved{};
+                    bool compact{};
+                    auto state = read_validator_state(snapshot(local, slot), saved, compact);
+                    if (!state || !compact || saved <= height || saved > limit) continue;
                     auto next = block_header(local.decision_block(saved + 1));
-                    if (next && next->number == saved + 1 && next->state_root == state->tree.root()) {
-                        height = saved;
-                        vm.accounts = std::move(state->accounts);
-                        vm.state = std::move(state->tree);
-                    }
+                    if (!next || next->number != saved + 1 || next->state_root != state->tree.root()) continue;
+                    height = saved;
+                    vm.accounts = std::move(state->accounts);
+                    vm.state = std::move(state->tree);
+                    if (height == limit) break;
                 }
             }
             if (!height && !rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
