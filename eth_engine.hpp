@@ -1,4 +1,5 @@
 #pragma once
+#include "blobs.hpp"
 #include "eth_block.hpp"
 #include "rpc.hpp"
 #include <boost/json.hpp>
@@ -52,6 +53,7 @@ private:
         Rpc rpc;
         Queries(uint64_t chain, Pool* pool) : rpc(chain, accounts, pool, RpcLimits{.answer = 64 << 20, .gas = 50'000'000}) {}
     };
+    std::map<codec::Hash, BlobSidecar> sidecars; // Of the blob transactions in the pool.
     std::shared_ptr<Queries> queries;
     codec::Hash shown{};        // The last block in it.
     std::deque<codec::Hash> kept; // The blocks with a state besides genesis, oldest first.
@@ -76,6 +78,7 @@ private:
     std::optional<boost::json::value> more(std::string_view method, const boost::json::array& params, const RpcBlock* named);
     // Blocks of calls after a known one, on copies of its accounts. Runs without the lock, which the caller holds.
     boost::json::array simulate(const boost::json::array& params, EthHeader parent);
+    boost::json::value get_blobs(const boost::json::array& params, int version);
     boost::json::value send_transaction(const boost::json::array& params);
     // Runs a block after a known parent and keeps it. The hashes are those of its blobs, when the caller names them.
     boost::json::object add_block(const EthHeader& parent, const codec::Hash& hash, codec::Bytes raw,
@@ -102,6 +105,8 @@ public:
     std::string import(codec::Bytes raw, bool lead = true);
     // Answers net_peerCount and admin_addPeer. Set before the first request.
     std::function<boost::json::value(std::string_view method, const boost::json::array& params)> peers;
+    // Without it, blob transactions are refused.
+    std::function<bool(const BlobSidecar& sidecar, std::span<const codec::Hash> hashes)> check_blobs;
     bool open_admin{}; // Whether anybody may use admin_addPeer and the methods testing_*, for test networks.
 
     // For other clients. A list may end before the wanted amount.

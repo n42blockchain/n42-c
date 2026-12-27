@@ -33,14 +33,8 @@ static void drop_messages(json::value& value) {
 static int run_scripts(EthEngine& node, const std::string& directory) {
     std::set<std::filesystem::path> files;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) if (entry.path().extension() == ".io") files.insert(entry.path());
-    size_t failed = 0, left_out = 0;
+    size_t failed = 0;
     for (const auto& file : files) {
-        const auto method = file.parent_path().filename().string();
-        // Not there yet: blob transactions.
-        if (file.stem() == "send-blob-tx") {
-            ++left_out;
-            continue;
-        }
         std::ifstream in(file);
         json::value answer;
         bool shape_only = false, good = true;
@@ -57,7 +51,7 @@ static int run_scripts(EthEngine& node, const std::string& directory) {
         if (!good) std::cerr << file << " differs: " << json::serialize(answer).substr(0, 300) << '\n';
         failed += !good;
     }
-    std::cout << files.size() - left_out - failed << " passed, " << failed << " failed, " << left_out << " left out\n";
+    std::cout << files.size() - failed << " passed, " << failed << " failed\n";
     return failed || files.empty();
 }
 
@@ -92,7 +86,7 @@ static int import_history(const std::string& directory) {
         auto genesis = read_eth_genesis(document);
         return std::make_unique<EthEngine>(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs), genesis.raw, genesis.history);
     };
-    const auto node = start();
+    auto node = start();
     for (const auto& block : blocks) {
         // The same header with another body is refused, and does not spoil the block itself.
         auto wrong = block;
@@ -169,8 +163,45 @@ static int import_history(const std::string& directory) {
     if (ask("testing_commitBlockV1", "[{},[]]").at("error").at("code") != -32601) return 1;
     if (ask("", "[]").at("error").at("code") != -32601) return 1;
     node->open_admin = true;
+    node->check_blobs = check_blobs;
     node->answer(read_file(directory + "/headfcu.json"));
-    return run_scripts(*node, directory);
+    if (run_scripts(*node, directory)) return 1;
+    // The blobs of a sent transaction come back with a payload, and alone.
+    node = start();
+    for (const auto& block : blocks) if (!node->import(block).empty()) return 1;
+    const auto text_of = read_file(directory + "/eth_sendRawTransaction/send-blob-tx.io");
+    const auto start_of = text_of.find("\"0x03") + 1;
+    const auto sent = text_of.substr(start_of, text_of.find('"', start_of) - start_of);
+    auto engine = [&](const std::string& method, const std::string& params) {
+        return json::parse(node->answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":" + params + "}")).as_object();
+    };
+    if (ask("eth_sendRawTransaction", "[\"" + sent + "\"]").at("error").at("message") != "missing or invalid blobs") return 1; // Nothing checks them.
+    node->check_blobs = check_blobs;
+    if (!ask("eth_sendRawTransaction", "[\"" + sent + "\"]").contains("result")) return 1;
+    const auto last = ask("eth_getBlockByNumber", "[\"latest\",false]").at("result").as_object();
+    const std::string zero = "\"0x" + std::string(64, '0') + "\"", hash = json::serialize(last.at("hash"));
+    const auto later = "\"0x" + (Fee(std::string(last.at("timestamp").as_string())) + 12).str(0, std::ios::hex) + "\"";
+    const auto begun = engine("engine_forkchoiceUpdatedV4", "[{\"headBlockHash\":" + hash + ",\"safeBlockHash\":" + zero + ",\"finalizedBlockHash\":" + zero +
+        "},{\"timestamp\":" + later + ",\"prevRandao\":" + zero + ",\"suggestedFeeRecipient\":\"0x" + std::string(40, '0') + "\",\"withdrawals\":[],\"parentBeaconBlockRoot\":" + zero +
+        ",\"slotNumber\":\"0x99\",\"targetGasLimit\":\"0x3938700\"}]");
+    const auto payload = engine("engine_getPayloadV6", "[" + json::serialize(begun.at("result").at("payloadId")) + "]").at("result").as_object();
+    const auto& bundle = payload.at("blobsBundle");
+    std::cout << payload.at("executionPayload").at("transactions").as_array().size() << " transactions, " << bundle.at("blobs").as_array().size() << " blobs in the payload\n";
+    if (bundle.at("blobs").as_array().size() != 1 || bundle.at("proofs").as_array().size() != 128 || payload.at("executionPayload").at("blobGasUsed") != "0x20000") return 1;
+    const auto pooled = ask("eth_getTransactionByHash", "[\"0xad84278fa889f25676e9af54cc5250e4989f31690ae0ab9535839d6fc626ca15\"]").at("result").as_object();
+    const auto wanted = json::serialize(pooled.at("blobVersionedHashes").at(0));
+    const auto found = engine("engine_getBlobsV2", "[[" + wanted + "]]").at("result").as_array();
+    if (found.size() != 1 || found[0].at("blob") != bundle.at("blobs").at(0) || found[0].at("proofs") != bundle.at("proofs")) return 1;
+    if (!engine("engine_getBlobsV2", "[[" + wanted + "," + zero + "]]").at("result").is_null() || engine("engine_getBlobsV3", "[[" + zero + "," + wanted + "]]").at("result").as_array().size() != 2 ||
+        engine("engine_getBlobsV1", "[[" + wanted + "]]").at("error").at("code") != -38005) return 1;
+    // A changed blob or proof is refused, as is the transaction alone.
+    for (const auto place : {size_t(20000), sent.size() - 3, size_t(0)}) {
+        auto wrong = sent;
+        if (place) wrong[place] = wrong[place] == '0' ? '1' : '0';
+        else wrong = std::string(json::string_view(ask("eth_getRawTransactionByHash", "[" + json::serialize(pooled.at("hash")) + "]").at("result").as_string()));
+        if (ask("eth_sendRawTransaction", "[\"" + wrong + "\"]").at("error").at("message") != "missing or invalid blobs") return std::cerr << "blob change " << place << '\n', 1;
+    }
+    return 0;
 }
 
 int main(int argc, char** argv) {

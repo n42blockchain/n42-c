@@ -8,7 +8,7 @@ using namespace codec;
 namespace {
 // Take the most a transaction can cost. A 256-bit value plus gas could overflow a single sum.
 bool spend(Fee& left, const Transaction& tx) {
-    const Fee gas = tx.fee * tx.gas;
+    const Fee gas = tx.fee * tx.gas + tx.blob_fee * (tx.blobs.size() * 131072);
     if (left < tx.value || left - tx.value < gas) return false;
     left -= tx.value + gas;
     return true;
@@ -30,7 +30,7 @@ PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee) {
     // Gossip repeats most transactions. Recovering a signer costs far more than this hash.
     const auto hash = keccak(raw);
     if (places.contains(hash)) return known;
-    auto tx = decode_transaction(raw, chain, limits.gas);
+    auto tx = decode_transaction(raw, chain, limits.gas, limits.blobs);
     if (!tx) return invalid;
     if (!tx->chain) return no_chain; // AM19 refuses a block that has one.
     if (tx->gas > limits.gas_one) return too_much_gas;

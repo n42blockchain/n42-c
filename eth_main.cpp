@@ -50,6 +50,7 @@ int main(int argc, char** argv) try {
     sigaddset(&ends, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &ends, nullptr);
     EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs), genesis.raw, genesis.history);
+    node.check_blobs = check_blobs;
     std::optional<uint16_t> p2p;
     int i = 6;
     for (; i < argc && std::string_view(argv[i]).starts_with("--"); ++i) {

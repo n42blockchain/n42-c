@@ -205,7 +205,7 @@ static Data joined(Bytes a, const Data& b) {
 }
 
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule, Bytes raw, EthHistory forks)
-  : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), history(std::move(forks)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
+  : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), history(std::move(forks)), pool(id, PoolLimits{.gas = INT64_MAX, .blobs = true, .least_tip = 0}) {
     blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0))).size(), {}, {}, history.at(genesis.number, genesis.time)),
         list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0)))});
     drop_later_fields(*blocks.at(origin).body.shown, genesis, eth_rules(history.at(genesis.number, genesis.time)).layout);
@@ -590,6 +590,7 @@ void EthEngine::forget_final() {
     for (const auto& entry : pool.list(SIZE_MAX, SIZE_MAX)) senders.try_emplace(entry.sender, eth_sender(*state, entry.sender));
     const std::vector<std::pair<Address, SenderState>> changes(senders.begin(), senders.end());
     pool.advance(changes);
+    std::erase_if(sidecars, [&](const auto& item) { return !pool.find(item.first); });
 }
 
 EthEngine::Job EthEngine::job(const Hash& parent, const json::object& attributes, std::optional<int> given) const {
@@ -663,6 +664,8 @@ std::pair<json::object, Data> EthEngine::build(const Job& job, const std::vector
     const auto& parent = blocks.at(job.parent);
     const Ancestors hashes([&](uint64_t number) { return ancestor(job.parent, number); });
     const EthPast past{history, hashes};
+    // Proofs of the other kind are of no use to the consensus client.
+    if (!given) std::erase_if(sidecars, [&](const auto& item) { return item.second.cells != (job.revision >= EVMC_OSAKA) && pool.erase(item.first); });
     const auto built = build_eth_block(*state_of(job.parent), parent.header, chain, blobs, job.values, paid, pool, history.numbers.empty() ? nullptr : &past, given);
     const auto& h = built.header;
     json::array transactions, requests;
@@ -686,7 +689,16 @@ std::pair<json::object, Data> EthEngine::build(const Job& job, const std::vector
     auto block = encode_block(h, layout, built.transactions, paid);
     json::object out{{"executionPayload", std::move(payload)}, {"blockValue", text(built.value)}};
     if (layout >= EthFork::Cancun) {
-        out["blobsBundle"] = {{"commitments", json::array()}, {"proofs", json::array()}, {"blobs", json::array()}};
+        json::array commitments, proofs, all;
+        auto add = [](json::array& to, const std::vector<Data>& from) { for (const auto& item : from) to.push_back(json::string(hex(item))); };
+        for (const auto& raw : built.transactions) {
+            const auto sidecar = raw.front() == 3 ? sidecars.find(keccak(raw)) : sidecars.end();
+            if (sidecar == sidecars.end()) continue;
+            add(commitments, sidecar->second.commitments);
+            add(proofs, sidecar->second.proofs);
+            add(all, sidecar->second.blobs);
+        }
+        out["blobsBundle"] = {{"commitments", std::move(commitments)}, {"proofs", std::move(proofs)}, {"blobs", std::move(all)}};
         out["shouldOverrideBuilder"] = false;
     }
     if (layout >= EthFork::Prague) out["executionRequests"] = std::move(requests);
@@ -1006,16 +1018,95 @@ json::array EthEngine::simulate(const json::array& params, EthHeader parent) {
     return out;
 }
 
-json::value EthEngine::send_transaction(const json::array& params) {
-    if (params.size() != 1) invalid("expected a transaction");
-    const auto raw = bytes(params[0]);
+// Takes apart what clients send of a blob transaction, and leaves the transaction as it is in a block.
+static std::optional<BlobSidecar> split_blobs(Data& raw) {
+    auto input = Bytes(raw).subspan(1);
+    auto fields = take(input, true);
+    if (!fields || !input.empty()) return {};
+    auto item = *fields;
+    if (!take(*fields, true)) return {};
+    item = item.first(item.size() - fields->size());
+    BlobSidecar out;
+    if (!fields->empty() && fields->front() < 0xc0) {
+        const auto version = take(*fields);
+        if (!version || version->size() != 1 || version->front() != 1) return {};
+        out.cells = true;
+    }
+    for (auto* list : {&out.blobs, &out.commitments, &out.proofs}) {
+        auto items = take(*fields, true);
+        while (items && !items->empty()) {
+            const auto one = take(*items);
+            if (!one) return {};
+            list->emplace_back(one->begin(), one->end());
+        }
+        if (!items) return {};
+    }
+    if (!fields->empty()) return {};
+    Data inner{3};
+    append(inner, item);
+    raw = std::move(inner);
+    return out;
+}
+
+json::value EthEngine::get_blobs(const json::array& params, int version) {
+    constexpr size_t most = 128;
+    if (params.size() != 1 || !params[0].is_array()) invalid("expected blob hashes");
+    if (params[0].get_array().size() > most) throw EngineError{-38004, "Too large request"};
     std::lock_guard lock(mutex);
     const auto& head = blocks.at(chosen.head).header;
+    if (version == 1 && history.at(head.number, head.time) >= EVMC_OSAKA) throw EngineError{-38005, "Unsupported fork"};
+    std::map<Hash, std::pair<const BlobSidecar*, size_t>> held;
+    for (const auto& [name, sidecar] : sidecars) {
+        if (sidecar.cells != (version > 1)) continue;
+        const auto tx = decode_transaction(*pool.find(name), chain, INT64_MAX, true);
+        for (size_t i = 0; i < tx->blobs.size(); ++i) held.emplace(tx->blobs[i], std::pair{&sidecar, i});
+    }
+    json::array out;
+    for (const auto& wanted : params[0].get_array()) {
+        const auto it = held.find(fixed(wanted));
+        if (it == held.end()) {
+            if (version == 2) return nullptr;
+            out.push_back(nullptr);
+            continue;
+        }
+        const auto [sidecar, i] = it->second;
+        json::object one{{"blob", hex(sidecar->blobs[i])}};
+        if (version == 1) one["proof"] = hex(sidecar->proofs[i]);
+        else {
+            const auto each = sidecar->proofs.size() / sidecar->blobs.size();
+            auto& proofs = one["proofs"].emplace_array();
+            for (size_t j = 0; j < each; ++j) proofs.push_back(json::string(hex(sidecar->proofs[i * each + j])));
+        }
+        out.push_back(std::move(one));
+    }
+    return out;
+}
+
+json::value EthEngine::send_transaction(const json::array& params) {
+    constexpr size_t most_blobs = 6, most_sidecars = 1024; // Of one transaction (EIP-7594), and less than 1 GiB of them.
+    if (params.size() != 1) invalid("expected a transaction");
+    auto raw = bytes(params[0]);
+    std::optional<BlobSidecar> sidecar;
+    if (!raw.empty() && raw.front() == 3) {
+        sidecar = split_blobs(raw);
+        const auto tx = sidecar ? decode_transaction(raw, chain, INT64_MAX, true) : std::nullopt;
+        if (!tx || tx->blobs.size() > most_blobs || !check_blobs || !check_blobs(*sidecar, tx->blobs)) throw EngineError{-32000, "missing or invalid blobs"};
+    }
+    std::lock_guard lock(mutex);
+    const auto& head = blocks.at(chosen.head).header;
+    if (sidecar) {
+        const auto next = history.at(head.number + 1, head.time + 1);
+        if (next < EVMC_CANCUN || sidecar->cells != (next >= EVMC_OSAKA)) throw EngineError{-32000, "blobs or proofs of another fork"};
+        if (sidecars.size() == most_sidecars) throw EngineError{-32000, pool_reasons[static_cast<size_t>(PoolResult::full)]};
+    }
     const auto fee = next_fee(head.fee, head.used, head.limit);
     if (!fee) throw EngineError{-32603, "base fee"};
     const auto result = pool.add(raw, [&](const Address& a) { return eth_sender(queries->accounts, a); }, *fee);
     if (result != PoolResult::added) throw EngineError{-32000, pool_reasons[static_cast<size_t>(result)]};
-    return json::string(hex(keccak(raw)));
+    const auto hash = keccak(raw);
+    if (sidecar) sidecars.emplace(hash, std::move(*sidecar));
+    std::erase_if(sidecars, [&](const auto& item) { return !pool.find(item.first); }); // One may have made room.
+    return json::string(hex(hash));
 }
 
 std::string EthEngine::answer(std::string_view request, bool trusted) {
@@ -1037,12 +1128,14 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
         static constexpr std::string_view calls[] = {
             "engine_newPayloadV1", "engine_newPayloadV2", "engine_newPayloadV3", "engine_newPayloadV4", "engine_newPayloadV5",
             "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4",
-            "engine_getPayloadV1", "engine_getPayloadV2", "engine_getPayloadV3", "engine_getPayloadV4", "engine_getPayloadV5", "engine_getPayloadV6"};
+            "engine_getPayloadV1", "engine_getPayloadV2", "engine_getPayloadV3", "engine_getPayloadV4", "engine_getPayloadV5", "engine_getPayloadV6",
+            "engine_getBlobsV1", "engine_getBlobsV2", "engine_getBlobsV3"};
         if (peers && (method == "net_peerCount" || (method == "admin_addPeer" && (trusted || open_admin)))) out["result"] = peers(method, params);
         else if (!trusted && method.starts_with("engine_")) fail(-32601, "Method not found");
         else if (const int version = method.empty() ? 0 : method.back() - '0'; std::ranges::count(calls, method)) {
             if (method.starts_with("engine_newPayload")) out["result"] = new_payload(params, version);
             else if (method.starts_with("engine_forkchoice")) out["result"] = update_forkchoice(params, version);
+            else if (method.starts_with("engine_getBlobs")) out["result"] = get_blobs(params, version);
             else out["result"] = get_payload(params, version);
         } else if (method == "engine_exchangeCapabilities") out["result"] = json::array(std::begin(calls), std::end(calls));
         else if (open_admin && (method == "testing_buildBlockV1" || method == "testing_commitBlockV1"))
