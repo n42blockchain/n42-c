@@ -428,7 +428,8 @@ std::optional<CallView::Account> CallView::get_account(const evmc::address& addr
 
 evmc::bytes CallView::get_account_code(const evmc::address& address) const noexcept {
     const auto code = moved ? shown_code(*moved, std::bit_cast<Address>(address)) : Data{};
-    return code.empty() ? WorldView::get_account_code(address) : evmc::bytes{code.begin(), code.end()};
+    if (!code.empty()) return {code.begin(), code.end()};
+    return without_mark(WorldView::get_account_code(address));
 }
 
 // The state after one block, also while others are added. Made under the lock. Then each read takes it and puts back
@@ -508,7 +509,7 @@ struct Rpc::View : CallView {
     evmc::bytes get_account_code(const evmc::address& address) const noexcept override {
         Code code; // Shared, so that it is copied without the lock.
         read(address, [&](const auto& now, const auto& old) { code = old.empty() ? now.code : old[0]->code; });
-        return {code.begin(), code.end()};
+        return without_mark({code.begin(), code.end()});
     }
 
     evmc::bytes32 get_storage(const evmc::address& address, const evmc::bytes32& key) const noexcept override {
@@ -1285,6 +1286,7 @@ CallOutcome run_call(const json::object& call, const Header& head, const BlockRu
     const auto* nonce = terms.simulated ? optional(call, "nonce") : nullptr;
     if (nonce && terms.validated) input.nonce = quantity64(*nonce);
     if (terms.simulated && input.nonce == UINT64_MAX) refuse_call(vmstate::make_error_code(vmstate::NONCE_IS_MAX), true);
+    view.delegations = revision >= EVMC_PRAGUE;
     view.caller = sender; // Calls may come from an account with code.
     // Ethereum's clients let a call have more gas than its block or, in Osaka, one transaction.
     const int64_t room = ethereum ? INT64_MAX : block.gas_limit;

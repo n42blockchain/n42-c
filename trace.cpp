@@ -1,4 +1,5 @@
 #include "trace.hpp"
+#include <charconv>
 #include "vm.hpp"
 #include <algorithm>
 #include <bit>
@@ -102,6 +103,12 @@ struct Tracer::Steps : evmone::Tracer {
         evmc::address account;
         int32_t depth{};
         bool any{};
+        // The last instruction, for the end of code without one that stops.
+        uint8_t op{};
+        uint32_t pc{};
+        const intx::uint256* bottom{};
+        int height{};
+        const evmone::ExecutionState* state{};
     };
     n42::Tracer& owner;
     json::array done;
@@ -131,9 +138,17 @@ struct Tracer::Steps : evmone::Tracer {
         auto& call = open.back();
         const auto& options = owner.options;
         if (!owner.take(200 + 100 * options.stack * height + 5 * options.memory * state.memory.size() + 2 * options.returned * state.return_data.size())) return;
-        const auto op = state.code[pc];
-        const auto* name = op == evmone::OP_PREVRANDAO && state.rev < EVMC_PARIS ? "DIFFICULTY" : evmone::instr::traits[op].name;
-        json::object step{{"pc", pc}, {"op", name ? json::string(name) : json::string("opcode " + std::string(hex({&op, 1})) + " not defined")},
+        const auto op = pc < state.code.size() ? state.code[pc] : uint8_t(evmone::OP_STOP);
+        const auto& traits = evmone::instr::traits[op];
+        call.op = op;
+        call.pc = pc;
+        call.bottom = top - height;
+        call.height = height;
+        call.state = &state;
+        const auto* name = op == evmone::OP_PREVRANDAO && state.rev < EVMC_PARIS ? "DIFFICULTY" : traits.since && *traits.since <= state.rev ? traits.name : nullptr;
+        char digits[3]{};
+        std::to_chars(digits, std::end(digits), op, 16);
+        json::object step{{"pc", pc}, {"op", name ? json::string(name) : json::string("opcode 0x" + std::string(digits) + " not defined")},
                           {"gas", gas}, {"gasCost", 0}, {"depth", call.depth}};
         auto word = [&](int i) { return intx::be::store<evmc::bytes32>(top[-i]); };
         if (options.stack) {
@@ -159,6 +174,13 @@ struct Tracer::Steps : evmone::Tracer {
     }
 
     void on_execution_end(const evmc_result& result) noexcept override {
+        const auto& last = open.back();
+        // evmone does not tell of the STOP behind the code.
+        if (result.status_code == EVMC_SUCCESS && last.any && last.op != evmone::OP_STOP && last.op != evmone::OP_RETURN && last.op != evmone::OP_SELFDESTRUCT) {
+            const auto& traits = evmone::instr::traits[last.op];
+            const auto height = last.height + traits.stack_height_change;
+            on_instruction_start(last.pc + 1 + traits.immediate_size, last.bottom + height, height, result.gas_left, *last.state);
+        }
         auto& call = open.back();
         if (result.status_code == EVMC_SUCCESS || result.status_code == EVMC_REVERT) settle(result.gas_left);
         else if (call.any && !owner.full) done[call.last].get_object()["error"] = describe(result.status_code);

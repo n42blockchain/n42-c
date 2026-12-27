@@ -23,6 +23,12 @@ struct CallView : WorldView {
     using WorldView::WorldView;
     std::optional<Address> caller; // Counts as an account without code.
     const Moved* moved{};
+    bool delegations = true; // Whether code can name other code, as from Prague on.
+    // evmone would follow it in any fork. Without the mark the code still ends at its first byte.
+    evmc::bytes without_mark(evmc::bytes code) const {
+        if (!delegations && code.size() == 23 && code[0] == 0xef && code[1] == 1 && !code[2]) code[1] = 0;
+        return code;
+    }
     virtual void check() const {} // Throws when some of the answers were wrong.
     std::optional<Account> get_account(const evmc::address& address) const noexcept override;
     evmc::bytes get_account_code(const evmc::address& address) const noexcept override;

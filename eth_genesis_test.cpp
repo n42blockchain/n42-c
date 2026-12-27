@@ -24,6 +24,7 @@ static void drop_messages(json::value& value) {
     if (auto* list = value.if_array()) for (auto& item : *list) drop_messages(item);
     if (auto* fields = value.if_object()) for (auto& [name, item] : *fields) {
         if (name == "error" && item.is_object()) item.get_object().erase("message");
+        else if (name == "error" && item.is_string()) item = "";
         else drop_messages(item);
     }
 }
@@ -43,8 +44,9 @@ static int run_scripts(EthEngine& node, const std::string& directory) {
         std::ifstream in(file);
         json::value answer;
         bool shape_only = false, good = true;
+        const bool whole = read_file(file).find("m.expected.result") != std::string::npos; // A script compares it.
         for (std::string line; std::getline(in, line) && !line.starts_with("--");) {
-            if (line.starts_with("//")) shape_only |= line.find("speconly") != line.npos;
+            if (line.starts_with("//")) shape_only |= !whole && line.find("speconly") != line.npos;
             if (line.starts_with(">>")) answer = json::parse(node.answer(line.substr(2), false));
             if (!line.starts_with("<<") || (shape_only && !answer.as_object().contains("error"))) continue;
             auto wanted = json::parse(line.substr(2));
