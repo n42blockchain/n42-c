@@ -1697,6 +1697,34 @@ int main(int argc, char** argv) {
                         client_peer.disconnected = false; // Reuse the connection after each rejection.
                         return collector.collect_peer(client_peer, vote);
                     };
+                    if (view == 10 && request.front() == 1) {
+                        // Of two different votes of one signer the false one costs its route, whichever comes first.
+                        auto fake = decode_consensus_gossip(left->vote);
+                        std::ranges::copy(Bytes(decode_consensus_gossip(right->vote)).subspan(57, 96), fake.begin() + 57);
+                        for (bool fake_first : {true, false}) {
+                            int honest[2], lying[2];
+                            if (socketpair(AF_UNIX, SOCK_STREAM, 0, honest) || socketpair(AF_UNIX, SOCK_STREAM, 0, lying)) return Data{};
+                            PeerSocket good(honest[0], genesis), good_end(honest[1]), bad(lying[0], genesis), bad_end(lying[1]);
+                            if (connect_peer(good, good_end, honest[1]) || connect_peer(bad, bad_end, lying[1]) ||
+                                !good_end.send_all(frame(2, 0, publication(topic, left->vote))) ||
+                                !bad_end.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(fake))))) return Data{};
+                            std::thread last([&] {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                                good_end.send_all(frame(2, 0, publication(topic, right->vote)));
+                            });
+                            std::array routes{std::ref(fake_first ? bad : good), std::ref(fake_first ? good : bad)};
+                            good.deadline = bad.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                            auto result = collector.collect_peers(routes, reply);
+                            last.join();
+                            const bool kept = result == expected && !good.disconnected && bad.disconnected;
+                            for (int fd : {honest[0], honest[1], lying[0], lying[1]}) close(fd);
+                            if (!kept) {
+                                std::cerr << "false vote first=" << fake_first << " certificate=" << bool(result)
+                                          << " good dropped=" << good.disconnected << " bad dropped=" << bad.disconnected << '\n';
+                                return Data{};
+                            }
+                        }
+                    }
                     if (view == 1) {
                         unsigned char extra;
                         auto bad = decode_consensus_gossip(right->vote);

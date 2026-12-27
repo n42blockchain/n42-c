@@ -1230,8 +1230,20 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
         if (sender >= keys.size()) return drop_route(source);
         if (positions[sender] != quorum) {
             // The same signature is the same vote. A signer can repeat it with another TC attached.
-            if (!std::ranges::equal(Bytes(votes[positions[sender]]).subspan(53, 100), Bytes(vote).subspan(53, 100)))
-                return drop_route(source);
+            auto& held = votes[positions[sender]];
+            if (std::ranges::equal(Bytes(held).subspan(53, 100), Bytes(vote).subspan(53, 100))) continue;
+            // A signer has one signature for a round. Drop the route of the false one and collect on.
+            Hash hash;
+            std::ranges::copy(Bytes(held).subspan(17, 32), hash.begin());
+            auto& origin = origins[positions[sender]];
+            Bytes input = Bytes(held).subspan(53), signature;
+            if (!origin || (read_field(input, signature) && verify_bls_signature(keys[sender], vote_message(preparing ? VotePhase::prepare : VotePhase::commit,
+                    local.chain_id, local.genesis, view, hash), signature))) drop_route(source);
+            else {
+                drop_route(origin);
+                origin = source;
+                held = std::move(vote); // Checked with the others at the quorum.
+            }
             continue;
         }
         positions[sender] = votes.size();
