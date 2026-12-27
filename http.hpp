@@ -1,8 +1,10 @@
 #pragma once
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,6 +19,8 @@ struct HttpLimits {
     std::chrono::milliseconds news{200}; // Between two looks for messages to send on a WebSocket.
     // Host names that a request may give, besides any address. Others may be a web page's, rebound to this machine.
     std::vector<std::string> hosts{"localhost"};
+    // With it, each request needs a token of the Engine API: JWT, HS256, issued within a minute of now.
+    std::optional<std::array<unsigned char, 32>> secret;
 };
 
 // One WebSocket connection. Its functions are not called at once, but from several threads.

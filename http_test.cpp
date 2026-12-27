@@ -4,6 +4,8 @@
 #include <atomic>
 #include <iostream>
 #include <memory>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <set>
 #include <sys/socket.h>
 #include <thread>
@@ -61,6 +63,50 @@ static std::string frame(std::string_view text, unsigned char kind = 0x81) {
     if (text.size() < 126) out += char(0x80 | text.size());
     else out += {char(0x80 | 126), char(text.size() >> 8), char(text.size())};
     return out + std::string(4, '\0') + std::string(text);
+}
+
+static std::string base64url(std::string_view text) {
+    std::string out(4 * ((text.size() + 2) / 3) + 1, 0);
+    out.resize(EVP_EncodeBlock(reinterpret_cast<unsigned char*>(out.data()), reinterpret_cast<const unsigned char*>(text.data()), int(text.size())));
+    std::ranges::replace(out, '+', '-');
+    std::ranges::replace(out, '/', '_');
+    return out.substr(0, out.find('='));
+}
+
+static std::string token(std::string_view claims, std::string_view key, std::string_view head = R"({"alg":"HS256","typ":"JWT"})") {
+    const auto text = base64url(head) + "." + base64url(claims);
+    std::string mac(32, 0);
+    HMAC(EVP_sha256(), key.data(), int(key.size()), reinterpret_cast<const unsigned char*>(text.data()), text.size(),
+         reinterpret_cast<unsigned char*>(mac.data()), nullptr);
+    return text + "." + base64url(mac);
+}
+
+static int authorization() {
+    const std::string key(32, 's');
+    HttpLimits limits;
+    limits.secret.emplace();
+    std::ranges::copy(key, limits.secret->begin());
+    HttpServer server([](std::string_view text) { return std::string(text); }, 0, "127.0.0.1", limits);
+    auto status = [&](const std::string& fields) {
+        Client client(server.port());
+        client.write(post("{}", closing + fields));
+        return client.read().substr(9, 3);
+    };
+    auto bearer = [](const std::string& text) { return "Authorization: Bearer " + text + "\r\n"; };
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    auto issued = [&](int64_t delta) { return "{\"iat\":" + std::to_string(now + delta) + "}"; };
+    const auto good = token(issued(0), key);
+    CHECK(status(bearer(good)) == "200" && status(bearer(token(issued(-50), key))) == "200" && status(bearer(token(issued(50), key))) == "200");
+    CHECK(status(bearer(token("{\"id\":\"x\",\"iat\":" + std::to_string(now) + ",\"clv\":\"1\"}", key))) == "200");
+    CHECK(status("") == "401" && status(bearer("")) == "401" && status("Authorization: Basic " + good + "\r\n") == "401");
+    CHECK(status(bearer(good) + bearer(good)) == "401");
+    CHECK(status(bearer(token(issued(-70), key))) == "401" && status(bearer(token(issued(70), key))) == "401");
+    CHECK(status(bearer(token(issued(0), std::string(32, 't')))) == "401");
+    CHECK(status(bearer(token("{}", key))) == "401" && status(bearer(token("{\"iat\":\"1\"}", key))) == "401" && status(bearer(token("[", key))) == "401");
+    CHECK(status(bearer(token(issued(0), key, R"({"alg":"none"})"))) == "401" && status(bearer(token(issued(0), key, "{}"))) == "401");
+    CHECK(status(bearer(good.substr(0, good.rfind('.') + 1))) == "401" && status(bearer(good.substr(0, good.size() - 1))) == "401");
+    CHECK(status(bearer(good + ".")) == "401" && status(bearer(good + "=")) == "401" && status(bearer("..")) == "401" && status(bearer("a.b.c")) == "401");
+    return 0;
 }
 
 static int websocket() {
@@ -188,7 +234,7 @@ static int websocket() {
 }
 
 int main() {
-    if (websocket()) return 1;
+    if (authorization() || websocket()) return 1;
     HttpLimits limits;
     limits.connections = 8;
     limits.threads = 2;
