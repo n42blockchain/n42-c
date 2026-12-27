@@ -62,6 +62,13 @@ static void cross_fork() {
         hashes.push_back(head);
     }
     call(node, "engine_forkchoiceUpdatedV3", {state(head)});
+    // A batch has an answer for each call.
+    std::map<int64_t, json::value> answers;
+    const auto batch = R"([{"id":1,"method":"eth_blockNumber"},{"id":2,"method":"eth_sendRawTransaction","params":["0x00"]},{"id":3,"method":"engine_exchangeCapabilities"},{"id":4,"method":"eth_chainId"}])";
+    const auto answered = json::parse(node.answer(batch, false));
+    for (const auto& one : answered.as_array()) answers[one.at("id").to_number<int64_t>()] = one;
+    check(answers.size() == 4 && answers[1].at("result") == "0x28" && answers[2].at("error").at("code") == -32000 && answers[3].at("error").at("code") == -32601 && answers[4].at("result") == "0x1", "batch");
+    check(json::parse(node.answer("[1]")).at(0).at("error").at("code") == -32600 && json::parse(node.answer("[]")).at("error").at("code") == -32600, "wrong batch");
     // Remade states know the empty account from none.
     Address empty;
     empty.fill(0xee);

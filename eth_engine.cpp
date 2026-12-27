@@ -1117,6 +1117,28 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
     auto fail = [&](int code, std::string_view text) { out["error"] = json::object{{"code", code}, {"message", text}}; };
     boost::system::error_code bad;
     const auto parsed = json::parse(request, bad);
+    auto query = [&](std::string_view text) {
+        const auto now = [&] { std::lock_guard lock(mutex); return queries; }();
+        return now->rpc.answer(text); // Without the lock while code runs.
+    };
+    if (const auto* batch = bad ? nullptr : parsed.if_array(); batch && !batch->empty() && batch->size() <= 100) {
+        // The answers may have any order. All queries together share the limits of one request.
+        std::string all;
+        json::array rest;
+        for (const auto& one : *batch) {
+            const auto* name = one.is_object() ? one.get_object().if_contains("method") : nullptr;
+            const std::string_view method = name && name->is_string() ? std::string_view(name->get_string()) : "";
+            if (method == "eth_sendRawTransaction" || method == "net_peerCount" || method.starts_with("engine_") ||
+                method.starts_with("admin_") || method.starts_with("testing_")) all += ',' + answer(json::serialize(one), trusted);
+            else rest.push_back(one);
+        }
+        if (!rest.empty()) {
+            const auto answers = query(json::serialize(rest));
+            all += ',' + (answers.front() == '[' ? answers.substr(1, answers.size() - 2) : answers);
+        }
+        all.front() = '[';
+        return all + ']';
+    }
     if (bad) fail(-32700, "Parse error");
     else if (!parsed.is_object() || !parsed.get_object().contains("method") ||
              !parsed.get_object().at("method").is_string()) fail(-32600, "Invalid Request");
@@ -1146,8 +1168,7 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
         else if (method == "eth_sendRawTransaction") out["result"] = send_transaction(params);
         else if (!method.starts_with("engine_") && !method.starts_with("admin_") && !method.starts_with("testing_") &&
                  method != "eth_subscribe" && method != "eth_unsubscribe") {
-            const auto now = [&] { std::lock_guard lock(mutex); return queries; }();
-            return now->rpc.answer(request); // Without the lock while code runs.
+            return query(request);
         } else fail(-32601, "Method not found");
     } catch (const EngineError& e) {
         fail(e.code, e.text);
