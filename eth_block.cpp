@@ -164,7 +164,8 @@ struct Executed {
 }
 
 std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& parent, uint64_t chain,
-                                          const EthSchedule& schedule, Bytes raw, std::string& reason) {
+                                          const EthSchedule& schedule, Bytes raw, std::string& reason,
+                                          std::vector<Receipt>* receipts) {
     auto fail = [&](std::string_view why) -> std::optional<EthHeader> {
         reason = why;
         return {};
@@ -206,6 +207,7 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
     if (eth_receipts_root(run->receipts, transactions) != h->receipts_root) return fail("receipts root");
     if (eth_state_root(run->staged) != h->state_root) return fail("state root");
     accounts = std::move(run->staged);
+    if (receipts) *receipts = std::move(run->receipts);
     return h;
 }
 

@@ -3,6 +3,7 @@
 #include "trie.hpp"
 #include <algorithm>
 #include <array>
+#include <ranges>
 #include <stdexcept>
 #include <boost/algorithm/hex.hpp>
 #include <test/state/requests.hpp>
@@ -120,9 +121,20 @@ static json::object status(std::string_view name, const Hash* valid = nullptr, s
     return out;
 }
 
+static RpcBlock query_block(const EthHeader& h, size_t size, std::vector<Data> transactions, std::vector<Receipt> receipts) {
+    Header values{};
+    values.hash = h.hash;
+    values.parent = h.parent;
+    values.number = h.number;
+    values.time = h.time;
+    values.fee = h.fee;
+    return {values, size, std::move(transactions), {}, std::move(receipts)};
+}
+
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule)
   : chosen{genesis.hash, {}, {}}, chain(id), blobs(std::move(schedule)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
-    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts))});
+    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), query_block(genesis, 0, {}, {})});
+    show_head();
 }
 
 EthEngine::Forkchoice EthEngine::forkchoice() {
@@ -208,14 +220,16 @@ json::object EthEngine::new_payload(const json::array& params) {
     append(block, list(paid_items));
     auto state = std::make_shared<Accounts>(*before->second.state);
     std::string reason;
-    const auto header = import_eth_block(*state, before->second.header, chain, blobs, list(block), reason);
+    std::vector<Receipt> receipts;
+    const auto raw = list(block);
+    const auto header = import_eth_block(*state, before->second.header, chain, blobs, raw, reason, &receipts);
     // The hashes are not part of the block. The same payload may come again with the right ones.
     if (header && carried != hashes) return status("INVALID", nullptr, "blob hashes");
     if (!header) {
         refused.emplace(hash, parent);
         return status("INVALID", &parent, reason);
     }
-    blocks.emplace(hash, Block{*header, std::move(state)});
+    blocks.emplace(hash, Block{*header, std::move(state), query_block(*header, raw.size(), std::move(transactions), std::move(receipts))});
     return status("VALID", &hash);
 }
 
@@ -238,6 +252,7 @@ json::object EthEngine::update_forkchoice(const json::array& params, bool amster
     const bool finalized = next_finalized != chosen.finalized;
     chosen = {next, next_safe, next_finalized};
     if (finalized) forget_final();
+    show_head();
     auto out = result(status("VALID", &next));
     if (params.size() == 2 && !params[1].is_null()) {
         // The head stays moved when the attributes are refused.
@@ -246,6 +261,19 @@ json::object EthEngine::update_forkchoice(const json::array& params, bool amster
         out["payloadId"] = start_payload(params[1].get_object());
     }
     return out;
+}
+
+// Adds what follows the shown blocks. After a reorg it starts again.
+void EthEngine::show_head() {
+    static const Accounts none; // No query reads the accounts yet.
+    std::vector<const RpcBlock*> chain_of_head;
+    for (auto it = blocks.find(chosen.head); it != blocks.end() && (!queries || it->first != shown); it = blocks.find(it->second.header.parent))
+        chain_of_head.push_back(&it->second.body);
+    if (chain_of_head.empty()) return;
+    if (chain_of_head.back()->header.parent != shown) queries.reset();
+    if (!queries) queries.emplace(chain, none, &pool);
+    for (const auto* block : chain_of_head | std::views::reverse) queries->add(*block);
+    shown = chosen.head;
 }
 
 // Drops the transactions that cannot run any more on the finalized state.
@@ -348,7 +376,10 @@ std::string EthEngine::answer(std::string_view request) {
         else if (method == "engine_exchangeCapabilities")
             out["result"] = json::array{"engine_newPayloadV5", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4", "engine_getPayloadV6"};
         else if (method == "eth_sendRawTransaction") out["result"] = send_transaction(params);
-        else if (method.starts_with("engine_newPayloadV") || method.starts_with("engine_forkchoiceUpdatedV") ||
+        else if (method == "eth_getTransactionReceipt" || method == "eth_getTransactionByHash" || method == "eth_getLogs") {
+            std::lock_guard lock(mutex);
+            return queries->answer(request);
+        } else if (method.starts_with("engine_newPayloadV") || method.starts_with("engine_forkchoiceUpdatedV") ||
                  method.starts_with("engine_getPayloadV")) throw EngineError{-38005, "Unsupported fork"};
         else fail(-32601, "Method not found");
     } catch (const EngineError& e) {

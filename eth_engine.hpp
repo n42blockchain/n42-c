@@ -1,5 +1,6 @@
 #pragma once
 #include "eth_block.hpp"
+#include "rpc.hpp"
 #include <boost/json.hpp>
 #include <deque>
 #include <map>
@@ -19,6 +20,7 @@ private:
     struct Block {
         EthHeader header;
         std::shared_ptr<const Accounts> state;
+        RpcBlock body;
     };
     std::mutex mutex;
     std::map<codec::Hash, Block> blocks;
@@ -27,6 +29,8 @@ private:
     uint64_t chain;
     EthSchedule blobs;
     Pool pool;
+    std::optional<Rpc> queries; // Over the chain of the head.
+    codec::Hash shown{};        // The last block in it.
     struct Job {
         std::string id;
         codec::Hash parent;
@@ -42,6 +46,7 @@ private:
     boost::json::object get_payload(const boost::json::array& params);
     boost::json::value send_transaction(const boost::json::array& params);
     void forget_final();
+    void show_head();
     // Whether the first block is the second one or an ancestor of it.
     bool leads_to(const codec::Hash& ancestor, codec::Hash hash) const;
 

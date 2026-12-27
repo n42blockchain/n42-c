@@ -408,6 +408,29 @@ struct Reorg {
                             throw std::runtime_error("reorg-storage " + address);
                     }
                 }
+            } else if (type == "assertReceipt" || type == "assertTxStatus") {
+                const bool receipt = type == "assertReceipt";
+                const auto id = "0x" + evmc::hex(evmone::keccak256(*evmc::from_hex(raw(step.at("tx")))));
+                const auto got = call(node, receipt ? "eth_getTransactionReceipt" : "eth_getTransactionByHash", {id}).at("result");
+                const auto block = step.find(receipt ? "block" : "includedIn");
+                bool right = got.is_null() || got.at(receipt ? "transactionHash" : "hash") == id;
+                if (block != step.end()) right = right && !got.is_null() && got.at("blockHash") == hash(*block);
+                else if (receipt) right = got.is_null();
+                else {
+                    const auto status = got.is_null() ? "dropped" : got.at("blockHash").is_null() ? "pending" : "included";
+                    right = right && std::ranges::count(step.at("expect").get<std::vector<std::string>>(), status);
+                }
+                if (!right) throw std::runtime_error("reorg-query " + got.dump() + " for " + step.dump());
+            } else if (type == "assertLogs") {
+                const auto got = call(node, "eth_getLogs", {{{"address", step.at("address")}, {"fromBlock", step.at("fromBlock")},
+                                                             {"toBlock", step.at("toBlock")}}}).at("result");
+                std::vector<std::string> from, want;
+                for (const auto& log : got) {
+                    const std::string block = log.at("blockHash");
+                    if (from.empty() || from.back() != block) from.push_back(block);
+                }
+                for (const auto& label : step.at("blocks")) want.push_back(hash(label));
+                if (from != want) throw std::runtime_error("reorg-logs " + got.dump());
             } else throw test::UnsupportedTestFeature(type);
         }
     }

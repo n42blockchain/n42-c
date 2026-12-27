@@ -1,6 +1,7 @@
 #pragma once
 #include "accounts.hpp"
 #include "eth_header.hpp"
+#include "execution.hpp"
 #include "pool.hpp"
 
 namespace n42 {
@@ -18,7 +19,8 @@ codec::Hash eth_state_root(const Accounts& accounts);
 // A refused block leaves them untouched and names the first rule it breaks.
 // Transaction errors have the names of the Ethereum execution specs.
 std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& parent, uint64_t chain,
-                                          const EthSchedule& schedule, codec::Bytes raw, std::string& reason);
+                                          const EthSchedule& schedule, codec::Bytes raw, std::string& reason,
+                                          std::vector<Receipt>* receipts = nullptr);
 
 SenderState eth_sender(const Accounts& accounts, const Address& address);
 

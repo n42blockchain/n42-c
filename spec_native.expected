@@ -20,9 +20,6 @@ import-only=4 reason=tests with invalidly rlp-encoded blocks are not supported
 tests=27040 passed=26847 failed=0 skipped=193 valid_blocks=28784 invalid_blocks=5972
 skipped=195 reason=network BPO2ToAmsterdamAtTime15k
 tests=27085 passed=26890 failed=0 skipped=195 valid_blocks=28784 invalid_blocks=6017
-skipped=1 reason=assertLogs
-skipped=5 reason=assertReceipt
-skipped=1 reason=assertTxStatus
 skipped=3 reason=network BPO2ToAmsterdamAtTime15k
-tests=86 passed=76 failed=0 skipped=10 valid_blocks=0 invalid_blocks=0
-cases=9a27b8cab94f57a6bc73c08120f327565ca9d2fc7e052099bee87707df661707
+tests=86 passed=83 failed=0 skipped=3 valid_blocks=0 invalid_blocks=0
+cases=045863b50aea89571f4f390a9eef230203db9093e0c02187a0d85d45c020e2f6
