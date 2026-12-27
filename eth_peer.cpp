@@ -567,7 +567,8 @@ struct EthPeers::State {
     // False when the peer has no such block.
     bool fetch(Peer& peer, const Hash& wanted) {
         std::vector<std::pair<EthHeader, Data>> missing;
-        for (auto next = wanted; !node.knows(next);) {
+        const auto last = node.payload(wanted); // From the consensus client. The peer may lack it.
+        for (auto next = last ? last->parent : wanted; !node.knows(next);) {
             auto query = rlp(next);
             append(query, rlp(most_items));
             append(query, rlp(uint64_t(0)));
@@ -600,6 +601,7 @@ struct EthPeers::State {
                 missing.pop_back();
             }
         }
+        if (last) node.import(last->block, false);
         return true;
     }
 

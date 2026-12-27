@@ -378,6 +378,11 @@ std::optional<Hash> EthEngine::wanted() {
     return missing ? std::optional(missing->head) : std::nullopt;
 }
 
+std::optional<EthEngine::Payload> EthEngine::payload(const Hash& hash) {
+    std::lock_guard lock(mutex);
+    return waiting && waiting->hash == hash ? waiting : std::nullopt;
+}
+
 std::shared_ptr<const Accounts> EthEngine::state(const Hash& hash) {
     std::lock_guard lock(mutex);
     return blocks.contains(hash) ? state_of(hash) : nullptr;
@@ -467,15 +472,18 @@ json::object EthEngine::new_payload(const json::array& params, int version) {
         refused.emplace(hash, valid);
         return status("INVALID", &valid, "invalid ancestor");
     }
-    const auto before = blocks.find(parent);
-    if (before == blocks.end()) return status("SYNCING");
-
     append(block, list(body));
     append(block, list({}));
     Data paid_items;
     for (const auto& item : withdrawals) append(paid_items, item);
     if (layout >= EthFork::Shanghai) append(block, list(paid_items));
-    return add_block(before->second.header, hash, list(block), &hashes);
+    block = list(block);
+    const auto before = blocks.find(parent);
+    if (before == blocks.end()) {
+        waiting = {hash, parent, std::move(block)};
+        return status("SYNCING");
+    }
+    return add_block(before->second.header, hash, block, &hashes);
 }
 
 json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Bytes raw, const std::vector<Hash>* blob_hashes) {

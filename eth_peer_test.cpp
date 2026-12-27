@@ -78,6 +78,15 @@ int main() try {
     check(a.add(b.enode()), "dial");
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     check(a.count() == 1 && b.count() == 1, "one connection to each peer");
+    // The consensus client has the last block, and the peer the one before it.
+    const auto late = small_node(), last = small_node();
+    for (unsigned i = 1; i <= 3; ++i) extend(*last, hashes[i - 1], i, "0x1");
+    json::array payload;
+    const auto made = extend(*last, hashes[3], 9, "0x2", &payload);
+    check(call(*late, "engine_newPayloadV5", payload).at("status") == "SYNCING", "unknown parent");
+    choose(*late, made);
+    EthPeers d(*late, "127.0.0.1", 0);
+    check(d.add(address) && soon([&] { return late->network().height == 4; }), "missing ancestors of a payload");
     // A block that nobody has.
     choose(*empty, json::value("0x" + std::string(64, '7')));
     std::this_thread::sleep_for(std::chrono::seconds(1));

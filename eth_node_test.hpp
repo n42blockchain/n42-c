@@ -25,13 +25,16 @@ inline json::value choose(EthEngine& node, const json::value& head, json::value 
 }
 
 // A block of the node on that parent, which pays the amount to one account. It becomes the head.
-inline json::value extend(EthEngine& node, const json::value& parent, unsigned time, std::string_view amount) {
+// `sent` gets the parameters of its payload.
+inline json::value extend(EthEngine& node, const json::value& parent, unsigned time, std::string_view amount, json::array* sent = nullptr) {
     const auto id = choose(node, parent, {{"timestamp", "0x" + Fee(time).str(0, std::ios::hex)}, {"prevRandao", zero},
         {"suggestedFeeRecipient", "0x" + std::string(40, '1')}, {"parentBeaconBlockRoot", zero}, {"slotNumber", "0x" + Fee(time).str(0, std::ios::hex)},
         {"targetGasLimit", "0x1c9c380"}, {"withdrawals", {{{"index", "0x0"}, {"validatorIndex", "0x0"}, {"address", "0x" + std::string(40, 'b')}, {"amount", amount}}}}}).at("payloadId");
     const auto built = call(node, "engine_getPayloadV6", {id});
     const auto& payload = built.at("executionPayload");
-    check(call(node, "engine_newPayloadV5", {payload, json::array{}, zero, built.at("executionRequests")}).at("status") == "VALID", "payload");
+    const json::array params{payload, json::array{}, zero, built.at("executionRequests")};
+    if (sent) *sent = params;
+    check(call(node, "engine_newPayloadV5", params).at("status") == "VALID", "payload");
     check(choose(node, payload.at("blockHash")).at("payloadStatus").at("status") == "VALID", "head");
     return payload.at("blockHash");
 }

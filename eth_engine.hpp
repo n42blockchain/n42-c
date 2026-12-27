@@ -29,6 +29,10 @@ public:
         uint64_t height;
         codec::Hash head;
     };
+    struct Payload { // From the consensus client, without a known parent.
+        codec::Hash hash, parent;
+        codec::Data block;
+    };
     struct Pooled {
         codec::Hash hash;
         unsigned char type;
@@ -48,6 +52,7 @@ private:
     std::map<codec::Hash, codec::Hash> refused; // With the newest valid ancestor.
     Forkchoice chosen;
     std::optional<Forkchoice> missing; // The last one that the consensus client asked for, when its head is unknown.
+    std::optional<Payload> waiting; // The newest one.
     const codec::Hash origin;
     uint64_t chain;
     EthSchedule blobs;
@@ -130,6 +135,7 @@ public:
     bool knows(const codec::Hash& hash);
     std::optional<EthHeader> header(codec::Bytes raw) const { return history.read(raw); } // With the fields of its fork.
     std::optional<codec::Hash> wanted();
+    std::optional<Payload> payload(const codec::Hash& hash);
     // As the last applied update left it.
     Forkchoice forkchoice();
     // The block of that height on the chain of the head.
