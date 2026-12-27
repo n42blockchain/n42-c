@@ -4,6 +4,8 @@
 #include <chrono>
 
 namespace n42 {
+class Feed;
+class History;
 class PeerSocket;
 class Pool;
 class Rpc;
@@ -73,6 +75,11 @@ class ProfileVoter {
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct Executions;
     std::shared_ptr<Executions> executions; // Empty unless share_executions was called.
+    std::shared_ptr<Feed> feed;
+    size_t feed_limit{}; // Transactions in a block.
+    struct Fed;
+    mutable std::shared_ptr<Fed> fed; // The last batch and the block that got it.
+    std::shared_ptr<History> account_history;
     struct BuildContext;
     std::optional<Certificate> history(RoundOne& voter, ReplayVM& vm, std::vector<codec::Data>& blocks,
         std::optional<codec::Hash>& anchor, codec::Data* proof, uint64_t* persisted_view, codec::Data* high = nullptr) const;
@@ -88,6 +95,10 @@ public:
     // Experimental. Execute each block once, recover its senders on that many threads and store its bytes once.
     // Throws except on test chains.
     void share_executions(unsigned threads);
+    // For load tests, after share_executions: blocks take their transactions from the feed, up to `limit` each.
+    void load_from(std::shared_ptr<Feed> source, size_t limit);
+    // After share_executions: each decided block adds what its accounts were before it.
+    void keep_history(std::shared_ptr<History> history);
     struct ExecutionCount { size_t blocks, reused; };
     ExecutionCount execution_count() const;
     void serve(PeerSocket& peer) const;

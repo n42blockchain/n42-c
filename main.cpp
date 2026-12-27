@@ -7,6 +7,8 @@
 #include <unistd.h>
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "feed.hpp"
+#include "history.hpp"
 #include "pool.hpp"
 #include "rpc.hpp"
 #include "http.hpp"
@@ -174,6 +176,20 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     }
     ProfileVoter voter(local, genesis, follow ? nullptr : &pool);
     if (local.bodies) voter.share_executions(threads);
+    // Both need shared executions, which only test chains allow.
+    if (local.bodies && options < argc && std::string_view(argv[options]) == "--feed") {
+        uint16_t door{};
+        size_t limit{};
+        if (options + 2 >= argc || !number(argv[options + 1], door) || !number(argv[options + 2], limit) || !limit) return 1;
+        options += 3;
+        auto feed = std::make_shared<Feed>(door, local.chain_id, zero.limit, threads, 4 * limit);
+        node_log() << "Feed listening on 127.0.0.1:" << feed->port() << '\n';
+        voter.load_from(std::move(feed), limit);
+    }
+    if (local.bodies && options < argc && std::string_view(argv[options]) == "--history") {
+        if (++options == argc) return 1;
+        voter.keep_history(std::make_shared<History>(argv[options++]));
+    }
     const bool fresh = std::string_view(argv[argc - 1]) == "--new";
     if (fresh) --argc;
     uint16_t port{};

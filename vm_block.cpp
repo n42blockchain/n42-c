@@ -7,6 +7,8 @@
 #include "gas.hpp"
 #include "checkpoint.hpp"
 #include "peer.hpp"
+#include "feed.hpp"
+#include "history.hpp"
 #include "pool.hpp"
 #include "rpc.hpp"
 #include "recording.hpp"
@@ -248,6 +250,22 @@ void ProfileVoter::share_executions(unsigned threads) {
     if (!local.bodies) local.bodies = std::make_shared<RoundOne::Bodies>();
 }
 
+struct ProfileVoter::Fed {
+    Hash block;
+    Feed::Batch batch;
+};
+
+void ProfileVoter::load_from(std::shared_ptr<Feed> source, size_t limit) {
+    if (!executions || !source || !limit) throw std::invalid_argument("a feed needs shared executions");
+    feed = std::move(source);
+    feed_limit = limit;
+}
+
+void ProfileVoter::keep_history(std::shared_ptr<History> history) {
+    if (!executions) throw std::invalid_argument("the history needs shared executions");
+    account_history = std::move(history);
+}
+
 ProfileVoter::ExecutionCount ProfileVoter::execution_count() const {
     return executions ? executions->count : ExecutionCount{};
 }
@@ -399,6 +417,9 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     confirmed.senders.clear();
     // Decision files are the durable suffix. A failed snapshot leaves the previous one usable.
     if (cached) {
+        if (account_history && confirmed.height > cached->height)
+            // Both are states before their block, so the changes are those of the block in between.
+            account_history->add(confirmed.height - 1, cached->accounts, confirmed.accounts, executions->threads);
         if (cached.use_count() > 1) {
             cached = std::make_shared<Confirmed>(*cached);
             cached->id = Confirmed::next_id();
@@ -1781,7 +1802,16 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto paid = encode_rewards(rewards);
     std::vector<Data> picked, selected;
     std::vector<Signed> senders;
-    if (pending_pool && batch == Batch::contract_pool && transactions.empty()) {
+    const auto began = std::chrono::steady_clock::now();
+    const bool from_feed = feed && batch == Batch::contract_pool && transactions.empty();
+    if (from_feed) {
+        if (fed && fed->block != parent.hash) feed->give_back(std::move(fed->batch));
+        fed = std::make_shared<Fed>(Fed{{}, feed->take(feed_limit, (64 << 20) - 16384)});
+        picked = std::move(fed->batch.raw);
+        senders = std::move(fed->batch.senders);
+        transactions = picked;
+        batch = Batch::exact; // The execution checks each transaction.
+    } else if (pending_pool && batch == Batch::contract_pool && transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
         auto state = [&](const Address& address) { return sender_state(build.vm->accounts, address); };
         std::unique_lock<StateLock> guard;
@@ -1883,10 +1913,12 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
                     rest.push_back(transactions[i]);
                     continue;
                 }
+                if (from_feed) continue;
                 const auto tx = decode_transaction(transactions[i], local.chain_id, h.limit);
                 if (senders.insert(recover_sender(*tx).value()).second) pending_pool->erase(keccak(transactions[i]));
             }
             if (guard) guard.unlock();
+            fed.reset();
             node_log() << "Pool block failed execution, proposing " << rest.size() << " of " << transactions.size()
                        << " transactions view=" << current << '\n';
             return build_block(current, commit_qc, h.time, rest, sign, Batch::exact, tip_qc, peers);
@@ -1901,6 +1933,13 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         auto sealed = block_header(block).value();
         executions->keep(std::make_shared<Executions::One>(Executions::One{std::move(sealed), block,
             std::move(build.vm->accounts), std::move(build.vm->state), std::move(done->receipts), std::move(after)}));
+    }
+    if (from_feed) {
+        fed->block = block_header(block).value().hash;
+        fed->batch = {std::move(picked), std::move(senders)};
+        node_log() << "Fed block view=" << current << " height=" << h.number << " transactions=" << fed->batch.raw.size()
+                   << " bytes=" << block.size() << " build_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - began).count() << '\n';
     }
     return block;
 }

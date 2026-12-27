@@ -400,6 +400,11 @@ The local four-seat `profile_voting` test launches two CLI processes on fresh sc
 - Senders of a new block are recovered on up to `THREADS` threads, once per transaction in the voter. The pool still recovers its own on admission.
 - The transaction root is computed beside that recovery, and the receipts root and the bloom beside the state changes, on one more thread each.
 - The logs bloom, and the leaf hashes, whole 2,048-slot twigs and account encodings of the state, are computed on up to `THREADS` threads. The map updates stay on one. The result does not depend on the number.
+
+For load tests two more options can follow it, in this order. Both need `--share-executions`.
+
+- `--feed PORT COUNT` listens on 127.0.0.1 for frames of transactions from one program. Blocks take whole frames in the order in which they came, up to `COUNT` transactions each, and the pool is not asked. The node recovers every sender itself before it proposes. `feed.hpp` describes the frames and the answers. A transaction that the execution refuses is left out and lost.
+- `--history FILE` creates `FILE` and appends the nonce and balance that each account had before every decided block that changed it. A thread of its own writes and syncs it, and logs `History height=N accounts=M`. `History::before` in `history.hpp` reads it. The history of a block follows the decision on its child. It ends at a gap in the heights, for example after a catch-up.
 - The bytes of a block are synced once to `body-HASH`, named by their Keccak hash. Only then is the vote record or decision that names the hash synced. A record whose body is missing or damaged refuses the start. Without the option, records hold the bytes as before, and both forms are always read. Keep the `body-*` files when copying a directory. The bodies of locked blocks that lost their branch are not removed.
 
 `ctest --test-dir build/vm -R '^shared_work$'` compares this voter with a plain one over transfers, a contract, a replaced branch, restarts and crashes around the two writes.

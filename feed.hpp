@@ -1,0 +1,55 @@
+#pragma once
+#include "transaction.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+namespace n42 {
+// Takes transactions in bulk from one local program, for load tests. They keep the order in which they came and never
+// enter the pool. A frame is its length and its number of transactions (u32 each), a head of 36 bytes that isn't used,
+// the transactions, each after its length (u16), and 65 bytes that aren't used either. Each frame is answered in its
+// turn with the number of transactions taken and refused (u32 each), once it has room and every sender is recovered.
+// All numbers are little endian.
+class Feed {
+public:
+    struct Batch {
+        std::vector<codec::Data> raw;
+        std::vector<Signed> senders;
+    };
+    // Listens on 127.0.0.1. It reads on while it holds fewer than `room` transactions.
+    Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned threads, size_t room);
+    ~Feed();
+    uint16_t port() const { return bound; }
+    // Whole frames, the oldest first, up to that many transactions and encoded bytes.
+    Batch take(size_t count, size_t bytes);
+    // The block that got a batch did not become the parent of the next one.
+    void give_back(Batch&& batch);
+
+private:
+    struct Frame {
+        codec::Data bytes;
+        uint32_t count{};
+        Batch batch{};
+        size_t size{};
+        bool ready{};
+    };
+    bool read(int fd);
+    void recover();
+    bool decode(Frame& frame) const;
+
+    uint64_t chain, gas_limit;
+    size_t room;
+    int listener{-1}, peer{-1};
+    uint16_t bound{};
+    bool closing{};
+    size_t held{}, begun{}, answered{}; // The last two are places in `frames`.
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::shared_ptr<Frame>> frames;
+    std::vector<std::thread> threads;
+};
+}

@@ -1,10 +1,14 @@
 // A voter that shares executions and bodies must act like one that does neither.
 #include "block_zero.hpp"
+#include "feed.hpp"
 #include "genesis.hpp"
+#include "rpc.hpp"
+#include "history.hpp"
 #include "seal.hpp"
 #include "transaction.hpp"
 #include "vm_block.hpp"
 #include <algorithm>
+#include <arpa/inet.h>
 #include <blst.h>
 #include <boost/algorithm/hex.hpp>
 #include <boost/json.hpp>
@@ -270,6 +274,94 @@ int main(int, char** argv) {
         ProfileVoter without(seat, genesis);
         without.share_executions(1);
         CHECK(!without.recover() && !without.reserve_timeout(view) && !seat.height());
+    }
+
+    // Blocks from the feed, and the history of their accounts.
+    {
+        fs::copy(plain_seat.directory, root / "fed");
+        ProfileVoter voter(RoundOne{root / "fed", chain, zero.hash, own}, genesis);
+        bool refused = false;
+        try { voter.load_from(std::make_shared<Feed>(0, chain, zero.limit, 1, 1), 1); } catch (const std::invalid_argument&) { refused = true; }
+        CHECK(refused);
+        voter.share_executions(2);
+        auto door = std::make_shared<Feed>(0, chain, zero.limit, 2, 41);
+        voter.load_from(door, 41);
+        voter.keep_history(std::make_shared<History>(root / "history"));
+        CHECK(voter.recover()); // Else the first decision only gives the state to compare the next one with.
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons(door->port());
+        const timeval limit{5, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+        CHECK(!connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address));
+        auto give = [&](const std::vector<Data>& list) {
+            Data frame(8 + 36);
+            for (const auto& raw : list) {
+                frame.push_back(raw.size() & 255);
+                frame.push_back(raw.size() >> 8);
+                append(frame, raw);
+            }
+            frame.resize(frame.size() + 65);
+            const auto length = frame.size() - 8;
+            for (int i = 0; i < 4; ++i) frame[i] = length >> (8 * i);
+            frame[4] = list.size();
+            return write(fd, frame.data(), frame.size()) == ssize_t(frame.size());
+        };
+        auto answers = [&](unsigned char taken, unsigned char refused) {
+            std::array<unsigned char, 8> bytes;
+            return recv(fd, bytes.data(), bytes.size(), MSG_WAITALL) == 8 &&
+                bytes == std::array<unsigned char, 8>{taken, 0, 0, 0, refused};
+        };
+        auto list = transfers(3, 64);
+        list[0] = transaction(0, 4, Address{64}, 300'000);
+        auto with_junk = list;
+        with_junk.insert(with_junk.begin() + 7, Data{1, 2, 3});
+        // The second of these has a gap in the nonces, which only the execution can see. One more frame waits for room.
+        const std::vector<Data> next{transaction(2, 4, Address{65}, 300'000), transaction(1, 9, Address{65}, 300'000)};
+        CHECK(give(with_junk) && answers(40, 1) && give(next) && answers(2, 0));
+        CHECK(give({transaction(3, 4, Address{66}, 300'000)}));
+        auto feed_block = [&] { return voter.build_block(view, proof, now, {}, sign, ProfileVoter::Batch::contract_pool); };
+        const auto lost = feed_block();
+        CHECK(lost && lost == plain.build_block(view, proof, now, list, sign, ProfileVoter::Batch::exact));
+        CHECK(answers(1, 0));
+        // That block found no votes, so the next one on its parent has the same transactions.
+        now += 8;
+        ++view;
+        auto decide = [&](const Data& block) {
+            const auto id = block_header(block)->hash;
+            const auto commit = certificate(VotePhase::commit, id, view);
+            if (!voter.reserve(block, view, view, proof, proposal(block, view), now) ||
+                !voter.reserve_commit(view, certificate(VotePhase::prepare, id, view), block) ||
+                voter.enter_commit(view, commit, block) != view + 1) return false;
+            proof = commit;
+            now += 8;
+            ++view;
+            return true;
+        };
+        auto again = feed_block();
+        CHECK(again && again == plain.build_block(view, proof, now, list, sign, ProfileVoter::Batch::exact) && decide(*again));
+        auto rest = feed_block();
+        CHECK(rest && rpc_block(*rest)->transactions == std::vector<Data>({next[0], transaction(3, 4, Address{66}, 300'000)}));
+        CHECK(decide(*rest));
+        auto empty = feed_block(); // The decision on a child completes the history of its parent.
+        CHECK(empty && rpc_block(*empty)->transactions.empty() && decide(*empty));
+        close(fd);
+        door.reset();
+        voter.keep_history({}); // Writes what is left.
+        const auto from = block_header(*again)->number;
+        const auto sender = recover_sender(*decode_transaction(list[2], chain, zero.limit)).value();
+        const auto was = [&](const Address& address, uint64_t height) { return History::before(root / "history", address, height); };
+        CHECK(was(sender, from)->nonce == 3 && was(sender, from + 1)->nonce == 4 && !was(sender, from + 2));
+        CHECK(was(sender, from)->balance > was(sender, from + 1)->balance);
+        CHECK(was(Address{64, 2}, from) == History::Entry{} && !was(Address{64, 2}, from + 1));
+        refused = false;
+        try { was(sender, 1); } catch (const std::out_of_range&) { refused = true; }
+        CHECK(refused);
+        refused = false;
+        try { History twice(root / "history"); } catch (const std::runtime_error&) { refused = true; }
+        CHECK(refused);
     }
 
     // Never on a chain with real seats.
