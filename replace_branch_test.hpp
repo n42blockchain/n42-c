@@ -240,8 +240,39 @@
             CHECK(voter.catch_up(sources, stream) && stream == 15);
             for (int at = 0; at < 4; ++at) CHECK(sides[at]->disconnected == (at == 2));
             CHECK(sides[2]->drop_details().find("rule=catch-up") != std::string::npos && voter.recover()->block == id);
+            // The next TC names the PrepareQC of the tip, of which this voter has only the CommitQC.
+            auto jump = voter.handle_gossip(all[4], [](const Hash&) { return Data{}; }, 31, zero.time + 32, {});
+            CHECK(jump && jump->view == 40);
             for (auto& pair : links) for (int fd : pair) close(fd);
           }
+        }
+        // This voter holds the PrepareQC and missed the Decide. A TC of those who got it names the CommitQC.
+        for (bool notice : {true, false}) for (bool serves : {true, false}) {
+            const auto decided = timeout(31, final);
+            Data share(17);
+            share[0] = 5;
+            share[5] = 40;
+            share[13] = final.size();
+            append(share, final);
+            append(share, Data{3, 0, 0, 0, 96, 0, 0, 0});
+            secret = keys[3];
+            append(share, sign(vote_message(VotePhase::timeout, 7742, zero.hash, 40, {})));
+            append(share, Data{static_cast<unsigned char>(decided.size()), static_cast<unsigned char>(decided.size() >> 8), 0, 0});
+            append(share, decided);
+            share[1] = (share.size() - 5) & 255;
+            share[2] = (share.size() - 5) >> 8;
+            auto member = seat(2, "undecided-" + std::to_string(2 * notice + serves));
+            CHECK(fs::create_directory(member.directory) && member.initialize({}));
+            ProfileVoter voter(member, chain);
+            CHECK(voter.adopt_prepare(20, high, rival) && voter.adopt_prepare(30, prepared, child));
+            auto jump = voter.handle_gossip(notice ? new_view(40, decided) : encode_consensus_gossip(share),
+                [&](const Hash&) { return serves ? child : Data{}; }, 31, zero.time + 32, {});
+            if (!jump || jump->view != 40 || !jump->vote.empty()) {
+                std::cerr << "Undecided tip " << notice << ' ' << serves << " refused\n";
+                return 1;
+            }
+            // Only a Decide publishes the block, and the lock stays.
+            CHECK(voter.recover()->block == zero.hash && voter.reserve_timeout(40)->high_qc == prepared);
         }
         // No source is ahead, so the catch-up brings nothing. More such certificates come, and the voter still votes.
         auto member = seat(2, "gap-vote");

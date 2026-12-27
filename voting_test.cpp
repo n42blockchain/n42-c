@@ -3476,7 +3476,7 @@ int main(int argc, char** argv) {
                 CHECK(follower().recover().value().block == h.hash);
                 CHECK(!follower().enter_commit(29, decision, block));
                 CHECK(follower().reserve_timeout(30).value().high_qc == decision);
-                CHECK(!voter().enter_timeout(20, next->tc, block)); // Not yet decided here.
+                CHECK(voter().enter_timeout(20, next->tc, block) == 30); // Not yet decided here.
                 CHECK(voter().recover().value().block == parent.hash);
                 auto damaged = next->tc;
                 damaged.back() ^= 1;
