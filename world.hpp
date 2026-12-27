@@ -55,7 +55,7 @@ inline evmone::state::BlockInfo block_info(const Header& h, uint64_t chain, cons
     block.coinbase = std::bit_cast<evmc::address>(h.maker);
     block.chain_id = chain;
     block.base_fee = uint64_t(h.fee);
-    block.blob_base_fee = 1;
+    block.blob_base_fee = word(rules.blob_fee);
     block.parent_hash = std::bit_cast<evmc::bytes32>(h.parent);
     block.parent_beacon_block_root = std::bit_cast<evmc::bytes32>(h.evidence_root);
     return block;

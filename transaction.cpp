@@ -74,6 +74,14 @@ static bool access_list(Bytes& input, Transaction& tx) {
     return true;
 }
 
+static bool blob_hashes(Bytes& input, Transaction& tx) {
+    auto entries = take(input, true);
+    if (!entries || entries->empty()) return false;
+    while (!entries->empty())
+        if (!fixed(*entries, tx.blobs.emplace_back())) return false;
+    return true;
+}
+
 static bool authorizations(Bytes& input, Transaction& tx) {
     auto entries = take(input, true);
     if (!entries || entries->empty()) return false;
@@ -86,12 +94,12 @@ static bool authorizations(Bytes& input, Transaction& tx) {
     return true;
 }
 
-std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_t block_limit) {
+std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_t block_limit, bool blobs) {
     if (raw.empty()) return {};
     Transaction tx{};
     if (raw.front() < 0xc0) {
         tx.type = raw.front();
-        if (tx.type != 1 && tx.type != 2 && tx.type != 4) return {};
+        if (tx.type != 1 && tx.type != 2 && tx.type != 4 && !(blobs && tx.type == 3)) return {};
         raw = raw.subspan(1);
     }
     auto fields = take(raw, true);
@@ -111,6 +119,7 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
     auto data = take(f);
     if (!data || (!tx.to && data->size() > 131072)) return {};
     if (tx.type && !access_list(f, tx)) return {};
+    if (tx.type == 3 && (!tx.to || !integer(f, tx.blob_fee) || !blob_hashes(f, tx))) return {};
     if (tx.type == 4 && (!tx.to || !authorizations(f, tx))) return {};
 
     const auto unsigned_fields = fields->first(fields->size() - f.size());

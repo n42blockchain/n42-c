@@ -10,8 +10,9 @@ namespace vmstate = evmone::state;
 
 std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
                                         std::string* reason, evmc_vm* tracer, const BlockRules& rules) {
-    auto tx = decode_transaction(raw, chain, h.limit);
-    if (!tx || h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit) return {};
+    auto tx = decode_transaction(raw, chain, h.limit, rules.blob_limit);
+    if (!tx || h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit ||
+        gas.blob > rules.blob_limit) return {};
     auto sender = recover_sender(*tx);
     if (!sender) return {};
 
@@ -35,10 +36,13 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
         input.authorization_list.push_back({word(a.chain), std::bit_cast<evmc::address>(a.address),
                                             a.nonce, a.parity, word(a.r), word(a.s)});
 
+    input.max_blob_gas_price = word(tx->blob_fee);
+    for (const auto& hash : tx->blobs) input.blob_hashes.push_back(std::bit_cast<evmc::bytes32>(hash));
+
     WorldView view(accounts, h);
     auto block = block_info(h, chain, rules);
     auto check = vmstate::validate_transaction(view, block, input, EVMC_AMSTERDAM,
-                                              h.limit - gas.regular, h.limit - gas.state, 0);
+                                              h.limit - gas.regular, h.limit - gas.state, rules.blob_limit - gas.blob);
     auto props = std::get_if<vmstate::TransactionProperties>(&check);
     if (!props) {
         if (reason) *reason = std::get<std::error_code>(check).message();
@@ -57,6 +61,7 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
     gas.paid += result.gas_used;
     gas.regular += result.block_gas_used - result.state_gas_used;
     gas.state += result.state_gas_used;
+    gas.blob += input.blob_gas_used();
     Receipt receipt{result.status == EVMC_SUCCESS, gas.paid, {}};
     for (const auto& log : result.logs) {
         auto& entry = receipt.logs.emplace_back();

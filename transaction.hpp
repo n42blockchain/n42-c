@@ -21,11 +21,14 @@ struct Transaction {
     codec::Data data;
     std::vector<std::pair<Address, std::vector<codec::Hash>>> access;
     std::vector<Authorization> authorizations;
+    Fee blob_fee;
+    std::vector<codec::Hash> blobs; // Versioned hashes.
 };
 
 std::optional<Address> recover_authority(const Authorization& a);
 std::optional<Address> recover_sender(const Transaction& tx);
 
 // Decode the signed envelope and check C1-C6 shape and limits. Signatures are not verified.
-std::optional<Transaction> decode_transaction(codec::Bytes raw, uint64_t chain, uint64_t block_limit);
+// Blob transactions are refused unless allowed.
+std::optional<Transaction> decode_transaction(codec::Bytes raw, uint64_t chain, uint64_t block_limit, bool blobs = false);
 }

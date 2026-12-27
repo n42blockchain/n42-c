@@ -51,8 +51,11 @@ inline Header header(const eth::BlockInfo& b) {
     return h;
 }
 
-inline BlockRules rules(const eth::BlockInfo& b) {
-    return {b.slot_number, std::bit_cast<codec::Hash>(b.prev_randao), true};
+inline BlockRules rules(const eth::BlockInfo& b, const eth::BlobParams& blobs) {
+    BlockRules result{b.slot_number, std::bit_cast<codec::Hash>(b.prev_randao), true, eth::max_blob_gas_per_block(blobs)};
+    const auto fee = b.blob_base_fee.value();
+    import_bits(result.blob_fee, &fee[0], &fee[0] + 4, 64, false);
+    return result;
 }
 
 inline std::optional<Receipt> execute(Accounts& accounts, TransferGas& gas, const Header& h,
@@ -79,10 +82,9 @@ inline void run(const test::StateTransitionTest& t) {
         for (auto& e : c.expectations) {
             if (!e.txbytes) throw test::UnsupportedTestFeature("missing signed bytes");
             auto& raw = *e.txbytes;
-            if (!raw.empty() && raw.front() == 3) throw test::UnsupportedTestFeature("blob");
             auto accounts = load(t.pre_state);
             TransferGas gas;
-            auto r = execute(accounts, gas, h, c.block.chain_id, raw, rules(c.block));
+            auto r = execute(accounts, gas, h, c.block.chain_id, raw, rules(c.block, test::get_blob_params(c.rev, t.blob_schedule)));
             if (bool(r) != e.exception.empty()) throw std::runtime_error(r ? "accepted" : "rejected");
             if (root(accounts) != e.state_hash) throw std::runtime_error("state");
             if (test::logs_hash(r ? logs(*r) : std::vector<eth::Log>{}) != e.logs_hash)
@@ -105,8 +107,9 @@ inline void run(const test::BlockchainTest& t) {
         if (bi.parent_hash != parent) throw test::UnsupportedTestFeature("nonlinear parent");
         if (!bi.withdrawals.empty() || !bi.ommers.empty()) throw test::UnsupportedTestFeature("rewards");
         auto h = header(bi);
+        const auto rule = rules(bi, test::get_blob_params(t.network, t.blob_schedule, bi.timestamp));
         auto staged = accounts;
-        if (!run_system_calls(staged, h, bi.chain_id, nullptr, {}, rules(bi))) throw std::runtime_error("pre-call");
+        if (!run_system_calls(staged, h, bi.chain_id, nullptr, {}, rule)) throw std::runtime_error("pre-call");
         TransferGas gas;
         std::vector<eth::TransactionReceipt> receipts;
         std::vector<Receipt> results;
@@ -121,8 +124,7 @@ inline void run(const test::BlockchainTest& t) {
                 if (!codec::take(txs, true)) throw std::runtime_error("legacy");
                 bytes = bytes.first(bytes.size() - txs.size());
             } else bytes = codec::take(txs).value();
-            if (!bytes.empty() && bytes.front() == 3) throw test::UnsupportedTestFeature("blob");
-            auto r = execute(staged, gas, h, bi.chain_id, bytes, rules(bi));
+            auto r = execute(staged, gas, h, bi.chain_id, bytes, rule);
             if (!r) {
                 if (!invalid_tx) throw std::runtime_error("rejected");
                 rejected = true;
@@ -141,7 +143,7 @@ inline void run(const test::BlockchainTest& t) {
             continue;
         }
         codec::Hash requests{};
-        bool success = run_system_calls(staged, h, bi.chain_id, &requests, results, rules(bi));
+        bool success = run_system_calls(staged, h, bi.chain_id, &requests, results, rule);
         if (invalid_call) {
             if (success) throw std::runtime_error("accepted-system-call");
             continue;
@@ -150,6 +152,7 @@ inline void run(const test::BlockchainTest& t) {
         bool matches = std::max(gas.regular, gas.state) == uint64_t(expected.gas_used);
         if (matches == invalid_gas) throw std::runtime_error("gas");
         if (invalid_gas) continue;
+        if (gas.blob != expected.blob_gas_used) throw std::runtime_error("blob-gas");
         if (requests != std::bit_cast<codec::Hash>(expected.requests_hash)) throw std::runtime_error("requests");
         if (!std::ranges::equal(logs_bloom(results), expected.logs_bloom.bytes)) throw std::runtime_error("bloom");
         if (eth::mpt_hash(receipts) != expected.receipts_root) throw std::runtime_error("receipts");

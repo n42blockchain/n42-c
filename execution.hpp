@@ -15,6 +15,8 @@ struct BlockRules {
     std::optional<uint64_t> slot; // The block number unless given.
     codec::Hash prev_randao{};
     bool builder_requests{};      // EIP-8282.
+    uint64_t blob_limit{};        // Blob gas of a block. Blob transactions are refused at zero.
+    Fee blob_fee{1};
 };
 
 struct Log {

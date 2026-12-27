@@ -38,7 +38,7 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
         host.context.block_gas_limit = h.limit;
         host.context.chain_id = evmc::bytes32{chain};
         host.context.block_base_fee = intx::be::store<evmc::bytes32>(word(h.fee));
-        host.context.blob_base_fee = evmc::bytes32{1};
+        host.context.blob_base_fee = intx::be::store<evmc::bytes32>(*block.blob_base_fee);
         evmc_message msg{};
         msg.sender = SYSTEM_ADDRESS;
         msg.recipient = msg.code_address = address;
