@@ -165,6 +165,7 @@ static int import_history(const std::string& directory) {
     std::cout << logs_seen << " logs in traces, " << simulated << " blocks simulated\n";
     // Only a test network lets anybody build blocks.
     if (ask("testing_commitBlockV1", "[{},[]]").at("error").at("code") != -32601) return 1;
+    if (ask("", "[]").at("error").at("code") != -32601) return 1;
     node->open_admin = true;
     node->answer(read_file(directory + "/headfcu.json"));
     return run_scripts(*node, directory);

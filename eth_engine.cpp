@@ -1039,7 +1039,7 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
             "engine_getPayloadV1", "engine_getPayloadV2", "engine_getPayloadV3", "engine_getPayloadV4", "engine_getPayloadV5", "engine_getPayloadV6"};
         if (peers && (method == "net_peerCount" || (method == "admin_addPeer" && (trusted || open_admin)))) out["result"] = peers(method, params);
         else if (!trusted && method.starts_with("engine_")) fail(-32601, "Method not found");
-        else if (const int version = method.back() - '0'; std::ranges::count(calls, method)) {
+        else if (const int version = method.empty() ? 0 : method.back() - '0'; std::ranges::count(calls, method)) {
             if (method.starts_with("engine_newPayload")) out["result"] = new_payload(params, version);
             else if (method.starts_with("engine_forkchoice")) out["result"] = update_forkchoice(params, version);
             else out["result"] = get_payload(params, version);
