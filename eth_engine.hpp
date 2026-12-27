@@ -9,7 +9,7 @@
 #include <string>
 
 namespace n42 {
-// The Engine API for Amsterdam payloads: JSON-RPC text in, JSON-RPC text out. Every known block keeps its state in memory.
+// The Engine API for Amsterdam payloads: JSON-RPC text in, JSON-RPC text out. It keeps every known block in memory.
 class EthEngine {
 public:
     struct Forkchoice {
@@ -19,7 +19,8 @@ public:
 private:
     struct Block {
         EthHeader header;
-        std::shared_ptr<const Accounts> state;
+        std::shared_ptr<const Accounts> state; // Null when it is not kept.
+        Undo changes; // From the state of the parent to this one.
         RpcBlock body;
     };
     std::mutex mutex;
@@ -32,6 +33,7 @@ private:
     Accounts current;           // Those of the head, for the queries.
     std::optional<Rpc> queries; // Over the chain of the head.
     codec::Hash shown{};        // The last block in it.
+    std::deque<codec::Hash> kept; // The blocks with a state besides genesis, oldest first.
     struct Job {
         std::string id;
         codec::Hash parent;
@@ -47,8 +49,11 @@ private:
     boost::json::object get_payload(const boost::json::array& params);
     boost::json::value send_transaction(const boost::json::array& params);
     // Runs a block after a known parent and keeps it. The hashes are those of its blobs, when the caller names them.
-    boost::json::object add_block(const Block& parent, const codec::Hash& hash, codec::Bytes raw,
+    boost::json::object add_block(const EthHeader& parent, const codec::Hash& hash, codec::Bytes raw,
                                   const std::vector<codec::Hash>* blob_hashes);
+    // Of a known block. Made again from the changes when it is not kept.
+    std::shared_ptr<const Accounts> state_of(const codec::Hash& hash);
+    std::shared_ptr<const Accounts> keep(const codec::Hash& hash, std::shared_ptr<const Accounts> state);
     void forget_final();
     void show_head();
     // Whether the first block is the second one or an ancestor of it.

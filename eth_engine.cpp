@@ -156,7 +156,7 @@ static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo 
 
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule)
   : chosen{genesis.hash, {}, {}}, chain(id), blobs(std::move(schedule)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
-    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), query_block(genesis, 0, {}, {}, 0)});
+    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, 0, {}, {}, 0)});
     show_head();
 }
 
@@ -175,8 +175,29 @@ std::optional<EthHeader> EthEngine::canonical(uint64_t number) {
 
 std::shared_ptr<const Accounts> EthEngine::state(const Hash& hash) {
     std::lock_guard lock(mutex);
-    const auto it = blocks.find(hash);
-    return it == blocks.end() ? nullptr : it->second.state;
+    return blocks.contains(hash) ? state_of(hash) : nullptr;
+}
+
+std::shared_ptr<const Accounts> EthEngine::state_of(const Hash& hash) {
+    std::vector<const Undo*> later;
+    const auto* block = &blocks.at(hash);
+    for (; !block->state; block = &blocks.at(block->header.parent)) later.push_back(&block->changes);
+    if (later.empty()) return block->state;
+    std::ranges::reverse(later);
+    auto changed = block->state->before(later);
+    for (const auto* changes : later) for (const auto& entry : *changes) changed.find(entry.first);
+    auto out = std::make_shared<Accounts>(*block->state);
+    changed.commit_to(*out);
+    return keep(hash, std::move(out));
+}
+
+std::shared_ptr<const Accounts> EthEngine::keep(const Hash& hash, std::shared_ptr<const Accounts> state) {
+    if (kept.size() == 16) {
+        blocks.at(kept.front()).state.reset();
+        kept.pop_front();
+    }
+    kept.push_back(hash);
+    return blocks.at(hash).state = std::move(state);
 }
 
 bool EthEngine::leads_to(const Hash& ancestor, Hash hash) const {
@@ -235,17 +256,18 @@ json::object EthEngine::new_payload(const json::array& params) {
     Data paid_items;
     for (const auto& item : withdrawals) append(paid_items, item);
     append(block, list(paid_items));
-    return add_block(before->second, hash, list(block), &hashes);
+    return add_block(before->second.header, hash, list(block), &hashes);
 }
 
-json::object EthEngine::add_block(const Block& parent, const Hash& hash, Bytes raw, const std::vector<Hash>* blob_hashes) {
-    auto state = std::make_shared<Accounts>(*parent.state);
+json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Bytes raw, const std::vector<Hash>* blob_hashes) {
+    const auto before = state_of(parent.hash);
+    auto state = std::make_shared<Accounts>(*before);
     std::string reason;
     EthBody body;
-    const auto header = import_eth_block(*state, parent.header, chain, blobs, raw, reason, &body);
+    const auto header = import_eth_block(*state, parent, chain, blobs, raw, reason, &body);
     if (!header) {
-        refused.emplace(hash, parent.header.hash);
-        return status("INVALID", &parent.header.hash, reason);
+        refused.emplace(hash, parent.hash);
+        return status("INVALID", &parent.hash, reason);
     }
     std::vector<Hash> carried;
     for (const auto& one : body.transactions) {
@@ -255,8 +277,9 @@ json::object EthEngine::add_block(const Block& parent, const Hash& hash, Bytes r
     }
     // The hashes are not part of the block. The same payload may come again with the right ones.
     if (blob_hashes && carried != *blob_hashes) return status("INVALID", nullptr, "blob hashes");
-    auto stored = query_block(*header, raw.size(), std::move(body), undo(*parent.state, *state), eth_blob_fee(blobs, *header));
-    blocks.emplace(hash, Block{*header, std::move(state), std::move(stored)});
+    auto stored = query_block(*header, raw.size(), std::move(body), undo(*before, *state), eth_blob_fee(blobs, *header));
+    blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before), std::move(stored)});
+    keep(hash, std::move(state));
     return status("VALID", &hash);
 }
 
@@ -272,7 +295,7 @@ std::string EthEngine::import(Bytes raw) {
     if (blocks.contains(header->hash)) return {};
     const auto parent = blocks.find(header->parent);
     if (parent == blocks.end()) return "unknown parent";
-    const auto result = add_block(parent->second, header->hash, raw, nullptr);
+    const auto result = add_block(parent->second.header, header->hash, raw, nullptr);
     if (result.at("status") != "VALID") return std::string(result.at("validationError").get_string());
     if (header->number > blocks.at(chosen.head).header.number) {
         chosen.head = header->hash;
@@ -319,7 +342,7 @@ void EthEngine::show_head() {
     if (!chain_of_head.empty()) {
         if (chain_of_head.back()->header.parent != shown) queries.reset();
         if (!queries) queries.emplace(chain, current, &pool);
-        current = *blocks.at(chosen.head).state;
+        current = *state_of(chosen.head);
         for (const auto* block : chain_of_head | std::views::reverse) queries->add(*block);
         shown = chosen.head;
     }
@@ -332,10 +355,10 @@ void EthEngine::show_head() {
 
 // Drops the transactions that cannot run any more on the finalized state.
 void EthEngine::forget_final() {
-    const auto it = blocks.find(chosen.finalized);
-    if (it == blocks.end()) return;
+    if (!blocks.contains(chosen.finalized)) return;
+    const auto state = state_of(chosen.finalized);
     std::map<Address, SenderState> senders;
-    for (const auto& entry : pool.list(SIZE_MAX, SIZE_MAX)) senders.try_emplace(entry.sender, eth_sender(*it->second.state, entry.sender));
+    for (const auto& entry : pool.list(SIZE_MAX, SIZE_MAX)) senders.try_emplace(entry.sender, eth_sender(*state, entry.sender));
     const std::vector<std::pair<Address, SenderState>> changes(senders.begin(), senders.end());
     pool.advance(changes);
 }
@@ -375,7 +398,7 @@ json::object EthEngine::get_payload(const json::array& params) {
     Data paid;
     for (const auto& item : withdrawals) append(paid, item);
     const auto& parent = blocks.at(job->parent);
-    const auto built = build_eth_block(*parent.state, parent.header, chain, blobs, job->values, paid, pool);
+    const auto built = build_eth_block(*state_of(job->parent), parent.header, chain, blobs, job->values, paid, pool);
     const auto& h = built.header;
     json::array transactions, requests;
     for (const auto& raw : built.transactions) transactions.push_back(json::string(hex(raw)));
@@ -399,10 +422,10 @@ json::value EthEngine::send_transaction(const json::array& params) {
     if (params.size() != 1) invalid("expected a transaction");
     const auto raw = bytes(params[0]);
     std::lock_guard lock(mutex);
-    const auto& head = blocks.at(chosen.head);
-    const auto fee = next_fee(head.header.fee, head.header.used, head.header.limit);
+    const auto& head = blocks.at(chosen.head).header;
+    const auto fee = next_fee(head.fee, head.used, head.limit);
     if (!fee) throw EngineError{-32603, "base fee"};
-    const auto result = pool.add(raw, [&](const Address& a) { return eth_sender(*head.state, a); }, *fee);
+    const auto result = pool.add(raw, [&](const Address& a) { return eth_sender(current, a); }, *fee);
     if (result != PoolResult::added) throw EngineError{-32000, pool_reasons[static_cast<size_t>(result)]};
     return json::string(hex(keccak(raw)));
 }
