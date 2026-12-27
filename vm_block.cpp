@@ -469,17 +469,37 @@ static bool relevant_new_view(Bytes bare, uint64_t current, uint64_t highest, si
     return read_field(tail, high_qc) && high_qc.size() >= 8 && load_little_u64(high_qc.data()) > highest;
 }
 
-// The bearer of such a certificate is not at fault, unless the last catch-up brought no block.
-bool ProfileVoter::excuse_gap() const {
-    if (!std::exchange(gap, false)) return false;
-    const auto height = local.height();
-    if (!height || (gap_height && *gap_height >= *height)) return false;
+// The bearer of a verified certificate is not at fault when its block is above a gap here, or when it refuses the
+// block. Leave the view loop to catch up.
+bool ProfileVoter::excuse_gap(const PeerSocket* bearer) const {
+    auto view = std::exchange(gap, 0);
+    const auto missed = std::exchange(unfetched, 0);
+    if (!view && bearer && bearer->lookup_refused) view = missed;
+    const auto height = view ? local.height() : std::nullopt;
+    if (!height) return false;
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    if (gap_height == height && now < gap_until) return true;
+    gap_wait = gap_height == height ? std::min<milliseconds>(2 * gap_wait, seconds(8)) : seconds(1);
     gap_height = height;
-    return behind_ = true;
+    gap_until = now + gap_wait;
+    behind_ = true;
+    node_log() << "Certificate above a gap view=" << view << " height=" << *height;
+    if (bearer) std::cerr << " route=" << bearer->route;
+    std::cerr << '\n';
+    return true;
+}
+
+// The last catch-up at this height is recent. Stay in the view loop and go on without the message.
+bool ProfileVoter::skip_gap(const PeerSocket* bearer) const {
+    if (!gap && !(unfetched && bearer && bearer->lookup_refused)) return false;
+    if (!gap_height || gap_height != local.height() || std::chrono::steady_clock::now() >= gap_until) return false;
+    gap = unfetched = 0;
+    return true;
 }
 
 std::nullopt_t ProfileVoter::drop_route(PeerSocket* peer) const {
-    if (!excuse_gap() && peer) peer->drop("consensus");
+    if (!excuse_gap(peer) && peer) peer->drop("consensus");
     return std::nullopt;
 }
 
@@ -585,10 +605,16 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         Bytes bare = item->decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
         if (refuses_message(bare)) continue;
         auto view = load_little_u64(bare.data() + 5);
+        auto skip = [&] {
+            if (!skip_gap(sender_peer)) return false;
+            block.clear(); // It belongs to that certificate.
+            return true;
+        };
         if (!advancing_tc(bare, current, tenure, epoch_length).empty()) {
             auto next = handle_gossip(item->packet, [&](const Hash& parent) {
                 return sender_peer->proposal_block(lookup_stream, parent);
             }, current, 0, {});
+            if (!next && skip()) continue;
             if (!next || next->view <= current) return drop_route(sender_peer);
             return TimeoutResult{next->view, {}};
         }
@@ -600,6 +626,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 if (block.empty()) block = item->source.get().proposal_block(lookup_stream, parent);
                 return block;
             }, current, 0, {});
+            if (!next && skip()) continue;
             if (!next) return drop_route(sender_peer);
             if (next->view > current) return TimeoutResult{next->view, Data(proof.begin(), proof.end())};
             // NewView verified and persisted the lock in place. Only current Timeout shares count.
@@ -622,6 +649,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             if (block.empty() && highest > finalized) block = local.locked_block(cert->block);
             if (block.empty()) block = item->source.get().proposal_block(lookup_stream, cert->block);
             auto next = adopt_high(current, *cert, qc, block, VotePhase::prepare);
+            if (!next && skip()) continue;
             if (!next) return drop_route(sender_peer);
             if (*next > current) return TimeoutResult{*next, {}};
             highest = view;
@@ -639,6 +667,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 block = item->source.get().proposal_block(lookup_stream, parent);
                 return block;
             });
+            if (!jump && !item->replay_after && skip()) continue;
             if (!jump) return drop_route(sender_peer);
             if (bare[0] == 7) return TimeoutResult{jump->view, {}, jump->finalized};
             if (jump->view == current && !proposal_qc.empty()) {
@@ -680,13 +709,15 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         VotePhase phase;
         auto cert = verify_high(qc, phase);
         if (!cert) return drop_route(sender_peer);
-        // Keep the verified share for its own TC even when we only adopt its QC in place.
-        if (view > current && !item->retain_timeout()) return drop_route(sender_peer);
+        // Keep the verified share for its own TC even when we only adopt its QC in place. One above a gap would be
+        // read again at once.
+        auto keep = [&] { return view <= current || item->retain_timeout(); };
         if (view > current && cert->view >= current) {
             if (block.empty() && highest > finalized) block = local.locked_block(cert->block);
             if (block.empty()) block = item->source.get().proposal_block(lookup_stream, cert->block);
             auto next = adopt_high(current, *cert, qc, block, phase, view);
-            if (!next) return drop_route(sender_peer);
+            if (!next && skip()) continue;
+            if (!next || !keep()) return drop_route(sender_peer);
             return TimeoutResult{*next, {}};
         }
         if (cert->view > highest) {
@@ -699,10 +730,12 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
             if (count < quorum_size(keys.size())) {
                 if (block.empty()) block = source->proposal_block(lookup_stream, hash);
                 auto next = adopt_high(current, *cert, qc, block, phase);
+                if (!next && skip()) continue;
                 if (!next) return drop_route(sender_peer);
-                if (*next > current) return TimeoutResult{*next, {}};
+                if (*next > current) return keep() ? std::optional(TimeoutResult{*next, {}}) : drop_route(sender_peer);
             }
         }
+        if (!keep()) return drop_route(sender_peer);
     }
     blst_p2_compress(tc.data() + 12, &aggregate);
     tc.resize(tc.size() + 4);
@@ -710,6 +743,8 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     append(tc, high);
     if (source && block.empty()) block = source->proposal_block(lookup_stream, hash);
     auto next = enter_timeout(current, tc, block);
+    if (!next && block.empty()) unfetched = highest;
+    else if (!next && missing) gap = highest;
     if (!next) return drop_route(source);
     // AM48 names the scheduled view even when the HighQC moved us further.
     auto scheduled = after_timeout(tenure, epoch_length, current);
@@ -830,7 +865,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         return result;
     }
     vote_failure = "message validation failed";
-    refused_child = gap = false;
+    refused_child = false;
+    gap = unfetched = 0;
     bool lookup_refused = false, used_stream = false, retry_child = false;
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         // Only verified Timeout shares may stay queued for their own view.
@@ -882,13 +918,15 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     // A relay may refuse just this RPC. Keep the other routes and wait for another copy.
     if (!result && (lookup_refused || refused_child) && needs_vote) return ConsensusResult{current, {}};
     // Give up only the route that delivered an unusable message.
-    if (!result && !excuse_gap()) {
+    if (!result && skip_gap(&message->source.get())) return ConsensusResult{current, {}};
+    if (!result && !excuse_gap(&message->source.get())) {
         auto decoded = decode_consensus_gossip(message->packet);
         Bytes bare = message->decisions ? unwrap_decision(decoded, local) : Bytes(decoded);
         auto sender = std::ranges::find_if(peers, [&](PeerSocket& p) { return &p == &message->source.get(); });
         message->source.get().drop("vote kind=" + std::to_string(bare.empty() ? 0 : bare.front()) +
             " view=" + std::to_string(bare.size() < 13 ? 0 : boost::endian::load_little_u64(bare.data() + 5)) +
-            " sender=" + std::to_string(sender - peers.begin()));
+            " sender=" + std::to_string(sender - peers.begin()) +
+            " why=" + (refused_child ? "child-mismatch" : lookup_refused ? "refused-lookup" : used_stream ? "after-lookup" : "invalid"));
     }
     if (result && retain_share && !message->inspected_timeout && !message->retain_timeout()) return {};
     if (result && (result->replay_after || result->held_for_commit)) {
@@ -898,7 +936,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         if (!message->retain()) return {};
         if (result->replay_after && !result->held_for_commit && result->view == current && !used_stream)
             if (auto next = recover_view(peers, lookup_stream, current)) result->view = *next;
-        if (excuse_gap()) return {};
+        if (!skip_gap(nullptr) && excuse_gap(nullptr)) return {};
     }
     if (result && !result->vote.empty()) {
         if (!publish_to_peers(peers, result->vote)) {
@@ -1097,6 +1135,7 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
                 }
                 return Data(block.begin(), block.end());
             }, view, 0, {});
+            if (!next && skip_gap(source)) continue;
             if (!next || next->view < view) return drop_route(source);
             if (timeout_view >= next->view && !packet->retain_timeout()) return drop_route(source);
             if (next->replay_after) {
@@ -1227,9 +1266,13 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes, siz
 std::optional<uint64_t> ProfileVoter::adopt_high(uint64_t current, const Certificate& cert, Bytes qc,
     Bytes block, VotePhase phase, uint64_t carrier, bool allow_locked_parent) const {
     auto voter = local;
-    if (!current || current == UINT64_MAX || block.empty()) return {};
+    if (!current || current == UINT64_MAX) return {};
+    if (block.empty()) {
+        unfetched = cert.view;
+        return {};
+    }
     if (!replay(voter, block)) {
-        gap = missing;
+        gap = missing ? cert.view : 0;
         return {};
     }
     if (cert.view > current || (cert.view == current && carrier > current))
@@ -1385,7 +1428,10 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             fetched = local.locked_block(requested);
             block = fetched;
         }
-        if (!load_block(requested)) return {};
+        if (!load_block(requested)) {
+            if (learn || (kind == 7 && verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::commit))) unfetched = view;
+            return {};
+        }
         if (kind == 7 || learn) {
             // A late Prepared can repeat the unpublished lock while we wait for Decide.
             auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare, 0, view < current)
@@ -1397,7 +1443,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         auto voter = local;
         vote_failure = "prepared block replay failed";
         if (!replay(voter, block)) {
-            gap = missing && verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare);
+            gap = missing && verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare) ? view : 0;
             return {};
         }
         vote_failure = "prepare certificate or commit reservation rejected";
@@ -1686,7 +1732,7 @@ std::optional<uint64_t> ProfileVoter::run_views(
                         current = *entered;
                         ++timeouts;
                     }
-                    excuse_gap();
+                    if (!skip_gap(nullptr)) excuse_gap(nullptr);
                 }
                 continue;
             }
@@ -1767,9 +1813,12 @@ std::optional<uint64_t> ProfileVoter::adopt_timeout(uint64_t current, Bytes tc,
         if (block.empty()) {
             if (!lookup) return {};
             block = lookup(timeout->high->block);
-            if (block.empty()) return {};
+            if (block.empty()) {
+                unfetched = timeout->high->view;
+                return {};
+            }
             if (!replay(voter, block)) {
-                gap = missing;
+                gap = missing ? timeout->high->view : 0;
                 return {};
             }
         } else if (!voter.import_block || voter.import_block(block) != timeout->high->block) return {};
@@ -1928,7 +1977,8 @@ std::optional<uint64_t> ProfileVoter::enter_commit(uint64_t current, Bytes commi
     Confirmed confirmed;
     if (block.empty()) return {};
     if (!replay(voter, block, &confirmed)) {
-        gap = missing && verify_qc(commit, keys, local.chain_id, local.genesis, VotePhase::commit);
+        if (auto cert = missing ? verify_qc(commit, keys, local.chain_id, local.genesis, VotePhase::commit) : std::nullopt)
+            gap = cert->view;
         return {};
     }
     auto next = voter.enter_commit(current, commit, block, keys);
@@ -1959,17 +2009,23 @@ bool ProfileVoter::decide(Bytes commit) const {
 bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
     std::ranges::sort(sources, std::greater{}, &Source::height);
     for (auto [peer, height] : sources) {
-        if (catch_up(*peer, stream, height)) return true;
+        bool failed = false;
+        if (catch_up(*peer, stream, height, &failed)) return true;
+        // It said that it is ahead, but did not deliver. The bearers of the certificates are not to pay for that.
+        if (failed && behind_) peer->drop("catch-up");
         if (void_views && void_views->wrong) break;
     }
     return false;
 }
 
-bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) const {
+bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed) const {
     auto height = local.height();
     if (!height) return false;
     if (*height >= head) return true;
     auto count = std::min<uint64_t>(head - *height, local.voter_key.empty() ? 64 : 256);
+    bool ignored;
+    auto& fault = failed ? *failed : ignored; // Of the peer, not of this node.
+    fault = true;
     PeerStream range(peer, stream += 2);
     if (!range.request_range(*height + 1, count)) return false;
     std::vector<Data> blocks;
@@ -1977,7 +2033,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
     ReplayVM vm(local.chain_id);
     std::optional<Hash> anchor;
     auto tip = history(voter, vm, blocks, anchor, nullptr, nullptr);
-    if (!tip) return false;
+    if (!tip) return fault = false;
     while (!blocks.empty() && block_header(blocks.back())->hash != tip->block) blocks.pop_back();
     const auto prefix = blocks.size();
     for (uint64_t i = 0; i < count; ++i) {
@@ -1987,6 +2043,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
         blocks.push_back(std::move(block));
     }
     if (!range.finished()) return false;
+    fault = false; // The proof can be for a newer block, or come from another peer.
     auto proof = count == head - *height ? PeerStream(peer, stream += 2).commit_proof() : Data{};
     auto cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
     auto last = block_header(blocks.back());
@@ -2000,6 +2057,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
     }
     if (!cert || !last || cert->block != last->hash || cert->view < last->view) return false;
     Confirmed confirmed;
+    fault = true;
     if (!verify_local_chain(genesis, genesis_header, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
             // The checkpoint precedes the tip. Execute the tip on a disposable fork before publishing.
             if (child) return vm.apply(h, child, raw, paid);
@@ -2008,6 +2066,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) c
             if (!queries) confirmed.after_execution(probe.accounts, pending_pool);
             return true;
         }, anchor ? &*anchor : nullptr)) return false;
+    fault = false;
     confirmed.height = last->number;
     confirmed.accounts = std::move(vm.accounts);
     confirmed.tree = std::move(vm.state);

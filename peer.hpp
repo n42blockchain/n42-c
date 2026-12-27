@@ -1,5 +1,6 @@
 #pragma once
 #include "codec.hpp"
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <functional>
@@ -118,13 +119,20 @@ public:
         uint64_t replay_after{};
         uint64_t held_view{};
         bool held_for_collection{};
+        bool put_back{};
         bool retain_timeout() {
             inspected_timeout = true;
             return retain();
         }
         bool retain() {
             auto& queue = source.get().deferred;
-            if (queue.size() == 32) return false;
+            // It was taken before, so it is not counted with those that wait unread. The oldest one gives way.
+            auto again = [](const Publication& item) { return item.put_back; };
+            if (std::ranges::count_if(queue, again) == 32) {
+                auto oldest = std::ranges::find_if(queue.rbegin(), queue.rend(), again);
+                queue.erase(std::next(oldest).base());
+            }
+            put_back = true;
             queue.insert(queue.begin(), *this);
             return true;
         }
@@ -140,6 +148,8 @@ public:
     // Past the deadline it resets the stream and sets refused. The connection stays, unless it is inside a frame.
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* refused = nullptr,
                                Clock::time_point until = Clock::time_point::max());
+    bool lookup_refused{}; // The last proposal_block brought no answer, or a refusal.
+    size_t route{}; // For the log.
     bool subscribed_to(const codec::Hash& genesis) const {
         return gossip_out && gossip_genesis == genesis;
     }

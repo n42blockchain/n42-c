@@ -75,7 +75,7 @@
     auto offer = packet(1, id, high, sig, {}, 30);
     {
         // Each kind of message can carry a genuine certificate for a block whose parent is missing here. The voter keeps
-        // the peer once and asks for a catch-up. Without a new block since then, the next one costs the route.
+        // every peer that brings one, also when the peer refuses the block, and asks for a catch-up.
         Hash next_id{9};
         secret = keys[3];
         auto grandchild = packet(1, next_id, prepared, sign(vote_message(VotePhase::proposal, 7742, zero.hash, 31, next_id)), {}, 31);
@@ -100,11 +100,14 @@
         Data join{8, 1};
         append(join, field(18, topic));
         for (size_t i = 0; i < all.size(); ++i) {
+          // Refusals only for the kinds that carry no vote of ours.
+          for (bool refuse : {false, true}) {
+            if (refuse && i != 1 && i != 3 && i != 4) continue;
             const bool genuine = i + 1 < all.size();
-            auto member = seat(2, "gap-" + std::to_string(i));
+            auto member = seat(2, "gap-" + std::to_string(i) + (refuse ? "-refused" : ""));
             CHECK(fs::create_directory(member.directory) && member.initialize({}));
             ProfileVoter voter(member, chain);
-            for (bool again : {false, true}) {
+            for (int bearer = 0; bearer < 3; ++bearer) {
                 int link[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
                 PeerSocket client(link[0], zero.hash), remote(link[1]);
@@ -114,19 +117,94 @@
                 Data response{0};
                 append(response, Bytes(zero.hash).first(4));
                 chunk(response, child);
+                if (refuse) response = {3};
+                // A full queue of early votes leaves room for a message that is put back.
+                if (i == 1) for (unsigned char ahead = 0; ahead < 32; ++ahead) {
+                    Data early(157);
+                    early[0] = 2;
+                    early[1] = 152;
+                    early[5] = 100 + ahead;
+                    early[13] = 32;
+                    early[53] = 96;
+                    CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(early)))));
+                }
                 CHECK(remote.send_all(frame(2, 0, publication(topic, all[i]))) && remote.send_all(frame(7, 2, hello)) &&
                       remote.send_all(frame(7, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) && remote.send_all(frame(7, 4, response)));
                 secret = keys[2];
                 unsigned signatures = 0;
                 auto result = voter.vote_peer(client, 7, 1, zero.time + 32, [&](Bytes bytes) { ++signatures; return sign(bytes); });
-                if (result || signatures || client.disconnected != (again || !genuine) || voter.behind() != genuine) {
-                    std::cerr << "Gap case " << i << ' ' << again << " result " << bool(result) << " dropped " << client.disconnected << '\n';
+                if ((result && (!bearer || !genuine)) || signatures || client.disconnected == genuine || voter.behind() != genuine) {
+                    std::cerr << "Gap case " << i << ' ' << refuse << ' ' << bearer << " result " << bool(result)
+                              << " dropped " << client.disconnected << client.drop_details() << '\n';
                     return 1;
                 }
                 close(link[0]);
                 close(link[1]);
             }
+            if (i != 1) continue;
+            // The first source says that it is ahead and refuses. It pays, and the next one delivers.
+            int links[2][2];
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, links[0]) && !socketpair(AF_UNIX, SOCK_STREAM, 0, links[1]));
+            PeerSocket idle(links[0][0], zero.hash), refusing(links[0][1]), good(links[1][0], zero.hash), serving(links[1][1]);
+            Data bodies, answer{0}, proof(37);
+            for (const auto& block : {rival, child}) {
+                bodies.push_back(0);
+                append(bodies, Bytes(zero.hash).first(4));
+                chunk(bodies, block);
+            }
+            proof[0] = 2;
+            proof[33] = final.size();
+            append(proof, final);
+            chunk(answer, proof);
+            const auto range = line("/rpc/bodies_by_range/1/ssz_snappy");
+            CHECK(refusing.send_all(frame(7, 2, hello)) && refusing.send_all(frame(7, 0, range)) && refusing.send_all(frame(7, 4, Data{2})));
+            CHECK(serving.send_all(frame(9, 2, hello)) && serving.send_all(frame(9, 0, range)) && serving.send_all(frame(9, 4, bodies)));
+            CHECK(serving.send_all(frame(11, 2, hello)) && serving.send_all(frame(11, 0, line("/rpc/view_cert/1/ssz_snappy"))) &&
+                  serving.send_all(frame(11, 4, answer)));
+            std::vector<ProfileVoter::Source> sources{{&good, 2}, {&idle, 9}};
+            uint32_t stream = 5;
+            CHECK(voter.catch_up(sources, stream));
+            CHECK(idle.disconnected && !good.disconnected && voter.recover()->block == id);
+            for (auto& pair : links) for (int fd : pair) close(fd);
+          }
         }
+        // No source is ahead, so the catch-up brings nothing. More such certificates come, and the voter still votes.
+        auto member = seat(2, "gap-vote");
+        CHECK(fs::create_directory(member.directory) && member.initialize({}));
+        ProfileVoter voter(member, chain);
+        int link[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+        PeerSocket client(link[0], zero.hash), remote(link[1]);
+        for (const auto& part : {frame(2, 1, hello), frame(2, 0, mesh), frame(2, 0, field(0, field(10, join))),
+                                 frame(1, 2, hello), frame(1, 0, mesh)}) CHECK(remote.send_all(part));
+        CHECK(client.subscribe(1));
+        secret = keys[0];
+        auto opening = encode_consensus_gossip(packet(1, first_hash, start,
+            sign(vote_message(VotePhase::proposal, 7742, zero.hash, 1, first_hash)), {}, 1));
+        for (unsigned char id = 7; id <= 13; id += 2) {
+            Data response{0};
+            append(response, Bytes(zero.hash).first(4));
+            chunk(response, id == 13 ? first : child);
+            CHECK(remote.send_all(frame(2, 0, publication(topic, id == 13 ? opening : all[1]))) && remote.send_all(frame(id, 2, hello)) &&
+                  remote.send_all(frame(id, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) && remote.send_all(frame(id, 4, response)));
+        }
+        secret = keys[2];
+        unsigned signatures = 0;
+        uint32_t lookup = 5;
+        auto peer = std::ref(client);
+        auto next = [&](uint64_t view, bool) -> std::optional<ProfileVoter::Tick> {
+            if (view != 1 || signatures) return {};
+            return ProfileVoter::Tick{zero.time + 8, {}, lookup += 2};
+        };
+        auto count = [&](Bytes bytes) { ++signatures; return sign(bytes); };
+        CHECK(!voter.run_views({&peer, 1}, 0, next, count) && voter.behind() && !signatures);
+        std::vector<ProfileVoter::Source> level{{&client, 0}};
+        uint32_t unused = 13;
+        CHECK(voter.catch_up(level, unused) && unused == 13);
+        CHECK(voter.run_views({&peer, 1}, 0, next, count) == 1 && !voter.behind());
+        CHECK(signatures == 1 && lookup == 13 && !client.disconnected);
+        close(link[0]);
+        close(link[1]);
     }
     for (unsigned mode = 0; mode < 9; ++mode) {
         auto member = seat(5 + mode % 2, std::to_string(mode));

@@ -405,6 +405,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (retry) refresh();
         std::vector<std::reference_wrapper<PeerSocket>> peers;
         std::vector<ProfileVoter::Source> sources;
+        bool behind = false;
         for (auto& route : routes) {
             if (!retry && route.address.starts_with("listen:")) {
                 auto until = steady_clock::now() + seconds(5);
@@ -416,6 +417,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             } else if (!retry && !(route.link = open_peer(route, local.height()))) return 1;
             if (!route.link) continue;
             voter.serve(route.link->peer);
+            route.link->peer.route = &route - routes.data();
             peers.emplace_back(route.link->peer);
             // The commit proof may have moved past the height advertised at handshake.
             if (follow || refresh_heads) {
@@ -485,7 +487,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (relay_lock) peers.front().get().local_transactions = relay;
             auto stopped = voter.run_views(peers, 0, next, sign, !stop, &clock);
             peers.front().get().local_transactions = {};
-            refresh_heads = voter.behind(); // Ask the peers how far they are, then catch up.
+            behind = refresh_heads = voter.behind(); // Ask the peers how far they are, then catch up.
             if (!retry) return stop && stopped && *stopped >= stop ? 0 : 1;
             if (stopped && stream != UINT32_MAX &&
                 std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
@@ -503,7 +505,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (stream == UINT32_MAX) {
             for (auto& route : routes) route.link.reset();
             stream = 5;
-        } else if (!dropped) {
+        } else if (!dropped && !behind) {
             // A local failure has no offending route. Keep authenticated connections.
             std::this_thread::sleep_for(seconds(1));
         }

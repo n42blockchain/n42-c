@@ -60,10 +60,14 @@ class ProfileVoter {
     mutable uint64_t waiting_view{};
     mutable bool refused_child{}; // Scoped to one serialized gossip delivery.
     mutable bool missing{}; // The last replay lacked ancestors of its block.
-    mutable bool gap{}; // A verified certificate names such a block.
+    mutable uint64_t gap{}; // View of a verified certificate that names such a block.
+    mutable uint64_t unfetched{}; // View of a verified certificate whose block didn't come.
     mutable bool behind_{};
     mutable std::optional<uint64_t> gap_height; // Where the last gap sent us to catch up.
-    bool excuse_gap() const;
+    mutable std::chrono::milliseconds gap_wait{}; // Before another catch-up there.
+    mutable std::chrono::steady_clock::time_point gap_until{};
+    bool excuse_gap(const PeerSocket* bearer) const;
+    bool skip_gap(const PeerSocket* bearer) const;
     std::nullopt_t drop_route(PeerSocket* peer) const;
     bool remember(Confirmed&& confirmed) const;
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
@@ -183,7 +187,7 @@ public:
     bool decide(codec::Bytes commit) const;
     struct Source { PeerSocket* peer; uint64_t height; };
     bool catch_up(std::span<Source> sources, uint32_t& stream) const;
-    bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head) const;
+    bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed = nullptr) const;
     std::optional<Certificate> recover() const;
 private:
     struct RoundResult {

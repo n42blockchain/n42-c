@@ -1169,7 +1169,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                 if (incomplete) break;
                 if (!packet) return fail(peer, "publication");
                 if (!accept || accept(*packet)) return packet;
-                if (peer.deferred.size() == 32) return fail(peer, "deferred-full");
+                if (std::ranges::count(peer.deferred, false, &Publication::put_back) == 32) return fail(peer, "deferred-full");
                 peer.deferred.push_back(std::move(*packet));
             }
             buffered |= peer.offset < peer.pending.size();
@@ -1366,12 +1366,14 @@ Data PeerStream::commit_proof() {
 }
 
 Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused, Clock::time_point until) {
+    lookup_refused = false;
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
     PeerStream request(*this, stream);
     request.deadline = read_until = until;
     auto body = request.block_by_hash(*gossip_genesis, hash);
     read_until = Clock::time_point::max();
+    lookup_refused = request.refused;
     if (refused) *refused = request.refused;
     return body;
 }
