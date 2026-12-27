@@ -1,13 +1,37 @@
 #include "eth_node_test.hpp"
+#include "transaction.hpp"
 #include <iostream>
+
+// Creates a contract with so many zero bytes of code. Whoever the signature belongs to sends it.
+static codec::Data creation(size_t size) {
+    codec::Data fields;
+    for (uint64_t n : {1, 0, 1, 2'000'000'000, 2'000'000}) codec::append(fields, codec::rlp(n));
+    codec::append(fields, codec::rlp(codec::Data{}));
+    codec::append(fields, codec::rlp(uint64_t(0)));
+    codec::append(fields, codec::rlp(codec::Data(size)));
+    codec::append(fields, codec::list(codec::Bytes{}));
+    for (uint64_t n : {0, 1, 1}) codec::append(fields, codec::rlp(n));
+    codec::Data out{2};
+    codec::append(out, codec::list(fields));
+    return out;
+}
+
+static std::string text_of(codec::Bytes raw) {
+    std::string out = "0x";
+    for (auto byte : raw) out += "0123456789abcdef"[byte >> 4], out += "0123456789abcdef"[byte & 15];
+    return out;
+}
 
 // From Shanghai to Cancun: each fork has calls and fields of its own.
 static void cross_fork() {
     json::object config{{"chainId", 1}, {"shanghaiTime", 0}, {"cancunTime", 20}, {"blobSchedule", {{"cancun", {{"target", 3}, {"max", 6}, {"baseFeeUpdateFraction", 3338477}}}}}};
     for (auto name : {"homesteadBlock", "eip150Block", "eip158Block", "byzantiumBlock", "constantinopleBlock", "petersburgBlock",
                       "istanbulBlock", "berlinBlock", "londonBlock", "mergeNetsplitBlock"}) config[name] = 0;
-    auto genesis = read_eth_genesis(json::object{{"config", config}, {"gasLimit", "0x1c9c380"},
-        {"alloc", {{std::string(40, 'e'), json::object{{"balance", "0x0"}}}}}}); // An empty account.
+    const auto fits = creation(49152), too_long = creation(49153); // The most that Shanghai allows, and more.
+    json::object alloc{{std::string(40, 'e'), json::object{{"balance", "0x0"}}}}; // An empty account.
+    for (const auto& raw : {fits, too_long})
+        alloc[text_of(recover_sender(decode_transaction(raw, 1, INT64_MAX).value()).value()).substr(2)] = json::object{{"balance", "0xde0b6b3a7640000"}};
+    auto genesis = read_eth_genesis(json::object{{"config", config}, {"gasLimit", "0x1c9c380"}, {"alloc", alloc}});
     const auto first = root_of(genesis);
     EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs), genesis.raw, genesis.history);
     auto state = [](const json::value& head) { return json::object{{"headBlockHash", head}, {"safeBlockHash", zero}, {"finalizedBlockHash", zero}}; };
@@ -22,6 +46,7 @@ static void cross_fork() {
     };
     check(code("engine_forkchoiceUpdatedV3", {state(first), values(1, true)}) == -38005 && code("engine_forkchoiceUpdatedV2", {state(first), values(20, false)}) == -38005 &&
           code("engine_forkchoiceUpdatedV2", {state(first), values(1, true)}) == -38003, "attributes of another fork");
+    check(!code("eth_sendRawTransaction", {text_of(fits)}) && code("eth_sendRawTransaction", {text_of(too_long)}) == -32000, "size of init code");
     auto head = first;
     std::vector<json::value> hashes;
     for (unsigned i = 1; i <= 40; ++i) {
@@ -36,11 +61,11 @@ static void cross_fork() {
         head = payload.at("blockHash");
         hashes.push_back(head);
     }
+    call(node, "engine_forkchoiceUpdatedV3", {state(head)});
     // Remade states know the empty account from none.
     Address empty;
     empty.fill(0xee);
     for (unsigned i : {0u, 25u}) check(node.state(hash_of(hashes[i]))->contains(empty), "empty account");
-    call(node, "engine_forkchoiceUpdatedV3", {state(head)});
     check(eth_state_root(*node.state(hash_of(hashes[25])), true) == node.canonical(26)->state_root, "state root");
 }
 

@@ -13,6 +13,45 @@ TransactionRules transaction_rules(int revision) {
             revision >= EVMC_SPURIOUS_DRAGON, revision >= EVMC_HOMESTEAD, revision >= EVMC_AMSTERDAM};
 }
 
+static vmstate::Transaction evm_input(const Transaction& tx, const Address& sender, uint64_t chain) {
+    vmstate::Transaction input{};
+    input.type = static_cast<vmstate::Transaction::Type>(tx.type);
+    input.sender = std::bit_cast<evmc::address>(sender);
+    if (tx.to) input.to = std::bit_cast<evmc::address>(*tx.to);
+    input.chain_id = chain;
+    input.nonce = tx.nonce;
+    input.gas_limit = tx.gas;
+    input.max_gas_price = word(tx.fee);
+    input.max_priority_gas_price = word(tx.tip);
+    input.value = word(tx.value);
+    input.data.assign(tx.data.begin(), tx.data.end());
+    for (const auto& [addr, keys] : tx.access) {
+        auto& slots = input.access_list.emplace_back().second;
+        input.access_list.back().first = std::bit_cast<evmc::address>(addr);
+        for (const auto& key : keys) slots.push_back(std::bit_cast<evmc::bytes32>(key));
+    }
+    for (const auto& a : tx.authorizations)
+        input.authorization_list.push_back({word(a.chain), std::bit_cast<evmc::address>(a.address),
+                                            a.nonce, a.parity, word(a.r), word(a.s)});
+
+    input.max_blob_gas_price = word(tx.blob_fee);
+    for (const auto& hash : tx.blobs) input.blob_hashes.push_back(std::bit_cast<evmc::bytes32>(hash));
+    return input;
+}
+
+bool fits_fork(const Transaction& tx, const Address& sender, int revision) {
+    Accounts rich;
+    rich[sender].nonce = tx.nonce;
+    rich[sender].balance = ~Fee{};
+    const Header h{};
+    const WorldView view(rich, h);
+    vmstate::BlockInfo block{};
+    block.blob_base_fee = 0;
+    const auto check = vmstate::validate_transaction(view, block, evm_input(tx, sender, block.chain_id), static_cast<evmc_revision>(revision),
+                                                     INT64_MAX, INT64_MAX, INT64_MAX);
+    return std::holds_alternative<vmstate::TransactionProperties>(check);
+}
+
 std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
                                         std::string* reason, evmc_vm* tracer, const BlockRules& rules) {
     std::string_view refusal;
@@ -28,29 +67,7 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
         return {};
     }
 
-    vmstate::Transaction input{};
-    input.type = static_cast<vmstate::Transaction::Type>(tx->type);
-    input.sender = std::bit_cast<evmc::address>(*sender);
-    if (tx->to) input.to = std::bit_cast<evmc::address>(*tx->to);
-    input.chain_id = chain;
-    input.nonce = tx->nonce;
-    input.gas_limit = tx->gas;
-    input.max_gas_price = word(tx->fee);
-    input.max_priority_gas_price = word(tx->tip);
-    input.value = word(tx->value);
-    input.data.assign(tx->data.begin(), tx->data.end());
-    for (const auto& [addr, keys] : tx->access) {
-        auto& slots = input.access_list.emplace_back().second;
-        input.access_list.back().first = std::bit_cast<evmc::address>(addr);
-        for (const auto& key : keys) slots.push_back(std::bit_cast<evmc::bytes32>(key));
-    }
-    for (const auto& a : tx->authorizations)
-        input.authorization_list.push_back({word(a.chain), std::bit_cast<evmc::address>(a.address),
-                                            a.nonce, a.parity, word(a.r), word(a.s)});
-
-    input.max_blob_gas_price = word(tx->blob_fee);
-    for (const auto& hash : tx->blobs) input.blob_hashes.push_back(std::bit_cast<evmc::bytes32>(hash));
-
+    const auto input = evm_input(*tx, *sender, chain);
     WorldView view(accounts, h, rules.empty_accounts);
     auto block = block_info(h, chain, rules);
     auto check = vmstate::validate_transaction(view, block, input, revision,

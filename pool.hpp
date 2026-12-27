@@ -9,6 +9,7 @@ struct PoolLimits {
     uint64_t gas_one = 1 << 25; // Declared gas of one transaction, and of one sender in a block.
     size_t longest = 540'000, authorizations = 128;
     bool blobs = false; // Whether blob transactions are taken, without the blobs.
+    bool amsterdam = true; // Whether to check the least gas as Amsterdam has it. The caller checks that of another fork.
     uint64_t ahead = 64; // Distinct nonces from the account's next one.
     // Bytes approximate memory use, which exceeds the encoded size.
     size_t count = 65'536, bytes = 256 << 20;

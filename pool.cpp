@@ -37,7 +37,7 @@ PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee) {
     if (tx->gas > limits.gas_one) return too_much_gas;
     if (tx->authorizations.size() > limits.authorizations) return too_many_authorizations;
     const auto sender = recover_sender(*tx);
-    if (!sender || !check_gas(*tx, *sender, 0)) return invalid;
+    if (!sender || (limits.amsterdam && !check_gas(*tx, *sender, 0))) return invalid;
     const auto account = state(*sender);
     if (account.has_code) return has_code;
     if (tx->nonce < account.nonce) return used_nonce;

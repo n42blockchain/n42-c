@@ -205,7 +205,7 @@ static Data joined(Bytes a, const Data& b) {
 }
 
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule, Bytes raw, EthHistory forks)
-  : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), history(std::move(forks)), pool(id, PoolLimits{.gas = INT64_MAX, .blobs = true, .least_tip = 0}) {
+  : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), history(std::move(forks)), pool(id, PoolLimits{.gas = INT64_MAX, .blobs = true, .amsterdam = false, .least_tip = 0}) {
     blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0))).size(), {}, {}, history.at(genesis.number, genesis.time)),
         list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0)))});
     drop_later_fields(*blocks.at(origin).body.shown, genesis, eth_rules(history.at(genesis.number, genesis.time)).layout);
@@ -1087,15 +1087,18 @@ json::value EthEngine::send_transaction(const json::array& params) {
     if (params.size() != 1) invalid("expected a transaction");
     auto raw = bytes(params[0]);
     std::optional<BlobSidecar> sidecar;
-    if (!raw.empty() && raw.front() == 3) {
-        sidecar = split_blobs(raw);
-        const auto tx = sidecar ? decode_transaction(raw, chain, INT64_MAX, true) : std::nullopt;
-        if (!tx || tx->blobs.size() > most_blobs || !check_blobs || !check_blobs(*sidecar, tx->blobs)) throw EngineError{-32000, "missing or invalid blobs"};
+    const bool with_blobs = !raw.empty() && raw.front() == 3;
+    if (with_blobs) sidecar = split_blobs(raw);
+    const auto tx = decode_transaction(raw, chain, INT64_MAX, true);
+    const auto sender = tx ? recover_sender(*tx) : std::nullopt;
+    if (with_blobs) {
+        if (!sidecar || !tx || tx->blobs.size() > most_blobs || !check_blobs || !check_blobs(*sidecar, tx->blobs)) throw EngineError{-32000, "missing or invalid blobs"};
     }
     std::lock_guard lock(mutex);
     const auto& head = blocks.at(chosen.head).header;
+    const auto next = history.at(head.number + 1, head.time + 1);
+    if (sender && !fits_fork(*tx, *sender, next)) throw EngineError{-32000, pool_reasons[static_cast<size_t>(PoolResult::invalid)]};
     if (sidecar) {
-        const auto next = history.at(head.number + 1, head.time + 1);
         if (next < EVMC_CANCUN || sidecar->cells != (next >= EVMC_OSAKA)) throw EngineError{-32000, "blobs or proofs of another fork"};
         if (sidecars.size() == most_sidecars) throw EngineError{-32000, pool_reasons[static_cast<size_t>(PoolResult::full)]};
     }
