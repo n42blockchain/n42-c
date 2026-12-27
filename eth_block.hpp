@@ -28,6 +28,9 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
                                           const EthSchedule& schedule, codec::Bytes raw, std::string& reason,
                                           EthBody* body = nullptr);
 
+// Whether the lists after the header, as they are in a block, are those that it commits to.
+bool eth_body_matches(const EthHeader& h, codec::Bytes lists);
+
 SenderState eth_sender(const Accounts& accounts, const Address& address);
 
 // Of a block with that header.

@@ -222,6 +222,15 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
     return h;
 }
 
+bool eth_body_matches(const EthHeader& h, Bytes lists) {
+    const auto txs = take(lists, true), ommers = take(lists, true), withdrawals = take(lists, true);
+    std::vector<Data> transactions, items;
+    std::vector<state::Withdrawal> paid;
+    return txs && ommers && ommers->empty() && withdrawals && lists.empty() && read_transactions(*txs, transactions) &&
+           read_withdrawals(*withdrawals, items, paid) && transaction_root(transactions) == h.tx_root &&
+           transaction_root(items) == h.withdrawals_root;
+}
+
 SenderState eth_sender(const Accounts& accounts, const Address& address) {
     const auto it = accounts.find(address);
     if (it == accounts.end()) return {};

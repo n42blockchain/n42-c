@@ -44,7 +44,7 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     for (auto name : {"n42Profile", "hotstuff", "consensus"})
         if (config.contains(name)) refuse("this is the genesis of an N42 chain");
     auto of = [&](std::string_view name) -> const json::value* { return genesis.if_contains(name); };
-    EthGenesis out{small(config.at("chainId")), {}, {}, {}};
+    EthGenesis out{small(config.at("chainId")), {}, {}, {}, {}};
     auto& h = out.header;
     if (of("timestamp")) h.time = small(*of("timestamp"));
     const auto* start = config.if_contains("amsterdamTime");
@@ -108,7 +108,8 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     field(no_requests);
     field(word("blockAccessListHash", keccak(list({}))));
     field(amount("slotNumber"));
-    const auto header = read_eth_header(list(fields), EthFork::Amsterdam);
+    out.raw = list(fields);
+    const auto header = read_eth_header(out.raw, EthFork::Amsterdam);
     if (!header) refuse("genesis header");
     h = *header;
     return out;

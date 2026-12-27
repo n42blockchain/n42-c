@@ -6,6 +6,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <boost/algorithm/hex.hpp>
+#include <boost/crc.hpp>
 #include <test/state/requests.hpp>
 
 namespace n42 {
@@ -154,9 +155,16 @@ static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo 
     return {values, size, std::move(body.transactions), {}, std::move(body.receipts), std::move(undo), std::move(shown), blob_fee};
 }
 
-EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule)
-  : chosen{genesis.hash, {}, {}}, chain(id), blobs(std::move(schedule)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
-    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, 0, {}, {}, 0)});
+static Data joined(Bytes a, const Data& b) {
+    Data out(a.begin(), a.end());
+    append(out, b);
+    return out;
+}
+
+EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule, Bytes raw)
+  : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
+    blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, 0, {}, {}, 0),
+        list(joined(raw, {0xc0, 0xc0, 0xc0}))});
     show_head();
 }
 
@@ -167,10 +175,109 @@ EthEngine::Forkchoice EthEngine::forkchoice() {
 
 std::optional<EthHeader> EthEngine::canonical(uint64_t number) {
     std::lock_guard lock(mutex);
+    const auto* block = on_chain(number);
+    return block ? std::optional(block->header) : std::nullopt;
+}
+
+const EthEngine::Block* EthEngine::on_chain(uint64_t number) const {
     for (auto it = blocks.find(chosen.head); it != blocks.end() && it->second.header.number >= number;
          it = blocks.find(it->second.header.parent))
-        if (it->second.header.number == number) return it->second.header;
-    return {};
+        if (it->second.header.number == number) return &it->second;
+    return nullptr;
+}
+
+std::pair<std::vector<EthEngine::Forks>, size_t> EthEngine::forks() const {
+    std::vector<Forks> out;
+    size_t now = 0;
+    boost::crc_32_type sum;
+    sum.process_bytes(origin.data(), origin.size());
+    auto add = [&](uint64_t next) {
+        const uint32_t value = sum.checksum();
+        out.push_back({{uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)}, next});
+    };
+    auto last = blocks.at(origin).header.time;
+    for (const auto& entry : blobs) {
+        if (entry.since <= last) continue;
+        last = entry.since;
+        add(last);
+        for (int shift = 56; shift >= 0; shift -= 8) sum.process_byte(uint8_t(last >> shift));
+        if (last <= blocks.at(chosen.head).header.time) ++now;
+    }
+    add(0);
+    return {std::move(out), now};
+}
+
+EthEngine::Network EthEngine::network() {
+    std::lock_guard lock(mutex);
+    const auto [all, now] = forks();
+    return {chain, origin, all[now], blocks.at(chosen.head).header.number, chosen.head};
+}
+
+bool EthEngine::same_forks(const Forks& other) {
+    std::lock_guard lock(mutex);
+    const auto [all, now] = forks();
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (all[i].hash != other.hash) continue;
+        if (i == now) return !other.next || blocks.at(chosen.head).header.time < other.next;
+        return i > now || other.next == all[i].next; // It is ahead, or behind and knows what follows.
+    }
+    return false;
+}
+
+// The header is the first item of the block.
+static std::pair<Data, Data> parts(Bytes raw) {
+    auto fields = *take(raw, true);
+    const auto whole = fields;
+    take(fields, true);
+    const auto header = whole.first(whole.size() - fields.size());
+    return {{header.begin(), header.end()}, list(fields)};
+}
+
+std::vector<Data> EthEngine::headers(uint64_t from, uint64_t amount, uint64_t skip, bool backward) {
+    codec::Hash start;
+    {
+        std::lock_guard lock(mutex);
+        const auto* block = on_chain(from);
+        if (!block) return {};
+        start = block->header.hash;
+    }
+    return headers(start, amount, skip, backward);
+}
+
+std::vector<Data> EthEngine::headers(const Hash& from, uint64_t amount, uint64_t skip, bool backward) {
+    std::lock_guard lock(mutex);
+    std::vector<Data> out;
+    const auto start = blocks.find(from);
+    if (start == blocks.end() || !amount) return out;
+    const auto first = start->second.header.number;
+    amount = std::min<uint64_t>(amount, 1024) - 1;
+    skip = std::min<uint64_t>(skip, UINT32_MAX) + 1;
+    if (!backward && on_chain(first) != &start->second) return {parts(start->second.raw).first};
+    for (auto it = backward ? start : blocks.find(chosen.head); it != blocks.end(); it = blocks.find(it->second.header.parent)) {
+        const auto number = it->second.header.number, distance = backward ? first - number : number - first;
+        if (backward && distance / skip > amount) break;
+        if (distance % skip == 0 && distance / skip <= amount) out.push_back(parts(it->second.raw).first);
+        if (!backward && it == start) break;
+    }
+    if (!backward) std::ranges::reverse(out);
+    return out;
+}
+
+std::optional<Data> EthEngine::body(const Hash& hash) {
+    std::lock_guard lock(mutex);
+    const auto it = blocks.find(hash);
+    return it == blocks.end() ? std::nullopt : std::optional(parts(it->second.raw).second);
+}
+
+bool EthEngine::knows(const Hash& hash) {
+    std::lock_guard lock(mutex);
+    return blocks.contains(hash);
+}
+
+std::optional<Hash> EthEngine::wanted() {
+    std::lock_guard lock(mutex);
+    if (missing && (blocks.contains(*missing) || refused.contains(*missing))) missing.reset();
+    return missing;
 }
 
 std::shared_ptr<const Accounts> EthEngine::state(const Hash& hash) {
@@ -278,12 +385,12 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
     // The hashes are not part of the block. The same payload may come again with the right ones.
     if (blob_hashes && carried != *blob_hashes) return status("INVALID", nullptr, "blob hashes");
     auto stored = query_block(*header, raw.size(), std::move(body), undo(*before, *state), eth_blob_fee(blobs, *header));
-    blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before), std::move(stored)});
+    blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before), std::move(stored), Data(raw.begin(), raw.end())});
     keep(hash, std::move(state));
     return status("VALID", &hash);
 }
 
-std::string EthEngine::import(Bytes raw) {
+std::string EthEngine::import(Bytes raw, bool lead) {
     auto input = raw;
     auto fields = take(input, true);
     auto head = fields ? *fields : Bytes{};
@@ -293,11 +400,16 @@ std::string EthEngine::import(Bytes raw) {
     if (!header) return "header encoding";
     std::lock_guard lock(mutex);
     if (blocks.contains(header->hash)) return {};
+    if (const auto it = refused.find(header->parent); it != refused.end()) {
+        const auto valid = it->second;
+        refused.emplace(header->hash, valid);
+        return "invalid ancestor";
+    }
     const auto parent = blocks.find(header->parent);
     if (parent == blocks.end()) return "unknown parent";
     const auto result = add_block(parent->second.header, header->hash, raw, nullptr);
     if (result.at("status") != "VALID") return std::string(result.at("validationError").get_string());
-    if (header->number > blocks.at(chosen.head).header.number) {
+    if (lead && header->number > blocks.at(chosen.head).header.number) {
         chosen.head = header->hash;
         show_head();
     }
@@ -315,7 +427,11 @@ json::object EthEngine::update_forkchoice(const json::array& params, bool amster
     std::lock_guard lock(mutex);
     if (const auto it = refused.find(next); it != refused.end())
         return result(status("INVALID", &it->second, "invalid block"));
-    if (!blocks.contains(next)) return result(status("SYNCING"));
+    if (!blocks.contains(next)) {
+        missing = next;
+        return result(status("SYNCING"));
+    }
+    missing.reset();
     // The head never goes back behind the finalized block.
     if (next != chosen.finalized && leads_to(next, chosen.finalized)) return result(status("VALID", &next));
     for (const auto& hash : {next_safe, next_finalized})
@@ -452,7 +568,8 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
             "eth_getBlockTransactionCountByHash", "eth_getBlockTransactionCountByNumber", "eth_getCode", "eth_getLogs",
             "eth_getStorageAt", "eth_getTransactionByHash", "eth_getTransactionCount", "eth_getTransactionReceipt", "eth_syncing",
             "net_version", "web3_clientVersion"};
-        if (!trusted && method.starts_with("engine_")) fail(-32601, "Method not found");
+        if (peers && (method == "net_peerCount" || (method == "admin_addPeer" && (trusted || open_admin)))) out["result"] = peers(method, params);
+        else if (!trusted && method.starts_with("engine_")) fail(-32601, "Method not found");
         else if (method == "engine_newPayloadV5") out["result"] = new_payload(params);
         else if (method == "engine_forkchoiceUpdatedV4" || method == "engine_forkchoiceUpdatedV3")
             out["result"] = update_forkchoice(params, method.ends_with('4'));

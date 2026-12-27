@@ -3,6 +3,7 @@
 #include "rpc.hpp"
 #include <boost/json.hpp>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,6 +16,18 @@ public:
     struct Forkchoice {
         codec::Hash head, safe, finalized; // Zero when not given yet.
     };
+    // EIP-2124: a checksum of genesis and the forks so far, and the time of the next one or zero.
+    struct Forks {
+        std::array<unsigned char, 4> hash;
+        uint64_t next;
+    };
+    struct Network {
+        uint64_t chain;
+        codec::Hash genesis;
+        Forks fork;
+        uint64_t height;
+        codec::Hash head;
+    };
 
 private:
     struct Block {
@@ -22,11 +35,14 @@ private:
         std::shared_ptr<const Accounts> state; // Null when it is not kept.
         Undo changes; // From the state of the parent to this one.
         RpcBlock body;
+        codec::Data raw;
     };
     std::mutex mutex;
     std::map<codec::Hash, Block> blocks;
     std::map<codec::Hash, codec::Hash> refused; // With the newest valid ancestor.
     Forkchoice chosen;
+    std::optional<codec::Hash> missing; // The unknown head that the consensus client asked for last.
+    const codec::Hash origin;
     uint64_t chain;
     EthSchedule blobs;
     Pool pool;
@@ -56,15 +72,30 @@ private:
     std::shared_ptr<const Accounts> keep(const codec::Hash& hash, std::shared_ptr<const Accounts> state);
     void forget_final();
     void show_head();
+    const Block* on_chain(uint64_t number) const;
+    std::pair<std::vector<Forks>, size_t> forks() const; // From genesis on, and which one the head is in.
     // Whether the first block is the second one or an ancestor of it.
     bool leads_to(const codec::Hash& ancestor, codec::Hash hash) const;
 
 public:
-    EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t chain, EthSchedule blobs);
+    EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t chain, EthSchedule blobs, codec::Bytes raw = {});
     // Without the Engine API on a public port.
     std::string answer(std::string_view request, bool trusted = true);
-    // Takes an encoded block without a consensus client. The highest one becomes the head. Returns why it is refused, or nothing.
-    std::string import(codec::Bytes raw);
+    // Takes an encoded block without a consensus client. The highest one becomes the head, unless `lead` is false.
+    // Returns why it is refused, or nothing.
+    std::string import(codec::Bytes raw, bool lead = true);
+    // Answers net_peerCount and admin_addPeer. Set before the first request.
+    std::function<boost::json::value(std::string_view method, const boost::json::array& params)> peers;
+    bool open_admin{}; // Whether anybody may use admin_addPeer.
+
+    // For other clients. A list may end before the wanted amount.
+    Network network();
+    bool same_forks(const Forks& other); // Whether a peer with these can be on this network.
+    std::vector<codec::Data> headers(const codec::Hash& from, uint64_t amount, uint64_t skip, bool backward);
+    std::vector<codec::Data> headers(uint64_t from, uint64_t amount, uint64_t skip, bool backward);
+    std::optional<codec::Data> body(const codec::Hash& hash); // The lists after the header, as one list.
+    bool knows(const codec::Hash& hash);
+    std::optional<codec::Hash> wanted();
     // As the last applied update left it.
     Forkchoice forkchoice();
     // The block of that height on the chain of the head.

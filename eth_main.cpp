@@ -1,7 +1,9 @@
 #include "eth_engine.hpp"
 #include "eth_genesis.hpp"
+#include "eth_peer.hpp"
 #include "http.hpp"
 #include "json_input.hpp"
+#include <boost/json.hpp>
 #include <charconv>
 #include <csignal>
 #include <fstream>
@@ -27,7 +29,7 @@ static uint16_t port(std::string_view text) {
 // An Ethereum execution client. It shares no directory, port or key with n42-c, and keeps everything in memory.
 int main(int argc, char** argv) try {
     if (argc < 6) {
-        std::cerr << "Usage: n42-c-eth GENESIS JWT_SECRET_FILE ADDRESS ENGINE_PORT RPC_PORT [BLOCKS_FILE...]\n";
+        std::cerr << "Usage: n42-c-eth GENESIS JWT_SECRET_FILE ADDRESS ENGINE_PORT RPC_PORT [--p2p=PORT] [--open-admin] [BLOCKS_FILE...]\n";
         return 2;
     }
     const auto document = parse_genesis_json(read_file(argv[1]));
@@ -47,8 +49,16 @@ int main(int argc, char** argv) try {
     sigaddset(&ends, SIGINT);
     sigaddset(&ends, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &ends, nullptr);
-    EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs));
-    for (int i = 6; i < argc; ++i) {
+    EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs), genesis.raw);
+    std::optional<uint16_t> p2p;
+    int i = 6;
+    for (; i < argc && std::string_view(argv[i]).starts_with("--"); ++i) {
+        const std::string_view option = argv[i];
+        if (option.starts_with("--p2p=")) p2p = port(option.substr(6));
+        else if (option == "--open-admin") node.open_admin = true;
+        else throw std::invalid_argument("unknown option " + std::string(option));
+    }
+    for (; i < argc; ++i) {
         const auto text = read_file(argv[i]);
         codec::Bytes left(reinterpret_cast<const unsigned char*>(text.data()), text.size());
         while (!left.empty()) {
@@ -59,6 +69,16 @@ int main(int argc, char** argv) try {
             std::cerr << "refused a block of " << argv[i] << ": " << wrong << '\n';
             break; // The rest of this file follows it.
         }
+    }
+    std::unique_ptr<EthPeers> peers;
+    if (p2p) {
+        peers = std::make_unique<EthPeers>(node, argv[3], *p2p);
+        node.peers = [&](std::string_view method, const boost::json::array& params) -> boost::json::value {
+            if (method == "admin_addPeer") return params.size() == 1 && params[0].is_string() && peers->add(params[0].get_string());
+            char digits[20]{"0x"};
+            return {std::string_view(digits, std::to_chars(digits + 2, std::end(digits), peers->count(), 16).ptr)};
+        };
+        std::cout << peers->enode() << std::endl;
     }
     const HttpServer trusted([&](std::string_view text) { return node.answer(text); }, port(argv[4]), argv[3], engine);
     const HttpServer open([&](std::string_view text) { return node.answer(text, false); }, port(argv[5]), argv[3]);
