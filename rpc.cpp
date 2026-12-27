@@ -272,7 +272,7 @@ json::object block_json(const RpcBlock& block, uint64_t chain, bool full, const 
                            {"address", hex(reward.address)}, {"amount", number(reward.wei / 1'000'000'000)}});
     auto out = block.shown ? *block.shown : header_json(block.header);
     out["size"] = number(block.size);
-    out["uncles"] = json::array();
+    if (!out.contains("uncles")) out["uncles"] = json::array();
     out["transactions"] = std::move(transactions);
     if (!block.shown) out["withdrawals"] = std::move(rewards);
     return out;
@@ -1028,7 +1028,7 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
             return out;
         }
         if (method == "debug_getRawTransaction") return call("eth_getRawTransactionByHash", params, left, session);
-        const bool of_block = method.starts_with("debug_getRaw") || method.starts_with("eth_getHeaderBy");
+        const bool of_block = method.starts_with("debug_getRaw") || method.starts_with("eth_getHeaderBy") || method.starts_with("eth_getUncleCountBy");
         const auto* block = of_block ? find(&param(params, 0)) : nullptr;
         if (of_block && !block) return nullptr;
         if (auto answer = more(method, params, block)) return *answer;

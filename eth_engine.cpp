@@ -476,6 +476,18 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
     auto stored = query_block(*header, raw.size(), std::move(body), undo(*before, *state, !history.numbers.empty()), revision,
                               eth_blob_fee(blobs, *header));
     drop_later_fields(*stored.shown, *header, eth_rules(revision).layout);
+    if (revision < EVMC_PARIS) {
+        auto rest = raw;
+        rest = *take(rest, true);
+        take(rest, true), take(rest, true);
+        auto ommers = *take(rest, true);
+        auto& uncles = (*stored.shown)["uncles"].emplace_array();
+        while (!ommers.empty()) {
+            const auto one = ommers;
+            take(ommers, true);
+            uncles.push_back(json::string(hex(keccak(one.first(one.size() - ommers.size())))));
+        }
+    }
     stored.rules.deposits = history.deposits;
     blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before, !history.numbers.empty()), std::move(stored), Data(raw.begin(), raw.end())});
     keep(hash, std::move(state));
@@ -754,7 +766,12 @@ std::optional<json::value> EthEngine::more(std::string_view method, const json::
         if (method.starts_with("eth_getHeaderBy")) {
             auto out = *named->shown;
             out.erase("withdrawals");
+            out.erase("uncles");
             return out;
+        }
+        if (method.starts_with("eth_getUncleCountBy")) {
+            const auto* uncles = named->shown->if_contains("uncles");
+            return json::string(text(uncles ? uncles->get_array().size() : 0));
         }
         if (method == "eth_simulateV1") return simulate(params, blocks.at(named->header.hash).header);
         const auto& raw = blocks.at(named->header.hash).raw;

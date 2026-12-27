@@ -113,6 +113,20 @@ static int import_history(const std::string& directory) {
         if (codec::unhex(ask("debug_getRawBlock", "[" + number + "]").at("result").as_string()) != blocks[i]) return 1;
         const auto shown = ask("eth_getBlockByNumber", "[" + number + ",true]").at("result").as_object();
         if (shown.contains("withdrawals") != (i + 1 >= 39) || shown.contains("baseFeePerGas") != (i + 1 >= 27)) return 1;
+        // The hashes of the ommers, whose headers are in the block.
+        codec::Bytes rest = blocks[i];
+        rest = *codec::take(rest, true);
+        codec::take(rest, true), codec::take(rest, true);
+        auto ommers = *codec::take(rest, true);
+        size_t ommer = 0;
+        const auto& uncles = shown.at("uncles").as_array();
+        for (; !ommers.empty(); ++ommer) {
+            const auto one = ommers;
+            codec::take(ommers, true);
+            const auto hash = codec::keccak(one.first(one.size() - ommers.size()));
+            if (ommer >= uncles.size() || codec::unhex(uncles[ommer].as_string()) != codec::Data(hash.begin(), hash.end())) return std::cerr << "uncles of block " << i + 1 << '\n', 1;
+        }
+        if (uncles.size() != ommer || ask("eth_getUncleCountByBlockNumber", "[" + number + "]").at("result").as_string() != "0x" + std::to_string(ommer)) return 1;
         const auto receipts = ask("eth_getBlockReceipts", "[" + number + "]").at("result").as_array();
         for (const auto& receipt : receipts)
             if (receipt.as_object().contains("root") != (i + 1 < 9) || receipt.as_object().contains("status") == (i + 1 < 9)) return 1;
