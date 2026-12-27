@@ -229,6 +229,8 @@ int main(int argc, char** argv) {
         account.balance != 16 || account.code.size() != 1 || account.storage.size() != 1 || account.storage.begin()->second.back() != 3) return 1;
     // go-ethereum writes null for what a genesis lacks.
     if (read_eth_genesis(parse_genesis_json(with("\"gasLimit\"", "\"baseFeePerGas\":null,\"mixHash\":null,\"gasLimit\"")).value()).header.hash != genesis.header.hash) return 1;
+    // Unlike other blocks, that of a network with a history of signers has more extra data than 32 bytes.
+    if (read_eth_genesis(parse_genesis_json(with("\"gasLimit\"", "\"extraData\":\"0x" + std::string(234, '1') + "\",\"gasLimit\"")).value()).header.extra.size() != 117) return 1;
     // Another start, no proof of stake, no blob schedule at the start, or a value that does not fit.
     for (const auto& text : {with("\"amsterdamTime\":0,", ""), with("\"amsterdamTime\":0", "\"amsterdamTime\":11"), with("\"0x00\",\"time", "\"0x02\",\"time"),
                              with("\"amsterdam\":{", "\"prague\":{"), with("\"chainId\":1", "\"chainId\":\"0x10000000000000000\""),

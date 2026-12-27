@@ -5,7 +5,7 @@
 namespace n42 {
 using EthFields = std::array<codec::Bytes, 23>;
 
-static bool parse(codec::Bytes raw, EthFork fork, EthFields* out = nullptr) {
+static bool parse(codec::Bytes raw, EthFork fork, EthFields* out = nullptr, size_t longest_extra = 32) {
     // Positive widths are fixed bytes, negatives are canonical unsigned integers.
     // Zero marks the variable-length extraData field.
     constexpr int widths[] = {32,32,20,32,32,32,256,-32,-8,-8,-8,-8,0,32,8,-32,32,-8,-8,32,32,32,-8};
@@ -20,7 +20,7 @@ static bool parse(codec::Bytes raw, EthFork fork, EthFields* out = nullptr) {
         const auto width = widths[i];
         if (width < 0) {
             if (field->size() > size_t(-width) || (!field->empty() && !field->front())) return {};
-        } else if (width ? field->size() != size_t(width) : field->size() > 32) return {};
+        } else if (width ? field->size() != size_t(width) : field->size() > longest_extra) return {};
         // Only Shanghai and later layouts unambiguously imply proof of stake.
         if (fork >= EthFork::Shanghai) {
             static const auto empty_ommers = codec::keccak(codec::list({}));
@@ -67,9 +67,9 @@ codec::Data write_eth_header(const EthHeader& h, EthFork fork) {
     return codec::list(out);
 }
 
-std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork) {
+std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork, size_t longest_extra) {
     EthFields fields{};
-    if (!parse(raw, fork, &fields)) return {};
+    if (!parse(raw, fork, &fields, longest_extra)) return {};
     EthHeader h;
     h.hash = codec::keccak(raw);
     auto copy = [&](size_t i, auto& out) { std::ranges::copy(fields[i], out.begin()); };

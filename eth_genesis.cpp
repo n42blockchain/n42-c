@@ -155,7 +155,7 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
         field(amount("slotNumber"));
     }
     out.raw = list(fields);
-    const auto header = read_eth_header(out.raw, layout);
+    const auto header = read_eth_header(out.raw, layout, SIZE_MAX);
     if (!header) refuse("genesis header");
     h = *header;
     return out;

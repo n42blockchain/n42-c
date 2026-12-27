@@ -16,7 +16,7 @@ struct EthHeader {
     codec::Data extra;
 };
 // Fields that the fork does not have stay zero.
-std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork);
+std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork, size_t longest_extra = 32);
 // The encoded fields of that fork. The hash is not one.
 codec::Data write_eth_header(const EthHeader& h, EthFork fork);
 // Ancestry, time and gas, without the base fee.
