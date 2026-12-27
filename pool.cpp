@@ -32,6 +32,7 @@ PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee) {
     if (places.contains(hash)) return known;
     auto tx = decode_transaction(raw, chain, limits.gas, limits.blobs);
     if (!tx) return invalid;
+    if (tx->blob_fee >> 128 != 0) return balance; // Nobody has as much, and the cost would wrap around.
     if (!tx->chain) return no_chain; // AM19 refuses a block that has one.
     if (tx->gas > limits.gas_one) return too_much_gas;
     if (tx->authorizations.size() > limits.authorizations) return too_many_authorizations;

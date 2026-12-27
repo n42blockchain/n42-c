@@ -22,6 +22,7 @@ struct Spec {
     uint8_t type = 2;
     size_t data{};
     std::vector<unsigned> signers{}; // Keys that authorize delegation.
+    Data blob_fee{};
 };
 
 Hash key(unsigned id) { return keccak(Data{'p', 'o', 'o', 'l', static_cast<unsigned char>(id)}); }
@@ -57,6 +58,11 @@ Data make(unsigned id, const Spec& s) {
         return list(fields);
     }
     append(fields, list({}));
+    if (s.type == 3) {
+        append(fields, rlp(s.blob_fee));
+        Hash blob{1};
+        append(fields, list(rlp(blob)));
+    }
     if (s.type == 4) {
         Data all;
         for (auto signer : s.signers) {
@@ -147,6 +153,17 @@ int main() {
         CHECK(pool.pick(state, 0, gwei / 4, usual.gas, room).size() == 2);
         accounts[who[0]].nonce = 0;
     }
+    { // A blob fee whose product wraps around to a cost of nothing.
+        auto limits = usual;
+        limits.blobs = true;
+        Pool pool(chain, limits);
+        const Fee fee = 0 - Fee(10 * gwei);
+        Data wide(32);
+        for (size_t i = 0; i < 32; ++i) wide[i] = static_cast<unsigned char>((fee >> (8 * (31 - i))) & 0xff);
+        CHECK(pool.add(make(9, {.gas = 131'072, .type = 3, .blob_fee = wide}), state, base) == balance);
+        CHECK(pool.add(make(0, {.gas = 131'072, .type = 3, .blob_fee = {1}}), state, base) == added);
+    }
+
     { // The balance covers the whole queue. A replacement releases what it replaces.
         Pool pool(chain, usual);
         const Fee each = Fee(10 * gwei) * 100'000;
