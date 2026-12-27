@@ -222,6 +222,20 @@ static int statuses() {
         CHECK(rest.get() && waited >= 500ms && waited < 750ms && !nodes[at]->disconnected);
         CHECK(height == (at ? std::nullopt : std::optional<uint64_t>(5)) && question.was_silent() == bool(at));
     }
+    // The same budget applies when the echo's header arrives before its payload.
+    PeerStream split(*nodes[2], 5);
+    CHECK(split.ask_status());
+    const auto echo = frame(5, 2, hello);
+    CHECK(remotes[2]->send_all(Bytes(echo).first(12)));
+    auto delayed = background([&] {
+        std::this_thread::sleep_for(1500ms);
+        remotes[2]->send_all(Bytes(echo).subspan(12));
+    });
+    const auto start = steady_clock::now();
+    const auto height = split.status(start + 1s);
+    const auto elapsed = steady_clock::now() - start;
+    delayed.get();
+    CHECK(!height && elapsed >= 900ms && elapsed < 1350ms);
     for (auto& pair : fd) for (int end : pair) close(end);
     return 0;
 }
