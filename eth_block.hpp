@@ -49,7 +49,7 @@ struct EthBody {
     std::vector<Receipt> receipts;
 };
 
-// Checks an Amsterdam block in full against its parent, executes it and commits the result to the accounts.
+// Checks a block in full against its parent, executes it and commits the result to the accounts.
 // A refused block leaves them untouched and names the first rule it breaks.
 // Transaction errors have the names of the Ethereum execution specs.
 std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& parent, uint64_t chain,
@@ -67,11 +67,11 @@ Fee eth_blob_fee(const EthSchedule& schedule, const EthHeader& h);
 struct EthPayload {
     EthHeader header; // Without the hash and the roots of the lists.
     std::vector<codec::Data> transactions;
-    codec::Data access_list;
+    codec::Data access_list; // From Amsterdam on, as the requests from Prague on.
     std::vector<codec::Data> requests;
     Fee value; // The tips.
 };
-// Fills a block after the parent from the pool. The caller sets time, fee recipient, randao, beacon root, slot and the
+// Fills a block of proof of stake after the parent from the pool. The caller sets time, fee recipient, randao, beacon root, slot and the
 // wanted gas limit. The withdrawals are the encoded items. Throws std::runtime_error when even an empty block fails.
 EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, uint64_t chain, const EthSchedule& schedule,
                            EthHeader values, codec::Bytes withdrawals, const Pool& pool, const EthPast* past = nullptr);

@@ -56,14 +56,15 @@ private:
         codec::Hash parent;
         EthHeader values;
         boost::json::array withdrawals;
+        evmc_revision revision{};
         boost::json::object payload{}; // Built when first asked for.
     };
     std::deque<Job> jobs; // The newest first.
 
-    boost::json::object new_payload(const boost::json::array& params);
-    boost::json::object update_forkchoice(const boost::json::array& params, bool amsterdam);
-    std::string start_payload(const boost::json::object& attributes);
-    boost::json::object get_payload(const boost::json::array& params);
+    boost::json::object new_payload(const boost::json::array& params, int version);
+    boost::json::object update_forkchoice(const boost::json::array& params, int version);
+    std::string start_payload(const boost::json::object& attributes, int version);
+    boost::json::object get_payload(const boost::json::array& params, int version);
     boost::json::value send_transaction(const boost::json::array& params);
     // Runs a block after a known parent and keeps it. The hashes are those of its blobs, when the caller names them.
     boost::json::object add_block(const EthHeader& parent, const codec::Hash& hash, codec::Bytes raw,
@@ -97,6 +98,7 @@ public:
     std::vector<codec::Data> headers(uint64_t from, uint64_t amount, uint64_t skip, bool backward);
     std::optional<codec::Data> body(const codec::Hash& hash); // The lists after the header, as one list.
     bool knows(const codec::Hash& hash);
+    std::optional<EthHeader> header(codec::Bytes raw) const { return history.read(raw); } // With the fields of its fork.
     std::optional<codec::Hash> wanted();
     // As the last applied update left it.
     Forkchoice forkchoice();

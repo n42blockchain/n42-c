@@ -1,7 +1,52 @@
 #include "eth_node_test.hpp"
 #include <iostream>
 
+// From Shanghai to Cancun: each fork has calls and fields of its own.
+static void cross_fork() {
+    json::object config{{"chainId", 1}, {"shanghaiTime", 0}, {"cancunTime", 20}, {"blobSchedule", {{"cancun", {{"target", 3}, {"max", 6}, {"baseFeeUpdateFraction", 3338477}}}}}};
+    for (auto name : {"homesteadBlock", "eip150Block", "eip158Block", "byzantiumBlock", "constantinopleBlock", "petersburgBlock",
+                      "istanbulBlock", "berlinBlock", "londonBlock", "mergeNetsplitBlock"}) config[name] = 0;
+    auto genesis = read_eth_genesis(json::object{{"config", config}, {"gasLimit", "0x1c9c380"},
+        {"alloc", {{std::string(40, 'e'), json::object{{"balance", "0x0"}}}}}}); // An empty account.
+    const auto first = root_of(genesis);
+    EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs), genesis.raw, genesis.history);
+    auto state = [](const json::value& head) { return json::object{{"headBlockHash", head}, {"safeBlockHash", zero}, {"finalizedBlockHash", zero}}; };
+    auto code = [&](std::string_view method, json::array params) {
+        const auto got = json::parse(node.answer(json::serialize(json::object{{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", std::move(params)}})));
+        return got.as_object().contains("error") ? got.at("error").at("code").to_number<int>() : 0;
+    };
+    auto values = [](unsigned time, bool cancun) {
+        json::object out{{"timestamp", "0x" + Fee(time).str(0, std::ios::hex)}, {"prevRandao", zero}, {"suggestedFeeRecipient", "0x" + std::string(40, '1')}, {"withdrawals", json::array{}}};
+        if (cancun) out["parentBeaconBlockRoot"] = zero;
+        return out;
+    };
+    check(code("engine_forkchoiceUpdatedV3", {state(first), values(1, true)}) == -38005 && code("engine_forkchoiceUpdatedV2", {state(first), values(20, false)}) == -38005 &&
+          code("engine_forkchoiceUpdatedV2", {state(first), values(1, true)}) == -38003, "attributes of another fork");
+    auto head = first;
+    std::vector<json::value> hashes;
+    for (unsigned i = 1; i <= 40; ++i) {
+        const bool cancun = i >= 20;
+        const auto id = call(node, cancun ? "engine_forkchoiceUpdatedV3" : "engine_forkchoiceUpdatedV2", {state(head), values(i, cancun)}).at("payloadId");
+        check(code(cancun ? "engine_getPayloadV2" : "engine_getPayloadV3", {id}) == -38005, "payload of another fork");
+        const auto payload = call(node, cancun ? "engine_getPayloadV3" : "engine_getPayloadV2", {id}).at("executionPayload");
+        json::array params{payload};
+        if (cancun) params.insert(params.end(), {json::array{}, zero});
+        check(code(cancun ? "engine_newPayloadV2" : "engine_newPayloadV3", params) < 0, "version");
+        check(call(node, cancun ? "engine_newPayloadV3" : "engine_newPayloadV2", params).at("status") == "VALID", "payload");
+        head = payload.at("blockHash");
+        hashes.push_back(head);
+    }
+    // Remade states know the empty account from none.
+    Address empty;
+    empty.fill(0xee);
+    for (unsigned i : {0u, 25u}) check(node.state(hash_of(hashes[i]))->contains(empty), "empty account");
+    call(node, "engine_forkchoiceUpdatedV3", {state(head)});
+    check(eth_state_root(*node.state(hash_of(hashes[25])), true) == node.canonical(26)->state_root, "state root");
+}
+
 int main() try {
+    cross_fork();
+
     const auto made = small_node();
     auto& node = *made;
 

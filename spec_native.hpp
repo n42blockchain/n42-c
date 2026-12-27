@@ -301,16 +301,22 @@ inline codec::Hash hash_of(const nlohmann::json& text) {
 inline std::unique_ptr<EthEngine> start(const nlohmann::json& t) {
     const auto& config = t.at("config");
     const auto network = t.at("network").get<std::string>();
-    if (!history(network).numbers.empty()) throw test::UnsupportedTestFeature("older fork");
-    const auto blobs = schedule(network, config);
     // As the file that a node starts from.
     auto file = t.at("genesisBlockHeader");
     const auto hash = file.at("hash");
     file["alloc"] = t.at("pre");
-    file["config"] = {{"chainId", config.at("chainid")}, {"amsterdamTime", 0}, {"blobSchedule", config.at("blobSchedule")}};
+    auto& forks = file["config"] = {{"chainId", config.at("chainid")}};
+    if (config.contains("blobSchedule")) forks["blobSchedule"] = config.at("blobSchedule");
+    const auto since = history(network);
+    for (auto name : {"homesteadBlock", "eip150Block", "eip158Block", "byzantiumBlock", "constantinopleBlock", "petersburgBlock",
+                      "istanbulBlock", "berlinBlock", "londonBlock", "mergeNetsplitBlock"}) forks[name] = 0;
+    for (const auto& [name, revision] : {std::pair{"shanghaiTime", EVMC_SHANGHAI}, {"cancunTime", EVMC_CANCUN}, {"pragueTime", EVMC_PRAGUE},
+                                         {"osakaTime", EVMC_OSAKA}, {"amsterdamTime", EVMC_AMSTERDAM}})
+        if (since.at(0, 0) >= revision) forks[name] = 0;
+        else if (since.at(0, 15'000) >= revision) forks[name] = 15'000;
     auto genesis = read_eth_genesis(boost::json::parse(file.dump()).as_object());
     if (hash_of(hash) != genesis.header.hash) throw std::runtime_error("genesis");
-    return std::make_unique<EthEngine>(std::move(genesis.accounts), genesis.header, genesis.chain, blobs);
+    return std::make_unique<EthEngine>(std::move(genesis.accounts), genesis.header, genesis.chain, schedule(network, config), codec::Bytes{}, genesis.history);
 }
 
 inline nlohmann::json call(EthEngine& node, const std::string& method, nlohmann::json params) {
@@ -321,13 +327,13 @@ inline nlohmann::json call(EthEngine& node, const std::string& method, nlohmann:
 // Every valid block becomes the head.
 inline void engine(const nlohmann::json& t) {
     const auto node = start(t);
-    auto choose = [&](const nlohmann::json& hash) {
+    auto choose = [&](const nlohmann::json& hash, const std::string& version) {
         const std::string none = "0x" + std::string(64, '0');
-        const auto got = call(*node, "engine_forkchoiceUpdatedV4", {{{"headBlockHash", hash}, {"safeBlockHash", none}, {"finalizedBlockHash", none}}, nullptr});
+        const auto got = call(*node, "engine_forkchoiceUpdatedV" + version, {{{"headBlockHash", hash}, {"safeBlockHash", none}, {"finalizedBlockHash", none}}, nullptr});
         if (!got.contains("result") || got["result"]["payloadStatus"]["status"] != "VALID" ||
             got["result"]["payloadStatus"]["latestValidHash"] != hash) throw std::runtime_error("engine-forkchoice");
     };
-    choose(t.at("genesisBlockHeader").at("hash"));
+    choose(t.at("genesisBlockHeader").at("hash"), t.at("engineNewPayloads").at(0).at("forkchoiceUpdatedVersion"));
     for (const auto& p : t.at("engineNewPayloads")) {
         const auto& hash = p.at("params").at(0).at("blockHash");
         const auto got = call(*node, "engine_newPayloadV" + p.at("newPayloadVersion").get<std::string>(), p.at("params"));
@@ -345,12 +351,12 @@ inline void engine(const nlohmann::json& t) {
         } else {
             if (result["status"] != "VALID" || result["latestValidHash"] != hash)
                 throw std::runtime_error("engine-refused " + result.dump());
-            choose(hash);
+            choose(hash, p.at("forkchoiceUpdatedVersion"));
         }
     }
     const auto tip = node->forkchoice().head;
     if (tip != hash_of(t.at("lastblockhash"))) throw std::runtime_error("engine-tip");
-    if (eth_state_root(*node->state(tip)) != std::bit_cast<codec::Hash>(eth::mpt_hash(test::from_json<test::TestState>(t.at("postState")))))
+    if (eth_state_root(*node->state(tip), !history(t.at("network")).numbers.empty()) != std::bit_cast<codec::Hash>(eth::mpt_hash(test::from_json<test::TestState>(t.at("postState")))))
         throw std::runtime_error("engine-post");
 }
 
@@ -400,7 +406,7 @@ struct Reorg {
                                        {"finalizedBlockHash", hash(step.at("finalized"))}}};
                 if (step.contains("payloadAttributes")) {
                     params.push_back(step.at("payloadAttributes"));
-                    built_on = step.at("payloadAttributes").at("parentBeaconBlockRoot");
+                    built_on = step.at("payloadAttributes").value("parentBeaconBlockRoot", nlohmann::json{});
                 }
                 outcome(step, call(node, "engine_forkchoiceUpdatedV" + step.at("version").get<std::string>(), std::move(params)));
             } else if (type == "sendRawTransaction") {
@@ -419,8 +425,12 @@ struct Reorg {
                 for (const auto& tx : step.at("transactionsInclude")) right = right && transactions.contains(raw(tx));
                 for (const auto& tx : step.at("transactionsExclude")) right = right && !transactions.contains(raw(tx));
                 if (!right) throw std::runtime_error("reorg-built " + step.dump());
-                test["blocks"][step.at("bind").get<std::string>()]["payload"] = {{"newPayloadVersion", "5"},
-                    {"params", {payload, nlohmann::json::array(), built_on, built.at("executionRequests")}}};
+                // Osaka's third way to ask for a payload has no new one to pass it on.
+                const auto version = std::stoi(step.at("version").get<std::string>());
+                nlohmann::json params{payload};
+                if (version > 2) params.insert(params.end(), {nlohmann::json::array(), built_on});
+                if (version > 3) params.push_back(built.at("executionRequests"));
+                test["blocks"][step.at("bind").get<std::string>()]["payload"] = {{"newPayloadVersion", std::to_string(version - (version > 4))}, {"params", params}};
             } else if (type == "assertHead") {
                 const auto now = node.forkchoice();
                 const std::pair<const char*, codec::Hash> all[]{{"latest", now.head}, {"safe", now.safe}, {"finalized", now.finalized}};

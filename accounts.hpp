@@ -53,6 +53,7 @@ struct AccountUndo {
     Fee balance{};
     Code code;
     std::map<codec::Hash, codec::Hash> storage;
+    bool none{}; // There was no account at all. Only told on request.
 };
 using Undo = std::map<Address, AccountUndo>;
 
@@ -130,5 +131,6 @@ std::optional<Accounts> read_accounts(const boost::json::object& alloc);
 boost::json::object write_accounts(const Accounts& accounts);
 StateTree::Batch changes(const Accounts& before, const Accounts& after);
 // When `after` is a fork, only the accounts it has loaded are compared, and `before` may be what it is a fork of.
-Undo undo(const Accounts& before, const Accounts& after);
+// With `empties`, an empty account is something other than none.
+Undo undo(const Accounts& before, const Accounts& after, bool empties = false);
 }

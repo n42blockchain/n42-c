@@ -72,7 +72,8 @@ int main(int argc, char** argv) try {
     }
     std::unique_ptr<EthPeers> peers;
     if (p2p) {
-        if (!genesis.history.times.empty()) throw std::invalid_argument("devp2p needs a network that starts at Amsterdam");
+        // Neither the seal of proof of work nor the origin of ommers is checked.
+        if (genesis.history.at(genesis.header.number, genesis.header.time) < EVMC_PARIS) throw std::invalid_argument("devp2p needs proof of stake from genesis on");
         peers = std::make_unique<EthPeers>(node, argv[3], *p2p);
         node.peers = [&](std::string_view method, const boost::json::array& params) -> boost::json::value {
             if (method == "admin_addPeer") return params.size() == 1 && params[0].is_string() && peers->add(params[0].get_string());

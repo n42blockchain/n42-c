@@ -82,7 +82,7 @@ StateTree::Batch changes(const Accounts& before, const Accounts& after) {
     return batch;
 }
 
-Undo undo(const Accounts& before, const Accounts& after) {
+Undo undo(const Accounts& before, const Accounts& after, bool empties) {
     Undo out;
     const Account empty;
     auto diff = [&](const Address& address, const Account& old, const Account& now) {
@@ -100,8 +100,13 @@ Undo undo(const Accounts& before, const Accounts& after) {
         const auto it = before.find(address);
         diff(address, it == before.end() ? empty : it->second, account);
     }
-    if (!after.is_fork()) for (const auto& [address, account] : before)
-        if (!after.contains(address)) diff(address, account, empty);
+    if (!after.is_fork()) for (const auto& [address, account] : before) {
+        if (after.contains(address)) continue;
+        diff(address, account, empty);
+        if (empties) out.try_emplace(address);
+    }
+    if (empties) for (const auto& [address, account] : after)
+        if (!before.contains(address)) out[address].none = true;
     return out;
 }
 }

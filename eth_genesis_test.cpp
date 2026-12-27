@@ -74,15 +74,19 @@ int main(int argc, char** argv) {
                              with("\"amsterdam\":{", "\"prague\":{"), with("\"chainId\":1", "\"chainId\":\"0x10000000000000000\""),
                              with("\"0x02\":\"0x03\"", "\"0x02\":\"3\""), with("\"gasLimit\"", "\"limit\""), with("\"max\":15", "\"max\":9")})
         if (accepts(text)) return std::cerr << "accepted " << text << '\n', 1;
-    // One that starts earlier needs every fork.
+    // One that starts earlier needs the forks in between.
     std::string forks;
     for (std::string name : {"homesteadBlock", "eip150Block", "eip158Block", "byzantiumBlock", "constantinopleBlock", "petersburgBlock",
                              "istanbulBlock", "berlinBlock", "londonBlock", "mergeNetsplitBlock", "shanghaiTime", "cancunTime", "pragueTime", "osakaTime"})
         forks += "\"" + name + "\":0,";
-    const auto later = with("\"amsterdamTime\":0", forks + "\"amsterdamTime\":11");
+    auto later = with("\"amsterdamTime\":0", forks + "\"amsterdamTime\":11");
+    if (accepts(later)) return 1; // Cancun has blobs too.
+    later.replace(later.find("\"BPO1\":"), 7, "\"cancun\":{\"target\":3,\"max\":6,\"baseFeeUpdateFraction\":3338477},\"BPO1\":");
     const auto before = read_eth_genesis(parse_genesis_json(later).value());
     if (before.history.at(0, 10) != EVMC_OSAKA || before.history.at(1, 11) != EVMC_AMSTERDAM || before.header.access_hash != codec::Hash{}) return 1;
-    if (accepts(with("\"amsterdamTime\":0", forks.substr(0, forks.find("\"osaka")) + "\"amsterdamTime\":11"))) return 1;
+    auto gap = later;
+    gap.erase(gap.find("\"osakaTime\":0,"), 14);
+    if (accepts(gap)) return 1;
     // Neither program takes the genesis of the other's chain.
     for (std::string name : {"n42Profile", "hotstuff", "consensus"})
         if (accepts(with("\"chainId\"", "\"" + name + "\":1,\"chainId\""))) return 1;

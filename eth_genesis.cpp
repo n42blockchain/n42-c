@@ -48,14 +48,19 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     auto& h = out.header;
     if (of("timestamp")) h.time = small(*of("timestamp"));
     const auto* start = config.if_contains("amsterdamTime");
-    if (!start) refuse("only networks with Amsterdam are supported");
-    if (small(*start) > h.time) {
+    if (!start || small(*start) > h.time) {
+        bool ended = false; // The network may not have the last ones.
         auto add = [&](auto& to, std::string_view name, evmc_revision revision) {
             const auto* at = config.if_contains(name);
-            if (!at || (!to.empty() && small(*at) < to.back().first)) refuse("a network that starts before Amsterdam needs each fork, in order");
+            if (!at) {
+                ended = true;
+                return;
+            }
+            if (ended || (!to.empty() && small(*at) < to.back().first)) refuse("each fork is needed, in order");
             to.emplace_back(small(*at), revision);
         };
         auto& [numbers, times_of] = out.history;
+        numbers.emplace_back(0, EVMC_FRONTIER);
         add(numbers, "homesteadBlock", EVMC_HOMESTEAD);
         add(numbers, "eip150Block", EVMC_TANGERINE_WHISTLE);
         add(numbers, "eip158Block", EVMC_SPURIOUS_DRAGON);
@@ -79,7 +84,7 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     std::map<std::string, uint64_t> times;
     for (const auto& [key, value] : config)
         if (key.ends_with("Time")) times[boost::to_lower_copy(std::string(key.substr(0, key.size() - 4)))] = small(value);
-    for (const auto& [key, value] : config.at("blobSchedule").as_object()) {
+    if (const auto* named = config.if_contains("blobSchedule")) for (const auto& [key, value] : named->as_object()) {
         const auto time = times.find(boost::to_lower_copy(std::string(key)));
         if (time == times.end()) continue;
         const auto& entry = value.as_object();
@@ -88,7 +93,10 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
         out.blobs.push_back({uint16_t(target), uint16_t(max), uint32_t(fraction), time->second});
     }
     std::ranges::stable_sort(out.blobs, {}, &EthBlobs::since);
-    if (out.blobs.empty() || (out.history.times.empty() && out.blobs.front().since > h.time)) refuse("no blob schedule at genesis");
+    const auto cancun = times.find("cancun");
+    const auto first = out.history.numbers.empty() ? h.time : cancun == times.end() ? UINT64_MAX : cancun->second;
+    if (first == UINT64_MAX && out.blobs.empty()) out.blobs = {{0, 0, 1}}; // No blobs.
+    else if (first == UINT64_MAX || out.blobs.empty() || out.blobs.front().since > first) refuse("no blob schedule for the first fork with blobs");
 
     for (const auto& [name, item] : genesis.at("alloc").as_object()) {
         const auto address = padded<20>(json::value(name.starts_with("0x") ? std::string(name) : "0x" + std::string(name)));

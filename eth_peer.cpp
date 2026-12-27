@@ -574,7 +574,7 @@ struct EthPeers::State {
             const auto got = ask(peer, get_headers, list(query));
             if (got.empty()) return false;
             for (const auto& raw : got) {
-                const auto header = read_eth_header(raw, EthFork::Amsterdam);
+                const auto header = node.header(raw);
                 require(header && header->hash == next && header->number &&
                         (missing.empty() || header->number == missing.back().first.number - 1), "headers");
                 next = header->parent;

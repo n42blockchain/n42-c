@@ -1,9 +1,11 @@
 #include "eth_engine.hpp"
+#include "contract.hpp"
 #include "transaction.hpp"
 #include "trie.hpp"
 #include <algorithm>
 #include <array>
 #include <ranges>
+#include <set>
 #include <stdexcept>
 #include <boost/algorithm/hex.hpp>
 #include <boost/crc.hpp>
@@ -86,7 +88,19 @@ static std::vector<Data> encode_withdrawals(const json::value& paid) {
     return out;
 }
 
-static Data encode_header(const json::object& p, const Hash& tx_root, const Hash& withdrawals_root, const Hash& beacon_root,
+// A payload has the fields of its fork and no later ones.
+static bool has(const json::object& from, std::string_view name) {
+    const auto* value = from.if_contains(name);
+    return value && !value->is_null();
+}
+
+static void check_fields(const json::object& p, EthFork layout) {
+    for (const auto& [name, since] : {std::pair{"withdrawals", EthFork::Shanghai}, {"blobGasUsed", EthFork::Cancun}, {"excessBlobGas", EthFork::Cancun},
+                                      {"blockAccessList", EthFork::Amsterdam}, {"slotNumber", EthFork::Amsterdam}})
+        if (has(p, name) != (layout >= since)) invalid("missing field or one of another fork");
+}
+
+static Data encode_header(const json::object& p, EthFork layout, const Hash& tx_root, const Hash& withdrawals_root, const Hash& beacon_root,
                           const Hash& requests_hash) {
     Data fields;
     auto field = [&](const auto& value) { append(fields, rlp(value)); };
@@ -106,13 +120,17 @@ static Data encode_header(const json::object& p, const Hash& tx_root, const Hash
     field(fixed(member(p, "prevRandao")));
     field(Data(8));
     field(quantity(member(p, "baseFeePerGas"), 32));
-    field(withdrawals_root);
-    field(quantity(member(p, "blobGasUsed")));
-    field(quantity(member(p, "excessBlobGas")));
-    field(beacon_root);
-    field(requests_hash);
-    field(keccak(bytes(member(p, "blockAccessList"))));
-    field(quantity(member(p, "slotNumber")));
+    if (layout >= EthFork::Shanghai) field(withdrawals_root);
+    if (layout >= EthFork::Cancun) {
+        field(quantity(member(p, "blobGasUsed")));
+        field(quantity(member(p, "excessBlobGas")));
+        field(beacon_root);
+    }
+    if (layout >= EthFork::Prague) field(requests_hash);
+    if (layout >= EthFork::Amsterdam) {
+        field(keccak(bytes(member(p, "blockAccessList"))));
+        field(quantity(member(p, "slotNumber")));
+    }
     return list(fields);
 }
 
@@ -225,13 +243,15 @@ std::pair<std::vector<EthEngine::Forks>, size_t> EthEngine::forks() const {
         const uint32_t value = sum.checksum();
         out.push_back({{uint8_t(value >> 24), uint8_t(value >> 16), uint8_t(value >> 8), uint8_t(value)}, next});
     };
-    auto last = blocks.at(origin).header.time;
-    for (const auto& entry : blobs) {
-        if (entry.since <= last) continue;
-        last = entry.since;
-        add(last);
-        for (int shift = 56; shift >= 0; shift -= 8) sum.process_byte(uint8_t(last >> shift));
-        if (last <= blocks.at(chosen.head).header.time) ++now;
+    // Those by number are over at genesis on a network that has peers.
+    std::set<uint64_t> times;
+    for (const auto& entry : blobs) times.insert(entry.since);
+    for (const auto& entry : history.times) times.insert(entry.first);
+    for (const auto time : times) {
+        if (time <= blocks.at(origin).header.time) continue;
+        add(time);
+        for (int shift = 56; shift >= 0; shift -= 8) sum.process_byte(uint8_t(time >> shift));
+        if (time <= blocks.at(chosen.head).header.time) ++now;
     }
     add(0);
     return {std::move(out), now};
@@ -325,12 +345,14 @@ std::shared_ptr<const Accounts> EthEngine::state_of(const Hash& hash) {
     for (const auto* changes : later) for (const auto& entry : *changes) changed.find(entry.first);
     auto out = std::make_shared<Accounts>(*block->state);
     changed.commit_to(*out);
+    std::map<Address, bool> none;
+    for (const auto* changes : later) for (const auto& [address, now] : *changes) none[address] = now.none;
+    for (const auto& [address, gone] : none) if (gone) out->erase(address);
     return keep(hash, std::move(out));
 }
 
 std::shared_ptr<const Accounts> EthEngine::keep(const Hash& hash, std::shared_ptr<const Accounts> state) {
-    // The changes don't tell an empty account from none, which counts where there were forks before EIP-161.
-    if (kept.size() == 16 && history.times.empty()) {
+    if (kept.size() == 16) {
         blocks.at(kept.front()).state.reset();
         kept.pop_front();
     }
@@ -348,14 +370,25 @@ bool EthEngine::leads_to(const Hash& ancestor, Hash hash) const {
     return false;
 }
 
-json::object EthEngine::new_payload(const json::array& params) {
-    if (params.size() != 4 || !params[0].is_object() || !params[1].is_array() || !params[3].is_array())
-        invalid("expected a payload, blob hashes, a beacon root and requests");
+// The first version of the calls that takes payloads of the fork. Before the merge there is none.
+static int version_of(evmc_revision revision) {
+    return revision < EVMC_PARIS ? 0 : revision < EVMC_SHANGHAI ? 1 : revision < EVMC_CANCUN ? 2 : revision < EVMC_PRAGUE ? 3 : revision < EVMC_AMSTERDAM ? 4 : 5;
+}
+
+json::object EthEngine::new_payload(const json::array& params, int version) {
+    if (params.size() != (version < 3 ? 1 : version < 4 ? 3 : 4) || !params[0].is_object() || (version > 2 && !params[1].is_array()) ||
+        (version > 3 && !params[3].is_array())) invalid("expected a payload, blob hashes, a beacon root and requests");
     const auto& p = params[0].get_object();
+    const auto revision = history.at(number(member(p, "blockNumber")), number(member(p, "timestamp")));
+    const int wanted = version_of(revision);
+    // The second version takes the payloads of the first one too.
+    const auto layout = version == 2 && wanted == 1 ? EthFork::London : std::array{EthFork::London, EthFork::Shanghai, EthFork::Cancun, EthFork::Prague, EthFork::Amsterdam}[version - 1];
+    check_fields(p, layout);
+    if (version != wanted && !(version == 2 && wanted == 1)) throw EngineError{-38005, "Unsupported fork"};
 
     std::vector<evmone::state::Requests> requests;
     int last = -1;
-    for (const auto& item : params[3].get_array()) {
+    if (version > 3) for (const auto& item : params[3].get_array()) {
         const auto request = bytes(item);
         // EIP-7685: strictly ascending types, and nothing for an empty one.
         if (request.size() < 2 || request.front() <= last) invalid("invalid execution requests");
@@ -367,13 +400,13 @@ json::object EthEngine::new_payload(const json::array& params) {
     if (!listed.is_array()) invalid("expected an array");
     std::vector<Data> transactions;
     for (const auto& item : listed.get_array()) transactions.push_back(bytes(item));
-    const auto withdrawals = encode_withdrawals(member(p, "withdrawals"));
+    const auto withdrawals = layout < EthFork::Shanghai ? std::vector<Data>{} : encode_withdrawals(member(p, "withdrawals"));
     const auto parent = fixed(member(p, "parentHash"));
-    auto block = encode_header(p, transaction_root(transactions), transaction_root(withdrawals), fixed(params[2]),
+    auto block = encode_header(p, layout, transaction_root(transactions), transaction_root(withdrawals), version > 2 ? fixed(params[2]) : Hash{},
                                std::bit_cast<Hash>(evmone::state::calculate_requests_hash(requests)));
     const auto hash = fixed(member(p, "blockHash"));
     std::vector<Hash> hashes;
-    for (const auto& item : params[1].get_array()) hashes.push_back(fixed(item));
+    if (version > 2) for (const auto& item : params[1].get_array()) hashes.push_back(fixed(item));
 
     if (keccak(block) != hash) return status("INVALID", nullptr, "block hash");
     Data body;
@@ -386,7 +419,6 @@ json::object EthEngine::new_payload(const json::array& params) {
         refused.emplace(hash, valid);
         return status("INVALID", &valid, "invalid ancestor");
     }
-    if (history.at(number(member(p, "blockNumber")), number(member(p, "timestamp"))) < EVMC_AMSTERDAM) throw EngineError{-38005, "Unsupported fork"};
     const auto before = blocks.find(parent);
     if (before == blocks.end()) return status("SYNCING");
 
@@ -394,7 +426,7 @@ json::object EthEngine::new_payload(const json::array& params) {
     append(block, list({}));
     Data paid_items;
     for (const auto& item : withdrawals) append(paid_items, item);
-    append(block, list(paid_items));
+    if (layout >= EthFork::Shanghai) append(block, list(paid_items));
     return add_block(before->second.header, hash, list(block), &hashes);
 }
 
@@ -405,7 +437,7 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
     EthBody body;
     const Ancestors hashes([&](uint64_t number) { return ancestor(parent.hash, number); });
     const EthPast past{history, hashes};
-    const auto header = import_eth_block(*state, parent, chain, blobs, raw, reason, &body, history.times.empty() ? nullptr : &past);
+    const auto header = import_eth_block(*state, parent, chain, blobs, raw, reason, &body, history.numbers.empty() ? nullptr : &past);
     if (!header) {
         refused.emplace(hash, parent.hash);
         return status("INVALID", &parent.hash, reason);
@@ -413,14 +445,14 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
     std::vector<Hash> carried;
     for (const auto& one : body.transactions) {
         if (one.front() != 3) continue;
-        const auto tx = decode_transaction(one, chain, UINT64_MAX, true);
+        const auto tx = decode_transaction(one, chain, UINT64_MAX, true, nullptr, transaction_rules(history.at(header->number, header->time)));
         carried.insert(carried.end(), tx->blobs.begin(), tx->blobs.end());
     }
     // The hashes are not part of the block. The same payload may come again with the right ones.
     if (blob_hashes && carried != *blob_hashes) return status("INVALID", nullptr, "blob hashes");
     auto stored = query_block(*header, raw.size(), std::move(body), undo(*before, *state), eth_blob_fee(blobs, *header));
     drop_later_fields(*stored.shown, *header, eth_rules(history.at(header->number, header->time)).layout);
-    blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before), std::move(stored), Data(raw.begin(), raw.end())});
+    blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before, !history.numbers.empty()), std::move(stored), Data(raw.begin(), raw.end())});
     keep(hash, std::move(state));
     refused.erase(hash); // A file may have had its header with another body.
     return status("VALID", &hash);
@@ -452,7 +484,7 @@ std::string EthEngine::import(Bytes raw, bool lead) {
     return {};
 }
 
-json::object EthEngine::update_forkchoice(const json::array& params, bool amsterdam) {
+json::object EthEngine::update_forkchoice(const json::array& params, int version) {
     if (params.empty() || params.size() > 2 || !params[0].is_object()) invalid("expected a forkchoice state");
     const auto& wanted = params[0].get_object();
     const auto next = fixed(member(wanted, "headBlockHash")), next_safe = fixed(member(wanted, "safeBlockHash")),
@@ -479,9 +511,8 @@ json::object EthEngine::update_forkchoice(const json::array& params, bool amster
     auto out = result(status("VALID", &next));
     if (params.size() == 2 && !params[1].is_null()) {
         // The head stays moved when the attributes are refused.
-        if (!amsterdam) throw EngineError{-38005, "Unsupported fork"};
         if (!params[1].is_object()) invalid("expected payload attributes");
-        out["payloadId"] = start_payload(params[1].get_object());
+        out["payloadId"] = start_payload(params[1].get_object(), version);
     }
     return out;
 }
@@ -515,19 +546,31 @@ void EthEngine::forget_final() {
     pool.advance(changes);
 }
 
-std::string EthEngine::start_payload(const json::object& attributes) try {
+std::string EthEngine::start_payload(const json::object& attributes, int version) {
+    const auto& head = blocks.at(chosen.head).header;
     Job job{{}, chosen.head, {}, {}};
     auto& h = job.values;
-    h.time = number(member(attributes, "timestamp"));
-    h.prev_randao = fixed(member(attributes, "prevRandao"));
-    h.maker = fixed<20>(member(attributes, "suggestedFeeRecipient"));
-    h.beacon_root = fixed(member(attributes, "parentBeaconBlockRoot"));
-    h.slot = number(member(attributes, "slotNumber"));
-    h.limit = number(member(attributes, "targetGasLimit"));
-    encode_withdrawals(member(attributes, "withdrawals"));
-    job.withdrawals = attributes.at("withdrawals").get_array();
-    if (h.time <= blocks.at(chosen.head).header.time) invalid("timestamp");
-    if (history.at(blocks.at(chosen.head).header.number + 1, h.time) < EVMC_AMSTERDAM) throw EngineError{-38005, "Unsupported fork"};
+    int wanted;
+    try {
+        h.time = number(member(attributes, "timestamp"));
+        h.prev_randao = fixed(member(attributes, "prevRandao"));
+        h.maker = fixed<20>(member(attributes, "suggestedFeeRecipient"));
+        // The third version has those of all forks from Cancun to Osaka.
+        job.revision = history.at(head.number + 1, h.time);
+        wanted = std::min(version_of(job.revision), 3) + (job.revision >= EVMC_AMSTERDAM);
+        const int fields = version == 2 && wanted == 1 ? 1 : version;
+        for (const auto& [name, since] : {std::pair{"withdrawals", 2}, {"parentBeaconBlockRoot", 3}, {"slotNumber", 4}, {"targetGasLimit", 4}})
+            if (has(attributes, name) != (fields >= since)) invalid("missing field or one of another fork");
+        h.limit = fields >= 4 ? number(attributes.at("targetGasLimit")) : head.limit;
+        if (fields >= 4) h.slot = number(attributes.at("slotNumber"));
+        if (fields >= 3) h.beacon_root = fixed(attributes.at("parentBeaconBlockRoot"));
+        if (fields >= 2) encode_withdrawals(attributes.at("withdrawals"));
+        if (fields >= 2) job.withdrawals = attributes.at("withdrawals").get_array();
+        if (h.time <= head.time) invalid("timestamp");
+    } catch (const EngineError&) {
+        throw EngineError{-38003, "Invalid payload attributes"};
+    }
+    if (version != wanted && !(version == 2 && wanted == 1)) throw EngineError{-38005, "Unsupported fork"};
     Data name(chosen.head.begin(), chosen.head.end());
     const auto written = json::serialize(attributes);
     name.insert(name.end(), written.begin(), written.end());
@@ -535,17 +578,18 @@ std::string EthEngine::start_payload(const json::object& attributes) try {
     jobs.push_front(std::move(job));
     if (jobs.size() > 16) jobs.pop_back();
     return jobs.front().id;
-} catch (const EngineError&) {
-    throw EngineError{-38003, "Invalid payload attributes"};
 }
 
-json::object EthEngine::get_payload(const json::array& params) {
+json::object EthEngine::get_payload(const json::array& params, int version) {
     if (params.size() != 1) invalid("expected a payload id");
     const auto id = hex(fixed<8>(params[0]));
     std::lock_guard lock(mutex);
     const auto job = std::ranges::find(jobs, id, &Job::id);
     if (job == jobs.end()) throw EngineError{-38001, "Unknown payload"};
+    const int wanted = version_of(job->revision) + (job->revision >= EVMC_OSAKA);
+    if (version != wanted && !(version == 2 && wanted == 1)) throw EngineError{-38005, "Unsupported fork"};
     if (!job->payload.empty()) return job->payload;
+    const auto layout = eth_rules(job->revision).layout;
 
     const auto withdrawals = encode_withdrawals(job->withdrawals);
     Data paid;
@@ -553,7 +597,7 @@ json::object EthEngine::get_payload(const json::array& params) {
     const auto& parent = blocks.at(job->parent);
     const Ancestors hashes([&](uint64_t number) { return ancestor(job->parent, number); });
     const EthPast past{history, hashes};
-    const auto built = build_eth_block(*state_of(job->parent), parent.header, chain, blobs, job->values, paid, pool, history.times.empty() ? nullptr : &past);
+    const auto built = build_eth_block(*state_of(job->parent), parent.header, chain, blobs, job->values, paid, pool, history.numbers.empty() ? nullptr : &past);
     const auto& h = built.header;
     json::array transactions, requests;
     for (const auto& raw : built.transactions) transactions.push_back(json::string(hex(raw)));
@@ -562,14 +606,26 @@ json::object EthEngine::get_payload(const json::array& params) {
         {"parentHash", hex(h.parent)}, {"feeRecipient", hex(h.maker)}, {"stateRoot", hex(h.state_root)},
         {"receiptsRoot", hex(h.receipts_root)}, {"logsBloom", hex(h.bloom)}, {"prevRandao", hex(h.prev_randao)},
         {"blockNumber", text(h.number)}, {"gasLimit", text(h.limit)}, {"gasUsed", text(h.used)}, {"timestamp", text(h.time)},
-        {"extraData", "0x"}, {"baseFeePerGas", text(h.fee)}, {"transactions", std::move(transactions)},
-        {"withdrawals", job->withdrawals}, {"blobGasUsed", text(h.blobs_used)}, {"excessBlobGas", text(h.excess_blobs)},
-        {"blockAccessList", hex(built.access_list)}, {"slotNumber", text(h.slot)}};
-    payload["blockHash"] = hex(keccak(encode_header(payload, transaction_root(built.transactions), transaction_root(withdrawals),
+        {"extraData", "0x"}, {"baseFeePerGas", text(h.fee)}, {"transactions", std::move(transactions)}};
+    if (layout >= EthFork::Shanghai) payload["withdrawals"] = job->withdrawals;
+    if (layout >= EthFork::Cancun) {
+        payload["blobGasUsed"] = text(h.blobs_used);
+        payload["excessBlobGas"] = text(h.excess_blobs);
+    }
+    if (layout >= EthFork::Amsterdam) {
+        payload["blockAccessList"] = hex(built.access_list);
+        payload["slotNumber"] = text(h.slot);
+    }
+    payload["blockHash"] = hex(keccak(encode_header(payload, layout, transaction_root(built.transactions), transaction_root(withdrawals),
                                                     h.beacon_root, h.requests_hash)));
-    job->payload = {{"executionPayload", std::move(payload)}, {"blockValue", text(built.value)},
-        {"blobsBundle", {{"commitments", json::array()}, {"proofs", json::array()}, {"blobs", json::array()}}},
-        {"shouldOverrideBuilder", false}, {"executionRequests", std::move(requests)}};
+    if (version == 1) return job->payload = std::move(payload);
+    json::object out{{"executionPayload", std::move(payload)}, {"blockValue", text(built.value)}};
+    if (version > 2) {
+        out["blobsBundle"] = {{"commitments", json::array()}, {"proofs", json::array()}, {"blobs", json::array()}};
+        out["shouldOverrideBuilder"] = false;
+    }
+    if (version > 3) out["executionRequests"] = std::move(requests);
+    job->payload = std::move(out);
     return job->payload;
 }
 
@@ -607,21 +663,22 @@ std::string EthEngine::answer(std::string_view request, bool trusted) {
             "eth_getBlockTransactionCountByHash", "eth_getBlockTransactionCountByNumber", "eth_getCode", "eth_getLogs",
             "eth_getStorageAt", "eth_getTransactionByHash", "eth_getTransactionCount", "eth_getTransactionReceipt", "eth_syncing",
             "net_version", "web3_clientVersion"};
+        static constexpr std::string_view calls[] = {
+            "engine_newPayloadV1", "engine_newPayloadV2", "engine_newPayloadV3", "engine_newPayloadV4", "engine_newPayloadV5",
+            "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4",
+            "engine_getPayloadV1", "engine_getPayloadV2", "engine_getPayloadV3", "engine_getPayloadV4", "engine_getPayloadV5", "engine_getPayloadV6"};
         if (peers && (method == "net_peerCount" || (method == "admin_addPeer" && (trusted || open_admin)))) out["result"] = peers(method, params);
         else if (!trusted && method.starts_with("engine_")) fail(-32601, "Method not found");
-        else if (method == "engine_newPayloadV5") out["result"] = new_payload(params);
-        else if (method == "engine_forkchoiceUpdatedV4" || method == "engine_forkchoiceUpdatedV3")
-            out["result"] = update_forkchoice(params, method.ends_with('4'));
-        else if (method == "engine_getPayloadV6") out["result"] = get_payload(params);
-        else if (method == "engine_exchangeCapabilities")
-            out["result"] = json::array{"engine_newPayloadV5", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4", "engine_getPayloadV6"};
+        else if (const int version = method.back() - '0'; std::ranges::count(calls, method)) {
+            if (method.starts_with("engine_newPayload")) out["result"] = new_payload(params, version);
+            else if (method.starts_with("engine_forkchoice")) out["result"] = update_forkchoice(params, version);
+            else out["result"] = get_payload(params, version);
+        } else if (method == "engine_exchangeCapabilities") out["result"] = json::array(std::begin(calls), std::end(calls));
         else if (method == "eth_sendRawTransaction") out["result"] = send_transaction(params);
         else if (std::ranges::count(reads, method)) {
             std::lock_guard lock(mutex);
             return queries->answer(request);
-        } else if (method.starts_with("engine_newPayloadV") || method.starts_with("engine_forkchoiceUpdatedV") ||
-                 method.starts_with("engine_getPayloadV")) throw EngineError{-38005, "Unsupported fork"};
-        else fail(-32601, "Method not found");
+        } else fail(-32601, "Method not found");
     } catch (const EngineError& e) {
         fail(e.code, e.text);
     } catch (const std::runtime_error& e) {

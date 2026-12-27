@@ -11,7 +11,7 @@ struct EthGenesis {
     codec::Data raw; // The encoded header.
     EthHistory history;
 };
-// A genesis file in go-ethereum's layout, of a network that has Amsterdam and each fork before it. Throws std::invalid_argument for any other,
+// A genesis file in go-ethereum's layout, from any fork on. Throws std::invalid_argument for one that leaves out a fork in between,
 // also for one of an N42 chain.
 EthGenesis read_eth_genesis(const boost::json::object& genesis);
 }

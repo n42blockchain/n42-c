@@ -117,7 +117,7 @@ static Fee blob_price(const state::BlobParams& limits, uint64_t excess) {
 }
 
 evmc_revision EthHistory::at(uint64_t number, uint64_t time) const {
-    if (numbers.empty() && times.empty()) return EVMC_AMSTERDAM;
+    if (numbers.empty()) return EVMC_AMSTERDAM;
     auto out = EVMC_FRONTIER;
     for (const auto& [start, revision] : numbers) if (start <= number) out = revision;
     for (const auto& [start, revision] : times) if (start <= time) out = revision;
@@ -300,12 +300,13 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
 }
 
 bool eth_body_matches(const EthHeader& h, Bytes lists) {
-    const auto txs = take(lists, true), ommers = take(lists, true), withdrawals = take(lists, true);
+    const bool paid_out = h.withdrawals_root != Hash{}; // None before Shanghai.
+    const auto txs = take(lists, true), ommers = take(lists, true), withdrawals = paid_out ? take(lists, true) : Bytes{};
     std::vector<Data> transactions, items;
     std::vector<state::Withdrawal> paid;
     return txs && ommers && ommers->empty() && withdrawals && lists.empty() && read_transactions(*txs, transactions) &&
            read_withdrawals(*withdrawals, items, paid) && transaction_root(transactions) == h.tx_root &&
-           transaction_root(items) == h.withdrawals_root;
+           (!paid_out || transaction_root(items) == h.withdrawals_root);
 }
 
 SenderState eth_sender(const Accounts& accounts, const Address& address) {
@@ -329,7 +330,8 @@ EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, ui
     h.fee = *fee;
     const auto& blobs = blobs_at(schedule, h.time);
     const state::BlobParams limits{blobs.target, blobs.max, blobs.fraction};
-    h.excess_blobs = excess_blobs(limits, parent);
+    const auto& fork = eth_rules(past ? past->forks.at(h.number, h.time) : EVMC_AMSTERDAM);
+    if (fork.layout >= EthFork::Cancun) h.excess_blobs = excess_blobs(limits, parent, fork.revision);
     std::vector<Data> items;
     std::vector<state::Withdrawal> paid;
     if (!read_withdrawals(withdrawals, items, paid)) throw std::runtime_error("withdrawal encoding");
@@ -337,9 +339,9 @@ EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, ui
     // EIP-7934 allows 8 MiB. The rest of the block has more than enough room in one.
     auto transactions = pool.pick([&](const Address& a) { return eth_sender(accounts, a); }, h.number, h.fee, h.limit, 7 << 20);
     std::optional<Executed> run;
-    try { run.emplace(accounts, h, chain, limits, transactions, paid, true, eth_rules(EVMC_AMSTERDAM), past ? &past->hashes : nullptr); }
+    try { run.emplace(accounts, h, chain, limits, transactions, paid, true, fork, past ? &past->hashes : nullptr); }
     catch (const Refusal& e) { throw std::runtime_error(e.reason); }
-    if (run->list.exceeds_gas_limit(h.limit)) throw std::runtime_error("access list size");
+    if (fork.layout >= EthFork::Amsterdam && run->list.exceeds_gas_limit(h.limit)) throw std::runtime_error("access list size");
     h.used = run->gas_used();
     h.blobs_used = run->gas.blob;
     h.requests_hash = run->requests_hash;
@@ -350,7 +352,7 @@ EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, ui
     Fee value = 0;
     uint64_t before = 0;
     for (size_t i = 0; i < transactions.size(); ++i) {
-        const auto tx = decode_transaction(transactions[i], chain, h.limit);
+        const auto tx = decode_transaction(transactions[i], chain, h.limit, true, nullptr, transaction_rules(fork.revision));
         const auto after = run->receipts[i].cumulative_gas;
         value += std::min(tx->tip, Fee(tx->fee - h.fee)) * (after - before);
         before = after;
