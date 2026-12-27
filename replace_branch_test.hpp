@@ -79,17 +79,22 @@
         Hash next_id{9};
         secret = keys[3];
         auto grandchild = packet(1, next_id, prepared, sign(vote_message(VotePhase::proposal, 7742, zero.hash, 31, next_id)), {}, 31);
-        Data late_share(17);
-        late_share[0] = 5;
-        late_share[5] = 31;
-        late_share[13] = prepared.size() & 255;
-        late_share[14] = prepared.size() >> 8;
-        append(late_share, prepared);
-        append(late_share, Data{3, 0, 0, 0, 96, 0, 0, 0});
-        append(late_share, sign(vote_message(VotePhase::timeout, 7742, zero.hash, 31, {})));
-        append(late_share, Data(4));
-        late_share[1] = (late_share.size() - 5) & 255;
-        late_share[2] = (late_share.size() - 5) >> 8;
+        auto timeout_share = [&](unsigned char view, const Data& proof) {
+            secret = keys[3];
+            Data share(17);
+            share[0] = 5;
+            share[5] = view;
+            share[13] = proof.size() & 255;
+            share[14] = proof.size() >> 8;
+            append(share, proof);
+            append(share, Data{3, 0, 0, 0, 96, 0, 0, 0});
+            append(share, sign(vote_message(VotePhase::timeout, 7742, zero.hash, view, {})));
+            append(share, Data(4));
+            share[1] = (share.size() - 5) & 255;
+            share[2] = (share.size() - 5) >> 8;
+            return share;
+        };
+        auto late_share = timeout_share(31, prepared);
         // The answer to a member behind: the last Timeout with the TC of its own view.
         auto answer_share = late_share;
         const auto own_tc = timeout(31, prepared);
@@ -118,13 +123,14 @@
             return 0;
         };
         {
-            // After a cut, one peer brings Prepared for a block, then another a later certificate for a different one.
-            struct Later { const char* name; Data message; const Data &block, &qc; uint64_t next; };
+            // After a cut, one peer brings Prepared or a Timeout for a block, then another a later certificate for a different one.
+            struct Later { const char* name; Data message; const Data &block, &qc; uint64_t next; bool share{}; };
             const auto old_id = block_header(old)->hash;
-            for (const auto& [name, later, body, high_qc, next] : {
+            for (const auto& [name, later, body, high_qc, next, share] : {
                      Later{"prepared", encode_consensus_gossip(packet(4, old_id, old_qc, {}, {}, 10)), old, old_qc, 11},
                      Later{"new-view", new_view(20, timeout(10, old_qc)), old, old_qc, 20},
-                     Later{"proposal", encode_consensus_gossip(offer), rival, high, 21}}) {
+                     Later{"proposal", encode_consensus_gossip(offer), rival, high, 21},
+                     Later{"timeout", encode_consensus_gossip(timeout_share(11, old_qc)), old, old_qc, 11, true}}) {
                 auto member = seat(2, std::string("after-prepared-") + name);
                 CHECK(fs::create_directory(member.directory) && member.initialize({}));
                 ProfileVoter voter(member, chain);
@@ -141,12 +147,12 @@
                           remote.send_all(frame(7, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) && remote.send_all(frame(7, 4, response)));
                     return 0;
                 };
-                CHECK(!send(a, links[0][1], encode_consensus_gossip(packet(4, first_hash, low, {}, {}, 1)), first));
+                CHECK(!send(a, links[0][1], encode_consensus_gossip(share ? timeout_share(2, low) : packet(4, first_hash, low, {}, {}, 1)), first));
                 CHECK(!send(b, links[1][1], later, body));
                 std::array routes{std::ref(a), std::ref(b)};
                 a.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                 secret = keys[2];
-                auto jump = voter.timeout_peers(routes, 7, 1, sign);
+                auto jump = voter.timeout_peers(routes, 7, share ? 5 : 1, sign);
                 CHECK(!a.disconnected && !b.disconnected);
                 CHECK(jump && jump->view == next);
                 CHECK(voter.reserve_timeout(next).value().high_qc == high_qc);
