@@ -589,6 +589,7 @@ int main(int argc, char** argv) {
             };
             if (view == 1) {
 #include "bad_child_test.hpp"
+#include "old_certificate_test.hpp"
 #include "branch_test.hpp"
 #include "replace_branch_test.hpp"
 #include "transfer_limits_test.hpp"

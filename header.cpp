@@ -107,14 +107,14 @@ std::optional<Header> decode_header(Bytes encoded) {
 }
 
 bool check_committee(const Header& h, std::span<const Address> validators, uint64_t tenure,
-                     std::span<const Header> ancestors) {
+                     std::span<const Header> ancestors, const OlderAncestor& older) {
     const auto proposer = leader(validators.size(), tenure, h.view);
     if (!tenure || !proposer || h.maker != validators[*proposer]) return false;
     if (!h.qc) return true;
     if (h.qc->members != validators.size() || ancestors.empty() || ancestors.back().hash != h.parent)
         return false;
     return std::ranges::any_of(ancestors.rbegin(), ancestors.rend(),
-                               [&](const Header& a) { return a.hash == h.qc->block; });
+                               [&](const Header& a) { return a.hash == h.qc->block; }) || (older && older(*h.qc));
 }
 
 bool check_evidence(const Header& child, const Header& parent, const CommitteePool& pool) {

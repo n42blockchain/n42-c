@@ -1,6 +1,7 @@
 #pragma once
 #include "profile1.hpp"
 #include <array>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -36,9 +37,11 @@ constexpr unsigned quorum_size(unsigned n) { return n - (n - 1) / 3; }
 std::optional<uint16_t> quorum_members(std::span<const unsigned char> joined);
 std::optional<Certificate> decode_qc(std::span<const unsigned char> encoded);
 std::optional<Header> decode_header(std::span<const unsigned char> encoded);
+// Whether a certificate names an ancestor from before the ones at hand.
+using OlderAncestor = std::function<bool(const Certificate&)>;
 // Supply already linked ancestors, oldest first. Does not verify signatures.
 bool check_committee(const Header& h, std::span<const Address> validators, uint64_t tenure,
-                     std::span<const Header> ancestors);
+                     std::span<const Header> ancestors, const OlderAncestor& older = {});
 // AM38 proposal binding only. The verified proposal justify is distinct from h.qc.
 bool proposal_header_ok(const Header& h, uint64_t proposal_view, const Certificate& justify,
                         std::span<const Address> validators, uint64_t tenure);

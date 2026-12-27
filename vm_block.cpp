@@ -344,6 +344,25 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
     return tip;
 }
 
+// Whether a verified certificate names a published block below this one. The search by view starts at the last block from
+// no later than the certificate. The named one can be below that: a leader can propose a block again in a later view, and
+// so can the leaders of the blocks after it. Their number has no useful bound, but only a CommitQC against the published
+// chain finds no block at all. A member that started from a later state holds none from before it. There the signatures decide.
+bool ProfileVoter::names_older(const Certificate& qc, const Header& anchor) const {
+    uint64_t found = 0, end = anchor.number;
+    while (end - found > 1) {
+        const auto middle = found + (end - found) / 2;
+        const auto h = block_header(local.decision_block(middle));
+        if (h && h->view > qc.view) end = middle;
+        else found = middle;
+    }
+    for (; found; --found) {
+        const auto h = block_header(local.decision_block(found));
+        if (!h || h->hash == qc.block) return true;
+    }
+    return false;
+}
+
 std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate,
     Confirmed* confirmed, uint64_t* persisted_view, BuildContext* build, Certificate* lock) const {
     missing = false;
@@ -415,7 +434,8 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             }
             if (child && child->hash == head && !candidate.empty()) refused_child = true;
             return false;
-        }, anchor ? &*anchor : nullptr)) return {};
+        }, anchor ? &*anchor : nullptr,
+            [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); })) return {};
     if (build) build->vm.emplace(std::move(vm));
     // Under the write lock accept only the revalidated lock or the exact new body.
     if (saved && saved < blocks.size()) prior = std::move(blocks[saved - 1]);
@@ -2193,7 +2213,8 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
                 confirmed.after_execution(probe.accounts, pending_pool);
             }
             return true;
-        }, anchor ? &*anchor : nullptr)) return false;
+        }, anchor ? &*anchor : nullptr,
+            [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); })) return false;
     fault = false;
     confirmed.height = last->number;
     confirmed.accounts = std::move(vm.accounts);
