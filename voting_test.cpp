@@ -1968,8 +1968,9 @@ int main(int argc, char** argv) {
                 // RPC stopped at height 5. Only the newer of the saved heights (2 and 4) skips block 3.
                 auto third = a.directory / "decision-3";
                 auto backup = a.directory / "saved-third";
-                fs::rename(third, backup);
                 ProfileVoter restart(a, g);
+                CHECK(restart.recover()); // Prime the voter independently of the RPC replay.
+                fs::rename(third, backup);
                 auto& restored = restart.enable_rpc({2, 1}, [] {});
                 CHECK(ready(restored));
                 CHECK(query(restored, "eth_blockNumber", "[]") == "0x9");
