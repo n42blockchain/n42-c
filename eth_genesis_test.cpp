@@ -178,6 +178,9 @@ static int import_history(const std::string& directory) {
     if (ask("eth_sendRawTransaction", "[\"" + sent + "\"]").at("error").at("message") != "missing or invalid blobs") return 1; // Nothing checks them.
     node->check_blobs = check_blobs;
     if (!ask("eth_sendRawTransaction", "[\"" + sent + "\"]").contains("result")) return 1;
+    uint64_t seen = 0;
+    const auto news = node->pooled(seen);
+    if (news.size() != 1 || news[0].type != 3 || news[0].size != sent.size() / 2 - 1 || node->pooled(news[0].hash) != codec::unhex(sent)) return 1; // As it came.
     const auto last = ask("eth_getBlockByNumber", "[\"latest\",false]").at("result").as_object();
     const std::string zero = "\"0x" + std::string(64, '0') + "\"", hash = json::serialize(last.at("hash"));
     const auto later = "\"0x" + (Fee(std::string(last.at("timestamp").as_string())) + 12).str(0, std::ios::hex) + "\"";

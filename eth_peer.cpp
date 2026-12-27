@@ -31,7 +31,7 @@ constexpr size_t most_peers = 16, most_strangers = 12, most_message = 10 << 20, 
 constexpr uint64_t most_items = 1024;
 // Message numbers. Those of eth follow the 16 of the base protocol.
 enum : uint64_t { hello, disconnect, ping, pong, status = 16, get_headers = 19, headers, get_bodies, bodies,
-                  get_pooled = 25, pooled, get_receipts = 31, receipts };
+                  announced = 24, get_pooled = 25, pooled, get_receipts = 31, receipts };
 
 void require(bool ok, const char* what = "devp2p") {
     if (!ok) throw std::runtime_error(what);
@@ -518,16 +518,17 @@ struct EthPeers::State {
                 Bytes in = digits;
                 found = node.headers(number(in), amount, skip, backward);
             }
-        } else if (code == get_bodies) {
+        } else if (code != get_receipts) {
             auto hashes = need(fields, true);
             size_t size = 0;
             for (uint64_t i = 0; !hashes.empty() && i < most_items && size < most_answer; ++i) {
-                auto body = node.body(fixed(hashes));
-                if (!body) continue;
-                size += body->size();
-                found.push_back(std::move(*body));
+                const auto hash = fixed(hashes);
+                auto one = code == get_bodies ? node.body(hash) : node.pooled(hash);
+                if (!one) continue;
+                size += one->size();
+                found.push_back(code == get_bodies || one->front() >= 0xc0 ? std::move(*one) : rlp(*one));
             }
-        } // Receipts and pooled transactions are not served, which an empty list says.
+        } // Receipts are not served, which an empty list says.
         Data items;
         for (const auto& item : found) append(items, item);
         append(out, list(items));
@@ -602,6 +603,20 @@ struct EthPeers::State {
         return true;
     }
 
+    // Hashes of new transactions in the pool, which the peer may ask for.
+    static void announce(Peer& peer, const std::vector<EthEngine::Pooled>& news) {
+        Data types, sizes, hashes;
+        for (const auto& one : news) {
+            types.push_back(one.type);
+            append(sizes, rlp(one.size));
+            append(hashes, rlp(one.hash));
+        }
+        auto fields = rlp(types);
+        append(fields, list(sizes));
+        append(fields, list(hashes));
+        write(peer, announced, list(fields));
+    }
+
     void serve(Peer& peer) {
         const auto until = Clock::now() + 10s;
         if (peer.to && connect(peer.socket.fd, reinterpret_cast<const sockaddr*>(&*peer.to), sizeof *peer.to)) {
@@ -620,7 +635,8 @@ struct EthPeers::State {
         }
         bool pinged = false;
         std::optional<Hash> lacks; // The peer did not have it.
-        Clock::time_point again{};
+        Clock::time_point again{}, due{};
+        uint64_t told = 0;
         while (!stopping) {
             if (peer.socket.wait(POLLIN, Clock::now() + 200ms)) {
                 const auto [code, message] = read(peer, Clock::now() + 30s);
@@ -630,6 +646,10 @@ struct EthPeers::State {
             const auto now = Clock::now();
             require(now - peer.heard < 60s, "silent");
             if (now - peer.heard > 30s && !pinged) write(peer, ping, list({})), pinged = true;
+            auto seen = told;
+            if (const auto news = node.pooled(seen); news.empty()) told = seen;
+            else if (due == Clock::time_point{}) due = now + 500ms; // One message names those that come together.
+            else if (now >= due) announce(peer, news), told = seen, due = {};
             const auto wanted = node.wanted();
             if (!wanted || (wanted == lacks && now < again)) continue;
             const std::unique_lock turn(fetching, std::try_to_lock);

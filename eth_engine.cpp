@@ -341,6 +341,34 @@ std::optional<Data> EthEngine::body(const Hash& hash) {
     return it == blocks.end() ? std::nullopt : std::optional(parts(it->second.raw).second);
 }
 
+std::vector<EthEngine::Pooled> EthEngine::pooled(uint64_t& seen) {
+    std::lock_guard lock(mutex);
+    std::vector<Pooled> out;
+    for (size_t i = std::max(seen, sent_before) - sent_before; i < sent.size(); ++i)
+        if (pool.find(sent[i].hash)) out.push_back(sent[i]);
+    seen = sent_before + sent.size();
+    return out;
+}
+
+std::optional<Data> EthEngine::pooled(const Hash& hash) {
+    std::lock_guard lock(mutex);
+    const auto* raw = pool.find(hash);
+    if (!raw || raw->front() != 3) return raw ? std::optional(*raw) : std::nullopt;
+    const auto held = sidecars.find(hash);
+    if (held == sidecars.end()) return {};
+    const auto& sidecar = held->second;
+    Data fields(raw->begin() + 1, raw->end());
+    if (sidecar.cells) append(fields, rlp(uint64_t(1)));
+    for (const auto* all : {&sidecar.blobs, &sidecar.commitments, &sidecar.proofs}) {
+        Data items;
+        for (const auto& one : *all) append(items, rlp(one));
+        append(fields, list(items));
+    }
+    Data out{3};
+    append(out, list(fields));
+    return out;
+}
+
 bool EthEngine::knows(const Hash& hash) {
     std::lock_guard lock(mutex);
     return blocks.contains(hash);
@@ -1123,6 +1151,7 @@ json::value EthEngine::send_transaction(const json::array& params) {
     constexpr size_t most_blobs = 6, most_sidecars = 1024; // Of one transaction (EIP-7594), and less than 1 GiB of them.
     if (params.size() != 1) invalid("expected a transaction");
     auto raw = bytes(params[0]);
+    const auto size = raw.size();
     std::optional<BlobSidecar> sidecar;
     const bool with_blobs = !raw.empty() && raw.front() == 3;
     if (with_blobs) sidecar = split_blobs(raw);
@@ -1146,6 +1175,8 @@ json::value EthEngine::send_transaction(const json::array& params) {
     const auto hash = keccak(raw);
     if (sidecar) sidecars.emplace(hash, std::move(*sidecar));
     std::erase_if(sidecars, [&](const auto& item) { return !pool.find(item.first); }); // One may have made room.
+    sent.push_back({hash, raw.front() < 0xc0 ? raw.front() : uint8_t(0), size});
+    if (sent.size() > 4096) sent.pop_front(), ++sent_before;
     return json::string(hex(hash));
 }
 

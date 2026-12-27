@@ -47,6 +47,9 @@ static void cross_fork() {
     check(code("engine_forkchoiceUpdatedV3", {state(first), values(1, true)}) == -38005 && code("engine_forkchoiceUpdatedV2", {state(first), values(20, false)}) == -38005 &&
           code("engine_forkchoiceUpdatedV2", {state(first), values(1, true)}) == -38003, "attributes of another fork");
     check(!code("eth_sendRawTransaction", {text_of(fits)}) && code("eth_sendRawTransaction", {text_of(too_long)}) == -32000, "size of init code");
+    uint64_t seen = 0;
+    const auto news = node.pooled(seen);
+    check(news.size() == 1 && news[0].type == 2 && news[0].size == fits.size() && node.pooled(news[0].hash) == fits && seen == 1 && node.pooled(seen).empty(), "news of the pool");
     auto head = first;
     std::vector<json::value> hashes;
     for (unsigned i = 1; i <= 40; ++i) {

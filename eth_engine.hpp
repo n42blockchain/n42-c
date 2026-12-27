@@ -29,6 +29,11 @@ public:
         uint64_t height;
         codec::Hash head;
     };
+    struct Pooled {
+        codec::Hash hash;
+        unsigned char type;
+        uint64_t size; // As peers get it.
+    };
 
 private:
     struct Block {
@@ -54,6 +59,8 @@ private:
         Queries(uint64_t chain, Pool* pool) : rpc(chain, accounts, pool, RpcLimits{.answer = 64 << 20, .gas = 50'000'000}) {}
     };
     std::map<codec::Hash, BlobSidecar> sidecars; // Of the blob transactions in the pool.
+    std::deque<Pooled> sent; // The newest transactions that the pool took.
+    uint64_t sent_before{};  // Those that left the list.
     std::shared_ptr<Queries> queries;
     codec::Hash shown{};        // The last block in it.
     std::deque<codec::Hash> kept; // The blocks with a state besides genesis, oldest first.
@@ -116,6 +123,9 @@ public:
     std::vector<codec::Data> headers(const codec::Hash& from, uint64_t amount, uint64_t skip, bool backward);
     std::vector<codec::Data> headers(uint64_t from, uint64_t amount, uint64_t skip, bool backward);
     std::optional<codec::Data> body(const codec::Hash& hash); // The lists after the header, as one list.
+    // What the pool still has of the transactions after the first `seen`, which becomes the number of all so far.
+    std::vector<Pooled> pooled(uint64_t& seen);
+    std::optional<codec::Data> pooled(const codec::Hash& hash); // With its blobs.
     bool knows(const codec::Hash& hash);
     std::optional<EthHeader> header(codec::Bytes raw) const { return history.read(raw); } // With the fields of its fork.
     std::optional<codec::Hash> wanted();
