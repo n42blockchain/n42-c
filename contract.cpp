@@ -58,6 +58,7 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
         return {};
     }
     apply_diff(accounts, result.state_diff);
+    if (rules.access) rules.access->record(result.state_diff);
     gas.paid += result.gas_used;
     gas.regular += result.block_gas_used - result.state_gas_used;
     gas.state += result.state_gas_used;

@@ -24,8 +24,19 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
     evmone::state::Transaction tx{};
     tx.sender = SYSTEM_ADDRESS;
     std::vector<Requests> requests;
+    // An access list takes the net change of all calls at the start or the end of the block.
+    std::optional<State> shared;
+    if (rules.access) shared.emplace(world);
+    auto finish = [&](State& state) {
+        const auto diff = state.build_diff(EVMC_AMSTERDAM);
+        apply_diff(accounts, diff);
+        if (rules.access) rules.access->record(diff);
+        return true;
+    };
     auto call = [&](evmc::address address, codec::Bytes data, Requests::Type kind = {}) {
-        State state{world};
+        std::optional<State> own;
+        auto& state = shared ? *shared : own.emplace(world);
+        const auto start = state.checkpoint();
         const auto code = state.get_code(address);
         if (code.empty()) return !requests_hash;
         SystemHost host{EVMC_AMSTERDAM, vm, state, block, world, tx};
@@ -47,15 +58,18 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
         msg.input_data = data.data();
         msg.input_size = data.size();
         auto result = vm.execute(host, EVMC_AMSTERDAM, msg, code.data(), code.size());
-        if (result.status_code != EVMC_SUCCESS) return !requests_hash && result.status_code > 0;
+        if (result.status_code != EVMC_SUCCESS) {
+            state.rollback(start);
+            return !requests_hash && result.status_code > 0;
+        }
         if (requests_hash && result.output_size)
             requests.emplace_back(kind, evmc::bytes_view{result.output_data, result.output_size});
-        apply_diff(accounts, state.build_diff(EVMC_AMSTERDAM));
-        return true;
+        return shared || finish(state);
     };
     // Profile 1 ignores failed history writes and requests only deposits, withdrawals and consolidations.
     if (!requests_hash)
-        return call(BEACON_ROOTS_ADDRESS, h.evidence_root) && call(HISTORY_STORAGE_ADDRESS, h.parent);
+        return call(BEACON_ROOTS_ADDRESS, h.evidence_root) && call(HISTORY_STORAGE_ADDRESS, h.parent) &&
+            (!shared || finish(*shared));
     TransactionReceipt events;
     for (const auto& receipt : receipts)
         for (const auto& log : receipt.logs) {
@@ -71,6 +85,7 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
     if (rules.builder_requests &&
         (!call(BUILDER_DEPOSIT_CONTRACT_ADDRESS, {}, Requests::Type::builder_deposit) ||
          !call(BUILDER_EXIT_CONTRACT_ADDRESS, {}, Requests::Type::builder_exit))) return false;
+    if (shared) finish(*shared);
     *requests_hash = std::bit_cast<codec::Hash>(calculate_requests_hash(requests));
     return true;
 }

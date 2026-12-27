@@ -13,7 +13,7 @@ int main(int argc, char** argv) {
     if (argc != 2 && !profile) return 2;
     evmc::VM vm{evmc_create_evmone()};
     size_t passed = 0, failed = 0, skipped = 0, valid = 0, invalid = 0;
-    std::map<std::string, size_t> exclusions;
+    std::map<std::string, size_t> exclusions, partial;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(argv[1])) {
         if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
         std::ifstream input(entry.path());
@@ -30,9 +30,15 @@ int main(int argc, char** argv) {
                         if (block.contains("expectException")) ++invalid;
                         else ++valid;
                     }
-                    auto chain = make_blockchain_test(id, test);
-                    if (profile) native::run(chain);
-                    else run_blockchain_test(chain, vm, report);
+                    if (profile) native::import(test);
+                    try {
+                        auto chain = make_blockchain_test(id, test);
+                        if (profile) native::run(chain);
+                        else run_blockchain_test(chain, vm, report);
+                    } catch (const UnsupportedTestFeature& e) {
+                        if (!profile) throw;
+                        ++partial[e.what()]; // Only the import covers the whole block.
+                    }
                 } else {
                     auto state = make_state_test(id, test);
                     if (profile) native::run(state);
@@ -52,6 +58,7 @@ int main(int argc, char** argv) {
         }
     }
     for (auto& [reason, count] : exclusions) std::cout << "skipped=" << count << " reason=" << reason << '\n';
+    for (auto& [reason, count] : partial) std::cout << "import-only=" << count << " reason=" << reason << '\n';
     std::cout << "tests=" << passed + failed + skipped << " passed=" << passed
               << " failed=" << failed << " skipped=" << skipped << " valid_blocks=" << valid
               << " invalid_blocks=" << invalid << '\n';

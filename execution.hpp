@@ -10,6 +10,7 @@ struct Reward {
     bool operator==(const Reward&) const = default;
 };
 
+struct BlockAccess;
 // Block values and requests that differ between networks. The defaults are Profile 1.
 struct BlockRules {
     std::optional<uint64_t> slot; // The block number unless given.
@@ -17,6 +18,7 @@ struct BlockRules {
     bool builder_requests{};      // EIP-8282.
     uint64_t blob_limit{};        // Blob gas of a block. Blob transactions are refused at zero.
     Fee blob_fee{1};
+    BlockAccess* access{}; // Records every state change where the network commits to an access list.
 };
 
 struct Log {

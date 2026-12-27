@@ -1,5 +1,6 @@
 #pragma once
 #include "contract.hpp"
+#include "eth_block.hpp"
 #include "system_calls.hpp"
 #include "world.hpp"
 #include <test/utils/blockchaintest.hpp>
@@ -165,5 +166,64 @@ inline void run(const test::BlockchainTest& t) {
     auto hash = std::holds_alternative<test::TestState>(post)
         ? eth::mpt_hash(std::get<test::TestState>(post)) : std::get<evmc::bytes32>(post);
     if (root(accounts) != hash) throw std::runtime_error("post");
+}
+
+// The rules that a fixture may name for each reason of the import.
+inline bool names(std::string_view expected, std::string_view reason) {
+    static const std::map<std::string_view, std::vector<std::string_view>> rules{
+        {"block size", {"RLP_BLOCK_LIMIT_EXCEEDED"}},
+        {"block encoding", {"RLP_STRUCTURES_ENCODING", "INCORRECT_BLOCK_FORMAT"}},
+        {"header encoding", {"INCORRECT_BLOCK_FORMAT", "INVALID_BAL_HASH"}},
+        {"header", {"INVALID_GASLIMIT"}},
+        {"gas used", {"INVALID_GAS_USED", "GAS_USED_OVERFLOW"}},
+        {"base fee", {"INVALID_BASEFEE_PER_GAS"}},
+        {"excess blob gas", {"INCORRECT_EXCESS_BLOB_GAS"}},
+        {"transaction encoding", {"TransactionException."}},
+        {"transaction", {"TransactionException."}},
+        {"withdrawals root", {"INVALID_WITHDRAWALS_ROOT"}},
+        {"system call", {"SYSTEM_CONTRACT_CALL_FAILED"}},
+        {"deposit event", {"INVALID_DEPOSIT_EVENT_LAYOUT"}},
+        {"blob gas used", {"INCORRECT_BLOB_GAS_USED"}},
+        {"requests hash", {"INVALID_REQUESTS"}},
+        {"access list size", {"BLOCK_ACCESS_LIST_GAS_LIMIT_EXCEEDED"}},
+        {"access list hash", {"INVALID_BLOCK_ACCESS_LIST", "INVALID_BAL_HASH", "INCORRECT_BLOCK_FORMAT"}},
+    };
+    const auto it = rules.find(reason);
+    return it != rules.end() && std::ranges::any_of(it->second, [&](auto name) {
+        return expected.find(name) != std::string_view::npos;
+    });
+}
+
+// Imports the blocks of a fixture from their bytes alone.
+inline void import(const nlohmann::json& t) {
+    auto accounts = load(test::from_json<test::TestState>(t.at("pre")));
+    const auto network = t.at("network").get<std::string>();
+    const auto& config = t.at("config");
+    const auto chain = test::from_json<uint64_t>(config.at("chainid"));
+    const auto schedule = test::from_json<test::BlobSchedule>(config.at("blobSchedule"));
+    const auto genesis = test::from_json<evmc::bytes>(t.at("genesisRLP"));
+    codec::Bytes input = genesis;
+    auto rest = codec::take(input, true).value();
+    auto first = rest;
+    if (!codec::take(rest, true)) throw std::runtime_error("genesis");
+    auto tip = read_eth_header(first.first(first.size() - rest.size()), EthFork::Amsterdam).value();
+    if (tip.state_root != eth_state_root(accounts)) throw std::runtime_error("genesis-root");
+    for (const auto& b : t.at("blocks")) {
+        const auto raw = test::from_json<evmc::bytes>(b.at("rlp"));
+        const auto blobs = test::get_blob_params(network, schedule, tip.time);
+        std::string_view reason;
+        auto next = import_eth_block(accounts, tip, chain, {blobs.target, blobs.max, blobs.base_fee_update_fraction}, raw, reason);
+        if (const auto e = b.find("expectException"); e != b.end()) {
+            if (next) throw std::runtime_error("import-accepted");
+            if (!names(e->get<std::string>(), reason))
+                throw std::runtime_error("import-reason " + std::string(reason) + " for " + e->get<std::string>());
+            if (eth_state_root(accounts) != tip.state_root) throw std::runtime_error("import-changed");
+        } else {
+            if (!next) throw std::runtime_error("import-refused " + std::string(reason));
+            tip = *next;
+        }
+    }
+    if (tip.hash != std::bit_cast<codec::Hash>(test::from_json<evmc::bytes32>(t.at("lastblockhash"))))
+        throw std::runtime_error("import-tip");
 }
 }

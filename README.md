@@ -1022,18 +1022,18 @@ Run `sh spec.sh build/vm` from the repository root with a configured VM build. T
 
 On macOS, 16,907 state tests passed. Of 26,417 blockchain tests, 26,413 passed and four were skipped. The input contains 27,066 valid and 5,755 invalid blocks. The loader cannot read four malformed blob blocks without `rlp_decoded` (one contract creation and three full-blob cases). The adapter prints each skipped test and reason.
 
-Run `sh spec.sh build/vm --native` to replay the same archive through N42. This mode loads the accounts, runs the transfer path with contract fallback and applies the pre- and post-block system calls. It checks the two gas dimensions, receipt trie, bloom and requests hash. State cases compare the logs hash and full post-state. Ethereum trie encodings allow comparison without changing the node’s own roots. Negative transaction cases check rejection, not the specific error code.
+Run `sh spec.sh build/vm --native` to replay the same archive through N42. Blockchain cases import each block from its RLP bytes with `import_eth_block`, which starts from the fixture's genesis. It checks the header against the parent, the blob gas, withdrawals and every root and hash in the header, including the Merkle Patricia state root and the block access list. A refused block must leave the state unchanged, and the reason must match a rule that the fixture names. For transaction errors, only the rejection is compared, not the specific code. State cases compare the logs hash and full post-state.
+
+Blockchain cases without a block-level error also run the node's transfer path with contract fallback and its system calls. The runner prints the others as `import-only`, with counts by reason.
 
 | Native suite | Passed | Differences | Skipped |
 | --- | ---: | ---: | ---: |
 | State | 16,907 | 0 | 0 |
-| Blockchain | 21,825 | 0 | 4,592 |
-
-Blockchain skips include 4,243 blob header cases, 117 withdrawal or reward cases, 4 malformed inputs and 228 other Ethereum validation cases. The runner prints counts by reason. A skipped test with several blocks counts once.
+| Blockchain | 26,417 | 0 | 0 |
 
 Direct `spec_test DIRECTORY --native` runs return nonzero on differences. The full `spec.sh` command checks the counts by reason in `spec_native.expected` and the SHA-256 of the sorted case IDs and reasons. A new difference fails the check even if another disappears. The build directory retains `native.summary` and `native.cases` for inspection.
 
-The slot, PREVRANDAO, the blob gas limit and fee and the builder deposit and exit requests come from `BlockRules`, which the runner fills from each fixture. The node passes no rules and keeps Profile 1: the block number as slot, a zero PREVRANDAO, no blob transactions and only deposit, withdrawal and consolidation requests. A deposit event of `0x00000000219ab540356cbb839cbe05303d7705fa` whose data has another layout than EIP-6110 names makes its block invalid.
+The slot, PREVRANDAO, the blob gas limit and fee and the builder deposit and exit requests come from `BlockRules`, which the Ethereum import fills from the block and the runner from each fixture. The node passes no rules and keeps Profile 1: the block number as slot, a zero PREVRANDAO, no blob transactions and only deposit, withdrawal and consolidation requests. A deposit event of `0x00000000219ab540356cbb839cbe05303d7705fa` whose data has another layout than EIP-6110 names makes its block invalid.
 
 ## State benchmarks
 

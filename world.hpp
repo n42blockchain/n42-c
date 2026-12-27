@@ -1,6 +1,7 @@
 #pragma once
 #include "accounts.hpp"
 #include "execution.hpp"
+#include <test/state/bal.hpp>
 #include <test/state/block.hpp>
 #include <test/state/state_diff.hpp>
 #include <test/state/state_view.hpp>
@@ -60,6 +61,14 @@ inline evmone::state::BlockInfo block_info(const Header& h, uint64_t chain, cons
     block.parent_beacon_block_root = std::bit_cast<evmc::bytes32>(h.evidence_root);
     return block;
 }
+
+// The access list of a block so far (EIP-7928).
+struct BlockAccess {
+    const WorldView& before; // The state at the start of the block.
+    evmone::state::BalBuilder builder;
+    uint32_t index; // Zero for the first system calls, then the transaction from one, then the end of the block.
+    void record(const evmone::state::StateDiff& diff) { builder.record_diff(index, diff, before); }
+};
 
 inline void apply_diff(Accounts& accounts, const evmone::state::StateDiff& diff) {
     for (const auto& change : diff.modified_accounts) {

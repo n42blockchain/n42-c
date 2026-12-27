@@ -54,4 +54,19 @@ Hash transaction_root(std::span<const Data> transactions) {
     }
     return keccak(node(entries, 0));
 }
+
+Hash hashed_root(std::vector<std::pair<Hash, Data>> values) {
+    if (values.empty()) return keccak(rlp(0));
+    std::ranges::sort(values);
+    std::vector<Entry> entries;
+    entries.reserve(values.size());
+    for (const auto& [key, value] : values) {
+        auto& entry = entries.emplace_back(Data{}, value);
+        for (auto byte : key) {
+            entry.path.push_back(byte >> 4);
+            entry.path.push_back(byte & 15);
+        }
+    }
+    return keccak(node(entries, 0));
+}
 }

@@ -1,10 +1,23 @@
 #pragma once
 #include "codec.hpp"
+#include "header.hpp"
 
 namespace n42 {
 // RLP field counts for Ethereum execution headers. Fork selection belongs to the caller.
-enum class EthFork { Frontier = 15, London = 16, Shanghai = 17, Cancun = 20, Prague = 21 };
+enum class EthFork { Frontier = 15, London = 16, Shanghai = 17, Cancun = 20, Prague = 21, Amsterdam = 23 };
+struct EthHeader {
+    codec::Hash hash{}, parent{}, state_root{}, tx_root{}, receipts_root{}, prev_randao{}, withdrawals_root{},
+        beacon_root{}, requests_hash{}, access_hash{};
+    Address maker{};
+    std::array<unsigned char, 256> bloom{};
+    uint64_t number{}, limit{}, used{}, time{}, blobs_used{}, excess_blobs{}, slot{};
+    Fee fee{};
+};
+// Fields that the fork does not have stay zero.
+std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork);
+// Ancestry, time and gas, without the base fee.
+bool eth_header_follows(const EthHeader& parent, const EthHeader& child);
 std::optional<codec::Hash> eth_header_hash(codec::Bytes raw, EthFork fork);
-// Same-fork Shanghai through Prague: ancestry, time, gas and EIP-1559 base fee.
+// Same-fork Shanghai and later: ancestry, time, gas and EIP-1559 base fee.
 bool eth_header_link(codec::Bytes parent, codec::Bytes child, EthFork fork);
 }
