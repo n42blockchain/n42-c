@@ -413,6 +413,21 @@ Data RoundOne::decision_block(uint64_t number) const {
     return {raw.begin(), raw.end()};
 }
 
+// The other block that is published, or saved under a lock that is not older than the CommitQC, at its height. Else zero.
+Hash RoundOne::rival_of(uint64_t number, const Certificate& commit) const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return {};
+    auto record = load(*this, true);
+    if (!record || !record->lock || !number || number > record->lock_height) return {};
+    Data raw;
+    if (number <= record->height) raw = decision_block(number);
+    else if (record->lock->view < commit.view) return {}; // The CommitQC may still replace that branch.
+    else if (number == record->lock_height) raw = record->block;
+    else if (auto prior = load(*this, true, number)) raw = prior->block;
+    auto h = block_header(raw);
+    return h && h->hash != commit.block ? h->hash : Hash{};
+}
+
 Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
     auto tip = height();
     if (!tip) return {};

@@ -238,17 +238,21 @@
             const auto again = cert(VotePhase::prepare, 14, tip_id);
             auto forged = low;
             forged[50] ^= 1;
-            struct Late { const char* name; unsigned char kind, view; const Hash& block; Data qc; uint64_t height; bool dropped; };
-            for (const auto& [name, kind, view, block, qc, height, dropped] : {
-                     Late{"prepared", 4, 1, first_hash, low, 0, false},
-                     Late{"unknown", 4, 9, hash, cert(VotePhase::prepare, 9, hash), 0, false},
-                     Late{"forged", 4, 1, first_hash, forged, 0, true},
-                     Late{"decide-1", 7, 1, first_hash, cert(VotePhase::commit, 1, first_hash), 1, false},
-                     Late{"decide-2", 7, 10, old_id, cert(VotePhase::commit, 10, old_id), 2, false},
-                     Late{"decide-3", 7, 12, tip_id, cert(VotePhase::commit, 12, tip_id), 3, false},
-                     Late{"decide-late", 7, 13, old_id, cert(VotePhase::commit, 13, old_id), 2, false},
-                     Late{"decide-blocked", 7, 11, first_hash, cert(VotePhase::commit, 11, first_hash), 0, false},
-                     Late{"decide-forged", 7, 1, first_hash, low, 0, true}}) {
+            const auto other = build(7, 1, {}, {}); // A sibling of the first block.
+            const auto other_id = block_header(other)->hash;
+            struct Late { const char* name; unsigned char kind, view; const Hash& block; Data qc; uint64_t height; bool dropped, conflict; };
+            for (const auto& [name, kind, view, block, qc, height, dropped, conflict] : {
+                     Late{"prepared", 4, 1, first_hash, low, 0, false, false},
+                     Late{"unknown", 4, 9, hash, cert(VotePhase::prepare, 9, hash), 0, false, false},
+                     Late{"forged", 4, 1, first_hash, forged, 0, true, false},
+                     Late{"decide-1", 7, 1, first_hash, cert(VotePhase::commit, 1, first_hash), 1, false, false},
+                     Late{"decide-2", 7, 10, old_id, cert(VotePhase::commit, 10, old_id), 2, false, false},
+                     Late{"decide-3", 7, 12, tip_id, cert(VotePhase::commit, 12, tip_id), 3, false, false},
+                     Late{"decide-late", 7, 13, old_id, cert(VotePhase::commit, 13, old_id), 2, false, false},
+                     Late{"decide-blocked", 7, 11, first_hash, cert(VotePhase::commit, 11, first_hash), 0, false, false},
+                     Late{"decide-rival", 7, 11, other_id, cert(VotePhase::commit, 11, other_id), 0, false, true},
+                     Late{"decide-rival-forged", 7, 11, other_id, cert(VotePhase::prepare, 11, other_id), 0, true, false},
+                     Late{"decide-forged", 7, 1, first_hash, low, 0, true, false}}) {
                 auto member = seat(2, std::string("late-") + name);
                 CHECK(fs::create_directory(member.directory) && member.initialize({}));
                 CHECK(ProfileVoter(member, chain).adopt_prepare(1, low, first));
@@ -259,11 +263,25 @@
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
                 PeerSocket client(link[0], zero.hash), remote(link[1]);
                 CHECK(!subscribe(client, remote, link[1]));
-                CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(packet(kind, block, qc, {}, {}, view))))));
-                client.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-                secret = keys[2];
-                ProfileVoter voter(member, chain);
-                auto result = voter.vote_peer(client, 7, 15, zero.time + 32, sign);
+                Data response{0};
+                append(response, Bytes(zero.hash).first(4));
+                chunk(response, other);
+                std::ostringstream log;
+                auto receive = [&](uint32_t stream, uint64_t current) -> std::optional<ProfileVoter::ConsensusResult> {
+                    if (!remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(packet(kind, block, qc, {}, {}, view)))))) return {};
+                    if (block == other_id && (!remote.send_all(frame(stream, 2, hello)) ||
+                        !remote.send_all(frame(stream, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) || !remote.send_all(frame(stream, 4, response)))) return {};
+                    client.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                    secret = keys[2];
+                    log.str({});
+                    auto previous = std::cerr.rdbuf(log.rdbuf());
+                    auto got = ProfileVoter(member, chain).vote_peer(client, stream, current, zero.time + 32, sign);
+                    std::cerr.rdbuf(previous);
+                    return got;
+                };
+                const auto line_of = "CONFLICTING DECIDE view=11 height=1 block=" + hex(other_id) + " ours=" + hex(first_hash) + '\n';
+                auto result = receive(7, 15);
+                CHECK((log.str().find(line_of) != std::string::npos) == conflict && (log.str().find("CONFLICTING") != std::string::npos) == conflict);
                 CHECK(client.disconnected == dropped && result.has_value() == !dropped);
                 CHECK(!result || (result->view == 15 && result->vote.empty() && result->finalized == (height ? view : 0)));
                 ProfileVoter restarted(member, chain);
@@ -271,6 +289,11 @@
                 CHECK(restarted.reserve_timeout(15).value().high_qc == again);
                 CHECK(restarted.enter_commit(15, cert(VotePhase::commit, 15, tip_id), tip) == (height == 3 ? std::nullopt : std::optional<uint64_t>(16)));
                 CHECK(height == 3 || (member.height() == 3 && ProfileVoter(member, chain).recover().value().block == tip_id));
+                if (conflict) {
+                    // The same against a published block.
+                    result = receive(9, 16);
+                    CHECK(result && !client.disconnected && (log.str().find(line_of) != std::string::npos) && member.height() == 3);
+                }
                 close(link[0]);
                 close(link[1]);
             }

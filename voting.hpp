@@ -64,6 +64,7 @@ private:
     std::optional<uint64_t> lock_view() const;
     codec::Data highest_qc() const;
     codec::Data decision_block(uint64_t number) const;
+    codec::Hash rival_of(uint64_t number, const Certificate& commit) const;
     codec::Data recent(uint64_t number, const codec::Hash* hash, codec::Bytes proposal) const;
     std::optional<uint64_t> lock_time() const;
     codec::Data locked_block(const codec::Hash& hash) const;

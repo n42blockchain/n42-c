@@ -1540,9 +1540,18 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare, 0, view < current)
                               : enter_commit(current, qc, block);
             if (!next) {
+                if (kind != 7 || !verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::commit)) return {};
+                if (auto h = block_header(block)) {
+                    if (auto rival = local.rival_of(h->number, *cert); rival != Hash{}) {
+                        std::string hashes = " block=0x";
+                        boost::algorithm::hex_lower(h->hash, std::back_inserter(hashes));
+                        hashes += " ours=0x";
+                        boost::algorithm::hex_lower(rival, std::back_inserter(hashes));
+                        node_log() << "CONFLICTING DECIDE view=" << view << " height=" << h->number << hashes << '\n';
+                    }
+                }
                 // A true Decide below our lock costs no route, even if it cannot be published on this branch.
-                if (kind == 7 && !gap && view < current && local.lock_view() > view &&
-                    verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::commit)) return ConsensusResult{current, {}};
+                if (!gap && view < current && local.lock_view() > view) return ConsensusResult{current, {}};
                 return {};
             }
             return ConsensusResult{*next, {}, 0, false, learn ? 0 : view};
