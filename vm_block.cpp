@@ -426,15 +426,18 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     confirmed.senders.clear();
     // Decision files are the durable suffix. A failed snapshot leaves the previous one usable.
     if (cached) {
-        if (account_history && confirmed.height > cached->height)
-            // Both are states before their block, so the changes are those of the block in between.
-            account_history->add(confirmed.height - 1, cached->accounts, confirmed.accounts, executions->threads);
         if (cached.use_count() > 1) {
             cached = std::make_shared<Confirmed>(*cached);
             cached->id = Confirmed::next_id();
         }
+        // The tree shares nothing with the accounts. An early exit waits for it too, and get() passes on what it throws.
+        auto tree = std::async(executions ? std::launch::async : std::launch::deferred,
+                               [&] { confirmed.tree.commit_to(cached->tree); });
+        if (account_history && confirmed.height > cached->height)
+            // Both are states before their block, so the changes are those of the block in between.
+            account_history->add(confirmed.height - 1, cached->accounts, confirmed.accounts, executions->threads);
         confirmed.accounts.commit_to(cached->accounts);
-        confirmed.tree.commit_to(cached->tree);
+        tree.get();
         cached->height = confirmed.height;
         cached->block = confirmed.block;
     } else cached = std::make_shared<Confirmed>(std::move(confirmed));
