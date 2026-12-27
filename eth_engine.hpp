@@ -47,7 +47,7 @@ private:
     std::map<codec::Hash, Block> blocks;
     std::map<codec::Hash, codec::Hash> refused; // With the newest valid ancestor.
     Forkchoice chosen;
-    std::optional<codec::Hash> missing; // The unknown head that the consensus client asked for last.
+    std::optional<Forkchoice> missing; // The last one that the consensus client asked for, when its head is unknown.
     const codec::Hash origin;
     uint64_t chain;
     EthSchedule blobs;
@@ -95,6 +95,7 @@ private:
     std::shared_ptr<const Accounts> state_of(const codec::Hash& hash);
     std::shared_ptr<const Accounts> keep(const codec::Hash& hash, std::shared_ptr<const Accounts> state);
     void forget_final();
+    bool move_head(const Forkchoice& next); // To a known block. False when the finalized block is ahead of it.
     void show_head();
     codec::Hash ancestor(codec::Hash parent, uint64_t number) const; // Zero when it is unknown.
     const Block* on_chain(uint64_t number) const;

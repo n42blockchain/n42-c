@@ -73,7 +73,7 @@ int main() try {
     check(b.add(address) && soon([&] { return a.count() == 1 && b.count() == 1; }), "peers");
     check(choose(*empty, hashes[1100]).at("payloadStatus").at("status") == "SYNCING", "syncing");
     check(soon([&] { return empty->knows(hash_of(hashes[1100])); }), "fetched");
-    check(empty->network().height == 0, "the head moves only when it is told");
+    check(empty->network().height == 1100, "the head moves to the block it was told of");
     check(choose(*empty, hashes[1100]).at("payloadStatus").at("status") == "VALID" && !empty->wanted(), "synced");
     check(a.add(b.enode()), "dial");
     std::this_thread::sleep_for(std::chrono::milliseconds(300));

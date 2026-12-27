@@ -374,8 +374,8 @@ bool EthEngine::knows(const Hash& hash) {
 
 std::optional<Hash> EthEngine::wanted() {
     std::lock_guard lock(mutex);
-    if (missing && (blocks.contains(*missing) || refused.contains(*missing))) missing.reset();
-    return missing;
+    if (missing && (blocks.contains(missing->head) || refused.contains(missing->head))) missing.reset();
+    return missing ? std::optional(missing->head) : std::nullopt;
 }
 
 std::shared_ptr<const Accounts> EthEngine::state(const Hash& hash) {
@@ -544,7 +544,23 @@ std::string EthEngine::import(Bytes raw, bool lead) {
         chosen.head = header->hash;
         show_head();
     }
+    if (!lead && missing && missing->head == header->hash) {
+        try { move_head(*std::exchange(missing, {})); }
+        catch (const EngineError&) {} // The consensus client hears of it when it asks again.
+    }
     return {};
+}
+
+bool EthEngine::move_head(const Forkchoice& next) {
+    // The head never goes back behind the finalized block.
+    if (next.head != chosen.finalized && leads_to(next.head, chosen.finalized)) return false;
+    for (const auto& hash : {next.safe, next.finalized})
+        if (hash != Hash{} && !leads_to(hash, next.head)) throw EngineError{-38002, "Invalid forkchoice state"};
+    const bool finalized = next.finalized != chosen.finalized;
+    chosen = next;
+    if (finalized) forget_final();
+    show_head();
+    return true;
 }
 
 json::object EthEngine::update_forkchoice(const json::array& params, int version) {
@@ -560,18 +576,11 @@ json::object EthEngine::update_forkchoice(const json::array& params, int version
     if (const auto it = refused.find(next); it != refused.end())
         return result(status("INVALID", &it->second, "invalid block"));
     if (!blocks.contains(next)) {
-        missing = next;
+        missing = {next, next_safe, next_finalized};
         return result(status("SYNCING"));
     }
     missing.reset();
-    // The head never goes back behind the finalized block.
-    if (next != chosen.finalized && leads_to(next, chosen.finalized)) return result(status("VALID", &next));
-    for (const auto& hash : {next_safe, next_finalized})
-        if (hash != Hash{} && !leads_to(hash, next)) throw EngineError{-38002, "Invalid forkchoice state"};
-    const bool finalized = next_finalized != chosen.finalized;
-    chosen = {next, next_safe, next_finalized};
-    if (finalized) forget_final();
-    show_head();
+    if (!move_head({next, next_safe, next_finalized})) return result(status("VALID", &next));
     auto out = result(status("VALID", &next));
     if (params.size() > 1 && !params[1].is_null()) {
         // The head stays moved when the attributes are refused.
