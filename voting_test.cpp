@@ -2174,6 +2174,53 @@ int main(int argc, char** argv) {
                 CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
                 CHECK(!ProfileVoter(node, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
             }
+            if (view == 1) for (int slow : {0, 1, 2}) {
+                // Relays that are inside a frame when their second ends. 0: it ends soon and the link stays. 1: two whose
+                // frames never end share one half second. 2: the deadline of the view comes first.
+                using namespace std::chrono;
+                auto node = b;
+                node.directory = dir / ("slow-relay-" + std::to_string(slow));
+                CHECK(fs::create_directory(node.directory) && node.initialize({}));
+                int links[3][2];
+                std::vector<std::unique_ptr<PeerSocket>> clients, remotes;
+                std::vector<std::reference_wrapper<PeerSocket>> routes;
+                for (auto& link : links) {
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                    clients.push_back(std::make_unique<PeerSocket>(link[0], genesis));
+                    remotes.push_back(std::make_unique<PeerSocket>(link[1]));
+                    CHECK(!connect_peer(*clients.back(), *remotes.back(), link[1]));
+                    routes.emplace_back(*clients.back());
+                }
+                Data response{0};
+                append(response, Bytes(genesis).first(4));
+                chunk(response, block);
+                auto answer = [&](PeerSocket& remote) {
+                    return remote.send_all(frame(7, 2, hello)) && remote.send_all(frame(7, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                           remote.send_all(frame(7, 4, response));
+                };
+                const auto part = frame(7, 2, hello);
+                CHECK(remotes[0]->send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
+                CHECK(remotes[0]->send_all(Bytes(part).first(15)));
+                CHECK(slow == 1 ? remotes[1]->send_all(Bytes(part).first(15)) : answer(*remotes[1]));
+                CHECK(answer(*remotes[2]));
+                const auto start = steady_clock::now();
+                auto rest = std::async(std::launch::async, [&] {
+                    if (slow) return true;
+                    std::this_thread::sleep_until(start + milliseconds(1200));
+                    return remotes[0]->send_all(Bytes(part).subspan(15));
+                });
+                if (slow == 2) clients[0]->deadline = start + milliseconds(1200);
+                auto previous = secret;
+                secret = secrets[1];
+                auto result = ProfileVoter(node, g).vote_peers(routes, 7, view, h.time, sign);
+                secret = previous;
+                const auto took = duration_cast<milliseconds>(steady_clock::now() - start).count();
+                CHECK(rest.get() && clients[0]->disconnected == (slow > 0) && clients[1]->disconnected == (slow == 1));
+                CHECK(!clients[2]->disconnected && (slow == 2 || (result && !result->vote.empty())));
+                const std::pair<int, int> limits[]{{1200, 1450}, {2450, 2800}, {1150, 1400}};
+                CHECK(took >= limits[slow].first && took < limits[slow].second);
+                for (auto& link : links) for (int fd : link) close(fd);
+            }
             if (view == 10) {
                 auto behind = wire;
                 behind.directory = dir / "behind";

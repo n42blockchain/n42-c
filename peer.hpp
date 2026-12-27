@@ -146,9 +146,10 @@ public:
         const std::function<bool(const Publication&)>& accept = {});
     static std::optional<Publication> next_from(std::span<const std::reference_wrapper<PeerSocket>> peers,
         const codec::Hash& genesis, const std::function<bool(const Publication&)>& accept);
-    // Past the deadline it resets the stream and sets refused. The connection stays, unless it is inside a frame.
+    // Past `until` it resets the stream and sets refused. The connection stays, unless a frame that has begun does not
+    // end by `last`.
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* refused = nullptr,
-                               Clock::time_point until = Clock::time_point::max());
+                               Clock::time_point until = Clock::time_point::max(), Clock::time_point last = {});
     bool lookup_refused{}; // The last proposal_block brought no answer, or a refusal.
     size_t route{}; // For the log.
     bool subscribed_to(const codec::Hash& genesis) const {

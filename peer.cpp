@@ -1398,14 +1398,14 @@ Data PeerStream::commit_proof() {
     return proof.kind == 2 ? std::move(proof.bytes) : Data{};
 }
 
-Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused, Clock::time_point until) {
+Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused, Clock::time_point until,
+                                Clock::time_point last) {
     lookup_refused = false;
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
     PeerStream request(*this, stream);
-    request.deadline = read_until = until;
+    const PeerStream::Until limit(request, until, last);
     auto body = request.block_by_hash(*gossip_genesis, hash);
-    read_until = Clock::time_point::max();
     lookup_refused = request.refused;
     if (refused) *refused = request.refused;
     return body;

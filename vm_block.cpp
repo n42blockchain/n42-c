@@ -962,12 +962,15 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
         used_stream = true;
         auto& source = message->source.get();
         const bool relay = vote_kind == 1 && peers.size() > 1;
+        std::chrono::steady_clock::duration grace = std::chrono::milliseconds(500);
         auto lookup = [&](PeerSocket& peer) {
             using namespace std::chrono;
-            auto until = relay ? std::min(peers.front().get().deadline, steady_clock::now() + seconds(1))
-                               : steady_clock::time_point::max();
+            const auto end = peers.front().get().deadline;
+            auto until = relay ? std::min(end, steady_clock::now() + seconds(1)) : steady_clock::time_point::max();
             bool refused = false;
-            auto body = peer.proposal_block(lookup_stream, hash, &refused, until);
+            // Frames that have begun by then share one half second for the whole round.
+            auto body = peer.proposal_block(lookup_stream, hash, &refused, until, relay ? std::min(end, until + grace) : until);
+            if (const auto now = steady_clock::now(); now > until) grace -= std::min(grace, now - until);
             lookup_refused = body.empty() && (lookup_refused || refused);
             return body;
         };
