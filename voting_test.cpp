@@ -2433,6 +2433,36 @@ int main(int argc, char** argv) {
                     secret = secrets[3];
                     return encode_consensus_gossip(bare);
                 };
+                {
+                    // The third share needed at view 1 is evicted while waiting for a later message.
+                    auto node = late;
+                    node.directory = dir / "retry-evicted-timeout";
+                    CHECK(fs::create_directory(node.directory) && node.initialize({}));
+                    int pair[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+                    int space = 65536;
+                    CHECK(!setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &space, sizeof space));
+                    PeerSocket client(pair[0], genesis), remote(pair[1]);
+                    CHECK(!connect_peer(client, remote, pair[1]));
+                    auto needed = retime(left_timeout, 1, 0);
+                    auto repeated = retime(initial_timeout, 1, 1);
+                    Data backlog = publication(topic, needed);
+                    for (int i = 0; i < 32; ++i) append(backlog, publication(topic, repeated));
+                    append(backlog, publication(topic, left_timeout));
+                    append(backlog, publication(topic, initial_timeout));
+                    CHECK(remote.send_all(frame(2, 0, backlog)));
+                    CHECK(client.next_publication(genesis, [&](const auto& p) { return p.packet == left_timeout; }));
+                    auto next = client.next_publication(genesis, [&](const auto& p) { return p.packet != repeated; });
+                    CHECK(next && next->packet == initial_timeout && client.deferred_evictions == 1);
+                    // Sender 1 alone cannot complete the TC. Sender 0 repeats on the same connection.
+                    CHECK(remote.send_all(frame(2, 0, publication(topic, needed))));
+                    std::array peers{std::ref(client)};
+                    client.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    auto jump = ProfileVoter(node, g).timeout_peers(peers, 3, 1, sign);
+                    CHECK(jump && jump->view == 10 && !jump->tc.empty() && !client.disconnected);
+                    close(pair[0]);
+                    close(pair[1]);
+                }
                 // Keep the same live session as an extra route leaves and rejoins.
                 RoundOne changing = late;
                 changing.directory = dir / "changing";
