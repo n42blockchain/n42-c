@@ -204,29 +204,42 @@
                 close(link[1]);
             }
             if (i != 1) continue;
-            // The first source says that it is ahead and refuses. It pays, and the next one delivers.
-            int links[2][2];
-            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, links[0]) && !socketpair(AF_UNIX, SOCK_STREAM, 0, links[1]));
-            PeerSocket idle(links[0][0], zero.hash), refusing(links[0][1]), good(links[1][0], zero.hash), serving(links[1][1]);
-            Data bodies, answer{0}, proof(37);
-            for (const auto& block : {rival, child}) {
-                bodies.push_back(0);
-                append(bodies, Bytes(zero.hash).first(4));
-                chunk(bodies, block);
+            // Two sources say that they are ahead and refuse. Another one sends a wrong block and pays. The last delivers.
+            int links[4][2];
+            std::vector<std::unique_ptr<PeerSocket>> sides, remotes;
+            for (auto& pair : links) {
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+                sides.push_back(std::make_unique<PeerSocket>(pair[0], zero.hash));
+                remotes.push_back(std::make_unique<PeerSocket>(pair[1]));
             }
+            auto list = [&](std::initializer_list<Bytes> blocks) {
+                Data bodies;
+                for (auto block : blocks) {
+                    bodies.push_back(0);
+                    append(bodies, Bytes(zero.hash).first(4));
+                    chunk(bodies, block);
+                }
+                return bodies;
+            };
+            Data answer{0}, proof(37);
             proof[0] = 2;
             proof[33] = final.size();
             append(proof, final);
             chunk(answer, proof);
             const auto range = line("/rpc/bodies_by_range/1/ssz_snappy");
-            CHECK(refusing.send_all(frame(7, 2, hello)) && refusing.send_all(frame(7, 0, range)) && refusing.send_all(frame(7, 4, Data{2})));
-            CHECK(serving.send_all(frame(9, 2, hello)) && serving.send_all(frame(9, 0, range)) && serving.send_all(frame(9, 4, bodies)));
-            CHECK(serving.send_all(frame(11, 2, hello)) && serving.send_all(frame(11, 0, line("/rpc/view_cert/1/ssz_snappy"))) &&
-                  serving.send_all(frame(11, 4, answer)));
-            std::vector<ProfileVoter::Source> sources{{&good, 2}, {&idle, 9}};
+            const std::array replies{frame(7, 4, Data{2}), frame(9, 8, {}, 1), frame(11, 4, list({rival, rival})),
+                                     frame(13, 4, list({rival, child}))};
+            for (unsigned char at = 0; at < 4; ++at)
+                CHECK(remotes[at]->send_all(frame(7 + 2 * at, 2, hello)) && remotes[at]->send_all(frame(7 + 2 * at, 0, range)) &&
+                      remotes[at]->send_all(replies[at]));
+            auto& serving = *remotes[3];
+            CHECK(serving.send_all(frame(15, 2, hello)) && serving.send_all(frame(15, 0, line("/rpc/view_cert/1/ssz_snappy"))) &&
+                  serving.send_all(frame(15, 4, answer)));
+            std::vector<ProfileVoter::Source> sources{{sides[3].get(), 2}, {sides[0].get(), 9}, {sides[1].get(), 8}, {sides[2].get(), 7}};
             uint32_t stream = 5;
-            CHECK(voter.catch_up(sources, stream));
-            CHECK(idle.disconnected && !good.disconnected && voter.recover()->block == id);
+            CHECK(voter.catch_up(sources, stream) && stream == 15);
+            for (int at = 0; at < 4; ++at) CHECK(sides[at]->disconnected == (at == 2));
+            CHECK(sides[2]->drop_details().find("rule=catch-up") != std::string::npos && voter.recover()->block == id);
             for (auto& pair : links) for (int fd : pair) close(fd);
           }
         }

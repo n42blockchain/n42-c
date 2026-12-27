@@ -199,6 +199,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         int owned;
         PeerSocket peer;
         uint64_t height{};
+        unsigned silent{}; // Status questions in a row without an answer.
         ~Connection() { if (owned >= 0) close(owned); }
     };
     using Link = std::unique_ptr<Connection>;
@@ -405,7 +406,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (retry) refresh();
         std::vector<std::reference_wrapper<PeerSocket>> peers;
         std::vector<ProfileVoter::Source> sources;
+        std::vector<std::pair<Connection*, PeerStream>> asked;
         bool behind = false;
+        if (follow || refresh_heads) stream += 2; // The same number on each connection.
         for (auto& route : routes) {
             if (!retry && route.address.starts_with("listen:")) {
                 auto until = steady_clock::now() + seconds(5);
@@ -421,12 +424,21 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             peers.emplace_back(route.link->peer);
             // The commit proof may have moved past the height advertised at handshake.
             if (follow || refresh_heads) {
-                auto height = PeerStream(route.link->peer, stream += 2).status();
-                if (!height) route.link->peer.drop("status");
-                else route.link->height = *height;
+                PeerStream question(route.link->peer, stream);
+                if (question.ask_status()) asked.emplace_back(route.link.get(), question);
+                else route.link->peer.drop("status");
             }
-            sources.push_back({&route.link->peer, route.link->height});
         }
+        // Silent peers share one second. An answer that came in time may still wait behind them.
+        const auto answers = steady_clock::now() + seconds(1);
+        for (auto& [link, question] : asked) {
+            auto height = question.status(std::max(answers, steady_clock::now() + milliseconds(20)));
+            link->silent = height ? 0 : link->silent + 1;
+            // Without an answer it is no source this time.
+            link->height = height.value_or(0);
+            if (!height && (!question.was_refused() || link->silent == 3)) link->peer.drop("status");
+        }
+        for (auto& route : routes) if (route.link) sources.push_back({&route.link->peer, route.link->height});
         if (peers.empty()) {
             std::this_thread::sleep_for(milliseconds(10));
             continue;

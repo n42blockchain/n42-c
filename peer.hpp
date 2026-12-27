@@ -186,14 +186,21 @@ class PeerStream {
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     friend class PeerSocket;
     bool next_frame(bool await_credit = false);
+    bool ask(std::string_view protocol, codec::Bytes request);
+    bool echoed(std::string_view protocol);
+    std::optional<uint64_t> read_status();
 public:
     PeerStream(PeerSocket& connection, uint32_t stream = 0) : socket(connection), id(stream) {}
+    // The peer answered with a code or reset the stream, or the deadline passed. The connection can go on.
+    bool was_refused() const { return refused; }
     bool negotiate(std::string_view protocol);
     bool write(codec::Bytes bytes, bool finish = false);
     bool read(std::span<unsigned char> bytes);
     bool finished();
     std::optional<uint64_t> status();
     // Ask several peers first and read the answers later, each on its own stream.
+    bool ask_status();
+    std::optional<uint64_t> status(std::chrono::steady_clock::time_point until);
     bool ask_view_proof(uint64_t view);
     ViewProof view_proof(std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
     codec::Data commit_proof();

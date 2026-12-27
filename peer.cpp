@@ -1324,8 +1324,19 @@ std::optional<uint64_t> peer_status(PeerSocket& socket, const codec::Hash& genes
 std::optional<uint64_t> PeerStream::status() {
     const auto& local = socket.local_status;
     if (local.size() != status_size || !negotiate("/rpc/status/1/ssz_snappy") || !write(frame(local), true)) return {};
+    return read_status();
+}
+
+std::optional<uint64_t> PeerStream::read_status() {
+    const auto& local = socket.local_status;
     unsigned char code;
-    if (!read({&code, 1}) || code) return {};
+    if (!read({&code, 1})) return {};
+    if (code) {
+        Data reason(remaining);
+        remaining = 0;
+        refused = socket.receive(reason);
+        return {};
+    }
     auto remote = read_chunk(*this, status_size);
     if (id && !finished()) return {};
     if (!same_chain(remote, local)) return {};
@@ -1334,21 +1345,39 @@ std::optional<uint64_t> PeerStream::status() {
     return head;
 }
 
+// Do not wait for the echoes, so that the answer takes one round trip.
+bool PeerStream::ask(std::string_view protocol, Bytes request) {
+    return (!id || send_header(socket, update, syn, id, 0)) && write(protocol_line("/multistream/1.0.0")) &&
+           write(protocol_line(protocol)) && write(frame(request), true);
+}
+
+bool PeerStream::echoed(std::string_view protocol) {
+    for (auto line : {std::string_view("/multistream/1.0.0"), protocol}) {
+        const auto message = protocol_line(line);
+        Data echo(message.size());
+        if (!read(echo) || echo != message) return false;
+    }
+    return true;
+}
+
+bool PeerStream::ask_status() {
+    return socket.local_status.size() == status_size && ask("/rpc/status/1/ssz_snappy", socket.local_status);
+}
+
+std::optional<uint64_t> PeerStream::status(std::chrono::steady_clock::time_point until) {
+    deadline = until;
+    return echoed("/rpc/status/1/ssz_snappy") ? read_status() : std::nullopt;
+}
+
 bool PeerStream::ask_view_proof(uint64_t view) {
-    // Do not wait for the echoes, so that the answer takes one round trip.
     Data query(8);
     boost::endian::store_little_u64(query.data(), view);
-    return (!id || send_header(socket, update, syn, id, 0)) && write(protocol_line("/multistream/1.0.0")) &&
-           write(protocol_line("/rpc/view_cert/1/ssz_snappy")) && write(frame(query), true);
+    return ask("/rpc/view_cert/1/ssz_snappy", query);
 }
 
 ViewProof PeerStream::view_proof(std::chrono::steady_clock::time_point until) {
     deadline = until;
-    for (auto line : {"/multistream/1.0.0", "/rpc/view_cert/1/ssz_snappy"}) {
-        const auto message = protocol_line(line);
-        Data echo(message.size());
-        if (!read(echo) || echo != message) return {};
-    }
+    if (!echoed("/rpc/view_cert/1/ssz_snappy")) return {};
     unsigned char code;
     if (!read({&code, 1})) return {};
     if (code) {

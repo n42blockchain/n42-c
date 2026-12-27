@@ -2100,25 +2100,29 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     auto count = std::min<uint64_t>(head - *height, local.voter_key.empty() ? 64 : 256);
     bool ignored;
     auto& fault = failed ? *failed : ignored; // Of the peer, not of this node.
-    fault = true;
     PeerStream range(peer, stream += 2);
-    if (!range.request_range(*height + 1, count)) return false;
+    // A peer that refuses is honest. Only silence and wrong data count.
+    auto stopped = [&] {
+        fault = !range.was_refused();
+        return false;
+    };
+    if (!range.request_range(*height + 1, count)) return stopped();
     std::vector<Data> blocks;
     auto voter = local;
     ReplayVM vm(local.chain_id);
     std::optional<Hash> anchor;
     auto tip = history(voter, vm, blocks, anchor, nullptr, nullptr);
-    if (!tip) return fault = false;
+    if (!tip) return false;
     while (!blocks.empty() && block_header(blocks.back())->hash != tip->block) blocks.pop_back();
     const auto prefix = blocks.size();
     for (uint64_t i = 0; i < count; ++i) {
         auto block = range.read_body(local.genesis);
         auto h = block_header(block);
-        if (!h || h->number != *height + i + 1 || h->view <= tip->view) return false;
+        if (!h || h->number != *height + i + 1 || h->view <= tip->view) return stopped();
         blocks.push_back(std::move(block));
     }
-    if (!range.finished()) return false;
-    fault = false; // The proof can be for a newer block, or come from another peer.
+    if (!range.finished()) return stopped();
+    // The proof can be for a newer block, or come from another peer.
     auto proof = count == head - *height ? PeerStream(peer, stream += 2).commit_proof() : Data{};
     auto cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
     auto last = block_header(blocks.back());

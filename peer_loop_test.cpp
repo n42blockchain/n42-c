@@ -147,6 +147,62 @@ static int late_answer() {
     return 0;
 }
 
+// Peers are asked for their heights at once. A silent one or a refusal ends its own stream only.
+static int statuses() {
+    int fd[3][2];
+    std::vector<std::unique_ptr<PeerSocket>> nodes, remotes;
+    const Data hello = line("/multistream/1.0.0"), protocol = line("/rpc/status/1/ssz_snappy"), yamux = line("/yamux/1.0.0");
+    // Reads one request and returns its body.
+    auto request = [](PeerSocket& remote) {
+        for (Data body;;) {
+            Data header(12);
+            if (!remote.receive(header)) return Data{};
+            uint32_t words[3];
+            std::ranges::copy(header, reinterpret_cast<unsigned char*>(words));
+            if (!header[1]) {
+                body.resize(ntohl(words[2]));
+                if (!remote.receive(body)) return Data{};
+            }
+            if (header[3] & 4) return body;
+        }
+    };
+    auto answer = [&](PeerSocket& remote, uint32_t id, Bytes status) {
+        Data body{0};
+        add(body, status);
+        return remote.send_all(frame(id, 4, body));
+    };
+    for (auto& pair : fd) {
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+        const timeval limit{5, 0};
+        for (int end : pair) setsockopt(end, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+        auto& node = *nodes.emplace_back(std::make_unique<PeerSocket>(pair[0], genesis));
+        auto& remote = *remotes.emplace_back(std::make_unique<PeerSocket>(pair[1]));
+        CHECK(remote.send_all(hello) && remote.send_all(yamux) && remote.send_all(frame(1, 2, hello)) &&
+              remote.send_all(frame(1, 0, protocol)));
+        auto serving = background([&] {
+            Data lines(hello.size() + yamux.size());
+            return remote.receive(lines) && answer(remote, 1, request(remote));
+        });
+        CHECK(peer_status(node, genesis, 5, true) == 5 && serving.get());
+    }
+    std::vector<PeerStream> asked;
+    for (auto& node : nodes) CHECK(asked.emplace_back(*node, 3).ask_status());
+    // The first peer stays silent, the second one refuses, and the third one answers.
+    for (int at : {1, 2}) CHECK(remotes[at]->send_all(frame(3, 2, hello)) && remotes[at]->send_all(frame(3, 0, protocol)));
+    CHECK(remotes[1]->send_all(frame(3, 4, Data{3, 1, 2})));
+    CHECK(answer(*remotes[2], 3, request(*remotes[2])));
+    const auto begin = steady_clock::now();
+    const std::array<std::optional<uint64_t>, 3> expected{std::nullopt, std::nullopt, 5};
+    for (int at = 0; at < 3; ++at) {
+        CHECK(asked[at].status(std::max(begin + 300ms, steady_clock::now() + 20ms)) == expected[at]);
+        CHECK(asked[at].was_refused() == (at < 2) && !nodes[at]->disconnected);
+    }
+    const auto took = steady_clock::now() - begin;
+    CHECK(took >= 300ms && took < 2s);
+    for (auto& pair : fd) for (int end : pair) close(end);
+    return 0;
+}
+
 // Other traffic does not move the deadline, neither whole frames nor parts of one.
 static int busy_lookup() {
     for (bool whole : {true, false}) {
@@ -376,7 +432,7 @@ static int turns() {
 
 int main() {
     std::vector<std::future<int>> all;
-    for (auto* one : {late_answer, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {late_answer, statuses, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;
