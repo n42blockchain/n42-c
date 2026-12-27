@@ -63,6 +63,7 @@ struct Link {
         if (small) setsockopt(fd[0], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof capacity);
         const timeval limit{5, 0};
         for (int option : {SO_RCVTIMEO, SO_SNDTIMEO}) setsockopt(fd[0], SOL_SOCKET, option, &limit, sizeof limit);
+        setsockopt(fd[1], SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit); // Not every system ends a blocked send on shutdown.
         node = std::make_unique<PeerSocket>(fd[0], genesis);
         remote = std::make_unique<PeerSocket>(fd[1]);
         Data join{8, 1};
@@ -322,6 +323,7 @@ static int flood() {
         while (many.size() < 1 << 20) add(many, frame(2, 0, publication(transactions, Data(60, 1))));
         while (!stop && loud.remote->send_all(many)) {}
     });
+    const Link::End end_loud{loud}, end_quiet{quiet};
     std::this_thread::sleep_for(100ms);
     quiet.request_block(4);
     CHECK(quiet.node->publish_vote(Data(100, 201)));
@@ -347,16 +349,27 @@ static int turns() {
         link->run(5ms); // Takes the request, and may write some of the block.
         reading.push_back(background([link, &sum = taken[at++]] { while (auto got = link->next()) sum += got->body.size(); }));
     }
-    std::this_thread::sleep_for(50ms);
-    const std::array before{taken[0].load(), taken[1].load()};
+    const Link::End end_first{first}, end_second{second};
+    // Until the readers have taken all that was written.
+    auto settled = [&] {
+        for (std::array<size_t, 2> last{};;) {
+            std::this_thread::sleep_for(200ms);
+            const std::array now{taken[0].load(), taken[1].load()};
+            if (now == last) return now;
+            last = now;
+        }
+    };
+    const auto before = settled();
     for (int i = 0; i < 8; ++i) {
         voter.remote->send_all(frame(2, 0, publication(votes, Data(100, i))));
         first.node->deadline = steady_clock::now() + 2s;
         CHECK(PeerSocket::next_from(all, genesis, {}));
+        // A peer with a full buffer loses its turn. Let the reader take the fragment of this call.
+        for (int wait = 0; wait < 100 && taken[0] + taken[1] < before[0] + before[1] + (i + 1) * 16384; ++wait)
+            std::this_thread::sleep_for(5ms);
     }
-    std::this_thread::sleep_for(50ms);
-    const auto one = taken[0] - before[0], two = taken[1] - before[1];
-    for (Link* link : {&first, &second}) link->hang_up();
+    const auto after = settled();
+    const auto one = after[0] - before[0], two = after[1] - before[1];
     CHECK(one && two && std::max(one, two) - std::min(one, two) <= 20'000);
     return 0;
 }
