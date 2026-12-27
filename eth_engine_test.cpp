@@ -61,6 +61,10 @@ static void cross_fork() {
         if (cancun) params.insert(params.end(), {json::array{}, zero});
         check(code(cancun ? "engine_newPayloadV2" : "engine_newPayloadV3", params) < 0, "version");
         check(call(node, cancun ? "engine_newPayloadV3" : "engine_newPayloadV2", params).at("status") == "VALID", "payload");
+        if (cancun) { // Wrong blob hashes count for a known block too.
+            params[1] = json::array(1, json::value(zero));
+            check(call(node, "engine_newPayloadV3", params).at("status") == "INVALID", "blob hashes");
+        }
         head = payload.at("blockHash");
         hashes.push_back(head);
     }

@@ -93,9 +93,8 @@ private:
     boost::json::array get_bodies(const boost::json::array& params, std::string_view method);
     boost::json::value get_blobs(const boost::json::array& params, int version);
     boost::json::value send_transaction(const boost::json::array& params);
-    // Runs a block after a known parent and keeps it. The hashes are those of its blobs, when the caller names them.
-    boost::json::object add_block(const EthHeader& parent, const codec::Hash& hash, codec::Bytes raw,
-                                  const std::vector<codec::Hash>* blob_hashes);
+    // Runs a block after a known parent and keeps it.
+    boost::json::object add_block(const EthHeader& parent, const codec::Hash& hash, codec::Bytes raw);
     // Of a known block. Made again from the changes when it is not kept.
     std::shared_ptr<const Accounts> state_of(const codec::Hash& hash);
     std::shared_ptr<const Accounts> keep(const codec::Hash& hash, std::shared_ptr<const Accounts> state);

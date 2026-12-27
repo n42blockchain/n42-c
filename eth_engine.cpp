@@ -462,6 +462,16 @@ json::object EthEngine::new_payload(const json::array& params, int version) {
     if (version > 2) for (const auto& item : params[1].get_array()) hashes.push_back(fixed(item));
 
     if (keccak(block) != hash) return status("INVALID", nullptr, "block hash");
+    std::vector<Hash> carried;
+    bool readable = true;
+    for (const auto& raw : transactions) {
+        if (raw.empty() || raw.front() != 3) continue;
+        if (const auto tx = decode_transaction(raw, chain, UINT64_MAX, true, nullptr, transaction_rules(revision)))
+            carried.insert(carried.end(), tx->blobs.begin(), tx->blobs.end());
+        else readable = false; // Running the block tells what is wrong with it.
+    }
+    // They are not part of the block, so this says nothing about it.
+    if (readable && carried != hashes) return status("INVALID", nullptr, "blob hashes");
     Data body;
     for (const auto& raw : transactions) append(body, !raw.empty() && raw.front() >= 0xc0 ? raw : rlp(raw));
 
@@ -483,10 +493,10 @@ json::object EthEngine::new_payload(const json::array& params, int version) {
         waiting = {hash, parent, std::move(block)};
         return status("SYNCING");
     }
-    return add_block(before->second.header, hash, block, &hashes);
+    return add_block(before->second.header, hash, block);
 }
 
-json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Bytes raw, const std::vector<Hash>* blob_hashes) {
+json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Bytes raw) {
     const auto before = state_of(parent.hash);
     auto state = std::make_shared<Accounts>(*before);
     std::string reason;
@@ -499,14 +509,6 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
         return status("INVALID", &parent.hash, reason);
     }
     const auto revision = history.at(header->number, header->time);
-    std::vector<Hash> carried;
-    for (const auto& one : body.transactions) {
-        if (one.front() != 3) continue;
-        const auto tx = decode_transaction(one, chain, UINT64_MAX, true, nullptr, transaction_rules(revision));
-        carried.insert(carried.end(), tx->blobs.begin(), tx->blobs.end());
-    }
-    // The hashes are not part of the block. The same payload may come again with the right ones.
-    if (blob_hashes && carried != *blob_hashes) return status("INVALID", nullptr, "blob hashes");
     auto stored = query_block(*header, raw.size(), std::move(body), undo(*before, *state, !history.numbers.empty()), revision,
                               eth_blob_fee(blobs, *header));
     drop_later_fields(*stored.shown, *header, eth_rules(revision).layout);
@@ -546,7 +548,7 @@ std::string EthEngine::import(Bytes raw, bool lead) {
     }
     const auto parent = blocks.find(header->parent);
     if (parent == blocks.end()) return "unknown parent";
-    const auto result = add_block(parent->second.header, header->hash, raw, nullptr);
+    const auto result = add_block(parent->second.header, header->hash, raw);
     if (result.at("status") != "VALID") return std::string(result.at("validationError").get_string());
     if (lead && header->number > blocks.at(chosen.head).header.number) {
         chosen.head = header->hash;
@@ -773,7 +775,7 @@ json::value EthEngine::build_given(const json::array& params, bool commit) {
     }
     if (!commit) return std::move(built.first);
     const auto hash = fixed(built.first.at("executionPayload").at("blockHash"));
-    if (!blocks.contains(hash) && add_block(blocks.at(parent).header, hash, built.second, nullptr).at("status") != "VALID") throw EngineError{-32000, "invalid block"};
+    if (!blocks.contains(hash) && add_block(blocks.at(parent).header, hash, built.second).at("status") != "VALID") throw EngineError{-32000, "invalid block"};
     chosen.head = hash;
     show_head();
     return json::string(hex(hash));
