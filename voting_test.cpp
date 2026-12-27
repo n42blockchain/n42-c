@@ -25,6 +25,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <chrono>
+#include <ctime>
 #include "genesis.hpp"
 #include "block_zero.hpp"
 #include <boost/algorithm/hex.hpp>

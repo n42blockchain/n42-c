@@ -842,6 +842,7 @@ static std::optional<PeerSocket::Publication> next_consensus(
     for (;;) {
         bool stale = false;
         auto packet = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& item) {
+            if (item.lacks_body == current && !retry_held) return false;
             if (item.held_view && item.held_view == current)
                 return retry_held && retry_held(item);
             if (item.held_view && !item.replay_after && !item.inspected_timeout) {
@@ -1207,13 +1208,20 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
         if (certificate) break;
         if (packet->decisions) return drop_route(source);
         if (proof_packet) {
+            bool lacking = false;
             auto next = handle_gossip(packet->packet, [&](const Hash& hash) {
-                if (timeout_view) {
-                    auto body = local.locked_block(hash);
-                    if (!body.empty()) return body;
-                }
-                return Data(block.begin(), block.end());
+                const bool own = std::ranges::equal(hash, Bytes(votes.front()).subspan(17, 32));
+                auto body = own ? Data(block.begin(), block.end()) : Data{};
+                if (body.empty()) body = local.locked_block(hash);
+                lacking = body.empty();
+                return body;
             }, view, 0, {});
+            if (!next && lacking) {
+                unfetched = 0;
+                packet->lacks_body = view;
+                packet->retain();
+                continue;
+            }
             if (!next && skip_gap(source)) continue;
             if (!next || next->view < view) return drop_route(source);
             if (timeout_view >= next->view && !packet->retain_timeout()) return drop_route(source);

@@ -157,6 +157,68 @@
             }
         }
         {
+            // While votes are collected, a peer brings a certificate for a block that is missing here. The message waits
+            // for vote_peers, which can fetch the block. It costs no route, no vote and no busy loop, however often it comes.
+            auto signed_vote = [&](unsigned char index, VotePhase phase, unsigned char at, const Hash& name, Bytes proof) {
+                Data bare(13);
+                bare[0] = phase == VotePhase::timeout ? 5 : 2;
+                bare[5] = at;
+                append(bare, Data{static_cast<unsigned char>(proof.size()), 0, 0, 0});
+                append(bare, proof);
+                append(bare, Data{index, 0, 0, 0, 96, 0, 0, 0});
+                secret = keys[index];
+                append(bare, sign(vote_message(phase, 7742, zero.hash, at, name)));
+                append(bare, Data(4));
+                bare[1] = (bare.size() - 5) & 255;
+                bare[2] = (bare.size() - 5) >> 8;
+                return encode_consensus_gossip(bare);
+            };
+            struct Other { const char* name; Data message; uint64_t next; };
+            for (const auto& [name, message, next] : {Other{"timeout", signed_vote(3, VotePhase::timeout, 21, {}, old_qc), 20},
+                                                      Other{"new-view", new_view(30, timeout(20, old_qc)), 30}})
+                for (int copies : {1, 40}) {
+                    auto member = seat(2, std::string("collect-") + name + std::to_string(copies));
+                    CHECK(fs::create_directory(member.directory) && member.initialize({}));
+                    ProfileVoter voter(member, chain);
+                    CHECK(voter.adopt_prepare(20, low, first)); // The parent of the missing block.
+                    int link[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                    PeerSocket a(link[0], zero.hash), remote(link[1]);
+                    CHECK(!subscribe(a, remote, link[1]));
+                    for (int i = 0; i < copies; ++i) CHECK(remote.send_all(frame(2, 0, publication(topic, message))));
+                    std::array routes{std::ref(a)};
+                    const auto own = signed_vote(2, VotePhase::prepare, 20, hash, hash);
+                    auto collect = [&](std::chrono::milliseconds wait) {
+                        a.deadline = std::chrono::steady_clock::now() + wait;
+                        return voter.collect_peers(routes, own, rival);
+                    };
+                    const auto used = std::clock();
+                    CHECK(!collect(std::chrono::seconds(2)) && a.expired && !a.disconnected);
+                    CHECK(std::clock() - used < CLOCKS_PER_SEC);
+                    size_t waiting = 0;
+                    a.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                    CHECK(!a.next_publication(zero.hash, [&](const auto&) { ++waiting; return false; }) && waiting >= 1 && waiting <= 64);
+                    if (copies > 1) {
+                        for (unsigned char i : {3, 4, 5, 6})
+                            CHECK(remote.send_all(frame(2, 0, publication(topic, signed_vote(i, VotePhase::prepare, 20, hash, hash)))));
+                        const auto got = collect(std::chrono::seconds(5));
+                        CHECK(got && !a.disconnected);
+                        const auto formed = decode_consensus_gossip(*got), sample = packet(4, hash, high, {}, {}, 20);
+                        CHECK(std::ranges::equal(Bytes(formed).first(49), Bytes(sample).first(49)));
+                    }
+                    Data response{0};
+                    append(response, Bytes(zero.hash).first(4));
+                    chunk(response, old);
+                    CHECK(remote.send_all(frame(7, 2, hello)) && remote.send_all(frame(7, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                          remote.send_all(frame(7, 4, response)));
+                    a.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    const auto after = voter.vote_peers(routes, 7, 20, zero.time + 24, {});
+                    CHECK(after && after->view == next && !a.disconnected && voter.reserve_timeout(next).value().high_qc == old_qc);
+                    close(link[0]);
+                    close(link[1]);
+                }
+        }
+        {
             // Six links stay open while a member at view 10 waits for the TC leading to view 40.
             auto member = seat(6, "behind");
             CHECK(fs::create_directory(member.directory) && member.initialize({}));

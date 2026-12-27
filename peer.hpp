@@ -120,6 +120,7 @@ public:
         uint64_t replay_after{};
         uint64_t held_view{};
         bool held_for_collection{};
+        uint64_t lacks_body{}; // The view whose vote collection has no body for it. Only a reader that can fetch takes it.
         bool put_back{};
         bool retain_timeout() {
             inspected_timeout = true;
