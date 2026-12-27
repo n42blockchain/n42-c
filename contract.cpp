@@ -8,14 +8,21 @@
 namespace n42 {
 namespace vmstate = evmone::state;
 
+TransactionRules transaction_rules(int revision) {
+    return {revision < EVMC_BERLIN ? 0 : revision < EVMC_LONDON ? 1 : revision < EVMC_CANCUN ? 2 : revision < EVMC_PRAGUE ? 3 : 4,
+            revision >= EVMC_SPURIOUS_DRAGON, revision >= EVMC_HOMESTEAD, revision >= EVMC_AMSTERDAM};
+}
+
 std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
                                         std::string* reason, evmc_vm* tracer, const BlockRules& rules) {
     std::string_view refusal;
-    auto tx = decode_transaction(raw, chain, h.limit, rules.blob_limit, &refusal);
+    const auto revision = static_cast<evmc_revision>(rules.revision.value_or(EVMC_AMSTERDAM));
+    const auto kinds = transaction_rules(revision);
+    auto tx = decode_transaction(raw, chain, h.limit, rules.blob_limit || rules.revision, &refusal, kinds);
     if (!tx && reason) *reason = refusal;
     if (!tx || h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit ||
         gas.blob > rules.blob_limit) return {};
-    auto sender = recover_sender(*tx);
+    auto sender = recover_sender(*tx, kinds);
     if (!sender) {
         if (reason) *reason = "TransactionException.INVALID_SIGNATURE_VRS";
         return {};
@@ -44,9 +51,9 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
     input.max_blob_gas_price = word(tx->blob_fee);
     for (const auto& hash : tx->blobs) input.blob_hashes.push_back(std::bit_cast<evmc::bytes32>(hash));
 
-    WorldView view(accounts, h);
+    WorldView view(accounts, h, rules.empty_accounts);
     auto block = block_info(h, chain, rules);
-    auto check = vmstate::validate_transaction(view, block, input, EVMC_AMSTERDAM,
+    auto check = vmstate::validate_transaction(view, block, input, revision,
                                               h.limit - gas.regular, h.limit - gas.state, rules.blob_limit - gas.blob);
     auto props = std::get_if<vmstate::TransactionProperties>(&check);
     if (!props) {
@@ -55,14 +62,14 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
     }
     evmc::VM vm{tracer ? tracer : create_vm()};
     if (!vm || !vm.is_abi_compatible()) return {};
-    auto result = vmstate::transition(view, block, view, input, EVMC_AMSTERDAM, vm, *props);
+    auto result = vmstate::transition(view, block, rules.hashes ? *rules.hashes : view, input, revision, vm, *props);
     if (result.status < 0 || gas.paid > UINT64_MAX - result.gas_used) return {};
     // It would make the block invalid.
     if (!vmstate::collect_deposit_requests({&result, 1})) {
         if (reason) *reason = "malformed deposit event";
         return {};
     }
-    apply_diff(accounts, result.state_diff);
+    apply_diff(accounts, result.state_diff, rules.empty_accounts);
     if (rules.access) rules.access->record(result.state_diff);
     gas.paid += result.gas_used;
     gas.regular += result.block_gas_used - result.state_gas_used;

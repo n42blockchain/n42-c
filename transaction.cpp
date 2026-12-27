@@ -5,7 +5,7 @@
 namespace n42 {
 using namespace codec;
 
-static std::optional<Address> recover(const Hash& signing_hash, uint8_t parity, Fee r, Fee s) {
+static std::optional<Address> recover(const Hash& signing_hash, uint8_t parity, Fee r, Fee s, bool high = false) {
     if (parity > 1 || !r || !s) return {};
     std::array<unsigned char, 64> compact{};
     export_bits(r, compact.begin() + 31 - boost::multiprecision::msb(r) / 8, 8);
@@ -16,7 +16,7 @@ static std::optional<Address> recover(const Hash& signing_hash, uint8_t parity, 
     secp256k1_pubkey key;
     if (!secp256k1_ecdsa_recoverable_signature_parse_compact(ctx, &sig, compact.data(), parity) ||
         !secp256k1_ecdsa_recoverable_signature_convert(ctx, &standard, &sig) ||
-        secp256k1_ecdsa_signature_normalize(ctx, nullptr, &standard) ||
+        (secp256k1_ecdsa_signature_normalize(ctx, nullptr, &standard) && !high) ||
         !secp256k1_ecdsa_recover(ctx, &key, &sig, signing_hash.data())) return {};
     std::array<unsigned char, 65> bytes;
     size_t size = bytes.size();
@@ -27,8 +27,8 @@ static std::optional<Address> recover(const Hash& signing_hash, uint8_t parity, 
     return sender;
 }
 
-std::optional<Address> recover_sender(const Transaction& tx) {
-    return recover(tx.signing_hash, tx.parity, tx.r, tx.s);
+std::optional<Address> recover_sender(const Transaction& tx, const TransactionRules& rules) {
+    return recover(tx.signing_hash, tx.parity, tx.r, tx.s, !rules.low_s);
 }
 
 std::optional<Address> recover_authority(const Authorization& a) {
@@ -94,7 +94,7 @@ static bool authorizations(Bytes& input, Transaction& tx) {
     return true;
 }
 
-std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_t block_limit, bool blobs, std::string_view* reason) {
+std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_t block_limit, bool blobs, std::string_view* reason, const TransactionRules& rules) {
     auto refuse = [&](std::string_view name) -> std::optional<Transaction> {
         if (reason) *reason = name;
         return {};
@@ -105,6 +105,11 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
         tx.type = raw.front();
         if (tx.type != 1 && tx.type != 2 && tx.type != 4 && !(blobs && tx.type == 3)) return {};
         raw = raw.subspan(1);
+    }
+    if (tx.type > rules.newest) {
+        constexpr std::string_view names[] = {"TransactionException.TYPE_1_TX_PRE_FORK", "TransactionException.TYPE_2_TX_PRE_FORK",
+                                              "TransactionException.TYPE_3_TX_PRE_FORK", "TransactionException.TYPE_4_TX_PRE_FORK"};
+        return refuse(names[tx.type - 1]);
     }
     auto fields = take(raw, true);
     if (!fields || !raw.empty()) return {};
@@ -118,7 +123,7 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
     if (tx.type < 2) tx.fee = tx.tip;
     else if (!integer(f, tx.fee, 16)) return refuse("TransactionException.GASLIMIT_PRICE_PRODUCT_OVERFLOW");
     else if (tx.fee < tx.tip) return refuse("TransactionException.PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS");
-    if (!integer(f, tx.gas, 4)) return refuse("TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM");
+    if (!integer(f, tx.gas, rules.limits ? 4 : 8)) return refuse("TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM");
     if (tx.gas > block_limit) return refuse("TransactionException.GAS_ALLOWANCE_EXCEEDED");
 
     auto to = take(f);
@@ -127,7 +132,7 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
     if (!integer(f, tx.value)) return {};
     auto data = take(f);
     if (!data) return {};
-    if (!tx.to && data->size() > 131072) return refuse("TransactionException.INITCODE_SIZE_EXCEEDED");
+    if (rules.limits && !tx.to && data->size() > 131072) return refuse("TransactionException.INITCODE_SIZE_EXCEEDED");
     if (tx.type && !access_list(f, tx)) return {};
     if (tx.type == 3) {
         if (!tx.to) return refuse("TransactionException.TYPE_3_TX_CONTRACT_CREATION");
@@ -149,7 +154,7 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
         } else {
             const Fee base = Fee(chain) * 2 + 35;
             if (v >= 35 && (v < base || v > base + 1)) return refuse("TransactionException.INVALID_CHAINID");
-            if (v < base) return refuse("TransactionException.INVALID_SIGNATURE_VRS");
+            if (v < base || !rules.chain) return refuse("TransactionException.INVALID_SIGNATURE_VRS");
             v -= base;
         }
     }

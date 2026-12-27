@@ -20,7 +20,8 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
     evmc::VM vm{evmc_create_evmone()};
     if (!vm || !vm.is_abi_compatible()) return false;
     const auto block = block_info(h, chain, rules);
-    const WorldView world{accounts, h};
+    const auto revision = static_cast<evmc_revision>(rules.revision.value_or(EVMC_AMSTERDAM));
+    const WorldView world{accounts, h, rules.empty_accounts};
     evmone::state::Transaction tx{};
     tx.sender = SYSTEM_ADDRESS;
     std::vector<Requests> requests;
@@ -28,8 +29,8 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
     std::optional<State> shared;
     if (rules.access) shared.emplace(world);
     auto finish = [&](State& state) {
-        const auto diff = state.build_diff(EVMC_AMSTERDAM);
-        apply_diff(accounts, diff);
+        const auto diff = state.build_diff(revision);
+        apply_diff(accounts, diff, rules.empty_accounts);
         if (rules.access) rules.access->record(diff);
         return true;
     };
@@ -39,7 +40,7 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
         const auto start = state.checkpoint();
         const auto code = state.get_code(address);
         if (code.empty()) return !requests_hash;
-        SystemHost host{EVMC_AMSTERDAM, vm, state, block, world, tx};
+        SystemHost host{revision, vm, state, block, world, tx};
         host.context.tx_origin = SYSTEM_ADDRESS;
         host.context.block_coinbase = block.coinbase;
         host.context.block_number = h.number;
@@ -57,7 +58,7 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
         msg.state_gas = 16 * evmone::STORAGE_SET_STATE_GAS;
         msg.input_data = data.data();
         msg.input_size = data.size();
-        auto result = vm.execute(host, EVMC_AMSTERDAM, msg, code.data(), code.size());
+        auto result = vm.execute(host, revision, msg, code.data(), code.size());
         if (result.status_code != EVMC_SUCCESS) {
             state.rollback(start);
             return !requests_hash && result.status_code > 0;
@@ -68,7 +69,7 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
     };
     // Profile 1 ignores failed history writes and requests only deposits, withdrawals and consolidations.
     if (!requests_hash)
-        return call(BEACON_ROOTS_ADDRESS, h.evidence_root) && call(HISTORY_STORAGE_ADDRESS, h.parent) &&
+        return call(BEACON_ROOTS_ADDRESS, h.evidence_root) && (revision < EVMC_PRAGUE || call(HISTORY_STORAGE_ADDRESS, h.parent)) &&
             (!shared || finish(*shared));
     TransactionReceipt events;
     for (const auto& receipt : receipts)

@@ -35,6 +35,9 @@ int main(int argc, char** argv) {
                         else ++valid;
                     }
                     native::engine(test);
+                } else if (test.contains("txbytes")) {
+                    if (!profile) throw UnsupportedTestFeature("transaction");
+                    native::transaction(test);
                 } else if (test.contains("blocks")) {
                     for (const auto& block : test.at("blocks")) {
                         if (block.contains("expectException")) ++invalid;

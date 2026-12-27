@@ -7,10 +7,11 @@ namespace n42 {
 enum class EthFork { Frontier = 15, London = 16, Shanghai = 17, Cancun = 20, Prague = 21, Amsterdam = 23 };
 struct EthHeader {
     codec::Hash hash{}, parent{}, state_root{}, tx_root{}, receipts_root{}, prev_randao{}, withdrawals_root{},
-        beacon_root{}, requests_hash{}, access_hash{};
+        beacon_root{}, requests_hash{}, access_hash{}, ommers{};
     Address maker{};
     std::array<unsigned char, 256> bloom{};
-    uint64_t number{}, limit{}, used{}, time{}, blobs_used{}, excess_blobs{}, slot{};
+    std::array<unsigned char, 8> nonce{};
+    uint64_t difficulty{}, number{}, limit{}, used{}, time{}, blobs_used{}, excess_blobs{}, slot{};
     Fee fee{};
     codec::Data extra;
 };

@@ -3,6 +3,7 @@
 #include "eth_header.hpp"
 #include "execution.hpp"
 #include "pool.hpp"
+#include <evmc/evmc.h>
 
 namespace n42 {
 struct EthBlobs {
@@ -12,8 +13,35 @@ struct EthBlobs {
 };
 using EthSchedule = std::vector<EthBlobs>; // Not empty, oldest first.
 
+// What a fork changes about blocks. The rest follows from the layout of its headers: base fees from London on, withdrawals
+// from Shanghai, blobs and the beacon root from Cancun, requests from Prague and access lists from Amsterdam. Instructions,
+// gas and the limits of transactions are the EVM's own by revision.
+struct EthRules {
+    evmc_revision revision;
+    EthFork layout;
+    uint8_t ether;      // Reward of a block. None after the merge.
+    bool outcome;       // Receipts hold it, not the state root after the transaction.
+    size_t largest;     // Block in bytes.
+};
+const EthRules& eth_rules(evmc_revision revision);
+
+// The forks of a network that started before Amsterdam. Blocks from before it are taken from files only: neither the
+// seal of proof of work nor the origin of ommers is checked.
+struct EthHistory {
+    // Each fork with its first block number or time, oldest first. Empty for a network that starts at Amsterdam.
+    std::vector<std::pair<uint64_t, evmc_revision>> numbers, times;
+    evmc_revision at(uint64_t number, uint64_t time) const;
+    // Of a block at that point of the network, with its fields.
+    std::optional<EthHeader> read(codec::Bytes raw) const;
+};
+
+struct EthPast {
+    const EthHistory& forks;
+    const evmone::state::BlockHashes& hashes; // Of the ancestors.
+};
+
 // Keccak Merkle Patricia root of the whole state.
-codec::Hash eth_state_root(const Accounts& accounts);
+codec::Hash eth_state_root(const Accounts& accounts, bool empty_accounts = false);
 
 struct EthBody {
     std::vector<codec::Data> transactions;
@@ -26,7 +54,7 @@ struct EthBody {
 // Transaction errors have the names of the Ethereum execution specs.
 std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& parent, uint64_t chain,
                                           const EthSchedule& schedule, codec::Bytes raw, std::string& reason,
-                                          EthBody* body = nullptr);
+                                          EthBody* body = nullptr, const EthPast* past = nullptr);
 
 // Whether the lists after the header, as they are in a block, are those that it commits to.
 bool eth_body_matches(const EthHeader& h, codec::Bytes lists);
@@ -46,5 +74,5 @@ struct EthPayload {
 // Fills a block after the parent from the pool. The caller sets time, fee recipient, randao, beacon root, slot and the
 // wanted gas limit. The withdrawals are the encoded items. Throws std::runtime_error when even an empty block fails.
 EthPayload build_eth_block(const Accounts& accounts, const EthHeader& parent, uint64_t chain, const EthSchedule& schedule,
-                           EthHeader values, codec::Bytes withdrawals, const Pool& pool);
+                           EthHeader values, codec::Bytes withdrawals, const Pool& pool, const EthPast* past = nullptr);
 }

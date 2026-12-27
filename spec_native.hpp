@@ -3,11 +3,14 @@
 #include "eth_engine.hpp"
 #include "eth_genesis.hpp"
 #include "system_calls.hpp"
+#include "transaction.hpp"
 #include "world.hpp"
 #include <set>
+#include <test/state/state.hpp>
 #include <test/utils/blockchaintest.hpp>
 #include <test/utils/mpt_hash.hpp>
 #include <test/utils/statetest.hpp>
+#include <test/utils/utils.hpp>
 
 namespace native {
 using namespace n42;
@@ -85,7 +88,7 @@ inline bool names(std::string_view expected, std::string_view reason) {
         {"block hash", {"INVALID_BLOCK_HASH", "INVALID_BLOCK_ACCESS_LIST"}},
         {"block size", {"RLP_BLOCK_LIMIT_EXCEEDED"}},
         {"block encoding", {"RLP_STRUCTURES_ENCODING", "INCORRECT_BLOCK_FORMAT"}},
-        {"header encoding", {"INCORRECT_BLOCK_FORMAT", "INVALID_BAL_HASH"}},
+        {"header encoding", {"INCORRECT_BLOCK_FORMAT", "INVALID_BLOCK_HASH", "INVALID_BAL_HASH"}},
         {"header", {"INVALID_GASLIMIT"}},
         {"gas used", {"INVALID_GAS_USED", "GAS_USED_OVERFLOW"}},
         {"base fee", {"INVALID_BASEFEE_PER_GAS"}},
@@ -96,7 +99,7 @@ inline bool names(std::string_view expected, std::string_view reason) {
         {"TransactionException.INTRINSIC_GAS_TOO_LOW", {"INTRINSIC_GAS_TOO_LOW", "INTRINSIC_GAS_BELOW_FLOOR_GAS_COST"}},
         {"TransactionException.TYPE_3_TX_BLOB_COUNT_EXCEEDED", {"TYPE_3_TX_BLOB_COUNT_EXCEEDED", "TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED"}},
         {"withdrawals root", {"INVALID_WITHDRAWALS_ROOT"}},
-        {"system call", {"SYSTEM_CONTRACT_CALL_FAILED"}},
+        {"system call", {"SYSTEM_CONTRACT_CALL_FAILED", "SYSTEM_CONTRACT_EMPTY"}},
         {"deposit event", {"INVALID_DEPOSIT_EVENT_LAYOUT"}},
         {"blob gas used", {"INCORRECT_BLOB_GAS_USED"}},
         {"requests hash", {"INVALID_REQUESTS"}},
@@ -110,6 +113,12 @@ inline bool names(std::string_view expected, std::string_view reason) {
     });
 }
 
+inline EthHistory history(const std::string& network) {
+    const auto revisions = test::to_rev_schedule(network);
+    if (revisions.get_revision(0) == EVMC_AMSTERDAM) return {};
+    return {{{0, revisions.get_revision(0)}}, {{15'000, revisions.get_revision(15'000)}}};
+}
+
 inline void run(const test::StateTransitionTest& t) {
     for (auto& c : t.cases) {
         auto h = header(c.block);
@@ -119,17 +128,41 @@ inline void run(const test::StateTransitionTest& t) {
             auto accounts = load(t.pre_state);
             TransferGas gas;
             std::string reason;
-            auto r = execute(accounts, gas, h, c.block.chain_id, raw, rules(c.block, test::get_blob_params(c.rev, t.blob_schedule)), &reason);
+            auto rule = rules(c.block, test::get_blob_params(c.rev, t.blob_schedule));
+            const bool old = c.rev < EVMC_AMSTERDAM;
+            if (old) {
+                rule.revision = c.rev;
+                rule.empty_accounts = true;
+                rule.hashes = &t.block_hashes;
+                rule.difficulty = c.rev < EVMC_PARIS ? c.block.difficulty : 0;
+            }
+            auto r = old ? execute_contract(accounts, gas, h, c.block.chain_id, raw, &reason, nullptr, rule)
+                         : execute(accounts, gas, h, c.block.chain_id, raw, rule, &reason);
+            // State tests pay the block's maker a reward of zero.
+            if (r && old) apply_diff(accounts, evmone::state::finalize(WorldView(accounts, h, true), c.rev, c.block.coinbase, 0, {}, {}), true);
             if (bool(r) != e.exception.empty()) throw std::runtime_error(r ? "accepted" : "rejected");
             if (!r && !names(e.exception, reason)) throw std::runtime_error("reason " + reason + " for " + e.exception);
-            if (root(accounts) != e.state_hash) throw std::runtime_error("state");
+            if ((old ? evmc::bytes32(std::bit_cast<evmc::bytes32>(eth_state_root(accounts, true))) : root(accounts)) != e.state_hash) throw std::runtime_error("state");
             if (test::logs_hash(r ? logs(*r) : std::vector<eth::Log>{}) != e.logs_hash)
                 throw std::runtime_error("logs");
         }
     }
 }
 
+inline void transaction(const nlohmann::json& t) {
+    const auto raw = *evmc::from_hex(t.at("txbytes").get<std::string>());
+    for (const auto& [network, e] : t.at("result").items()) {
+        const auto revision = transaction_rules(test::to_rev(network));
+        const auto tx = decode_transaction(raw, 1, INT64_MAX, true, nullptr, revision);
+        const auto sender = tx ? recover_sender(*tx, revision) : std::nullopt;
+        if (e.contains("exception") == sender.has_value()) throw std::runtime_error(sender ? "accepted for " + e["exception"].get<std::string>() : "rejected");
+        if (sender && (std::bit_cast<evmc::address>(*sender) != test::from_json<evmc::address>(e.at("sender")) ||
+                       evmone::keccak256(raw) != test::from_json<evmc::bytes32>(e.at("hash")))) throw std::runtime_error("sender");
+    }
+}
+
 inline void run(const test::BlockchainTest& t) {
+    if (!history(t.network).numbers.empty()) throw test::UnsupportedTestFeature("older fork");
     auto accounts = load(t.pre_state);
     auto parent = t.genesis_block_header.hash;
     for (auto& b : t.test_blocks) {
@@ -204,7 +237,7 @@ inline void run(const test::BlockchainTest& t) {
 }
 
 inline EthSchedule schedule(const std::string& network, const nlohmann::json& config) {
-    if (!network.starts_with("Amsterdam")) throw test::UnsupportedTestFeature("network " + network);
+    if (!config.contains("blobSchedule")) return {{0, 0, 1}};
     const auto named = test::from_json<test::BlobSchedule>(config.at("blobSchedule"));
     EthSchedule result;
     for (int64_t since : {0, 15'000}) {
@@ -213,6 +246,14 @@ inline EthSchedule schedule(const std::string& network, const nlohmann::json& co
     }
     return result;
 }
+
+struct Known : eth::BlockHashes {
+    std::map<int64_t, evmc::bytes32> all;
+    evmc::bytes32 get_block_hash(int64_t number) const noexcept override {
+        const auto it = all.find(number);
+        return it == all.end() ? evmc::bytes32{} : it->second;
+    }
+};
 
 // Imports the blocks of a fixture from their bytes alone.
 inline void import(const nlohmann::json& t) {
@@ -226,20 +267,26 @@ inline void import(const nlohmann::json& t) {
     auto rest = codec::take(input, true).value();
     auto first = rest;
     if (!codec::take(rest, true)) throw std::runtime_error("genesis");
-    auto tip = read_eth_header(first.first(first.size() - rest.size()), EthFork::Amsterdam).value();
-    if (tip.state_root != eth_state_root(accounts)) throw std::runtime_error("genesis-root");
+    const auto forks = history(network);
+    const bool old = !forks.numbers.empty();
+    Known hashes;
+    const EthPast past{forks, hashes};
+    auto tip = forks.read(first.first(first.size() - rest.size())).value();
+    hashes.all[tip.number] = std::bit_cast<evmc::bytes32>(tip.hash);
+    if (tip.state_root != eth_state_root(accounts, old)) throw std::runtime_error("genesis-root");
     for (const auto& b : t.at("blocks")) {
         const auto raw = test::from_json<evmc::bytes>(b.at("rlp"));
         std::string reason;
-        auto next = import_eth_block(accounts, tip, chain, blobs, raw, reason);
+        auto next = import_eth_block(accounts, tip, chain, blobs, raw, reason, nullptr, old ? &past : nullptr);
         if (const auto e = b.find("expectException"); e != b.end()) {
             if (next) throw std::runtime_error("import-accepted");
             if (!names(e->get<std::string>(), reason))
                 throw std::runtime_error("import-reason " + reason + " for " + e->get<std::string>());
-            if (eth_state_root(accounts) != tip.state_root) throw std::runtime_error("import-changed");
+            if (eth_state_root(accounts, old) != tip.state_root) throw std::runtime_error("import-changed");
         } else {
             if (!next) throw std::runtime_error("import-refused " + reason);
             tip = *next;
+            hashes.all[tip.number] = std::bit_cast<evmc::bytes32>(tip.hash);
         }
     }
     if (tip.hash != std::bit_cast<codec::Hash>(test::from_json<evmc::bytes32>(t.at("lastblockhash"))))
@@ -253,7 +300,9 @@ inline codec::Hash hash_of(const nlohmann::json& text) {
 // The engine of a fixture. Calls go to it as text.
 inline std::unique_ptr<EthEngine> start(const nlohmann::json& t) {
     const auto& config = t.at("config");
-    const auto blobs = schedule(t.at("network").get<std::string>(), config);
+    const auto network = t.at("network").get<std::string>();
+    if (!history(network).numbers.empty()) throw test::UnsupportedTestFeature("older fork");
+    const auto blobs = schedule(network, config);
     // As the file that a node starts from.
     auto file = t.at("genesisBlockHeader");
     const auto hash = file.at("hash");

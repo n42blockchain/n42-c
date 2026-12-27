@@ -21,32 +21,26 @@ if [ "${1-}" != --native ]; then
     done
     exit "$status"
 fi
-all="state_tests blockchain_tests blockchain_tests_engine blockchain_tests_engine_reorg"
-suites=
-for suite in $all; do
-    # Other blob schedules, and the one fork transition to Amsterdam, which is not supported.
-    case $suite in
-        state_tests) networks=for_amsterdam ;;
-        *_reorg) networks="for_amsterdam for_bpo2toamsterdamattime15k" ;;
-        *) networks="for_amsterdam for_amsterdambpodecrease for_amsterdambpoincrease
-            for_amsterdamtobpodecreaseattime15k for_amsterdamtobpoincreaseattime15k for_bpo2toamsterdamattime15k" ;;
-    esac
-    for network in $networks; do suites="$suites $suite/$network"; done
-done
-tar -xzf fixtures.tar.gz $(printf 'fixtures/%s ' $suites)
-rm -f native.*.summary native.*.cases native.failed
-for suite in $all; do
-    ./spec_test fixtures/$suite --native >native.$suite.summary 2>native.$suite.cases || [ "$?" -eq 1 ] || echo $suite >>native.failed &
-done
-wait
+all="transaction_tests state_tests blockchain_tests blockchain_tests_engine blockchain_tests_engine_reorg"
+rm -rf fixtures native.*
+tar -xzf fixtures.tar.gz $(printf 'fixtures/%s ' $all)
+mkdir native.d
+# Each network of each suite on its own. The exit status of the runner tells only whether there is a difference.
+(cd fixtures && ls -d $(printf '%s/for_* ' $all)) | xargs -P 16 -I{} sh -c '
+    out=native.d/$(echo {} | tr / .)
+    ./spec_test fixtures/{} --native >$out.summary 2>$out.cases || [ "$?" -eq 1 ] || echo {} >>native.failed'
 [ ! -f native.failed ] || exit 1
-: >native.summary
-: >native.cases
-for suite in $all; do
-    cat native.$suite.summary >>native.summary
-    cat native.$suite.cases >>native.cases
-done
 export LC_ALL=C
+: >native.summary
+for suite in $all; do
+    # The counts of its networks together.
+    cat native.d/$suite.for_*.summary | awk -v suite=$suite '
+        /^tests=/ {for (i = 1; i <= NF; ++i) {split($i, f, "="); if (!(f[1] in n)) order[++k] = f[1]; n[f[1]] += f[2]}; next}
+        {split($1, f, "="); sub(/^[^ ]+ /, ""); m[f[1] " " $0] += f[2]}
+        END {line = suite; for (i = 1; i <= k; ++i) line = line " " order[i] "=" n[order[i]]; print line
+             for (r in m) {split(r, f, " "); sub(/^[^ ]+ /, "", r); print suite " " f[1] "=" m[f[1] " " r] " " r}}' | sort >>native.summary
+done
+cat native.d/*.cases >native.cases
 awk '$1 == "FAIL" {print $NF}' native.cases | sort | uniq -c | awk '{print "different=" $1 " reason=" $2}' >>native.summary
 sort native.cases | shasum -a 256 | awk '{print "cases=" $1}' >>native.summary
 cat native.summary

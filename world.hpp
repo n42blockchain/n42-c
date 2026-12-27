@@ -16,11 +16,12 @@ inline intx::uint256 word(const Fee& value) {
 struct WorldView : evmone::state::StateView, evmone::state::BlockHashes {
     const Accounts& world;
     const Header& header;
-    WorldView(const Accounts& accounts, const Header& h) : world(accounts), header(h) {}
+    bool empties;
+    WorldView(const Accounts& accounts, const Header& h, bool empty_accounts = false) : world(accounts), header(h), empties(empty_accounts) {}
 
     std::optional<Account> get_account(const evmc::address& addr) const noexcept override {
         auto it = world.find(std::bit_cast<Address>(addr));
-        if (it == world.end() || it->second.empty()) return {};
+        if (it == world.end() || (!empties && it->second.empty())) return {};
         const auto& a = it->second;
         return Account{a.nonce, word(a.balance), std::bit_cast<evmc::bytes32>(a.code.hash()), !a.storage.empty()};
     }
@@ -56,6 +57,9 @@ inline evmone::state::BlockInfo block_info(const Header& h, uint64_t chain, cons
     block.coinbase = std::bit_cast<evmc::address>(h.maker);
     block.chain_id = chain;
     block.base_fee = uint64_t(h.fee);
+    block.difficulty = rules.difficulty;
+    // The same opcode before the merge.
+    if (rules.difficulty) block.prev_randao = intx::be::store<evmc::bytes32>(intx::uint256{uint64_t(rules.difficulty)});
     block.blob_base_fee = word(rules.blob_fee);
     block.parent_hash = std::bit_cast<evmc::bytes32>(h.parent);
     block.parent_beacon_block_root = std::bit_cast<evmc::bytes32>(h.evidence_root);
@@ -70,7 +74,7 @@ struct BlockAccess {
     void record(const evmone::state::StateDiff& diff) { builder.record_diff(index, diff, before); }
 };
 
-inline void apply_diff(Accounts& accounts, const evmone::state::StateDiff& diff) {
+inline void apply_diff(Accounts& accounts, const evmone::state::StateDiff& diff, bool empty_accounts = false) {
     for (const auto& change : diff.modified_accounts) {
         auto& a = accounts[std::bit_cast<Address>(change.addr)];
         a.nonce = change.nonce;
@@ -83,6 +87,10 @@ inline void apply_diff(Accounts& accounts, const evmone::state::StateDiff& diff)
         }
     }
     for (const auto& addr : diff.deleted_accounts) {
+        if (empty_accounts) {
+            accounts.erase(std::bit_cast<Address>(addr));
+            continue;
+        }
         auto it = accounts.find(std::bit_cast<Address>(addr));
         if (it != accounts.end()) it->second = {};
     }

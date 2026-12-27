@@ -119,6 +119,7 @@ public:
     auto end() { return entries.end(); }
     auto begin() const { return entries.cbegin(); }
     auto end() const { return entries.cend(); }
+    void erase(const Address& key) { entries.erase(key); } // Not for a fork.
     void drop_empty() { std::erase_if(entries, [](const auto& item) { return item.second.empty(); }); }
     auto size() const { return entries.size(); }
     auto try_emplace(const Address& key) { return entries.try_emplace(key); }

@@ -45,6 +45,7 @@ private:
     const codec::Hash origin;
     uint64_t chain;
     EthSchedule blobs;
+    const EthHistory history;
     Pool pool;
     Accounts current;           // Those of the head, for the queries.
     std::optional<Rpc> queries; // Over the chain of the head.
@@ -72,13 +73,14 @@ private:
     std::shared_ptr<const Accounts> keep(const codec::Hash& hash, std::shared_ptr<const Accounts> state);
     void forget_final();
     void show_head();
+    codec::Hash ancestor(codec::Hash parent, uint64_t number) const; // Zero when it is unknown.
     const Block* on_chain(uint64_t number) const;
     std::pair<std::vector<Forks>, size_t> forks() const; // From genesis on, and which one the head is in.
     // Whether the first block is the second one or an ancestor of it.
     bool leads_to(const codec::Hash& ancestor, codec::Hash hash) const;
 
 public:
-    EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t chain, EthSchedule blobs, codec::Bytes raw = {});
+    EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t chain, EthSchedule blobs, codec::Bytes raw = {}, EthHistory history = {});
     // Without the Engine API on a public port.
     std::string answer(std::string_view request, bool trusted = true);
     // Takes an encoded block without a consensus client. The highest one becomes the head, unless `lead` is false.

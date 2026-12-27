@@ -8,6 +8,7 @@
 #include <boost/algorithm/hex.hpp>
 #include <boost/crc.hpp>
 #include <test/state/requests.hpp>
+#include <test/state/state_view.hpp>
 
 namespace n42 {
 using namespace codec;
@@ -155,16 +156,32 @@ static RpcBlock query_block(const EthHeader& h, size_t size, EthBody body, Undo 
     return {values, size, std::move(body.transactions), {}, std::move(body.receipts), std::move(undo), std::move(shown), blob_fee};
 }
 
+// Before Amsterdam a header lacks fields.
+static void drop_later_fields(json::object& shown, const EthHeader& h, EthFork layout) {
+    if (layout < EthFork::Shanghai) {
+        shown["difficulty"] = text(h.difficulty);
+        shown["nonce"] = hex(h.nonce);
+        shown["sha3Uncles"] = hex(h.ommers);
+        shown.erase("withdrawalsRoot");
+        shown.erase("withdrawals");
+    }
+    if (layout < EthFork::London) shown.erase("baseFeePerGas");
+    if (layout < EthFork::Cancun) for (auto name : {"blobGasUsed", "excessBlobGas", "parentBeaconBlockRoot"}) shown.erase(name);
+    if (layout < EthFork::Prague) shown.erase("requestsHash");
+    if (layout < EthFork::Amsterdam) for (auto name : {"blockAccessListHash", "slotNumber"}) shown.erase(name);
+}
+
 static Data joined(Bytes a, const Data& b) {
     Data out(a.begin(), a.end());
     append(out, b);
     return out;
 }
 
-EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule, Bytes raw)
-  : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
+EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule, Bytes raw, EthHistory forks)
+  : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), history(std::move(forks)), pool(id, PoolLimits{.gas = INT64_MAX, .least_tip = 0}) {
     blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, 0, {}, {}, 0),
         list(joined(raw, {0xc0, 0xc0, 0xc0}))});
+    drop_later_fields(*blocks.at(origin).body.shown, genesis, eth_rules(history.at(genesis.number, genesis.time)).layout);
     show_head();
 }
 
@@ -178,6 +195,19 @@ std::optional<EthHeader> EthEngine::canonical(uint64_t number) {
     const auto* block = on_chain(number);
     return block ? std::optional(block->header) : std::nullopt;
 }
+
+Hash EthEngine::ancestor(Hash parent, uint64_t number) const {
+    for (auto it = blocks.find(parent); it != blocks.end() && it->second.header.number >= number; it = blocks.find(it->second.header.parent))
+        if (it->second.header.number == number) return it->first;
+    return {};
+}
+
+// For the opcode that asks for hashes of the last 256 blocks.
+struct Ancestors : evmone::state::BlockHashes {
+    std::function<Hash(uint64_t)> find;
+    explicit Ancestors(std::function<Hash(uint64_t)> f) : find(std::move(f)) {}
+    evmc::bytes32 get_block_hash(int64_t number) const noexcept override { return std::bit_cast<evmc::bytes32>(find(uint64_t(number))); }
+};
 
 const EthEngine::Block* EthEngine::on_chain(uint64_t number) const {
     for (auto it = blocks.find(chosen.head); it != blocks.end() && it->second.header.number >= number;
@@ -299,7 +329,8 @@ std::shared_ptr<const Accounts> EthEngine::state_of(const Hash& hash) {
 }
 
 std::shared_ptr<const Accounts> EthEngine::keep(const Hash& hash, std::shared_ptr<const Accounts> state) {
-    if (kept.size() == 16) {
+    // The changes don't tell an empty account from none, which counts where there were forks before EIP-161.
+    if (kept.size() == 16 && history.times.empty()) {
         blocks.at(kept.front()).state.reset();
         kept.pop_front();
     }
@@ -355,6 +386,7 @@ json::object EthEngine::new_payload(const json::array& params) {
         refused.emplace(hash, valid);
         return status("INVALID", &valid, "invalid ancestor");
     }
+    if (history.at(number(member(p, "blockNumber")), number(member(p, "timestamp"))) < EVMC_AMSTERDAM) throw EngineError{-38005, "Unsupported fork"};
     const auto before = blocks.find(parent);
     if (before == blocks.end()) return status("SYNCING");
 
@@ -371,7 +403,9 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
     auto state = std::make_shared<Accounts>(*before);
     std::string reason;
     EthBody body;
-    const auto header = import_eth_block(*state, parent, chain, blobs, raw, reason, &body);
+    const Ancestors hashes([&](uint64_t number) { return ancestor(parent.hash, number); });
+    const EthPast past{history, hashes};
+    const auto header = import_eth_block(*state, parent, chain, blobs, raw, reason, &body, history.times.empty() ? nullptr : &past);
     if (!header) {
         refused.emplace(hash, parent.hash);
         return status("INVALID", &parent.hash, reason);
@@ -385,8 +419,10 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
     // The hashes are not part of the block. The same payload may come again with the right ones.
     if (blob_hashes && carried != *blob_hashes) return status("INVALID", nullptr, "blob hashes");
     auto stored = query_block(*header, raw.size(), std::move(body), undo(*before, *state), eth_blob_fee(blobs, *header));
+    drop_later_fields(*stored.shown, *header, eth_rules(history.at(header->number, header->time)).layout);
     blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before), std::move(stored), Data(raw.begin(), raw.end())});
     keep(hash, std::move(state));
+    refused.erase(hash); // A file may have had its header with another body.
     return status("VALID", &hash);
 }
 
@@ -396,7 +432,7 @@ std::string EthEngine::import(Bytes raw, bool lead) {
     auto head = fields ? *fields : Bytes{};
     if (!fields || !take(*fields, true)) return "block encoding";
     head = head.first(head.size() - fields->size());
-    const auto header = read_eth_header(head, EthFork::Amsterdam);
+    const auto header = history.read(head);
     if (!header) return "header encoding";
     std::lock_guard lock(mutex);
     if (blocks.contains(header->hash)) return {};
@@ -491,6 +527,7 @@ std::string EthEngine::start_payload(const json::object& attributes) try {
     encode_withdrawals(member(attributes, "withdrawals"));
     job.withdrawals = attributes.at("withdrawals").get_array();
     if (h.time <= blocks.at(chosen.head).header.time) invalid("timestamp");
+    if (history.at(blocks.at(chosen.head).header.number + 1, h.time) < EVMC_AMSTERDAM) throw EngineError{-38005, "Unsupported fork"};
     Data name(chosen.head.begin(), chosen.head.end());
     const auto written = json::serialize(attributes);
     name.insert(name.end(), written.begin(), written.end());
@@ -514,7 +551,9 @@ json::object EthEngine::get_payload(const json::array& params) {
     Data paid;
     for (const auto& item : withdrawals) append(paid, item);
     const auto& parent = blocks.at(job->parent);
-    const auto built = build_eth_block(*state_of(job->parent), parent.header, chain, blobs, job->values, paid, pool);
+    const Ancestors hashes([&](uint64_t number) { return ancestor(job->parent, number); });
+    const EthPast past{history, hashes};
+    const auto built = build_eth_block(*state_of(job->parent), parent.header, chain, blobs, job->values, paid, pool, history.times.empty() ? nullptr : &past);
     const auto& h = built.header;
     json::array transactions, requests;
     for (const auto& raw : built.transactions) transactions.push_back(json::string(hex(raw)));

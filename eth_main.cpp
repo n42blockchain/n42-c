@@ -49,7 +49,7 @@ int main(int argc, char** argv) try {
     sigaddset(&ends, SIGINT);
     sigaddset(&ends, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &ends, nullptr);
-    EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs), genesis.raw);
+    EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs), genesis.raw, genesis.history);
     std::optional<uint16_t> p2p;
     int i = 6;
     for (; i < argc && std::string_view(argv[i]).starts_with("--"); ++i) {
@@ -72,6 +72,7 @@ int main(int argc, char** argv) try {
     }
     std::unique_ptr<EthPeers> peers;
     if (p2p) {
+        if (!genesis.history.times.empty()) throw std::invalid_argument("devp2p needs a network that starts at Amsterdam");
         peers = std::make_unique<EthPeers>(node, argv[3], *p2p);
         node.peers = [&](std::string_view method, const boost::json::array& params) -> boost::json::value {
             if (method == "admin_addPeer") return params.size() == 1 && params[0].is_string() && peers->add(params[0].get_string());

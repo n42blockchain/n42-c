@@ -774,7 +774,7 @@ The consensus layer encodes and decodes the 112-byte SSZ `BeaconBlockHeader` and
 
 ## Ethereum execution client
 
-`n42-c-eth` is a separate program, built with the VM. It runs an Ethereum network that starts at Amsterdam, under a consensus client:
+`n42-c-eth` is a separate program, built with the VM. It runs an Ethereum network under a consensus client, from Amsterdam on:
 
 ```sh
 openssl rand -hex 32 > jwt.hex
@@ -782,6 +782,8 @@ n42-c-eth genesis.json jwt.hex 127.0.0.1 8551 8545
 ```
 
 The genesis file has go-ethereum's layout with `amsterdamTime` and `blobSchedule`. The files of N42 chains are refused, and `n42-c` refuses Ethereum's. The first port takes the Engine API and needs the JWT secret. Files of encoded blocks can follow the ports. The program imports them before it opens the ports, and leaves out the rest of a file after a block that it refuses. The second takes `eth_` queries and transactions without a token. `eth_call`, gas estimates and traces are not available.
+
+A network that starts before Amsterdam needs each fork from `homesteadBlock` to `osakaTime` in its genesis file, with `mergeNetsplitBlock` as the first block of proof of stake. Its blocks from before Amsterdam come only from files. They run under the rules of their fork, with every root checked, but neither the seal of proof of work nor the ancestry of ommers is. The EVM has no revision for Constantinople and uses Petersburg, so a block that depends on EIP-1283 is refused. On such a network all states stay in memory and `--p2p` is refused. The `eth_history` test imports the chain of `../execution-apis` at `074c220c`, which goes through every fork.
 
 `--p2p=PORT` after the ports connects the node to other Ethereum clients over devp2p, that is RLPx with `eth/69` on IPv4. The node prints its `enode` address and gets a new key at each start. It serves headers and bodies. When the consensus client asks for a head that the node lacks, it fetches the missing blocks from a peer and checks each body against its header before it runs the block. The head moves only when the consensus client says so. It ignores blocks and transactions that peers announce, and serves no receipts. It takes at most 16 peers, 12 of them from outside, and messages of up to 10 MiB. There is no discovery: `admin_addPeer` on the Engine API port connects to a peer once. `--open-admin` allows it on the second port as well, for test networks, where anyone who reaches that port can then make the node connect to any address.
 
@@ -1037,20 +1039,21 @@ Run `sh spec.sh build/vm` from the repository root with a configured VM build. T
 
 On macOS, 16,907 state tests passed. Of 26,417 blockchain tests, 26,413 passed and four were skipped. The input contains 27,066 valid and 5,755 invalid blocks. The loader cannot read four malformed blob blocks without `rlp_decoded` (one contract creation and three full-blob cases). The adapter prints each skipped test and reason.
 
-Run `sh spec.sh build/vm --native` to replay the same archive through N42. Blockchain cases import each block from its RLP bytes with `import_eth_block`, which starts from the fixture's genesis. It checks the header against the parent, the blob gas, withdrawals and every root and hash in the header, including the Merkle Patricia state root and the block access list. A refused block must leave the state unchanged, and the reason must match a rule that the fixture names. State cases compare the logs hash, the full post-state and the reason of a refusal.
+Run `sh spec.sh build/vm --native` to replay every network of the same archive, from Frontier to Amsterdam, through N42. The runs of the networks go side by side. Blockchain cases import each block from its RLP bytes with `import_eth_block`, which starts from the fixture's genesis. It checks the header against the parent, the blob gas, withdrawals and every root and hash in the header, including the Merkle Patricia state root and the block access list. A refused block must leave the state unchanged, and the reason must match a rule that the fixture names. `EthRules` has a row per fork with what changes about blocks. evmone has the instructions, gas and transaction limits of each. State cases compare the logs hash, the full post-state and the reason of a refusal. Transaction cases compare whether the encoding and the signature are valid, the sender and the hash.
 
 Engine cases send `engine_newPayloadV5` and `engine_forkchoiceUpdatedV4` calls as JSON text to `EthEngine`. They compare the status or error code, the latest valid hash of valid payloads, the reason of a refusal, and the last block and its state. The reorg cases also follow the canonical chain, the safe and finalized blocks, account states, receipts, logs and the status of transactions. `EthEngine` accepts only Amsterdam payloads. It builds a payload when `engine_getPayloadV6` first asks for it, from the pool that `eth_sendRawTransaction` fills. The pool takes no blob transactions, nor legacy ones without a chain id. The `eth_` queries for blocks, accounts, transactions, receipts and logs answer over the chain of the head. These runs are in process and are not Hive results.
 
-Blockchain cases without a block-level error also run the node's transfer path with contract fallback and its system calls. The runner prints the others as `import-only`, with counts by reason.
+Amsterdam's blockchain cases without a block-level error also run the node's transfer path with contract fallback and its system calls. The runner prints the others as `import-only`, with counts by reason.
 
 | Native suite | Passed | Differences | Skipped |
 | --- | ---: | ---: | ---: |
-| State | 16,907 | 0 | 0 |
-| Blockchain | 26,847 | 0 | 193 |
-| Engine | 26,890 | 0 | 195 |
-| Engine reorg | 83 | 0 | 3 |
+| Transaction | 750 | 0 | 0 |
+| State | 83,559 | 0 | 0 |
+| Blockchain | 104,901 | 0 | 0 |
+| Engine | 26,890 | 0 | 56,804 |
+| Engine reorg | 83 | 0 | 333 |
 
-The blockchain and engine suites include the four Amsterdam networks with other blob schedules. The skipped cases are the transition `BPO2ToAmsterdamAtTime15k`, whose first blocks belong to an older fork.
+The skipped cases have payloads from before Amsterdam, which `EthEngine` refuses.
 
 Direct `spec_test DIRECTORY --native` runs return nonzero on differences. The full `spec.sh` command checks the counts by reason in `spec_native.expected` and the SHA-256 of the sorted case IDs and reasons. A new difference fails the check even if another disappears. The build directory retains `native.summary` and `native.cases` for inspection.
 

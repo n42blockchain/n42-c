@@ -44,11 +44,36 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     for (auto name : {"n42Profile", "hotstuff", "consensus"})
         if (config.contains(name)) refuse("this is the genesis of an N42 chain");
     auto of = [&](std::string_view name) -> const json::value* { return genesis.if_contains(name); };
-    EthGenesis out{small(config.at("chainId")), {}, {}, {}, {}};
+    EthGenesis out{small(config.at("chainId")), {}, {}, {}, {}, {}};
     auto& h = out.header;
     if (of("timestamp")) h.time = small(*of("timestamp"));
     const auto* start = config.if_contains("amsterdamTime");
-    if (!start || small(*start) > h.time) refuse("only networks that start at Amsterdam are supported");
+    if (!start) refuse("only networks with Amsterdam are supported");
+    if (small(*start) > h.time) {
+        auto add = [&](auto& to, std::string_view name, evmc_revision revision) {
+            const auto* at = config.if_contains(name);
+            if (!at || (!to.empty() && small(*at) < to.back().first)) refuse("a network that starts before Amsterdam needs each fork, in order");
+            to.emplace_back(small(*at), revision);
+        };
+        auto& [numbers, times_of] = out.history;
+        add(numbers, "homesteadBlock", EVMC_HOMESTEAD);
+        add(numbers, "eip150Block", EVMC_TANGERINE_WHISTLE);
+        add(numbers, "eip158Block", EVMC_SPURIOUS_DRAGON);
+        add(numbers, "byzantiumBlock", EVMC_BYZANTIUM);
+        // The EVM has no revision for Constantinople itself, whose gas metering of storage (EIP-1283) Petersburg took back.
+        // A block that depends on it is refused for its results.
+        add(numbers, "constantinopleBlock", EVMC_PETERSBURG);
+        add(numbers, "petersburgBlock", EVMC_PETERSBURG);
+        add(numbers, "istanbulBlock", EVMC_ISTANBUL);
+        add(numbers, "berlinBlock", EVMC_BERLIN);
+        add(numbers, "londonBlock", EVMC_LONDON);
+        add(numbers, "mergeNetsplitBlock", EVMC_PARIS);
+        add(times_of, "shanghaiTime", EVMC_SHANGHAI);
+        add(times_of, "cancunTime", EVMC_CANCUN);
+        add(times_of, "pragueTime", EVMC_PRAGUE);
+        add(times_of, "osakaTime", EVMC_OSAKA);
+        add(times_of, "amsterdamTime", EVMC_AMSTERDAM);
+    }
 
     // Each entry of the schedule holds from the time of the fork with its name.
     std::map<std::string, uint64_t> times;
@@ -63,7 +88,7 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
         out.blobs.push_back({uint16_t(target), uint16_t(max), uint32_t(fraction), time->second});
     }
     std::ranges::stable_sort(out.blobs, {}, &EthBlobs::since);
-    if (out.blobs.empty() || out.blobs.front().since > h.time) refuse("no blob schedule at genesis");
+    if (out.blobs.empty() || (out.history.times.empty() && out.blobs.front().since > h.time)) refuse("no blob schedule at genesis");
 
     for (const auto& [name, item] : genesis.at("alloc").as_object()) {
         const auto address = padded<20>(json::value(name.starts_with("0x") ? std::string(name) : "0x" + std::string(name)));
@@ -77,11 +102,13 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
                 if (const auto held = padded<32>(value); held != Hash{}) account.storage[padded<32>(json::value(slot))] = held;
     }
 
-    if (of("difficulty") && number(*of("difficulty"))) refuse("only proof of stake is supported");
+    auto amount = [&](std::string_view name, uint64_t otherwise = 0) { return of(name) ? small(*of(name)) : otherwise; };
+    const auto layout = eth_rules(out.history.at(amount("number"), h.time)).layout;
+    const auto difficulty = amount("difficulty");
+    if (layout >= EthFork::Shanghai && difficulty) refuse("only proof of stake is supported");
     Hash no_requests;
     if (!SHA256(nullptr, 0, no_requests.data())) refuse("SHA256 unavailable");
     auto word = [&](std::string_view name, const Hash& otherwise = {}) { return of(name) ? padded<32>(*of(name)) : otherwise; };
-    auto amount = [&](std::string_view name, uint64_t otherwise = 0) { return of(name) ? small(*of(name)) : otherwise; };
     const auto empty = transaction_root({});
     Data fields;
     auto field = [&](const auto& value) { append(fields, rlp(value)); };
@@ -92,7 +119,7 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     field(empty);
     field(empty);
     field(Data(256));
-    field(Data{});
+    field(difficulty);
     field(amount("number"));
     field(small(genesis.at("gasLimit")));
     field(amount("gasUsed"));
@@ -100,16 +127,20 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     field(of("extraData") ? unhex(of("extraData")->as_string()) : Data{});
     field(word("mixHash"));
     field(of("nonce") ? padded<8>(*of("nonce")) : std::array<unsigned char, 8>{});
-    field(amount("baseFeePerGas", 1'000'000'000));
-    field(empty);
-    field(amount("blobGasUsed"));
-    field(amount("excessBlobGas"));
-    field(word("parentBeaconBlockRoot"));
-    field(no_requests);
-    field(word("blockAccessListHash", keccak(list({}))));
-    field(amount("slotNumber"));
+    if (layout >= EthFork::London) field(amount("baseFeePerGas", 1'000'000'000));
+    if (layout >= EthFork::Shanghai) field(empty);
+    if (layout >= EthFork::Cancun) {
+        field(amount("blobGasUsed"));
+        field(amount("excessBlobGas"));
+        field(word("parentBeaconBlockRoot"));
+    }
+    if (layout >= EthFork::Prague) field(no_requests);
+    if (layout >= EthFork::Amsterdam) {
+        field(word("blockAccessListHash", keccak(list({}))));
+        field(amount("slotNumber"));
+    }
     out.raw = list(fields);
-    const auto header = read_eth_header(out.raw, EthFork::Amsterdam);
+    const auto header = read_eth_header(out.raw, layout);
     if (!header) refuse("genesis header");
     h = *header;
     return out;
