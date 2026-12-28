@@ -73,12 +73,20 @@ StateTree StateTree::fork() const & {
     StateTree result(proof.has_value());
     result.twigs = twigs;
     result.frontier = frontier;
-    result.next = next;
+    result.next = result.proven = next;
     result.base = this;
     return result;
 }
 
+// A branch goes on from states that are committed one after another. A fork adds only leaves, one for each slot.
+void StateTree::drop_committed(const StateTree& target) {
+    if (!proof || target.next <= proven) return;
+    proof->erase(proof->begin(), proof->begin() + std::min(target.next - proven, proof->size()));
+    proven = target.next;
+}
+
 void StateTree::commit_to(StateTree& target) {
+    drop_committed(target);
     target.twigs = std::move(twigs);
     target.frontier = frontier;
     target.next = next;
@@ -118,6 +126,7 @@ void StateTree::push_live(std::span<const Hash> leaves, unsigned threads) {
 }
 
 void StateTree::write(const Batch& batch, Undo* undo, unsigned threads) {
+    if (base) drop_committed(*base);
     struct Change {
         const Batch::value_type* entry;
         size_t slot = SIZE_MAX;

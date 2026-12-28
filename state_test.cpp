@@ -109,6 +109,26 @@ static bool snapshots() {
     return again && again->root() == state.root();
 }
 
+// A branch that goes on while its older batches are committed adds each leaf once.
+static bool long_branch() {
+    StateTree straight(true), saved(true);
+    StateTree::Batch live;
+    auto tip = saved.fork();
+    for (uint64_t round = 0; round < 12; ++round) {
+        StateTree::Batch batch;
+        for (uint64_t i = 0; i < 500; ++i) live[key(i * (round + 1))] = batch[key(i * (round + 1))] = little(round);
+        auto next = tip;
+        if (round) tip.commit_to(saved); // While the batch after it runs.
+        next.apply(batch);
+        tip = std::move(next);
+        straight.apply(batch);
+    }
+    tip.commit_to(saved);
+    const auto bytes = saved.snapshot();
+    const auto restored = StateTree::restore(bytes, live);
+    return bytes == straight.snapshot() && restored && restored->root() == straight.root();
+}
+
 // One key at a time never completes a twig at once, so it checks the way over whole twigs.
 static bool threads() {
     StateTree each(true), whole(true), many(true);
@@ -140,7 +160,7 @@ static bool threads() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 || !reversible_batches() || !threads() || !snapshots()) return 1;
+    if (argc != 2 || !reversible_batches() || !threads() || !long_branch() || !snapshots()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;

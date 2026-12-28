@@ -20,7 +20,7 @@ class StateTree {
     Frontier frontier{};
     std::map<codec::Hash, size_t> active;
     const StateTree* base{};
-    size_t next = 0;
+    size_t next = 0, proven = 0; // The nodes of a fork begin at this slot, those before are in its base.
     // Validators retain the hashes needed to prove live slots in a compact snapshot.
     struct Node { unsigned char level; codec::Hash hash; };
     std::optional<std::vector<Node>> proof;
@@ -55,6 +55,7 @@ public:
 
 private:
     void write(const Batch& batch, Undo* undo, unsigned threads);
+    void drop_committed(const StateTree& target);
     void push_live(std::span<const codec::Hash> leaves, unsigned threads);
     void push(Node node);
     void clear_bit(size_t slot);
