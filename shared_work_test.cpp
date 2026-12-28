@@ -175,7 +175,17 @@ int main(int, char** argv) {
     CHECK(round(transfers(0, 60)));
     // Contracts take the other way through the VM: init code that stores a word and returns nothing.
     auto mixed = transfers(1, 61);
-    mixed.push_back(transaction(0, 2, {}, 500'000, Data{0x60, 0x07, 0x5f, 0x55}));
+    // Before and after it: one new account paid twice, a sender that pays itself, and one that pays a later sender.
+    auto account = [&](unsigned char i) {
+        return recover_sender(*decode_transaction(transaction(i, 0, Address{8}, 21'000), chain, 30'000'000)).value();
+    };
+    for (unsigned char i : {1, 21}) {
+        mixed[i] = transaction(i, 1, Address{90, i}, 300'000);
+        mixed[i + 1] = transaction(i + 1, 1, Address{90, i}, 300'000);
+        mixed[i + 2] = transaction(i + 2, 1, account(i + 2), 300'000);
+        mixed[i + 3] = transaction(i + 3, 1, account(i + 5), 300'000);
+    }
+    mixed.insert(mixed.begin() + 20, transaction(0, 2, {}, 500'000, Data{0x60, 0x07, 0x5f, 0x55}));
     CHECK(round(mixed));
     // Build, both votes and the decision ran each block once. Only the first one runs again on the state that the
     // first decision leaves.

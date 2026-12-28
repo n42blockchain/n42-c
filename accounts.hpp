@@ -142,6 +142,8 @@ public:
     }
     // Loads accounts that the block will need, as one lookup after another would.
     void load(std::vector<Address> keys, unsigned threads);
+    // Where the loaded ones of these are, null for the others. A place lasts until its entry is erased.
+    std::vector<Account*> places(std::span<const Address> keys, unsigned threads);
     // What this fork loaded, in the order of the addresses, without what `before` shares with it or the base has.
     std::vector<std::pair<const Address*, const Account*>> touched(const Accounts& before) const {
         std::vector<std::pair<const Address*, const Account*>> all, older, both;

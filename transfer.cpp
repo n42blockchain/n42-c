@@ -38,26 +38,32 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     return execute_transfer(accounts, gas, h, {std::move(*tx), *from});
 }
 
-std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, const Header& h, const Signed& known) {
+std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, const Header& h, const Signed& known,
+                                        Account* source, Account* target) {
     const auto* tx = &known.tx;
     const auto* from = &known.sender;
     if (tx->type == 4 || !tx->to || precompile(*tx->to)) return {};
     const auto& to = *tx->to;
-    auto target = accounts.find(to);
-    if (target != accounts.end() && !target->second.code.empty()) return {};
+    // A new entry moves no other one.
+    auto place = [&](Account*& known, const Address& address) {
+        if (known) return;
+        if (const auto it = accounts.find(address); it != accounts.end()) known = &it->second;
+    };
+    place(target, to);
+    if (target && !target->code.empty()) return {};
     auto cost = check_gas(*tx, *from, h.fee);
     const auto regular = std::min<uint64_t>(tx->gas, 1 << 24);
     if (!cost || gas.regular > h.limit - regular ||
         gas.state > h.limit - tx->gas) return {};
     const Account empty{};
-    const auto source = accounts.find(*from);
-    const auto& payer = source == accounts.end() ? empty : source->second;
+    place(source, *from);
+    const auto& payer = source ? *source : empty;
     if (payer.nonce != tx->nonce || !payer.code.empty() || payer.balance < tx->value ||
         payer.balance - tx->value < tx->gas * tx->fee) return {};
 
     // EIP-8037 charges new accounts separately. Exhaustion returns the unused reservoir.
     const bool move = tx->value && to != *from;
-    const bool fresh = move && (target == accounts.end() || target->second.empty());
+    const bool fresh = move && (!target || target->empty());
     const uint64_t state = fresh ? 120 * 1530 : 0;
     const bool success = cost->intrinsic + state <= tx->gas;
     const auto paid = success ? std::max(cost->floor, cost->intrinsic + state) : regular;
@@ -65,14 +71,13 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     gas.paid += paid;
     gas.regular += success ? std::max(cost->floor, cost->intrinsic) : regular;
     gas.state += success ? state : 0;
-    // A new entry moves no other one.
-    auto& sender = source == accounts.end() ? accounts[*from] : source->second;
+    auto& sender = source ? *source : accounts[*from];
     ++sender.nonce;
     sender.balance -= cost->price * paid;
     Receipt receipt{success, gas.paid, {}};
     if (success && move) {
         sender.balance -= tx->value;
-        credit(target == accounts.end() ? accounts[to] : target->second, tx->value);
+        credit(target ? *target : accounts[to], tx->value);
         receipt.logs.push_back(transfer_log(*from, to, tx->value));
     }
     if (cost->tip) credit(accounts[h.maker], cost->tip * paid);

@@ -15,5 +15,7 @@ struct TransferGas {
 std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, const Header& h,
                                         uint64_t chain, codec::Bytes raw);
 // The same with the sender recovered before.
-std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, const Header& h, const Signed& known);
+// The places of the sender and the recipient, from Accounts::places, save the lookups. Null means unknown.
+std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, const Header& h, const Signed& known,
+                                        Account* source = nullptr, Account* target = nullptr);
 }

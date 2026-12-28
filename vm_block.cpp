@@ -68,22 +68,26 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         return {};
     };
     auto staged = accounts;
+    std::vector<Address> needed; // Of each transaction the sender and the recipient.
     if (threads > 1 && !senders.empty()) {
-        std::vector<Address> needed;
         needed.reserve(2 * senders.size());
         for (const auto& one : senders) {
             needed.push_back(one.sender);
-            if (one.tx.to) needed.push_back(*one.tx.to);
+            needed.push_back(one.tx.to.value_or(one.sender));
         }
-        staged.load(std::move(needed), threads);
+        staged.load(needed, threads);
     }
     if (!run_system_calls(staged, h, chain)) return fail(h, "pre-transaction system call");
+    auto places = staged.places(needed, threads);
     result.receipts.reserve(raw.size());
     TransferGas gas;
     for (const auto& bytes : raw) {
         const auto* known = senders.empty() ? nullptr : &senders[&bytes - raw.data()];
-        auto receipt = known ? execute_transfer(staged, gas, h, *known) : execute_transfer(staged, gas, h, chain, bytes);
+        auto* const* place = places.empty() ? nullptr : &places[2 * (&bytes - raw.data())];
+        auto receipt = known ? execute_transfer(staged, gas, h, *known, place ? place[0] : nullptr, place ? place[1] : nullptr)
+                             : execute_transfer(staged, gas, h, chain, bytes);
         if (!receipt) {
+            places.clear(); // A contract may remove accounts.
             std::string reason;
             receipt = known ? execute_contract(staged, gas, h, chain, *known, &reason)
                             : execute_contract(staged, gas, h, chain, bytes, &reason);

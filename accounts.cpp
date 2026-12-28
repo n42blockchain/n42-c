@@ -63,6 +63,15 @@ void Accounts::load(std::vector<Address> keys, unsigned threads) {
         if (found[i]) entries.emplace_hint(entries.end(), keys[i], *found[i]);
 }
 
+std::vector<Account*> Accounts::places(std::span<const Address> keys, unsigned threads) {
+    std::vector<Account*> found(keys.size());
+    in_parallel(keys.size(), 256, threads, [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i)
+            if (const auto it = entries.find(keys[i]); it != entries.end()) found[i] = &it->second;
+    });
+    return found;
+}
+
 StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned threads) {
     const Account empty;
     auto touched = after.touched(before);
