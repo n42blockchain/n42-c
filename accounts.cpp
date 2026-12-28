@@ -51,6 +51,18 @@ static Hash slot_key(const Address& address, const Hash& slot) {
     return StateTree::key(key);
 }
 
+void Accounts::load(std::vector<Address> keys, unsigned threads) {
+    if (!base || !can_share()) return;
+    std::ranges::sort(keys);
+    keys.erase(std::ranges::unique(keys).begin(), keys.end());
+    std::vector<const Account*> found(keys.size());
+    in_parallel(keys.size(), 256, threads, [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i) found[i] = peek(keys[i]);
+    });
+    for (size_t i = 0; i < keys.size(); ++i)
+        if (found[i]) entries.emplace_hint(entries.end(), keys[i], *found[i]);
+}
+
 StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned threads) {
     const Account empty;
     auto touched = after.touched(before);

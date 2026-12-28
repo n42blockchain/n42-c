@@ -136,6 +136,12 @@ int main(int argc, char** argv) {
         sibling[one].balance = 99;
         sibling[Address{6}].balance = 1;
         sibling.freeze();
+        // Loading ahead gives what the lookups give, and changes nothing that is there.
+        auto loaded = parent;
+        loaded[two].balance = 5;
+        loaded.load({three, Address{6}, two, one, three, gone}, 4);
+        if (loaded.size() != 4 || loaded.at(two).balance != 5 || loaded.at(three).balance != 32 || loaded.at(gone).nonce != 7 ||
+            loaded.contains(Address{6})) return 1;
         sibling = {}; // The dropped block leaves nothing in its parent, the child or the base.
         const auto same = [&](const Accounts& a, const Accounts& b) {
             for (unsigned char i = 1; i < 7; ++i) {

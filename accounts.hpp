@@ -140,6 +140,8 @@ public:
         if (base && undone.empty() && !entries.empty())
             below = std::make_shared<const Layer>(Layer{std::exchange(entries, {}), std::move(below)});
     }
+    // Loads accounts that the block will need, as one lookup after another would.
+    void load(std::vector<Address> keys, unsigned threads);
     // What this fork loaded, in the order of the addresses, without what `before` shares with it or the base has.
     std::vector<std::pair<const Address*, const Account*>> touched(const Accounts& before) const {
         std::vector<std::pair<const Address*, const Account*>> all, older, both;
