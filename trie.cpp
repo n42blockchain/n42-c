@@ -1,5 +1,7 @@
+#include "parallel.hpp"
 #include "trie.hpp"
 #include <algorithm>
+#include <array>
 
 namespace n42 {
 using namespace codec;
@@ -14,7 +16,8 @@ static Data node(std::span<const Entry> entries, size_t depth) {
         return encoded.size() < 32 ? encoded : rlp(keccak(encoded));
     };
     const auto& path = entries.front().path;
-    const bool leaf = entries.size() == 1;
+    const auto total = entries.size();
+    const bool leaf = total == 1;
     size_t end = depth;
     // RLP indices are prefix-free. The first and last bound the common path.
     while (end < path.size() && path[end] == entries.back().path[end]) ++end;
@@ -26,13 +29,19 @@ static Data node(std::span<const Entry> entries, size_t depth) {
         append(payload, rlp(compact));
         append(payload, leaf ? rlp(entries.front().value) : child(entries, end));
     } else {
+        std::array<std::span<const Entry>, 16> groups;
+        std::array<Data, 16> children;
         for (unsigned digit = 0; digit < 16; ++digit) {
             size_t n = 0;
             while (n < entries.size() && entries[n].path[depth] == digit) ++n;
-            if (n) append(payload, child(entries.first(n), depth + 1));
-            else payload.push_back(0x80);
+            groups[digit] = entries.first(n);
             entries = entries.subspan(n);
         }
+        // The branches of a large node side by side.
+        in_parallel(16, 1, total < 8192 ? 1 : 16, [&](size_t i, size_t) {
+            children[i] = groups[i].empty() ? Data{0x80} : child(groups[i], depth + 1);
+        });
+        for (const auto& one : children) append(payload, one);
         payload.push_back(0x80);
     }
     return list(payload);
