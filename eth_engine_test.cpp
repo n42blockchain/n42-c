@@ -94,6 +94,30 @@ int main() try {
     check(node.state(hash_of(side))->at(paid).balance == Fee(130) * 1'000'000'000, "branch");
     check(choose(node, hashes[100]).at("payloadStatus").at("status") == "VALID", "back");
     check(call(node, "eth_getBalance", {"0x" + std::string(40, 'b'), "latest"}) == "0x174876e800", "balance");
+    // A list that can't be read says nothing about the parent. One that can be read is wrong for this block.
+    json::array sent;
+    const auto parent = hashes[100];
+    const auto last = node.header(codec::unhex(call(node, "debug_getRawHeader", {extend(node, parent, 300, "0x1", &sent)}).as_string())).value();
+    const auto good = std::string(sent[0].at("blockAccessList").as_string());
+    const auto with = [&](const std::string& list, bool known = true) {
+        auto h = last;
+        if (!known) h.parent.fill(1);
+        h.access_hash = codec::keccak(codec::unhex(list));
+        auto params = sent;
+        auto& payload = params[0].as_object();
+        payload["blockAccessList"] = list;
+        payload["parentHash"] = text_of(h.parent);
+        payload["blockHash"] = text_of(codec::keccak(write_eth_header(h, EthFork::Amsterdam)));
+        const auto got = call(node, "engine_newPayloadV5", params);
+        return std::pair{got.at("status"), got.at("latestValidHash")};
+    };
+    check(with(good) == std::pair<json::value, json::value>{"VALID", sent[0].at("blockHash")}, "right list");
+    const auto entry = "94" + std::string(40, '1');
+    for (const auto& list : {std::string("0x"), std::string("0x80"), std::string("0xc1"), good + "00", good.substr(0, good.size() - 2), "0xd5" + entry, "0xd6d5" + entry,
+                             "0xdad9" + entry + "c0c0c0c0", "0xdcdb" + entry + "c0c0c0c0c0c0", "0xdcdb" + entry + "c0c0c1c0c0c0", "0xdddc" + entry + "c0c0c2c101c0c0"})
+        for (bool known : {true, false}) check(with(list, known) == std::pair<json::value, json::value>{"INVALID", nullptr}, "unreadable list");
+    check(with("0xdbda" + entry + "c0c0c0c0c0") == std::pair<json::value, json::value>{"INVALID", parent}, "wrong list");
+    check(with("0xdbda" + entry + "c0c0c0c0c0", false) == std::pair<json::value, json::value>{"SYNCING", nullptr}, "unknown parent");
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

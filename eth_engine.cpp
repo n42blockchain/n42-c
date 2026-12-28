@@ -137,6 +137,30 @@ static Data encode_header(const json::object& p, EthFork layout, const Hash& tx_
     return list(fields);
 }
 
+// The form of EIP-7928 alone. Whether it is the list of the block, its hash tells.
+static bool is_access_list(Bytes in) {
+    auto each = [](Bytes& from, const auto& item) {
+        auto items = take(from, true);
+        while (items && !items->empty()) if (!item(*items)) return false;
+        return items.has_value();
+    };
+    auto word = [](Bytes& from) { return take(from).has_value(); };
+    auto change = [&](Bytes& from) { // Its place in the block, and the new value.
+        auto pair = take(from, true);
+        return pair && word(*pair) && word(*pair) && pair->empty();
+    };
+    auto slot = [&](Bytes& from) {
+        auto one = take(from, true);
+        return one && word(*one) && each(*one, change) && one->empty();
+    };
+    return each(in, [&](Bytes& from) {
+        auto one = take(from, true);
+        const auto address = one ? take(*one) : std::nullopt;
+        return address && address->size() == 20 && each(*one, slot) && each(*one, word) && each(*one, change) && each(*one, change) &&
+               each(*one, change) && one->empty();
+    }) && in.empty();
+}
+
 static json::object status(std::string_view name, const Hash* valid = nullptr, std::string_view error = {}) {
     json::object out{{"status", name}, {"latestValidHash", nullptr}, {"validationError", nullptr}};
     if (valid) out["latestValidHash"] = hex(*valid);
@@ -462,6 +486,7 @@ json::object EthEngine::new_payload(const json::array& params, int version) {
     if (version > 2) for (const auto& item : params[1].get_array()) hashes.push_back(fixed(item));
 
     if (keccak(block) != hash) return status("INVALID", nullptr, "block hash");
+    if (layout >= EthFork::Amsterdam && !is_access_list(bytes(member(p, "blockAccessList")))) return status("INVALID", nullptr, "access list form");
     std::vector<Hash> carried;
     bool readable = true;
     for (const auto& raw : transactions) {

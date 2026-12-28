@@ -105,6 +105,7 @@ inline bool names(std::string_view expected, std::string_view reason) {
         {"requests hash", {"INVALID_REQUESTS"}},
         {"access list size", {"BLOCK_ACCESS_LIST_GAS_LIMIT_EXCEEDED"}},
         {"access list hash", {"INVALID_BLOCK_ACCESS_LIST", "INVALID_BAL_HASH", "INCORRECT_BLOCK_FORMAT"}},
+        {"access list form", {"INVALID_BLOCK_ACCESS_LIST"}},
     };
     const auto it = rules.find(reason);
     if (it == rules.end()) return reason.starts_with("TransactionException.") && expected.find(reason) != std::string_view::npos;
