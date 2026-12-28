@@ -166,6 +166,73 @@ bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
     return true;
 }
 
+// A synchronous reader can grant its own stream. Shared readers grant in arrival order.
+bool PeerSocket::reserve(Inbound& slot, bool shared) {
+    if (slot.space) return true;
+    if (!slot.waiting) slot.queued = Clock::now();
+    slot.waiting = true;
+    if (shared || std::ranges::any_of(std::span(inbound).first(4), [](const auto& s) { return bool(s.space); })) return false;
+    slot.space = BlockSpace::take(slot.push ? receive_space : reply_space);
+    if (!slot.space) return false;
+    slot.waiting = false;
+    slot.granted = Clock::now();
+    return true;
+}
+
+bool PeerSocket::schedule(std::span<const std::reference_wrapper<PeerSocket>> peers,
+                          Clock::time_point now, Clock::time_point& wake) {
+    using namespace std::chrono_literals;
+    PeerSocket *reader = nullptr, *owner = nullptr;
+    Inbound *next = nullptr, *oldest = nullptr, *blocking = nullptr;
+    size_t reclaimable = 0;
+    for (PeerSocket& peer : peers) {
+        if (peer.disconnected) continue;
+        if (peer.cached) reclaimable += peer.cached->size();
+        Inbound *held = nullptr, *pending = nullptr;
+        for (auto& slot : std::span(peer.inbound).first(4)) {
+            if (slot.space) held = &slot;
+            if (slot.waiting && (!pending || slot.queued < pending->queued)) pending = &slot;
+        }
+        if (held && (!oldest || held->granted < oldest->granted)) {
+            oldest = held;
+            owner = &peer;
+        }
+        // A request behind its own active stream cannot hold up a different peer.
+        if (pending && (!next || (!held && blocking) ||
+                        (bool(held) == bool(blocking) && pending->queued < next->queued))) {
+            reader = &peer;
+            next = pending;
+            blocking = held;
+        }
+    }
+    if (!next) return true;
+    const auto need = next->push ? receive_space : reply_space;
+    if (!blocking && available < need && available + reclaimable >= need) {
+        for (PeerSocket& peer : peers) {
+            if (available >= need) break;
+            if (!peer.cached || peer.disconnected) continue;
+            Data{}.swap(peer.pushed);
+            peer.cached.reset();
+        }
+    }
+    if (!blocking && (next->space = BlockSpace::take(need))) {
+        next->granted = now;
+        wake = now;
+        if (!reader->respond(next->id, next->push && !next->finished ? 0 : fin, {}, 0, true))
+            return reader->drop("body-write");
+        next->waiting = false;
+        return true;
+    }
+    // Only contention limits the lease. Window updates and individual bytes do not renew it.
+    if (blocking) { oldest = blocking; owner = reader; }
+    if (oldest && now >= oldest->granted + 5s) {
+        if (!send_header(*owner, update, reset, oldest->id, 0)) return owner->drop("body-reset");
+        *oldest = {};
+        wake = now;
+    } else wake = std::min(wake, now + 20ms);
+    return true;
+}
+
 bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t increase, bool shared) {
     auto slots = std::span(inbound).first(gossip_genesis ? 4 : 2);
     auto slot = std::ranges::find(slots, stream, &Inbound::id);
@@ -247,11 +314,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
             --requests;
         }
         // One lookup and one framed reply. A range reuses this reservation.
-        if (!slot->cert) {
-            slot->space = BlockSpace::take(reply_space);
-            slot->waiting = !slot->space;
-            if (slot->waiting) return true;
-        }
+        if (!slot->cert && !reserve(*slot, shared)) return true;
         if (slot->cert) proof_refill = now + std::chrono::seconds(1);
         auto response = slot->cert ? answer_proof(*this, slot->request) :
                                      answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left);
@@ -274,9 +337,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         slot->finished = slot->finished || (flags & fin);
         if (!slot->space && (slot->finished || slot->request.size() >= 128 << 10)) {
             // Withhold new window credit until both the wire data and decoded block fit.
-            slot->space = BlockSpace::take(receive_space);
-            slot->waiting = !slot->space;
-            if (slot->waiting) {
+            if (!reserve(*slot, shared)) {
                 slot->consumed += bytes.size();
                 return slot->request.size() <= 256 << 10 || reject();
             }
@@ -1173,7 +1234,8 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             }
             wake = relay_at;
         }
-        bool active = false, waiting = false;
+        if (!schedule(peers, now, wake)) return {};
+        bool active = false;
         for (size_t i = 0; i < peers.size(); ++i) {
             PeerSocket& peer = peers[i];
             if (peer.disconnected) {
@@ -1181,18 +1243,13 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                 continue;
             }
             sockets[i].events = POLLIN;
-            for (auto& slot : peer.inbound) if (slot.waiting) {
-                if (!peer.respond(slot.id, slot.push && !slot.finished ? 0 : fin, {}, 0, true))
-                    return fail(peer, "body-write");
-                waiting |= slot.waiting;
-            }
             if (peer.pending_push && peer.lookup && available >= reply_space) {
                 auto hash = *peer.pending_push;
                 peer.pending_push.reset();
                 auto body = peer.lookup(0, &hash);
                 PeerSocket::queue_push(peers.subspan(i, 1), peer.pending_stream, genesis, body);
             }
-            waiting |= peer.pending_push.has_value();
+            if (peer.pending_push) wake = std::min(wake, now + std::chrono::milliseconds(20));
             auto& writer = peer.gossip_writer();
             if (!writer.id && !peer.tx_out.empty()) {
                 if (peer.retry[2] == Clock::time_point{}) {
@@ -1231,14 +1288,6 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             }
         }
         if (!active) return {};
-        // A cached push is optional. Make room for transfers waiting for a grant.
-        if (waiting) wake = std::min(wake, now + std::chrono::milliseconds(20));
-        if (waiting && available < receive_space) for (PeerSocket& peer : peers) {
-            if (!peer.cached) continue;
-            Data{}.swap(peer.pushed);
-            peer.cached.reset();
-            if (available >= receive_space) break;
-        }
         if (check_queue) {
             check_queue = false;
             for (PeerSocket& peer : peers) {

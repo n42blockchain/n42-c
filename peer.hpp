@@ -42,6 +42,7 @@ public:
     static std::shared_ptr<BlockSpace> take(size_t n);
     BlockSpace(const BlockSpace&) = delete;
     BlockSpace& operator=(const BlockSpace&) = delete;
+    size_t size() const { return bytes; }
     void shrink(size_t n);
     ~BlockSpace();
 };
@@ -97,6 +98,7 @@ class PeerSocket {
         std::shared_ptr<const codec::Data> outgoing;
         std::shared_ptr<BlockSpace> space;
         bool waiting{}, finished{};
+        Clock::time_point queued{}, granted{};
     } inbound[6]; // Four inbound streams, then block gossip and a local push.
     Inbound& gossip_writer() { return inbound[4]; }
     Inbound& push_writer() { return inbound[5]; }
@@ -105,6 +107,10 @@ class PeerSocket {
     unsigned requests{};
     bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes, uint32_t increase, bool shared);
     bool flush_blocks(Inbound& slot, bool shared);
+    bool reserve(Inbound& slot, bool shared);
+    static bool schedule(std::span<const std::reference_wrapper<PeerSocket>> peers,
+                         Clock::time_point now, Clock::time_point& wake);
+    friend struct TransferTest;
     friend class PeerStream;
 public:
     // The first socket owns the absolute deadline for a serialized group read.

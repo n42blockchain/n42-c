@@ -531,6 +531,67 @@ static int turns() {
     return 0;
 }
 
+namespace n42 {
+struct TransferTest {
+    // Use a simulated clock and reservations, without waiting for a real timeout.
+    static int run() {
+        Link a, b, c;
+        auto start = steady_clock::now(), wake = start + 10s;
+        std::array peers{std::ref(*b.node), std::ref(*a.node), std::ref(*c.node)};
+        auto& first = a.node->inbound[3];
+        auto& second = b.node->inbound[3];
+        first.id = second.id = 8;
+        first.push = second.push = true;
+        CHECK(a.node->reserve(first, false) && b.node->reserve(second, false));
+        first.granted = start;
+        second.granted = start + 1s;
+        CHECK(PeerSocket::schedule(peers, start + 6s, wake) && first.space && second.space);
+        auto& cache = c.node->pushed;
+        cache = Data{42};
+        c.node->cached = BlockSpace::take(cache.size());
+        unsigned calls = 0;
+        c.node->lookup = [&](uint64_t, const Hash*) { ++calls; return Data{42}; };
+        c.request_block(4);
+        c.run(50ms);
+        CHECK(!calls && !cache.empty());
+        first.progress = start + 4900ms;
+        CHECK(PeerSocket::schedule(peers, start + 4999ms, wake) && first.space);
+        CHECK(PeerSocket::schedule(peers, start + 5s, wake) && !first.space && second.space);
+        CHECK(PeerSocket::schedule(peers, start + 5s, wake) && calls == 1 && !cache.empty());
+        CHECK(!a.node->disconnected && !b.node->disconnected && !c.node->disconnected);
+        auto& range = b.node->inbound[2];
+        range.range = true;
+        CHECK(!b.node->reserve(range, false) && range.waiting && !range.space);
+        return 0;
+    }
+};
+}
+
+static int transfer_order() {
+    Link first, second;
+    auto reserved = BlockSpace::take(BlockSpace::limit);
+    CHECK(reserved);
+    std::vector<int> order;
+    auto queue = [&](Link& link, int index) {
+        link.node->lookup = [&, index](uint64_t, const Hash*) {
+            order.push_back(index);
+            return Data(64, 42);
+        };
+        link.request_block(4);
+        link.run(50ms);
+    };
+    queue(first, 1);
+    queue(second, 2);
+    CHECK(order.empty());
+    reserved.reset();
+    std::array peers{std::ref(*second.node), std::ref(*first.node)};
+    second.node->deadline = steady_clock::now() + 200ms;
+    PeerSocket::next_from(peers, genesis, {});
+    CHECK((order == std::vector<int>{1, 2}));
+    CHECK(!first.node->disconnected && !second.node->disconnected);
+    return 0;
+}
+
 static int transfer_budget() {
     // Reserve the budget without allocating the payloads. A second owner keeps the reservation alive.
     auto first = BlockSpace::take(BlockSpace::limit);
@@ -552,6 +613,8 @@ static int transfer_budget() {
 }
 
 int main() {
+    CHECK(!TransferTest::run());
+    CHECK(!transfer_order());
     CHECK(!transfer_budget());
     {
         // Three distinct maximum-sized replies share a budget, but not a connection.
