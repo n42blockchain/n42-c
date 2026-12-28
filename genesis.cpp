@@ -31,7 +31,9 @@ std::optional<codec::Hash> config_digest(const object& c) try {
         return raw;
     };
 
-    if (c.size() != 24 || !number(c, "chainId") || number(c, "n42Profile") != 1 ||
+    const bool falcon = c.contains("pqTxBlock");
+    if (falcon) data.back() = 2;
+    if (c.size() != 24u + falcon || !number(c, "chainId") || number(c, "n42Profile") != 1 ||
         !c.at("terminalTotalDifficultyPassed").as_bool() ||
         c.at("consensus") != "hotstuff" || c.at("stateScheme") != "qmdb") return {};
     integer(number(c, "chainId"));
@@ -95,6 +97,7 @@ std::optional<codec::Hash> config_digest(const object& c) try {
     integer(static_cast<uint64_t>(reward >> 64));
     integer(static_cast<uint64_t>(reward));
     bytes(h, "devFaucetAddress", 20);
+    if (falcon) integer(number(c, "pqTxBlock"));
     return codec::keccak(data);
 } catch (const boost::system::system_error&) {
     return {};
@@ -102,5 +105,10 @@ std::optional<codec::Hash> config_digest(const object& c) try {
     return {};
 } catch (const std::out_of_range&) {
     return {};
+}
+
+uint64_t falcon_from(const object& c) {
+    const auto* height = c.if_contains("pqTxBlock");
+    return height ? height->to_number<uint64_t>() : UINT64_MAX;
 }
 }

@@ -11,7 +11,7 @@ static boost::json::value read(const std::filesystem::path& path) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 1;
+    if (argc != 3) return 1;
     const std::filesystem::path dir(argv[1]);
     std::ifstream cases(dir / "digests.txt");
     int count = 0;
@@ -47,6 +47,22 @@ int main(int argc, char** argv) {
             return 1;
         }
         ++count;
+    }
+    // Falcon transactions change the version and add their first block at the end.
+    auto shared = read(argv[2]);
+    auto& config = shared.at("config").as_object();
+    for (const auto& one : shared.at("good").as_array()) {
+        const std::string literal(one.at("pqTxBlock").as_string());
+        if (!literal.empty()) config["pqTxBlock"] = boost::json::parse(literal);
+        const auto digest = n42::config_digest(config);
+        std::string actual = "0x";
+        if (digest) boost::algorithm::hex_lower(*digest, std::back_inserter(actual));
+        if (actual != one.at("digest").as_string() || n42::falcon_from(config) != (literal.empty() ? UINT64_MAX : std::stoull(literal)))
+            return std::cerr << "pqTxBlock " << literal << '\n', 1;
+    }
+    for (const auto& one : shared.at("refused").as_array()) {
+        config["pqTxBlock"] = boost::json::parse(one.as_string());
+        if (n42::config_digest(config)) return std::cerr << "pqTxBlock " << one << '\n', 1;
     }
     std::cout << count << " config vectors\n";
 }
