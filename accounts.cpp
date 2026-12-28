@@ -53,9 +53,8 @@ static Hash slot_key(const Address& address, const Hash& slot) {
 
 StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned threads) {
     const Account empty;
-    std::vector<std::pair<const Address*, const Account*>> touched;
-    touched.reserve(after.size());
-    for (const auto& [address, account] : after) touched.emplace_back(&address, account.empty() ? &empty : &account);
+    auto touched = after.touched(before);
+    for (auto& [address, account] : touched) if (account->empty()) account = &empty;
     for (const auto& [address, account] : before)
         if (!after.contains(address)) touched.emplace_back(&address, &empty);
     using Leaves = std::vector<std::pair<Hash, std::optional<Data>>>;
@@ -110,9 +109,9 @@ Undo undo(const Accounts& before, const Accounts& after) {
         if (!slots.empty() || old.nonce != now.nonce || old.balance != now.balance || old.code != now.code)
             out.emplace(address, AccountUndo{old.nonce, old.balance, old.code, std::move(slots)});
     };
-    for (const auto& [address, account] : after) {
-        const auto it = before.find(address);
-        diff(address, it == before.end() ? empty : it->second, account);
+    for (const auto& [address, account] : after.touched(before)) {
+        const auto it = before.find(*address);
+        diff(*address, it == before.end() ? empty : it->second, *account);
     }
     if (!after.is_fork()) for (const auto& [address, account] : before)
         if (!after.contains(address)) diff(address, account, empty);

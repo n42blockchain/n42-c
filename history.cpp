@@ -57,9 +57,7 @@ History::~History() {
 }
 
 void History::add(uint64_t height, const Accounts& before, const Accounts& after, unsigned threads) {
-    std::vector<std::pair<const Address*, const Account*>> touched;
-    touched.reserve(after.size());
-    for (const auto& [address, account] : after) touched.emplace_back(&address, &account);
+    const auto touched = after.touched(before);
     constexpr size_t step = 256;
     std::vector<codec::Data> parts((touched.size() + step - 1) / step);
     in_parallel(touched.size(), step, before.can_share() ? threads : 1, [&](size_t from, size_t to) {

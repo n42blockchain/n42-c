@@ -173,8 +173,8 @@ struct ProfileVoter::Confirmed {
 
     void after_execution(const Accounts& accounts, const Pool* pool) {
         if (!pool || !pool->size()) return;
-        for (const auto& [key, account] : accounts)
-            if (pool->next_nonce(key)) senders.emplace_back(key, SenderState{account.nonce, account.balance, !account.code.empty()});
+        for (const auto& [key, account] : accounts.touched({}))
+            if (pool->next_nonce(*key)) senders.emplace_back(*key, SenderState{account->nonce, account->balance, !account->code.empty()});
     }
 };
 
@@ -225,6 +225,7 @@ struct ProfileVoter::Executions {
 
     void keep(const std::shared_ptr<One>& one, bool executed = true) {
         count.blocks += executed;
+        one->accounts.freeze();
         if (kept.size() == most) kept.erase(kept.begin());
         kept.push_back(one);
     }

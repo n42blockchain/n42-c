@@ -2,8 +2,13 @@
 #include "header.hpp"
 #include "state.hpp"
 #include <boost/json/object.hpp>
+#include <algorithm>
 #include <functional>
+#include <iterator>
 #include <memory>
+#include <ranges>
+#include <utility>
+#include <vector>
 
 namespace n42 {
 // Contract code with its hash, taken once. It only changes as a whole, and copies share it.
@@ -60,16 +65,29 @@ using Undo = std::map<Address, AccountUndo>;
 // accounts used by execution, so copying a fork copies just its working set.
 class Accounts {
     using Map = std::map<Address, Account>;
+    // What one undecided block loaded or changed. The forks after it read through it and never change it.
+    struct Layer {
+        Map entries;
+        mutable std::shared_ptr<const Layer> below;
+        mutable bool committed = false; // The base has it too.
+    };
     mutable Map entries;
+    std::shared_ptr<const Layer> below;
     const Map* base{};
     std::function<std::optional<Account>(const Address&)> source;
     std::vector<const Undo*> undone;
 
+    const Account* saved(const Address& key) const {
+        for (auto* layer = below.get(); layer; layer = layer->below.get())
+            if (const auto it = layer->entries.find(key); it != layer->entries.end()) return &it->second;
+        const auto it = base->find(key);
+        return it == base->end() ? nullptr : &it->second;
+    }
+
     auto lookup(const Address& key) const {
         auto it = entries.find(key);
         if (it == entries.end() && base) {
-            auto saved = base->find(key);
-            if (saved != base->end()) it = entries.insert(*saved).first;
+            if (const auto* old = saved(key)) it = entries.emplace(key, *old).first;
             for (const auto* block : undone) {
                 const auto old = block->find(key);
                 if (old == block->end()) continue;
@@ -115,12 +133,38 @@ public:
             return it == entries.end() ? nullptr : &it->second;
         }
         if (const auto it = entries.find(key); it != entries.end()) return &it->second;
-        if (!base) return nullptr;
-        const auto saved = base->find(key);
-        return saved == base->end() ? nullptr : &saved->second;
+        return base ? saved(key) : nullptr;
     }
+    // Ends the block of a fork. Copies then share its accounts and hold only what they load themselves.
+    void freeze() {
+        if (base && undone.empty() && !entries.empty())
+            below = std::make_shared<const Layer>(Layer{std::exchange(entries, {}), std::move(below)});
+    }
+    // What this fork loaded, in the order of the addresses, without what `before` shares with it or the base has.
+    std::vector<std::pair<const Address*, const Account*>> touched(const Accounts& before) const {
+        std::vector<std::pair<const Address*, const Account*>> all, older, both;
+        auto less = [](const auto& a, const auto& b) { return *a.first < *b.first; };
+        all.reserve(entries.size());
+        for (const auto& [key, value] : entries) all.emplace_back(&key, &value);
+        for (auto* layer = below.get(); layer && layer != before.below.get() && !layer->committed; layer = layer->below.get()) {
+            older.clear();
+            for (const auto& [key, value] : layer->entries) older.emplace_back(&key, &value);
+            both.clear();
+            std::ranges::set_union(all, older, std::back_inserter(both), less); // Of two it takes the newer one.
+            all.swap(both);
+        }
+        return all;
+    }
+    // Nothing may read the target or a fork of it meanwhile.
     void commit_to(Accounts& target) {
+        std::vector<const Layer*> line;
+        for (auto* layer = below.get(); layer && !layer->committed; layer = layer->below.get()) line.push_back(layer);
+        for (const auto* layer : line | std::views::reverse)
+            for (const auto& [key, value] : layer->entries) target.entries.insert_or_assign(key, value);
         for (auto& [key, value] : entries) target.entries.insert_or_assign(key, std::move(value));
+        if (base != &target.entries || line.empty()) return;
+        line.front()->committed = true;
+        line.front()->below.reset();
     }
     auto find(const Address& key) { return lookup(key); }
     Map::const_iterator find(const Address& key) const { return lookup(key); }

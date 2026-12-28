@@ -104,6 +104,74 @@ int main(int argc, char** argv) {
         fork[Address{2}].nonce = 5;
         if (undo(later, fork).size() != 1 || fork.size() != 1) return 1;
     }
+    // Each undecided block has a layer of its own and reads through to those before it.
+    {
+        const Address one{1}, two{2}, three{3}, four{4}, gone{5};
+        Accounts base{{one, {1, 10, {}, {}}}, {two, {1, 20, {}, {}}}, {three, {1, 30, {}, {}}}, {four, {1, 40, {}, {}}}, {gone, {0, 50, {}, {}}}};
+        base[four].storage[{}] = Hash{4};
+        auto flat = base; // The same blocks in one map.
+        auto grandparent = base.fork();
+        for (auto* a : {&grandparent, &flat}) {
+            (*a)[one].balance = 11;
+            (*a)[three].balance = 31;
+            (*a)[gone].balance = 0;
+        }
+        grandparent.freeze();
+        const auto after_grandparent = flat;
+        auto parent = grandparent;
+        if (parent.size() || !parent.at(gone).empty()) return 1; // Deleted, though the base still has it.
+        for (auto* a : {&parent, &flat}) {
+            (*a)[two].balance = 21;
+            (*a)[three].balance = 32;
+            (*a)[four].storage[{}] = Hash{5};
+            (*a)[gone] = {7, 70, {}, {}}; // Made again.
+        }
+        // Only its own changes count against its parent, all of them against the base.
+        if (changes(grandparent, parent) != changes(after_grandparent, flat) || undo(grandparent, parent).size() != 4 ||
+            changes(base.fork(), parent) != changes(base, flat) || undo(base, parent).size() != 5) return 1;
+        parent.freeze();
+        auto child = parent, sibling = parent;
+        if (child.at(one).balance != 11 || child.at(two).balance != 21 || child.at(three).balance != 32 ||
+            child.at(four).storage.at({}) != Hash{5} || child.at(gone).nonce != 7 || child.peek(Address{6})) return 1;
+        sibling[one].balance = 99;
+        sibling[Address{6}].balance = 1;
+        sibling.freeze();
+        sibling = {}; // The dropped block leaves nothing in its parent, the child or the base.
+        const auto same = [&](const Accounts& a, const Accounts& b) {
+            for (unsigned char i = 1; i < 7; ++i) {
+                const auto *x = a.peek(Address{i}), *y = b.peek(Address{i});
+                if (!x != !y || (x && (x->nonce != y->nonce || x->balance != y->balance || x->storage != y->storage))) return false;
+            }
+            return true;
+        };
+        if (!same(parent, flat) || base.at(one).balance != 10 || base.contains(Address{6})) return 1;
+        // Decided one after another, while the later ones still read through them.
+        grandparent.commit_to(base);
+        if (!same(base, after_grandparent) || !same(parent, flat) || parent.touched({}).size() != 4) return 1;
+        child = parent;
+        child[two].balance = 22;
+        auto last = flat;
+        last[two].balance = 22;
+        child.freeze();
+        parent.commit_to(base);
+        if (!same(base, flat) || !same(child, last) || child.touched({}).size() != 1) return 1;
+        child.commit_to(base);
+        if (!same(base, last) || !same(child, last)) return 1;
+        // Several at once, and into a map that is not their base.
+        auto other = base;
+        auto a = base.fork();
+        a[one].balance = 12;
+        a[two].balance = 23;
+        a.freeze();
+        auto b = a;
+        b[one].balance = 13;
+        b.freeze();
+        auto copy = b;
+        copy.commit_to(other);
+        if (other.at(one).balance != 13 || other.at(two).balance != 23 || base.at(one).balance != 11 || b.touched({}).size() != 2) return 1;
+        b.commit_to(base);
+        if (!same(base, other) || !b.touched({}).empty()) return 1;
+    }
     auto cleared = old;
     cleared[{}].storage.clear();
     if (changes(old, cleared).size() != 2) return 1;
