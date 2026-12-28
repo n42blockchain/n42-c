@@ -15,7 +15,7 @@ TransactionRules transaction_rules(int revision) {
 
 static vmstate::Transaction evm_input(const Transaction& tx, const Address& sender, uint64_t chain) {
     vmstate::Transaction input{};
-    input.type = static_cast<vmstate::Transaction::Type>(tx.type);
+    input.type = tx.type == 5 ? vmstate::Transaction::Type::eip1559 : static_cast<vmstate::Transaction::Type>(tx.type);
     input.sender = std::bit_cast<evmc::address>(sender);
     if (tx.to) input.to = std::bit_cast<evmc::address>(*tx.to);
     input.chain_id = chain;
@@ -56,7 +56,8 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
                                         std::string* reason, evmc_vm* tracer, const BlockRules& rules) {
     std::string_view refusal;
     const auto revision = static_cast<evmc_revision>(rules.revision.value_or(EVMC_AMSTERDAM));
-    const auto kinds = transaction_rules(revision);
+    auto kinds = transaction_rules(revision);
+    if (rules.falcon) kinds.newest = 5;
     auto tx = decode_transaction(raw, chain, h.limit, rules.blob_limit || rules.revision, &refusal, kinds);
     if (!tx && reason) *reason = refusal;
     if (!tx || h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit ||

@@ -1,5 +1,6 @@
 #include "call.hpp"
 #include "contract.hpp"
+#include "falcon.hpp"
 #include "gas.hpp"
 #include "inclusion.hpp"
 #include "system_calls.hpp"
@@ -141,7 +142,7 @@ struct Signed {
 
 Signed read(Bytes raw, uint64_t chain, const Address* unsigned_by = {}) {
     // It was checked before it was stored, with the rules of its block.
-    const TransactionRules any{.low_s = false, .limits = false};
+    const TransactionRules any{.newest = 5, .low_s = false, .limits = false};
     auto tx = decode_transaction(raw, chain, INT64_MAX, true, nullptr, any, unsigned_by != nullptr);
     const auto sender = !tx ? std::nullopt : unsigned_by ? std::optional(*unsigned_by) : recover_sender(*tx, any);
     if (!sender) failed("stored transaction is unreadable");
@@ -168,7 +169,13 @@ json::object transaction_json(Bytes raw, uint64_t chain, const RpcBlock* block, 
     }
     if (tx.chain) out["chainId"] = number(*tx.chain);
     if (!tx.type) return out;
-    out["yParity"] = number(tx.parity);
+    if (tx.type == 5) {
+        for (auto name : {"v", "r", "s"}) out.erase(name);
+        out["algType"] = "0x0";
+        out["pubkeyMode"] = "0x0";
+        out["pubkey"] = hex(Bytes(tx.falcon).first(falcon_key));
+        out["signature"] = hex(Bytes(tx.falcon).subspan(falcon_key));
+    } else out["yParity"] = number(tx.parity);
     auto& access = out["accessList"].emplace_array();
     for (const auto& [address, slots] : tx.access) {
         json::array keys;
@@ -379,7 +386,7 @@ struct OutputVM : evmc_vm {
 
 // Why the pool calls a transaction invalid.
 std::string_view fault(Bytes raw, uint64_t chain) {
-    if (const auto tx = decode_transaction(raw, chain, UINT32_MAX)) {
+    if (const auto tx = decode_transaction(raw, chain, UINT32_MAX, false, nullptr, {.newest = 5})) {
         const auto sender = recover_sender(*tx);
         return !check_gas(*tx, sender.value_or(Address{}), 0) ? "intrinsic gas too low" : sender ? "invalid transaction" : "invalid signature";
     }
@@ -755,6 +762,7 @@ json::value Rpc::trace(uint64_t height, std::optional<size_t> only, const json::
     if (rules.revision) view.hashes_below = height;
     auto during = rules;
     if (rules.revision) during.hashes = &view;
+    during.falcon = true; // What is stored was checked.
     const auto h = blocks[place].header;
     const auto end = only ? *only + 1 : blocks[place].transactions.size();
     std::vector<std::pair<bool, uint64_t>> known; // Success and cumulative gas.
@@ -819,6 +827,9 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
     if (method == "eth_chainId") return number(chain);
     if (method == "net_version") return json::value(std::to_string(chain));
     if (method == "web3_clientVersion") return "n42-c";
+    if (method == "n42_getPQCapabilities" && !more)
+        return {{"protocol", "n42-pq-v1"}, {"transactionType", "0x05"}, {"algorithm", "Falcon-512"}, {"signatureEncoding", "padded-666"},
+                {"publicKeyMode", 0}, {"chainId", number(chain)}, {"enabled", head.number + 1 >= falcon_from}};
     if (method == "eth_blockNumber") return number(head.number);
     if (method == "eth_gasPrice" || method == "eth_maxPriorityFeePerGas") {
         const Fee tip = 1'000'000'000;
@@ -964,7 +975,7 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         const auto result = pool->add(raw, [&](const Address& address) {
             const auto it = accounts.find(address);
             return it == accounts.end() ? SenderState{} : SenderState{it->second.nonce, it->second.balance, !it->second.code.empty()};
-        }, *fee);
+        }, *fee, head.number + 1);
         if (result == PoolResult::invalid) failed(std::string(fault(raw, chain)));
         if (result != PoolResult::added) failed(pool_reasons[static_cast<size_t>(result)]);
         if (publish) publish(raw);

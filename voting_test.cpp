@@ -18,6 +18,7 @@
 #include "checkpoint.hpp"
 #include "peer.hpp"
 #include "pool.hpp"
+#include "falcon_data_test.hpp"
 #include "rpc.hpp"
 #include "peer_test_chunk.hpp"
 #include <fcntl.h>
@@ -591,6 +592,7 @@ int main(int argc, char** argv) {
 #include "bad_child_test.hpp"
 #include "old_certificate_test.hpp"
 #include "branch_test.hpp"
+#include "falcon_blocks_test.hpp"
 #include "replace_branch_test.hpp"
 #include "transfer_limits_test.hpp"
                 RoundOne isolated{dir / "execution", vm.chain_id, genesis, a.voter_key};

@@ -28,6 +28,7 @@ struct BlockRules {
     int64_t difficulty{};         // Before proof of stake.
     std::optional<Address> deposits{}; // The contract whose events are deposit requests, where it is not Ethereum's own.
     const evmone::state::BlockHashes* hashes{}; // Of the ancestors, where the history contract does not hold them all.
+    bool falcon{}; // Takes transactions of type 5. The caller knows from which block on.
 };
 
 struct Log {

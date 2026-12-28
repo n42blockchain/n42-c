@@ -1,5 +1,6 @@
 #include "block_zero.hpp"
 #include "header.hpp"
+#include "genesis.hpp"
 #include "json_input.hpp"
 #include "recording.hpp"
 #include "peer.hpp"
@@ -165,7 +166,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         return 1;
     }
     RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, std::move(pub)};
-    Pool pool(local.chain_id, PoolLimits{zero.limit});
+    Pool pool(local.chain_id, PoolLimits{.gas = zero.limit, .falcon_from = falcon_from(genesis.at("config").as_object())});
     ProfileVoter voter(local, genesis, follow ? nullptr : &pool);
     const bool fresh = std::string_view(argv[argc - 1]) == "--new";
     if (fresh) --argc;

@@ -18,19 +18,19 @@ bool raised(const Fee& old, const Fee& now) { return now > old && now * 10 >= ol
 
 // Short lists can take several times the memory of their encoding.
 size_t memory(const Transaction& tx, Bytes raw) {
-    size_t size = 1024 + raw.size() + tx.data.size() + tx.authorizations.size() * (sizeof(Authorization) + sizeof(Address));
+    size_t size = 1024 + raw.size() + tx.data.size() + tx.falcon.size() + tx.authorizations.size() * (sizeof(Authorization) + sizeof(Address));
     for (const auto& entry : tx.access) size += sizeof(entry) + entry.second.size() * sizeof(Hash);
     return size;
 }
 }
 
-PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee) {
+PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee, uint64_t number) {
     using enum PoolResult;
     if (raw.size() > limits.longest) return too_long;
     // Gossip repeats most transactions. Recovering a signer costs far more than this hash.
     const auto hash = keccak(raw);
     if (places.contains(hash)) return known;
-    auto tx = decode_transaction(raw, chain, limits.gas, limits.blobs);
+    auto tx = decode_transaction(raw, chain, limits.gas, limits.blobs, nullptr, {.newest = number >= limits.falcon_from ? 5 : 4});
     if (!tx) return invalid;
     if (tx->blob_fee >> 128 != 0) return balance; // Nobody has as much, and the cost would wrap around.
     if (!tx->chain) return no_chain; // AM19 refuses a block that has one.

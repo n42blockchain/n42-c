@@ -5,6 +5,7 @@
 #include "trie.hpp"
 #include "inclusion.hpp"
 #include "gas.hpp"
+#include "genesis.hpp"
 #include "checkpoint.hpp"
 #include "peer.hpp"
 #include "pool.hpp"
@@ -66,7 +67,7 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         auto receipt = execute_transfer(staged, gas, h, chain, bytes);
         if (!receipt) {
             std::string reason;
-            receipt = execute_contract(staged, gas, h, chain, bytes, &reason);
+            receipt = execute_contract(staged, gas, h, chain, bytes, &reason, nullptr, {.falcon = true});
             if (!receipt && refused) {
                 refused->push_back(&bytes - raw.data());
                 continue;
@@ -159,6 +160,7 @@ struct ProfileVoter::Queries {
 
     Queries(const boost::json::object& genesis, Pool* pool, const RpcLimits& limits)
         : vm(genesis, false, true), rpc(vm.chain_id, vm.accounts, pool, limits), window(limits.blocks) {
+        rpc.falcon_from = falcon_from(genesis.at("config").as_object());
         rpc.lock = &lock;
     }
 
@@ -1680,6 +1682,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto maker = members[*index];
     auto rewards = block_rewards(maker, faucet, quantity(hs.at("devBlockReward")));
     auto paid = encode_rewards(rewards);
+    const TransactionRules kinds{.newest = h.number >= falcon_from(genesis.at("config").as_object()) ? 5 : 4};
     std::vector<Data> picked, selected;
     if (pending_pool && batch == Batch::contract_pool && transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
@@ -1687,7 +1690,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         std::unique_lock<StateLock> guard;
         if (queries) guard = std::unique_lock(queries->lock);
         for (int step = 0; step < 4; ++step)
-            PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, h.fee); });
+            PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, h.fee, h.number); });
         picked = pending_pool->pick(state, h.number, h.fee, h.limit, (64 << 20) - 16384);
         transactions = picked;
     }
@@ -1700,7 +1703,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         for (const auto& raw : transactions) {
             if (selected.size() == h.limit / minimum_tx_gas) break;
             if (raw.size() > space) continue;
-            auto tx = decode_transaction(raw, local.chain_id, h.limit);
+            auto tx = decode_transaction(raw, local.chain_id, h.limit, false, nullptr, kinds);
             if (!tx || !tx->chain || tx->gas > remaining) continue;
             const bool builtin = tx->to && precompile(*tx->to);
             auto target = tx->to ? accounts.find(*tx->to) : accounts.end();
@@ -1766,7 +1769,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
                     rest.push_back(transactions[i]);
                     continue;
                 }
-                const auto tx = decode_transaction(transactions[i], local.chain_id, h.limit);
+                const auto tx = decode_transaction(transactions[i], local.chain_id, h.limit, false, nullptr, kinds);
                 if (senders.insert(recover_sender(*tx).value()).second) pending_pool->erase(keccak(transactions[i]));
             }
             if (guard) guard.unlock();
@@ -1850,7 +1853,7 @@ std::optional<uint64_t> ProfileVoter::run_views(
             auto state = [&](const Address& address) { return sender_state(parent->vm->accounts, address); };
             std::unique_lock<StateLock> guard;
             if (queries) guard = std::unique_lock(queries->lock);
-            PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, *fee); });
+            PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, *fee, parent->parent.number + 1); });
             return true;
         };
         struct Reset {

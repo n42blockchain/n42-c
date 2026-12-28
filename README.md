@@ -705,6 +705,18 @@ Selection uses the executed parent state even when the parent is only prepared. 
 
 Run `ctest --test-dir build -R '^pool$' -V` for the fixed cases and 6,000 seeded additions under tight limits, where each selection is checked with `check_inclusion`.
 
+### Falcon-512 transactions
+
+A Profile 1 genesis can switch on transaction type `0x05`, signed with padded Falcon-512 instead of secp256k1. Set `pqTxBlock` in its `config` to the first block that may have such transactions, a whole number from 0 to 2^53-1. The configuration digest then has version byte 2 and ends with that number as eight bytes, big-endian. Without the key the type is refused everywhere and the digest does not change.
+
+```
+0x05 || RLP([chainId, nonce, tipCap, feeCap, gas, to, value, data, accessList, sigAlgo, pubKeyMode, publicKey, signature])
+```
+
+`sigAlgo` and `pubKeyMode` are 0, the key has 897 bytes and the signature 666. The signature covers the Keccak-256 hash of the same envelope without it. The sender is the last 20 bytes of the Keccak-256 hash of the key. Contract creation is not possible. Gas, fees and receipts are those of type 2; the key and the signature cost nothing extra. The node checks the signature of each transaction from RPC, gossip, blocks and replay. It never signs. `n42_getPQCapabilities` tells wallets whether the next block takes the type. `n42-c-eth` never does.
+
+The verdict on malformed keys and signatures is that of PQClean's `falcon-padded-512` at `0586a824`. `testdata/falcon512.json` has cases of each kind. Falcon's standard, FIPS 206, is a draft, and this makes no claim to conform to it. Votes and connections between nodes do not use Falcon.
+
 ### Answer JSON-RPC queries
 
 `Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. The VM build of `run` can serve HTTP and WebSocket requests on the same loopback port. The server is off by default. Put `--rpc-port PORT` before the Noise key and peer addresses. Use `--rpc-states N` directly after the port to keep up to N earlier states (1–4096, default 128). For an explorer, start with 1024.
@@ -729,7 +741,7 @@ On an Apple M1 Max, an `eth_getLogs` over 4,096 blocks that examined one million
 | --- | --- |
 | Chain | `eth_chainId`, `net_version`, `web3_clientVersion`, `eth_blockNumber`, `eth_syncing`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory` |
 | Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`, `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash` |
-| Transactions | `eth_getTransactionByHash`, `eth_getRawTransactionByHash`, `eth_getTransactionReceipt`, `eth_sendRawTransaction` |
+| Transactions | `eth_getTransactionByHash`, `eth_getRawTransactionByHash`, `eth_getTransactionReceipt`, `eth_sendRawTransaction`, `n42_getPQCapabilities` |
 | State | `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt` |
 | Execution | `eth_call`, `eth_estimateGas`, `eth_createAccessList` |
 | Traces | `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash` with the `callTracer` |

@@ -18,6 +18,7 @@ struct PoolLimits {
     size_t count_each_in_all = 256, bytes_each_in_all = 16 << 20;
     uint64_t least_tip = 1'000'000;
     unsigned least_fee = 50; // Percent of the base fee.
+    uint64_t falcon_from = UINT64_MAX; // The first block that may have Falcon transactions.
 };
 
 enum class PoolResult {
@@ -39,8 +40,8 @@ public:
 
     Pool(uint64_t chain, PoolLimits limits) : chain(chain), limits(limits) {}
 
-    // State after the last block, final or not, and the next block's base fee. A refusal changes nothing.
-    PoolResult add(codec::Bytes raw, const State& state, const Fee& base_fee);
+    // State after the last block, final or not, and the next block's base fee and number. A refusal changes nothing.
+    PoolResult add(codec::Bytes raw, const State& state, const Fee& base_fee, uint64_t number = 0);
 
     // Best tips first within the block's declared gas and bytes, then earlier arrivals. The state precedes the block
     // on any branch. The block number rotates who goes first when an authority also sends.

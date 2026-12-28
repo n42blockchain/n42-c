@@ -1,4 +1,5 @@
 #include "gas.hpp"
+#include "genesis.hpp"
 #include "allocation.hpp"
 #include "block_zero.hpp"
 #include "execution.hpp"
@@ -130,6 +131,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         keys.push_back(unhex(v.at("blsKey").as_string()));
     }
     const auto chain_id = config.at("chainId").to_number<uint64_t>();
+    const auto falcon = falcon_from(config.as_object());
     std::vector<Reward> paid;
     std::vector<Data> raw;
     auto body_ok = [&](const Header* child) {
@@ -170,7 +172,8 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     };
     auto accept_tx = [&](Data bytes) {
         raw.push_back(std::move(bytes));
-        auto tx = decode_transaction(raw.back(), chain_id, chain.back().limit);
+        auto tx = decode_transaction(raw.back(), chain_id, chain.back().limit, false, nullptr,
+                                     {.newest = chain.back().number >= falcon ? 5 : 4});
         auto sender = tx ? recover_sender(*tx) : std::nullopt;
         if (!sender || !check_gas(*tx, *sender, chain.back().fee)) return false;
         ++stats.transactions;

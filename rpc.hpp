@@ -94,6 +94,7 @@ public:
     // it, several threads may call `answer`. Hold it to change the accounts or the pool and to call `add`.
     StateLock* lock{};
     std::atomic<bool> ready{true};
+    uint64_t falcon_from = UINT64_MAX; // The first block that may have Falcon transactions.
     // Heights of these names, or none yet. Without them every block is final.
     struct Named { std::optional<uint64_t> safe, finalized; };
     std::optional<Named> named;
