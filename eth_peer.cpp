@@ -6,6 +6,7 @@
 #include <charconv>
 #include <chrono>
 #include <deque>
+#include <fcntl.h>
 #include <list>
 #include <netinet/tcp.h>
 #include <openssl/crypto.h>
@@ -27,6 +28,20 @@ using namespace codec;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using PublicKey = std::array<unsigned char, 64>;
+
+int peer_socket(int listener = -1) {
+#ifdef __APPLE__
+    const int fd = listener < 0 ? socket(AF_INET, SOCK_STREAM, 0) : accept(listener, nullptr, nullptr);
+    if (fd < 0) return -1;
+    // Accepted sockets inherit O_NONBLOCK on macOS. Only listeners and outbound dials need it.
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fcntl(fd, F_SETFL, listener < 0 ? O_NONBLOCK : 0) == 0) return fd;
+    close(fd);
+    return -1;
+#else
+    return listener < 0 ? socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)
+                        : accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+#endif
+}
 
 constexpr size_t most_peers = 16, most_strangers = 12, most_message = 10 << 20, most_hello = 2048, most_answer = 2 << 20;
 constexpr uint64_t most_items = 1024;
@@ -692,7 +707,7 @@ EthPeers::EthPeers(EthEngine& node, const std::string& address, uint16_t port) :
     at.sin_family = AF_INET;
     at.sin_port = htons(port);
     require(inet_pton(AF_INET, address.c_str(), &at.sin_addr) == 1, "devp2p needs an IPv4 address");
-    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), on = 1;
+    const int fd = peer_socket(), on = 1;
     require(fd >= 0, "socket");
     state->listener = std::make_unique<Socket>(fd);
     socklen_t size = sizeof at;
@@ -703,7 +718,7 @@ EthPeers::EthPeers(EthEngine& node, const std::string& address, uint16_t port) :
     state->accepting = std::thread([s = state.get()] {
         while (!s->stopping) {
             if (!s->listener->wait(POLLIN, Clock::now() + 200ms)) continue;
-            const int one = accept4(s->listener->fd, nullptr, nullptr, SOCK_CLOEXEC);
+            const int one = peer_socket(s->listener->fd);
             if (one >= 0) s->start(one);
             else std::this_thread::sleep_for(100ms); // Without a free file descriptor.
         }
@@ -738,7 +753,7 @@ bool EthPeers::add(std::string_view enode) {
     if (wrong != std::errc{} || end != digits.data() + digits.size() || !port ||
         inet_pton(AF_INET, std::string(place.substr(0, colon)).c_str(), &to.sin_addr) != 1) return false;
     to.sin_port = htons(port);
-    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    const int fd = peer_socket();
     return fd >= 0 && state->start(fd, id, to);
 }
 
