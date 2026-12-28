@@ -23,12 +23,13 @@ struct Transaction {
     std::vector<Authorization> authorizations;
     Fee blob_fee;
     std::vector<codec::Hash> blobs; // Versioned hashes.
+    codec::Data falcon; // Public key and signature of type 5.
 };
 
 std::optional<Address> recover_authority(const Authorization& a);
 // What older Ethereum forks change. The defaults are Amsterdam's.
 struct TransactionRules {
-    int newest = 4;      // Type.
+    int newest = 4;      // Type. 5 is not Ethereum's but signed with Falcon-512.
     bool chain = true;   // A legacy signature may name its chain (EIP-155).
     bool low_s = true;   // EIP-2.
     bool limits = true;  // Amsterdam's on gas and init code. The EVM checks those of the others.

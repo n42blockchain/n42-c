@@ -1,9 +1,17 @@
 #include "transaction.hpp"
+#include "falcon.hpp"
 #include <algorithm>
 #include <secp256k1_recovery.h>
 
 namespace n42 {
 using namespace codec;
+
+static Address address_of(Bytes key) {
+    const auto hash = keccak(key);
+    Address address;
+    std::copy_n(hash.end() - address.size(), address.size(), address.begin());
+    return address;
+}
 
 static std::optional<Address> recover(const Hash& signing_hash, uint8_t parity, Fee r, Fee s, bool high = false) {
     if (parity > 1 || !r || !s) return {};
@@ -21,13 +29,15 @@ static std::optional<Address> recover(const Hash& signing_hash, uint8_t parity, 
     std::array<unsigned char, 65> bytes;
     size_t size = bytes.size();
     if (!secp256k1_ec_pubkey_serialize(ctx, bytes.data(), &size, &key, SECP256K1_EC_UNCOMPRESSED)) return {};
-    auto hash = keccak(Bytes(bytes).subspan(1));
-    Address sender;
-    std::copy_n(hash.end() - sender.size(), sender.size(), sender.begin());
-    return sender;
+    return address_of(Bytes(bytes).subspan(1));
 }
 
 std::optional<Address> recover_sender(const Transaction& tx, const TransactionRules& rules) {
+    if (tx.type == 5) {
+        const auto key = Bytes(tx.falcon).first(falcon_key);
+        if (!verify_falcon(key, Bytes(tx.falcon).subspan(falcon_key), tx.signing_hash)) return {};
+        return address_of(key);
+    }
     return recover(tx.signing_hash, tx.parity, tx.r, tx.s, !rules.low_s);
 }
 
@@ -104,7 +114,7 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
     Transaction tx{};
     if (raw.front() < 0xc0) {
         tx.type = raw.front();
-        if (tx.type != 1 && tx.type != 2 && tx.type != 4 && !(blobs && tx.type == 3)) return {};
+        if (tx.type != 1 && tx.type != 2 && tx.type != 4 && !(blobs && tx.type == 3) && !(tx.type == 5 && rules.newest >= 5)) return {};
         raw = raw.subspan(1);
     }
     if (tx.type > rules.newest) {
@@ -145,9 +155,21 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
         if (!authorizations(f, tx)) return {};
     }
 
+    if (tx.type == 5) {
+        uint8_t algorithm, mode;
+        if (!tx.to || !integer(f, algorithm) || !integer(f, mode) || algorithm || mode) return {};
+        const auto key = take(f);
+        if (!key || key->size() != falcon_key) return {};
+        append(tx.falcon, *key);
+    }
+
     const auto unsigned_fields = fields->first(fields->size() - f.size());
-    Fee v;
-    if (!integer(f, v) || !integer(f, tx.r) || !integer(f, tx.s) || !f.empty()) return {};
+    Fee v = 0;
+    if (tx.type == 5) {
+        const auto signature = take(f);
+        if (!signature || signature->size() != falcon_signature || !f.empty()) return {};
+        append(tx.falcon, *signature);
+    } else if (!integer(f, v) || !integer(f, tx.r) || !integer(f, tx.s) || !f.empty()) return {};
     if (without_signature) {
         tx.data.assign(data->begin(), data->end());
         return tx;
@@ -163,7 +185,7 @@ std::optional<Transaction> decode_transaction(Bytes raw, uint64_t chain, uint64_
             v -= base;
         }
     }
-    if (v > 1 || !tx.r || !tx.s) return refuse("TransactionException.INVALID_SIGNATURE_VRS");
+    if (tx.type != 5 && (v > 1 || !tx.r || !tx.s)) return refuse("TransactionException.INVALID_SIGNATURE_VRS");
     if (tx.type == 4 && tx.authorizations.empty()) return refuse("TransactionException.TYPE_4_EMPTY_AUTHORIZATION_LIST");
     tx.parity = static_cast<uint8_t>(v);
     // Preserve the canonical field bytes, replacing v,r,s with the EIP-155 suffix only for protected legacy.
