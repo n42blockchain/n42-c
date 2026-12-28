@@ -1,4 +1,5 @@
 #include "http.hpp"
+#include "rpc.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -233,7 +234,32 @@ static int websocket() {
     return 0;
 }
 
+// A contract that calls itself down to the EVM's limit of 1,024.
+static bool deepest_call() {
+    Accounts accounts;
+    accounts[Address{0xaa}].code = codec::unhex("0x5f5f5f5f5f305af100");
+    accounts[Address{0xaa}].nonce = 1;
+    Header head{};
+    head.number = head.time = 1;
+    head.limit = 1ull << 50;
+    RpcLimits limits;
+    limits.gas = limits.request_gas = 1ull << 50;
+    Rpc rpc(7742, accounts, nullptr, limits);
+    RpcBlock block{head, 0, {}, {}, {}};
+    block.rules.revision = 11; // Osaka. Amsterdam bounds the gas of a call.
+    if (!rpc.add(std::move(block))) return false;
+    HttpServer server([&](std::string_view text) { return rpc.answer(text); }, 0);
+    Client client(server.port());
+    const std::string body = R"({"id":1,"method":"debug_traceCall","params":[{"to":"0xaa00000000000000000000000000000000000000","gas":"0x1000000000000"},"latest",{"tracer":"callTracer"}]})";
+    client.write("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+    const auto answer = client.read();
+    size_t depth = 0;
+    for (size_t at = 0; (at = answer.find("\"calls\"", at)) != answer.npos; ++at) ++depth;
+    return depth == 1024;
+}
+
 int main() {
+    CHECK(deepest_call());
     if (authorization() || websocket()) return 1;
     HttpLimits limits;
     limits.connections = 8;

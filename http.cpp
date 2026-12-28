@@ -1,4 +1,5 @@
 #include "http.hpp"
+#include "deep_stack.hpp"
 #include <algorithm>
 #include <boost/asio.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
@@ -24,11 +25,15 @@ struct HttpServer::State {
     asio::io_context io{1};
     tcp::acceptor acceptor{io};
     size_t connections = 0;
-    asio::thread_pool workers;
+    asio::thread_pool workers{0};
+    std::vector<std::jthread> threads; // Of the workers. Their answers may run the EVM.
     std::thread thread;
 
     State(std::function<std::string(std::string_view)> a, HttpLimits l, std::function<HttpSession()> s)
-        : answer(std::move(a)), limits(std::move(l)), session(std::move(s)), workers(limits.threads) {}
+        : answer(std::move(a)), limits(std::move(l)), session(std::move(s)) {
+        for (size_t i = 0; i < limits.threads; ++i)
+            threads.emplace_back([this] { on_deep_stack([this] { workers.attach(); }); });
+    }
     ~State() {
         io.stop();
         if (thread.joinable()) thread.join();

@@ -7,6 +7,7 @@
 #include "gas.hpp"
 #include "genesis.hpp"
 #include "checkpoint.hpp"
+#include "deep_stack.hpp"
 #include "peer.hpp"
 #include "pool.hpp"
 #include "rpc.hpp"
@@ -265,7 +266,7 @@ Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> sto
         queries->rpc.ready = false;
         queries->target = cached->height;
         queries->worker = std::jthread([q = queries.get(), voter = local, zero = std::move(zero)](std::stop_token stop) mutable {
-            q->rebuild(voter, std::move(zero), stop);
+            on_deep_stack([&] { q->rebuild(voter, std::move(zero), stop); });
         });
     } else if (!queries->rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
     return queries->rpc;
