@@ -1430,6 +1430,7 @@ int main(int argc, char** argv) {
                 if (view != 1) CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
             }
             if (view == 1) {
+#include "vote_rules_test.hpp"
 #include "publish_test.hpp"
 #include "lookup_test.hpp"
             }
