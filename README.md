@@ -1074,18 +1074,13 @@ Hive runs `n42-c-eth` as a client, at Hive commit `28abc34d`. These groups ran w
 | `ethereum/engine` | 383 | 0 |
 | `ethereum/rpc-compat`, execution-apis `074c220c` | 471 | 0 |
 | `ethereum/sync`, from n42-c to n42-c | 2 | 0 |
+| `eels/consume-engine` | 83,694 | 0 |
 | `eels/consume-enginex` | 83,702 | 0 |
+| `eels/consume-rlp` | 104,901 | 0 |
 | `eels/consume-reorg` | 416 | 0 |
 | `eels/consume-sync` | 18 | 0 |
 
-These ran for Amsterdam only, on older commits:
-
-| Simulator | n42-c commit | Passed | Failed |
-|---|---|---|---|
-| `eels/consume-engine` | `9eb8cfe` | 26,890 | 0 |
-| `eels/consume-rlp` | `7310c6a` | 26,417 | 0 |
-
-`7310c6a` is not on `main` and has the Ethereum code of `9eb8cfe`. Not run: these two for the networks before Amsterdam, `eels/consume-wirex` and `eels/execute-blobs`.
+`consume-engine` and `consume-rlp` ran in parts by network, each case once. 92,051 cases of `consume-rlp` ran on Linux arm64, all others on Linux x86-64. Not run: `eels/consume-wirex` and `eels/execute-blobs`.
 
 Amsterdam's blockchain cases without a block-level error also run the node's transfer path with contract fallback and its system calls. The runner prints the others as `import-only`, with counts by reason.
 
