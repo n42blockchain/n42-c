@@ -6,6 +6,7 @@
 #include <ctime>
 #include <future>
 #include <iostream>
+#include <mutex>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -461,6 +462,7 @@ static int flood() {
     std::array both{std::ref(*loud.node), std::ref(*quiet.node)};
     PeerSocket::queue_push(std::span(both).last(1), 3, genesis, Data(20'000'000, 9));
     std::atomic_bool stop = false, vote = false, reply = false;
+    std::mutex quiet_write;
     auto reading = background([&] {
         Data end;
         while (auto got = quiet.next()) {
@@ -471,6 +473,7 @@ static int flood() {
                 if (end.size() > 400) end.erase(end.begin(), end.end() - 400);
                 if (!std::ranges::search(end, Data(100, 201)).empty()) vote = true;
             }
+            std::lock_guard lock(quiet_write);
             quiet.remote->send_all(frame(got->stream, 0, {}, 1, got->body.size()));
         }
     });
@@ -479,11 +482,15 @@ static int flood() {
     auto writing = background([&] {
         Data many;
         while (many.size() < 1 << 20) add(many, frame(2, 0, publication(transactions, Data(60, 1))));
-        while (!stop && loud.remote->send_all(many)) {}
+        PeerSocket sender(loud.fd[1]); // The reader and writer keep separate state on shutdown.
+        while (!stop && sender.send_all(many)) {}
     });
     const Link::End end_loud{loud}, end_quiet{quiet};
     std::this_thread::sleep_for(100ms);
-    quiet.request_block(4);
+    {
+        std::lock_guard lock(quiet_write);
+        quiet.request_block(4);
+    }
     CHECK(quiet.node->publish_vote(Data(100, 201)));
     loud.node->deadline = steady_clock::now() + 4s;
     PeerSocket::next_from(both, genesis, {});
