@@ -2173,7 +2173,8 @@ std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
     if (push_stream && !(push_stream & 1)) return {};
     auto vote = propose_peers(peers, *block, current, justify, at, sign, now ? push_stream : 0);
     if (!vote) return {};
-    if (!now) PeerSocket::queue_push(peers, push_stream, local.genesis, *block);
+    // A voter asks for the block when it gets the proposal. With the feed that is the only copy on the way.
+    if (!now && !feed) PeerSocket::queue_push(peers, push_stream, local.genesis, *block);
     return LeaderProposal{std::move(*block), std::move(*vote)};
 }
 
