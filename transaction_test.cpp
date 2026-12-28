@@ -27,6 +27,23 @@ static bool falcon(const char* vectors) {
             if (decode_transaction(Bytes(raw).first(n), chain, limit, false, nullptr, on)) return false;
     }
     if (signer(falcon_transaction(key, signature, 1)) || signer(falcon_transaction(key, signature, 0, 1))) return false;
+    // After a hit, a change to any of the three inputs still needs verification.
+    auto checked = decode_transaction(falcon_transaction(0), chain, limit, false, nullptr, on).value();
+    if (!recover_sender(checked)) return false;
+    for (auto* part : {&checked.signing_hash.back(), &checked.falcon.front(), &checked.falcon.back()}) {
+        *part ^= 1;
+        if (recover_sender(checked)) return false;
+        *part ^= 1;
+    }
+    // Two digests sharing a slot replace one another. The full digest decides a hit.
+    static FalconChecks cache;
+    Hash first{}, other{};
+    other.back() = 1;
+    if (cache.contains(first)) return false;
+    cache.remember(first);
+    if (!cache.contains(first) || cache.contains(other)) return false;
+    cache.remember(other);
+    if (cache.contains(first) || !cache.contains(other)) return false;
     // The shared verdicts on what a key and a signature may look like.
     std::ifstream file(vectors);
     size_t good = 0, bad = 0;

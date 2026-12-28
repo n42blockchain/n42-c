@@ -34,8 +34,16 @@ static std::optional<Address> recover(const Hash& signing_hash, uint8_t parity, 
 
 std::optional<Address> recover_sender(const Transaction& tx, const TransactionRules& rules) {
     if (tx.type == 5) {
+        if (tx.falcon.size() != falcon_key + falcon_signature) return {};
         const auto key = Bytes(tx.falcon).first(falcon_key);
-        if (!verify_falcon(key, Bytes(tx.falcon).subspan(falcon_key), tx.signing_hash)) return {};
+        static FalconChecks checked;
+        std::array<unsigned char, falcon_key + falcon_signature + 32> input;
+        std::copy(tx.signing_hash.begin(), tx.signing_hash.end(), std::copy(tx.falcon.begin(), tx.falcon.end(), input.begin()));
+        const auto id = keccak(input);
+        if (!checked.contains(id)) {
+            if (!verify_falcon(key, Bytes(tx.falcon).subspan(falcon_key), tx.signing_hash)) return {};
+            checked.remember(id);
+        }
         return address_of(key);
     }
     return recover(tx.signing_hash, tx.parity, tx.r, tx.s, !rules.low_s);
