@@ -522,6 +522,31 @@
             // Only a Decide publishes the block, and the lock stays.
             CHECK(voter.recover()->block == zero.hash && voter.reserve_timeout(40)->high_qc == prepared);
         }
+        // After the CommitVote a Timeout of the same view brings the QC that is our lock. Its sender did nothing wrong.
+        for (bool other : {false, true}) {
+            Data share(17);
+            share[0] = 5;
+            share[5] = 30;
+            share[13] = prepared.size();
+            append(share, prepared);
+            append(share, Data{3, 0, 0, 0, 96, 0, 0, 0});
+            secret = keys[3];
+            append(share, sign(vote_message(VotePhase::timeout, 7742, zero.hash, 30, {})));
+            append(share, Data(4));
+            share[1] = (share.size() - 5) & 255;
+            share[2] = (share.size() - 5) >> 8;
+            auto member = seat(2, "same-lock-" + std::to_string(other));
+            CHECK(fs::create_directory(member.directory) && member.initialize({}));
+            ProfileVoter voter(member, chain);
+            CHECK(voter.adopt_prepare(20, high, rival) && voter.adopt_prepare(30, prepared, child));
+            auto kept = voter.handle_gossip(encode_consensus_gossip(share),
+                [&](const Hash&) { return other ? rival : child; }, 30, zero.time + 32, {});
+            if (other ? kept.has_value() : !kept || kept->view != 30 || !kept->vote.empty()) {
+                std::cerr << "Timeout with our lock, body of another block " << other << '\n';
+                return 1;
+            }
+            CHECK(voter.recover()->block == zero.hash && voter.reserve_timeout(30)->high_qc == prepared);
+        }
         // No source is ahead, so the catch-up brings nothing. More such certificates come, and the voter still votes.
         auto member = seat(2, "gap-vote");
         CHECK(fs::create_directory(member.directory) && member.initialize({}));

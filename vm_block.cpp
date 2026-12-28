@@ -1096,7 +1096,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_gossip(Bytes p
         auto cert = verify_high(qc, phase);
         if (!cert) return {};
         if (cert->view < current && local.lock_view() >= cert->view) return ConsensusResult{current, {}};
-        auto next = adopt_high(current, *cert, qc, lookup(cert->block), phase, view);
+        auto next = adopt_high(current, *cert, qc, lookup(cert->block), phase, view, true);
         // Only a B+ hold returns the current view without adopting the proof.
         if (!next || (view > current && *next == current && cert->view == current)) return {};
         return ConsensusResult{*next, {}};
