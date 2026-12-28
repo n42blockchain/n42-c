@@ -33,6 +33,19 @@ public:
     std::string peer_id() const;
 };
 
+// One process runs one node. All owners of the same transfer share its reservation.
+class BlockSpace {
+    size_t bytes;
+    explicit BlockSpace(size_t n) : bytes(n) {}
+public:
+    static constexpr size_t limit = 512 << 20;
+    static std::shared_ptr<BlockSpace> take(size_t n);
+    BlockSpace(const BlockSpace&) = delete;
+    BlockSpace& operator=(const BlockSpace&) = delete;
+    void shrink(size_t n);
+    ~BlockSpace();
+};
+
 // One borrowed connection. Keep transport counters and unread plaintext across streams.
 class PeerSocket {
     int fd;
@@ -50,6 +63,9 @@ class PeerSocket {
     std::optional<codec::Hash> gossip_genesis;
     codec::Data consensus_topic, block_topic, tx_topic, incoming, pushed;
     codec::Hash pushed_hash{};
+    std::shared_ptr<BlockSpace> cached;
+    std::optional<codec::Hash> pending_push;
+    uint32_t pending_stream{};
     size_t cursor{}, rpc_end{}, scanned{};
     using Clock = std::chrono::steady_clock;
     Clock::time_point retry[3]{}; // Consensus, decisions, transactions. Zero means active.
@@ -79,6 +95,8 @@ class PeerSocket {
         uint64_t next_block{}, left{};
         Clock::time_point progress{};
         std::shared_ptr<const codec::Data> outgoing;
+        std::shared_ptr<BlockSpace> space;
+        bool waiting{}, finished{};
     } inbound[6]; // Four inbound streams, then block gossip and a local push.
     Inbound& gossip_writer() { return inbound[4]; }
     Inbound& push_writer() { return inbound[5]; }

@@ -2,6 +2,7 @@
 #include "pool.hpp"
 #include "voting.hpp"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <arpa/inet.h>
 #include <boost/crc.hpp>
@@ -15,6 +16,25 @@
 
 namespace n42 {
 using namespace codec;
+
+static std::atomic_size_t available{BlockSpace::limit};
+static constexpr size_t reply_space = (64 + 65) << 20, receive_space = (129 + 64) << 20;
+
+std::shared_ptr<BlockSpace> BlockSpace::take(size_t n) {
+    auto left = available.load();
+    while (left >= n)
+        if (available.compare_exchange_weak(left, left - n)) return std::shared_ptr<BlockSpace>(new BlockSpace(n));
+    return {};
+}
+
+void BlockSpace::shrink(size_t n) {
+    if (n < bytes) {
+        available += bytes - n;
+        bytes = n;
+    }
+}
+
+BlockSpace::~BlockSpace() { available += bytes; }
 
 static int milliseconds_to(std::chrono::steady_clock::time_point end) {
     auto left = std::chrono::ceil<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()).count();
@@ -115,6 +135,7 @@ bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
     while (slot.credit) {
         if (!gossip && slot.outgoing && !slot.sent && !send_header(*this, update, syn, slot.id, 0)) return false;
         if (!slot.outgoing && slot.sent == slot.request.size()) {
+            Data{}.swap(slot.request);
             slot.request = answer_one(*this, *gossip_genesis, nullptr, slot.next_block, slot.left);
             slot.sent = 0;
         }
@@ -128,6 +149,7 @@ bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
         if (last) {
             if (gossip && slot.outgoing && !slot.request.empty()) {
                 slot.outgoing.reset();
+                slot.space.reset();
                 slot.sent = 0;
                 slot.progress = Clock::now();
             } else {
@@ -220,12 +242,21 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
             refill = now + std::chrono::seconds(1);
             requests = 8;
         }
-        if (!requests || (slot->cert && now < proof_refill)) return reject();
+        if (!slot->waiting) {
+            if (!requests || (slot->cert && now < proof_refill)) return reject();
+            --requests;
+        }
+        // One lookup and one framed reply. A range reuses this reservation.
+        if (!slot->cert) {
+            slot->space = BlockSpace::take(reply_space);
+            slot->waiting = !slot->space;
+            if (slot->waiting) return true;
+        }
         if (slot->cert) proof_refill = now + std::chrono::seconds(1);
-        --requests;
         auto response = slot->cert ? answer_proof(*this, slot->request) :
                                      answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left);
         if (response.empty()) return reject();
+        if (slot->space && !slot->left) slot->space->shrink(response.capacity());
         slot->credit -= matched;
         slot->request = std::move(response);
         slot->progress = now;
@@ -235,14 +266,30 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         return !(flags & fin) || reject();
     if (slot->push) {
         // Same compressed budget as read_chunk, plus digest, optional code and framing.
-        if (slot->request.size() + bytes.size() > (128 << 20) + 65536 + 19) return reject();
+        constexpr size_t wire_limit = (128 << 20) + 65536 + 19;
+        auto needed = slot->request.size() + bytes.size();
+        if (needed > wire_limit) return reject();
+        if (needed > slot->request.capacity() && needed > wire_limit / 2) slot->request.reserve(wire_limit);
         append(slot->request, bytes);
-        if (flags & fin) {
+        slot->finished = slot->finished || (flags & fin);
+        if (!slot->space && (slot->finished || slot->request.size() >= 128 << 10)) {
+            // Withhold new window credit until both the wire data and decoded block fit.
+            slot->space = BlockSpace::take(receive_space);
+            slot->waiting = !slot->space;
+            if (slot->waiting) {
+                slot->consumed += bytes.size();
+                return slot->request.size() <= 256 << 10 || reject();
+            }
+        }
+        if (slot->finished) {
             auto block = read_push(slot->request, *gossip_genesis);
             auto header = block_header(block);
             if (!header) return reject();
             pushed_hash = header->hash;
             pushed = std::move(block);
+            Data{}.swap(slot->request);
+            cached = std::move(slot->space);
+            cached->shrink(pushed.capacity());
             *slot = {};
             return reply.write(Data{0}, true);
         }
@@ -586,6 +633,7 @@ Data read_chunk(auto& stream, size_t limit) {
     if (!size || !stream.read(prefix) || !std::ranges::equal(magic, prefix)) return {};
     size_t budget = 65536 + 2 * size;
     Data ssz;
+    if (size > 32 << 20) ssz.reserve(size);
     while (ssz.size() < size) {
         unsigned char header[8];
         if (!stream.read(header) || header[0] > 1) return {};
@@ -698,7 +746,10 @@ Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint6
         left = 0;
         response.push_back(3);
         append(response, frame(Data{'m','i','s','s'}));
-    } else append_body(response, genesis, block);
+    } else {
+        response.reserve(block.size() + 16384);
+        append_body(response, genesis, block);
+    }
     return response;
 }
 
@@ -1122,7 +1173,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             }
             wake = relay_at;
         }
-        bool active = false;
+        bool active = false, waiting = false;
         for (size_t i = 0; i < peers.size(); ++i) {
             PeerSocket& peer = peers[i];
             if (peer.disconnected) {
@@ -1130,6 +1181,18 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                 continue;
             }
             sockets[i].events = POLLIN;
+            for (auto& slot : peer.inbound) if (slot.waiting) {
+                if (!peer.respond(slot.id, slot.push && !slot.finished ? 0 : fin, {}, 0, true))
+                    return fail(peer, "body-write");
+                waiting |= slot.waiting;
+            }
+            if (peer.pending_push && peer.lookup && available >= reply_space) {
+                auto hash = *peer.pending_push;
+                peer.pending_push.reset();
+                auto body = peer.lookup(0, &hash);
+                PeerSocket::queue_push(peers.subspan(i, 1), peer.pending_stream, genesis, body);
+            }
+            waiting |= peer.pending_push.has_value();
             auto& writer = peer.gossip_writer();
             if (!writer.id && !peer.tx_out.empty()) {
                 if (peer.retry[2] == Clock::time_point{}) {
@@ -1168,6 +1231,14 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             }
         }
         if (!active) return {};
+        // A cached push is optional. Make room for transfers waiting for a grant.
+        if (waiting) wake = std::min(wake, now + std::chrono::milliseconds(20));
+        if (waiting && available < receive_space) for (PeerSocket& peer : peers) {
+            if (!peer.cached) continue;
+            Data{}.swap(peer.pushed);
+            peer.cached.reset();
+            if (available >= receive_space) break;
+        }
         if (check_queue) {
             check_queue = false;
             for (PeerSocket& peer : peers) {
@@ -1433,10 +1504,22 @@ void PeerSocket::queue_push(std::span<const std::reference_wrapper<PeerSocket>> 
     constexpr std::string_view prefix = "\x13/multistream/1.0.0\n\x1d/rpc/block_push/1/ssz_snappy\n";
     if (block.empty() || block.size() > 64 << 20) return;
     std::shared_ptr<Data> request, publication;
+    std::shared_ptr<BlockSpace> push_space, gossip_space;
     for (PeerSocket& peer : peers) {
         auto& writer = peer.gossip_writer();
         if (!peer.can_publish()) continue;
+        peer.pending_push.reset();
+        auto later = [&] {
+            if (!peer.lookup) return;
+            if (auto h = block_header(block)) {
+                peer.pending_push = h->hash;
+                peer.pending_stream = stream;
+            }
+        };
         if (peer.wants_blocks && !writer.id) {
+            if (!gossip_space) gossip_space = BlockSpace::take(block.size() + 16384);
+            if (!gossip_space) { later(); continue; }
+            writer.space = gossip_space;
             if (!publication) publication = std::make_shared<Data>(n42::publication(peer.block_topic, raw_snappy(block)));
             writer.id = peer.gossip_out;
             writer.outgoing = publication;
@@ -1445,10 +1528,14 @@ void PeerSocket::queue_push(std::span<const std::reference_wrapper<PeerSocket>> 
         auto& slot = peer.push_writer();
         if (stream <= peer.gossip_out || slot.id) continue;
         if (!request) {
+            push_space = BlockSpace::take(block.size() + 16384);
+            if (!push_space) { later(); continue; }
             request = std::make_shared<Data>(prefix.begin(), prefix.end());
+            request->reserve(block.size() + 16384);
             append_body(*request, genesis, block);
         }
         slot.id = stream;
+        slot.space = push_space;
         slot.outgoing = request;
         slot.progress = Clock::now();
     }

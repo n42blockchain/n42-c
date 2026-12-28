@@ -531,7 +531,43 @@ static int turns() {
     return 0;
 }
 
+static int transfer_budget() {
+    // Reserve the budget without allocating the payloads. A second owner keeps the reservation alive.
+    auto first = BlockSpace::take(BlockSpace::limit);
+    CHECK(first);
+    auto last = first;
+    first.reset();
+    Link link;
+    unsigned lookups = 0;
+    link.node->lookup = [&](uint64_t, const Hash*) { ++lookups; return Data(64, 42); };
+    link.request_block(4);
+    CHECK(link.remote->send_all(frame(2, 0, publication(votes, Data{1}))));
+    link.node->deadline = steady_clock::now() + 1s;
+    auto vote = link.node->next_publication(genesis);
+    CHECK(vote && vote->packet == Data{1} && !lookups && !link.node->disconnected);
+    last.reset();
+    link.run(100ms);
+    CHECK(lookups == 1 && !link.node->disconnected && BlockSpace::take(BlockSpace::limit));
+    return 0;
+}
+
 int main() {
+    CHECK(!transfer_budget());
+    {
+        // Three distinct maximum-sized replies share a budget, but not a connection.
+        Link links[3];
+        for (auto& link : links) {
+            link.node->lookup = [](uint64_t, const Hash*) { return Data(64 << 20, 42); };
+            link.request_block(4);
+            CHECK(link.remote->send_all(frame(2, 0, publication(votes, Data{1}))));
+            link.node->deadline = steady_clock::now() + 10s;
+            auto vote = link.node->next_publication(genesis);
+            CHECK(vote && vote->packet == Data{1} && !link.node->disconnected);
+        }
+        CHECK(!BlockSpace::take(BlockSpace::limit - (192 << 20)));
+        CHECK(BlockSpace::take(BlockSpace::limit - (195 << 20)));
+    }
+    CHECK(BlockSpace::take(BlockSpace::limit));
     std::vector<std::future<int>> all;
     for (auto* one : {publication_order, late_answer, statuses, slow_answers, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
