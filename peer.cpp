@@ -1043,6 +1043,26 @@ bool PeerSocket::publish_vote(Bytes packet, bool decision) {
     return true;
 }
 
+// Transactions use tx_in. Within each publication quota, prefer work still waiting for its first reader.
+void PeerSocket::defer(Publication item) {
+    const bool returned = item.put_back;
+    auto handled = [](const Publication& p) {
+        return p.inspected_timeout && !p.held_view && !p.replay_after && !p.lacks_body;
+    };
+    if (std::ranges::count(deferred, returned, &Publication::put_back) == 32) {
+        auto oldest = deferred.end(), victim = deferred.end();
+        for (auto it = deferred.begin(); it != deferred.end(); ++it) {
+            if (it->put_back != returned) continue;
+            if (returned || oldest == deferred.end()) oldest = it;
+            if (handled(*it) && (returned || victim == deferred.end())) victim = it;
+        }
+        if (victim == deferred.end() && handled(item)) return;
+        deferred.erase(victim == deferred.end() ? oldest : victim);
+        if (!returned) ++deferred_evictions;
+    }
+    deferred.insert(returned ? deferred.begin() : deferred.end(), std::move(item));
+}
+
 std::optional<PeerSocket::Publication> PeerSocket::next_publication(const Hash& genesis,
     const std::function<bool(const Publication&)>& accept) {
     auto peer = std::ref(*this);
@@ -1170,11 +1190,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                 if (incomplete) break;
                 if (!packet) return fail(peer, "publication");
                 if (!accept || accept(*packet)) return packet;
-                if (std::ranges::count(peer.deferred, false, &Publication::put_back) == 32) {
-                    peer.deferred.erase(std::ranges::find(peer.deferred, false, &Publication::put_back));
-                    ++peer.deferred_evictions;
-                }
-                peer.deferred.push_back(std::move(*packet));
+                peer.defer(std::move(*packet));
             }
             buffered |= peer.offset < peer.pending.size();
         }

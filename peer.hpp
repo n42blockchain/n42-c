@@ -127,20 +127,14 @@ public:
             return retain();
         }
         bool retain() {
-            auto& queue = source.get().deferred;
-            // It was taken before, so it is not counted with those that wait unread. The oldest one gives way.
-            auto again = [](const Publication& item) { return item.put_back; };
-            if (std::ranges::count_if(queue, again) == 32) {
-                auto oldest = std::ranges::find_if(queue.rbegin(), queue.rend(), again);
-                queue.erase(std::next(oldest).base());
-            }
             put_back = true;
-            queue.insert(queue.begin(), *this);
+            source.get().defer(*this);
             return true;
         }
     };
 private:
     std::vector<Publication> deferred;
+    void defer(Publication item);
     std::optional<Publication> read_publication(bool& incomplete);
 public:
     std::optional<Publication> next_publication(const codec::Hash& genesis,

@@ -316,6 +316,33 @@ static int lost_route() {
 }
 
 // The idle loop sends a local batch on its topic. The queue is bounded and closed without a subscription.
+static int publication_order() {
+    Link link(true);
+    auto& node = *link.node;
+    node.deadline = steady_clock::now() + 3s;
+    const std::array<Data, 1> batch{Data{2, 1, 2, 3}};
+    Data rpc;
+    for (int i = 0; i < 33; ++i) add(rpc, publication(transactions, encode_tx_gossip(batch)));
+    add(rpc, publication("/n42/h2/4/ssz_snappy", Data{7}));
+    CHECK(link.remote->send_all(frame(2, 0, rpc)));
+    auto decide = node.next_publication(genesis);
+    CHECK(decide && decide->decisions && node.has_transactions() && !node.deferred_evictions);
+    CHECK(decide->retain());
+    PeerSocket::Publication inspected{Data{5}, false, node};
+    CHECK(inspected.retain_timeout());
+    for (unsigned char i = 1; i <= 31; ++i) {
+        PeerSocket::Publication pending{Data{i}, false, node};
+        CHECK(pending.retain());
+    }
+    for (unsigned char i = 31; i; --i) {
+        auto got = node.next_publication(genesis);
+        CHECK(got && !got->decisions && got->packet == Data{i});
+    }
+    auto last = node.next_publication(genesis);
+    CHECK(last && last->decisions && last->packet == decide->packet);
+    return 0;
+}
+
 static int local_transaction() {
     Link on(true), off;
     const Data raw{2, 1, 2, 3};
@@ -506,7 +533,7 @@ static int turns() {
 
 int main() {
     std::vector<std::future<int>> all;
-    for (auto* one : {late_answer, statuses, slow_answers, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {publication_order, late_answer, statuses, slow_answers, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;
