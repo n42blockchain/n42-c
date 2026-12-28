@@ -1,4 +1,5 @@
 #include "peer.hpp"
+#include "peer_test_chunk.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -533,6 +534,47 @@ static int turns() {
 
 namespace n42 {
 struct TransferTest {
+    static int lookup_during_push() {
+        Link link;
+        auto& node = *link.node;
+        unsigned calls = 0;
+        node.lookup = [&](uint64_t, const Hash*) { ++calls; return Data{42}; };
+        CHECK(node.respond(4, 1, line("/multistream/1.0.0"), 0, true));
+        CHECK(node.respond(4, 0, line("/rpc/block_push/1/ssz_snappy"), 0, true));
+        CHECK(node.respond(4, 0, Data(140 << 10), 0, true));
+        link.request_block(6);
+        link.run(100ms);
+        CHECK(calls == 1 && node.inbound[1].space && !node.inbound[2].id);
+        return 0;
+    }
+
+    static int ranges() {
+        Link a, b, c, d;
+        std::array peers{std::ref(*a.node), std::ref(*b.node), std::ref(*c.node), std::ref(*d.node)};
+        Data raw(52), query;
+        raw[0] = 20;
+        raw[4] = 3;
+        raw[12] = raw[44] = 1;
+        chunk(query, raw);
+        for (PeerSocket& node : peers) {
+            node.lookup = [](uint64_t, const Hash*) { return Data(64, 42); };
+            CHECK(node.respond(4, 1, line("/multistream/1.0.0"), 0, true));
+            CHECK(node.respond(4, 0, line("/rpc/bodies_by_range/1/ssz_snappy"), 0, true));
+            CHECK(node.respond(4, 4, query, 0, true));
+        }
+        auto now = steady_clock::now(), wake = now + 10s;
+        for (int body = 1; body <= 3; ++body, now += 3s) {
+            for (size_t i = 0; i < peers.size(); ++i) CHECK(PeerSocket::schedule(peers, now, wake));
+            for (PeerSocket& node : peers) {
+                auto& slot = node.inbound[1];
+                CHECK(slot.id == 4 && slot.space && slot.granted == now);
+                CHECK(node.flush_blocks(slot, true));
+                CHECK(body == 3 ? !slot.id : slot.left == uint64_t(3 - body) && !slot.space);
+            }
+        }
+        return 0;
+    }
+
     // Use a simulated clock and reservations, without waiting for a real timeout.
     static int run() {
         Link a, b, c;
@@ -561,7 +603,10 @@ struct TransferTest {
         CHECK(!a.node->disconnected && !b.node->disconnected && !c.node->disconnected);
         auto& range = b.node->inbound[2];
         range.range = true;
-        CHECK(!b.node->reserve(range, false) && range.waiting && !range.space);
+        CHECK(b.node->reserve(range, false));
+        auto& other = b.node->inbound[1];
+        other.by_hash = true;
+        CHECK(!b.node->reserve(other, false) && other.waiting && !other.space);
         return 0;
     }
 };
@@ -613,6 +658,8 @@ static int transfer_budget() {
 }
 
 int main() {
+    CHECK(!TransferTest::lookup_during_push());
+    CHECK(!TransferTest::ranges());
     CHECK(!TransferTest::run());
     CHECK(!transfer_order());
     CHECK(!transfer_budget());

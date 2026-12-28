@@ -129,15 +129,19 @@ bool PeerStream::write(Bytes bytes, bool finish) {
     return true;
 }
 
+void PeerSocket::next_body(Inbound& slot) {
+    slot.request = answer_one(*this, *gossip_genesis, nullptr, slot.next_block, slot.left);
+    slot.space->shrink(slot.request.capacity());
+}
+
 // Return to the shared reader at zero credit. Keep only one encoded body per request.
 bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
     const bool gossip = slot.id == gossip_out;
     while (slot.credit) {
         if (!gossip && slot.outgoing && !slot.sent && !send_header(*this, update, syn, slot.id, 0)) return false;
-        if (!slot.outgoing && slot.sent == slot.request.size()) {
-            Data{}.swap(slot.request);
-            slot.request = answer_one(*this, *gossip_genesis, nullptr, slot.next_block, slot.left);
-            slot.sent = 0;
+        if (slot.left && slot.request.empty()) {
+            if (!reserve(slot, shared)) break;
+            next_body(slot);
         }
         Bytes payload = slot.outgoing ? *slot.outgoing : slot.request;
         auto n = std::min<size_t>({slot.credit, payload.size() - slot.sent, shared ? 16384u : 262144u});
@@ -160,6 +164,12 @@ bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
             break;
         }
         slot.sent += n;
+        if (slot.left && slot.sent == slot.request.size()) {
+            Data{}.swap(slot.request);
+            slot.sent = 0;
+            slot.space.reset();
+            if (slot.credit && shared) reserve(slot, true);
+        }
         slot.progress = Clock::now();
         if (shared) break;
     }
@@ -171,7 +181,9 @@ bool PeerSocket::reserve(Inbound& slot, bool shared) {
     if (slot.space) return true;
     if (!slot.waiting) slot.queued = Clock::now();
     slot.waiting = true;
-    if (shared || std::ranges::any_of(std::span(inbound).first(4), [](const auto& s) { return bool(s.space); })) return false;
+    if (shared || std::ranges::any_of(std::span(inbound).first(4), [&](const auto& s) {
+            return s.space && s.push == slot.push;
+        })) return false;
     slot.space = BlockSpace::take(slot.push ? receive_space : reply_space);
     if (!slot.space) return false;
     slot.waiting = false;
@@ -188,21 +200,24 @@ bool PeerSocket::schedule(std::span<const std::reference_wrapper<PeerSocket>> pe
     for (PeerSocket& peer : peers) {
         if (peer.disconnected) continue;
         if (peer.cached) reclaimable += peer.cached->size();
-        Inbound *held = nullptr, *pending = nullptr;
-        for (auto& slot : std::span(peer.inbound).first(4)) {
-            if (slot.space) held = &slot;
-            if (slot.waiting && (!pending || slot.queued < pending->queued)) pending = &slot;
-        }
-        if (held && (!oldest || held->granted < oldest->granted)) {
-            oldest = held;
-            owner = &peer;
-        }
-        // A request behind its own active stream cannot hold up a different peer.
-        if (pending && (!next || (!held && blocking) ||
-                        (bool(held) == bool(blocking) && pending->queued < next->queued))) {
-            reader = &peer;
-            next = pending;
-            blocking = held;
+        for (bool push : {false, true}) {
+            Inbound *held = nullptr, *pending = nullptr;
+            for (auto& slot : std::span(peer.inbound).first(4)) {
+                if (slot.push != push) continue;
+                if (slot.space) held = &slot;
+                if (slot.waiting && (!pending || slot.queued < pending->queued)) pending = &slot;
+            }
+            if (held && (!oldest || held->granted < oldest->granted)) {
+                oldest = held;
+                owner = &peer;
+            }
+            // A request behind its own active stream cannot hold up a different peer.
+            if (pending && (!next || (!held && blocking) ||
+                            (bool(held) == bool(blocking) && pending->queued < next->queued))) {
+                reader = &peer;
+                next = pending;
+                blocking = held;
+            }
         }
     }
     if (!next) return true;
@@ -218,7 +233,8 @@ bool PeerSocket::schedule(std::span<const std::reference_wrapper<PeerSocket>> pe
     if (!blocking && (next->space = BlockSpace::take(need))) {
         next->granted = now;
         wake = now;
-        if (!reader->respond(next->id, next->push && !next->finished ? 0 : fin, {}, 0, true))
+        if (next->left) reader->next_body(*next);
+        else if (!reader->respond(next->id, next->push && !next->finished ? 0 : fin, {}, 0, true))
             return reader->drop("body-write");
         next->waiting = false;
         return true;
@@ -313,13 +329,13 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
             if (!requests || (slot->cert && now < proof_refill)) return reject();
             --requests;
         }
-        // One lookup and one framed reply. A range reuses this reservation.
+        // One lookup and one framed reply. Each range body gets a fresh reservation.
         if (!slot->cert && !reserve(*slot, shared)) return true;
         if (slot->cert) proof_refill = now + std::chrono::seconds(1);
         auto response = slot->cert ? answer_proof(*this, slot->request) :
                                      answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left);
         if (response.empty()) return reject();
-        if (slot->space && !slot->left) slot->space->shrink(response.capacity());
+        if (slot->space) slot->space->shrink(response.capacity());
         slot->credit -= matched;
         slot->request = std::move(response);
         slot->progress = now;
@@ -1217,7 +1233,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         peer.drop(reason);
         return std::nullopt;
     };
-    auto ready_slot = [](const Inbound& slot) { return slot.progress != Clock::time_point{} && slot.credit; };
+    auto ready_slot = [](const Inbound& slot) { return slot.progress != Clock::time_point{} && slot.credit && !slot.waiting; };
     auto idle = Clock::now();
     auto relay_at = idle + std::chrono::milliseconds(100);
     for (;;) {

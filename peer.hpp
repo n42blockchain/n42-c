@@ -106,6 +106,7 @@ class PeerSocket {
     Clock::time_point refill{}, proof_refill{};
     unsigned requests{};
     bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes, uint32_t increase, bool shared);
+    void next_body(Inbound& slot);
     bool flush_blocks(Inbound& slot, bool shared);
     bool reserve(Inbound& slot, bool shared);
     static bool schedule(std::span<const std::reference_wrapper<PeerSocket>> peers,
