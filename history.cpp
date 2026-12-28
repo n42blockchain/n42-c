@@ -31,6 +31,7 @@ History::History(const std::filesystem::path& path)
             if (waiting.empty()) return;
             auto [height, bytes] = std::move(waiting.front());
             waiting.pop_front();
+            changed.notify_all();
             lock.unlock();
             const bool saved = write_all(fd, bytes) && !fdatasync(fd);
             node_log() << (saved ? "History height=" : "History failed height=") << height
@@ -38,6 +39,7 @@ History::History(const std::filesystem::path& path)
             lock.lock();
             if (!saved) {
                 failed = true;
+                changed.notify_all();
                 return;
             }
         }
@@ -78,7 +80,8 @@ void History::add(uint64_t height, const Accounts& before, const Accounts& after
     for (const auto& part : parts) codec::append(bytes, part);
     store_little_u64(bytes.data(), height);
     store_little_u64(bytes.data() + 8, (bytes.size() - 16) / row);
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [&] { return failed || waiting.size() < 8; }); // A slow disk holds up the blocks, not the memory.
     if (failed) return;
     if (last && height != last + 1) {
         node_log() << "History ends height=" << last << " next=" << height << '\n';
