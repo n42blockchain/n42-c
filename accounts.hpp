@@ -171,7 +171,10 @@ public:
     auto find(const Address& key) { return lookup(key); }
     Map::const_iterator find(const Address& key) const { return lookup(key); }
     bool contains(const Address& key) const { return lookup(key) != entries.end(); }
-    Account& operator[](const Address& key) { lookup(key); return entries[key]; }
+    Account& operator[](const Address& key) {
+        const auto it = lookup(key);
+        return it == entries.end() ? entries[key] : it->second;
+    }
     Account& at(const Address& key) { lookup(key); return entries.at(key); }
     const Account& at(const Address& key) const { lookup(key); return entries.at(key); }
     auto begin() { return entries.begin(); }

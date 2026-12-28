@@ -50,7 +50,8 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     if (!cost || gas.regular > h.limit - regular ||
         gas.state > h.limit - tx->gas) return {};
     const Account empty{};
-    const auto& payer = accounts.contains(*from) ? accounts.at(*from) : empty;
+    const auto source = accounts.find(*from);
+    const auto& payer = source == accounts.end() ? empty : source->second;
     if (payer.nonce != tx->nonce || !payer.code.empty() || payer.balance < tx->value ||
         payer.balance - tx->value < tx->gas * tx->fee) return {};
 
@@ -64,13 +65,14 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     gas.paid += paid;
     gas.regular += success ? std::max(cost->floor, cost->intrinsic) : regular;
     gas.state += success ? state : 0;
-    auto& sender = accounts[*from];
+    // A new entry moves no other one.
+    auto& sender = source == accounts.end() ? accounts[*from] : source->second;
     ++sender.nonce;
     sender.balance -= cost->price * paid;
     Receipt receipt{success, gas.paid, {}};
     if (success && move) {
         sender.balance -= tx->value;
-        credit(accounts[to], tx->value);
+        credit(target == accounts.end() ? accounts[to] : target->second, tx->value);
         receipt.logs.push_back(transfer_log(*from, to, tx->value));
     }
     if (cost->tip) credit(accounts[h.maker], cost->tip * paid);
