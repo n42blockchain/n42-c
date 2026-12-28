@@ -698,7 +698,18 @@ Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint6
         left = 0;
         response.push_back(3);
         append(response, frame(Data{'m','i','s','s'}));
-    } else append_body(response, genesis, block);
+    } else if (block.size() < 1 << 20) append_body(response, genesis, block);
+    else {
+        // All peers ask for a new block at about the same time.
+        static thread_local std::pair<Data, Data> last;
+        const auto digest = Bytes(genesis).first(4);
+        if (last.first != block || !std::ranges::equal(Bytes(last.second).subspan(1, 4), digest)) {
+            last.second.clear();
+            append_body(last.second, genesis, block);
+            last.first = std::move(block);
+        }
+        response = last.second;
+    }
     return response;
 }
 
