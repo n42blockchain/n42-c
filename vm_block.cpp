@@ -1700,11 +1700,12 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         InclusionState inclusion;
         uint64_t remaining = h.limit;
         size_t space = 64 << 20;
+        uint64_t falcons = h.limit / falcon_share;
         for (const auto& raw : transactions) {
             if (selected.size() == h.limit / minimum_tx_gas) break;
             if (raw.size() > space) continue;
             auto tx = decode_transaction(raw, local.chain_id, h.limit, false, nullptr, kinds);
-            if (!tx || !tx->chain || tx->gas > remaining) continue;
+            if (!tx || !tx->chain || tx->gas > remaining || (tx->type == 5 && !falcons)) continue;
             const bool builtin = tx->to && precompile(*tx->to);
             auto target = tx->to ? accounts.find(*tx->to) : accounts.end();
             if (tx->type == 4 || !tx->to || builtin || (target != accounts.end() && !target->second.code.empty())) {
@@ -1718,6 +1719,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             if (!inclusion.reserve(*tx, *sender, {account.nonce, account.balance, !account.code.empty()})) continue;
             remaining -= tx->gas;
             space -= raw.size();
+            falcons -= tx->type == 5;
             selected.push_back(raw);
         }
         transactions = selected;

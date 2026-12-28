@@ -3,6 +3,8 @@
 
 namespace n42 {
 inline constexpr uint64_t minimum_tx_gas = 12'000;
+// A block takes one Falcon transaction for each so much of its gas limit, which bounds the bytes of keys and signatures.
+inline constexpr uint64_t falcon_share = 80'000;
 struct Gas {
     uint64_t intrinsic, floor;
     Fee price, tip;

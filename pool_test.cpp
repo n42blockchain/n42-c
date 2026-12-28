@@ -1,4 +1,5 @@
 #include "pool.hpp"
+#include "falcon_data_test.hpp"
 #include "gas.hpp"
 #include <algorithm>
 #include <iostream>
@@ -414,5 +415,13 @@ int main() {
     for (auto& a : who) gone.push_back({a, {UINT64_MAX, 0, false}});
     pool.advance(gone);
     CHECK(!pool.size() && !pool.bytes());
+    // A block has room for one of the two Falcon transactions and then takes another type, whatever it pays.
+    Pool few(chain, {.gas = 150'000, .falcon_from = 3});
+    const auto rich = [](const Address&) { return SenderState{0, ether, false}; };
+    const auto cheap = make(1, {.tip = gwei / 2, .gas = 50'000});
+    CHECK(few.add(falcon_transaction(0), rich, 1, 2) == PoolResult::invalid);
+    for (const auto& raw : {falcon_transaction(0), falcon_transaction(1), cheap}) CHECK(few.add(raw, rich, 1, 3) == PoolResult::added);
+    CHECK((few.pick(rich, 3, 1, 150'000, 1 << 20) == std::vector{falcon_transaction(0), cheap}) && few.size() == 3);
+    CHECK(few.pick(rich, 3, 1, 160'000, 1 << 20).size() == 3);
     std::cout << "Pool rules and " << taken << " random selections passed (" << seen.size() << " added, " << refused << " refused)\n";
 }

@@ -4,6 +4,9 @@
     auto& cfg = chain.at("config").as_object();
     cfg["chainId"] = 7742;
     cfg["pqTxBlock"] = 2;
+    cfg.at("hotstuff").as_object()["gasLimit"] = 150'000; // Room for one of them in a block.
+    chain["gasLimit"] = "0x249f0";
+    chain.at("alloc").as_object()["0x2222222222222222222222222222222222222222"] = {{"balance", "0x1"}};
     chain.at("alloc").as_object()[falcon_sender] = {{"balance", "0xde0b6b3a7640000"}};
     chain["extraData"] = hex(config_digest(cfg).value());
     auto zero = decode_header(block_zero(chain).value()).value();
@@ -40,10 +43,12 @@
         broken.back() ^= 1;
         CHECK(send(broken).at("error").at("message") == "invalid signature" && pending.size() == at - 1u);
         auto body = lead.build_block(at, high, now, {}, sign, Batch::contract_pool).value();
+        auto both = lead.build_block(at, high, now, payments, sign, Batch::exact).value();
         auto forced = lead.build_block(at, high, now, std::span(payments).first(1), sign, Batch::exact).value();
         CHECK((body == forced) == (at == 2) && lead.build_block(at, high, now, payments, sign, Batch::transfer_pool).has_value());
-        CHECK((lead.build_block(at, high, now, std::span(payments).first(1), sign, Batch::contract_pool) == forced) == (at == 2));
+        CHECK((lead.build_block(at, high, now, payments, sign, Batch::contract_pool) == forced) == (at == 2));
         ProfileVoter other(seats[1], chain);
+        CHECK(!other.reserve(both, at, at, high, proposal(both), now));
         if (at == 1) CHECK(!other.reserve(forced, at, at, high, proposal(forced), now));
         const auto id = block_header(body)->hash;
         CHECK(other.reserve(body, at, at, high, proposal(body), now) == vote_message(VotePhase::prepare, 7742, zero.hash, at, id));
@@ -58,7 +63,7 @@
     const auto shown = query(server, "eth_getTransactionByHash", "[\"" + name + "\"]").as_object();
     CHECK(shown.at("type") == "0x5" && shown.at("hash").as_string() == name && shown.at("pubkey") == falcon_public && shown.at("signature") == falcon_signed[0] &&
           shown.at("from") == falcon_sender && shown.at("chainId") == "0x1e3e" && !shown.contains("yParity"));
-    CHECK(query(server, "eth_getBalance", "[\"0x2222222222222222222222222222222222222222\",\"latest\"]") == "0x5" && !pending.size());
+    CHECK(query(server, "eth_getBalance", "[\"0x2222222222222222222222222222222222222222\",\"latest\"]") == "0x6" && !pending.size());
     CHECK(query(server, "eth_getTransactionCount", "[\"" + std::string(falcon_sender) + "\",\"latest\"]") == "0x1");
     CHECK(query(server, "debug_traceTransaction", "[\"" + name + "\",{\"tracer\":\"callTracer\"}]").at("value") == "0x5");
     CHECK(send(payments[1]).as_object().contains("result"));

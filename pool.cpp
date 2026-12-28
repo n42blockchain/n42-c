@@ -202,9 +202,10 @@ std::vector<Data> Pool::pick(const State& state, uint64_t number, const Fee& bas
         std::map<std::pair<Fee, uint64_t>, const Entry*> order; // Paid tip and age. The best is last.
         std::vector<const Entry*> chosen, aside;
         Names taken;
+        uint64_t falcons = gas / falcon_share;
         // What has no room now has none later.
         auto has_room = [&](const Entry& entry) {
-            return entry.tx.gas <= gas && entry.raw.size() + 9 <= bytes && entry.tx.blobs.size() <= blobs; // Longest RLP prefix.
+            return entry.tx.gas <= gas && entry.raw.size() + 9 <= bytes && entry.tx.blobs.size() <= blobs && (entry.tx.type != 5 || falcons); // Longest RLP prefix.
         };
         auto offer = [&](const Entry& entry) {
             if (entry.tx.fee >= base_fee && (entry.tx.blobs.empty() || entry.tx.blob_fee >= blob_fee) && has_room(entry))
@@ -250,6 +251,7 @@ std::vector<Data> Pool::pick(const State& state, uint64_t number, const Fee& bas
             gas_left -= entry.tx.gas;
             bytes -= entry.raw.size() + 9;
             blobs -= entry.tx.blobs.size();
+            falcons -= entry.tx.type == 5;
             if (carriers) taken.add(entry);
             chosen.push_back(&entry);
             offer_next(sender, account.nonce);

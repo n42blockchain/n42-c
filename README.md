@@ -713,7 +713,7 @@ A Profile 1 genesis can switch on transaction type `0x05`, signed with padded Fa
 0x05 || RLP([chainId, nonce, tipCap, feeCap, gas, to, value, data, accessList, sigAlgo, pubKeyMode, publicKey, signature])
 ```
 
-`sigAlgo` and `pubKeyMode` are 0, the key has 897 bytes and the signature 666. The signature covers the Keccak-256 hash of the same envelope without it. The sender is the last 20 bytes of the Keccak-256 hash of the key. Contract creation is not possible. Gas, fees and receipts are those of type 2; the key and the signature cost nothing extra. The node checks the signature of each transaction from RPC, gossip, blocks and replay. It never signs. `n42_getPQCapabilities` tells wallets whether the next block takes the type. `n42-c-eth` never does.
+`sigAlgo` and `pubKeyMode` are 0, the key has 897 bytes and the signature 666. The signature covers the Keccak-256 hash of the same envelope without it. The sender is the last 20 bytes of the Keccak-256 hash of the key. Contract creation is not possible. Gas, fees and receipts are those of type 2. A block holds at most one such transaction for each 80,000 of its gas limit, so 375 or about 0.6 MB at 30 million, and is invalid with more. The leader leaves the rest in its pool and fills the block with other types. The node checks the signature of each transaction from RPC, gossip, blocks and replay. It never signs. `n42_getPQCapabilities` tells wallets whether the next block takes the type. `n42-c-eth` never does.
 
 The verdict on malformed keys and signatures is that of PQClean's `falcon-padded-512` at `0586a824`. `testdata/falcon512.json` has cases of each kind. Falcon's standard, FIPS 206, is a draft, and this makes no claim to conform to it. Votes and connections between nodes do not use Falcon.
 

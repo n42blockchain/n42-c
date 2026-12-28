@@ -134,6 +134,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     const auto falcon = falcon_from(config.as_object());
     std::vector<Reward> paid;
     std::vector<Data> raw;
+    uint64_t falcons = 0; // In raw.
     auto body_ok = [&](const Header* child) {
         const auto& h = chain.back();
         if (h.number && h.number <= headers_only) return child && (!visit || visit(h, child, {}, {}));
@@ -165,6 +166,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         }
         if (!body_ok(&h)) return false;
         raw.clear();
+        falcons = 0;
         paid.clear();
         chain.push_back(std::move(h));
         ++stats.blocks;
@@ -174,6 +176,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         raw.push_back(std::move(bytes));
         auto tx = decode_transaction(raw.back(), chain_id, chain.back().limit, false, nullptr,
                                      {.newest = chain.back().number >= falcon ? 5 : 4});
+        if (tx && tx->type == 5 && ++falcons > chain.back().limit / falcon_share) return false;
         auto sender = tx ? recover_sender(*tx) : std::nullopt;
         if (!sender || !check_gas(*tx, *sender, chain.back().fee)) return false;
         ++stats.transactions;
