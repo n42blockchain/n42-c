@@ -261,7 +261,24 @@ void ProfileVoter::vote_unexecuted(unsigned threads) {
 struct ProfileVoter::Fed {
     Hash block;
     Feed::Batch batch;
+    // The batch for the block after it, executed while the votes come in. Its state borrows the confirmed one.
+    struct Next {
+        uint64_t base;
+        Header header{};
+        Accounts accounts;
+        StateTree state;
+        Feed::Batch batch{};
+        Hash root{};
+        std::vector<size_t> refused{};
+        std::optional<BlockResult> done{};
+        Header after{};
+    };
+    std::future<Next> next{};
 };
+
+void ProfileVoter::settle() const {
+    if (fed && fed->next.valid()) fed->next.wait();
+}
 
 void ProfileVoter::load_from(std::shared_ptr<Feed> source, size_t limit) {
     if (!executions || unexecuted || !source || !limit) throw std::invalid_argument("a feed needs shared executions");
@@ -424,6 +441,7 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
         }
     } else if (pending_pool) pending_pool->advance(confirmed.senders);
     confirmed.senders.clear();
+    settle();
     // Decision files are the durable suffix. A failed snapshot leaves the previous one usable.
     if (cached) {
         if (cached.use_count() > 1) {
@@ -489,6 +507,7 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
                 return tip;
             }
         }
+        settle();
         cached.reset();
         blocks.clear();
     }
@@ -1754,8 +1773,8 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
 }
 
 // A17: pick the first genesis boundary at or after entry and beyond the parent.
-static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, uint64_t interval,
-    std::span<const std::reference_wrapper<PeerSocket>> peers, const Hash& hash) {
+// Milliseconds.
+static std::optional<uint64_t> next_slot(uint64_t genesis, uint64_t parent, uint64_t interval) {
     using namespace std::chrono;
     const uint64_t limit = floor<milliseconds>(system_clock::time_point::max()).time_since_epoch().count();
     if (!interval || parent < genesis || parent > limit / 1000) return {};
@@ -1766,9 +1785,15 @@ static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, 
     const auto elapsed = std::max<uint64_t>(entry, start) - start;
     const auto slot = std::max(slots(parent * 1000 - start) + 1, slots(elapsed));
     if (slot > (limit - start) / interval) return {};
-    const auto due = start + slot * interval;
-    if (!wait_until_slot(sys_time<milliseconds>{milliseconds(due)}, peers, hash)) return {};
-    return due / 1000;
+    return start + slot * interval;
+}
+
+static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, uint64_t interval,
+    std::span<const std::reference_wrapper<PeerSocket>> peers, const Hash& hash) {
+    using namespace std::chrono;
+    const auto due = next_slot(genesis, parent, interval);
+    if (!due || !wait_until_slot(sys_time<milliseconds>{milliseconds(*due)}, peers, hash)) return {};
+    return *due / 1000;
 }
 
 std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc, std::optional<uint64_t> slot_time,
@@ -1804,6 +1829,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     h.limit = parent.limit;
     h.fee = *fee;
     auto interval = hs.at("blockIntervalMs").to_number<uint64_t>();
+    const bool own_time = !slot_time;
     if (!slot_time) {
         slot_time = wait_for_slot(zero.time, parent.time, interval, peers, local.genesis);
         if (!slot_time) return {};
@@ -1829,9 +1855,27 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     std::vector<Signed> senders;
     const auto began = std::chrono::steady_clock::now();
     const bool from_feed = feed && batch == Batch::contract_pool && transactions.empty();
+    std::optional<Fed::Next> ahead;
     if (from_feed) {
-        if (fed && fed->block != parent.hash) feed->give_back(std::move(fed->batch));
-        fed = std::make_shared<Fed>(Fed{{}, feed->take(feed_limit, (64 << 20) - 16384)});
+        if (fed && fed->next.valid()) ahead = fed->next.get();
+        if (fed && fed->block != parent.hash) {
+            if (ahead) feed->give_back(std::move(ahead->batch));
+            ahead.reset();
+            feed->give_back(std::move(fed->batch));
+        }
+        if (ahead && ahead->batch.raw.empty()) ahead.reset();
+        fed = std::make_shared<Fed>(Fed{{}, ahead ? std::move(ahead->batch) : feed->take(feed_limit, (64 << 20) - 16384)});
+        if (ahead) {
+            // The parent gives all other fields that the execution reads.
+            const auto& used = ahead->header;
+            if (const auto time = h.time; own_time) {
+                h.time = used.time;
+                if (!links(h, parent, zero.time, interval)) h.time = time;
+            }
+            if (!ahead->done || !ahead->refused.empty() || used.parent != h.parent || used.fee != h.fee || used.maker != maker ||
+                used.time != h.time || !cached || ahead->base != cached->id)
+                ahead.reset();
+        }
         picked = std::move(fed->batch.raw);
         senders = std::move(fed->batch.senders);
         transactions = picked;
@@ -1898,7 +1942,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     Data fields;
     auto field = [&](const auto& value) { append(fields, rlp(value)); };
     field(h.parent); field(Hash{}); field(maker); field(h.state_root);
-    field(transaction_root(transactions)); field(h.receipts_root); field(h.bloom); field(0);
+    field(ahead ? ahead->root : transaction_root(transactions)); field(h.receipts_root); field(h.bloom); field(0);
     field(h.number); field(h.limit); field(h.used); field(h.time); field(extra);
     auto seal_offset = fields.size() - 96;
     field(Hash{}); field(Data(8)); field(fee_bytes); field(keccak(paid)); field(0); field(0);
@@ -1914,7 +1958,14 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     if (block.size() > 64 << 20) return {};
     std::optional<BlockResult> done;
     Header after; // Only the fields that the next header repeats.
-    if (!transactions.empty()) {
+    if (ahead) {
+        if (!build.vm) build.vm.emplace(genesis);
+        build.vm->accounts = std::move(ahead->accounts);
+        build.vm->state = std::move(ahead->state);
+        done = std::move(ahead->done);
+        ++executions->count.ahead;
+        after = std::move(ahead->after);
+    } else if (!transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
         std::vector<size_t> refused;
         if (executions && senders.empty()) {
@@ -1964,7 +2015,33 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         fed->batch = {std::move(picked), std::move(senders)};
         node_log() << "Fed block view=" << current << " height=" << h.number << " transactions=" << fed->batch.raw.size()
                    << " bytes=" << block.size() << " build_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - began).count() << '\n';
+                          std::chrono::steady_clock::now() - began).count() << (ahead ? " ahead" : "") << '\n';
+        const auto one = executions->kept.empty() ? nullptr : executions->kept.back();
+        if (cached && one && one->header.hash == fed->block) {
+            auto child = one->next;
+            const auto next = next_fee(one->header.fee, one->header.used, h.limit);
+            const auto due = next_slot(zero.time, h.time, interval);
+            const auto root = evidence_root(one->header, pool);
+            child.parent = fed->block;
+            child.number = h.number + 1;
+            child.limit = h.limit;
+            child.maker = maker;
+            if (next && due && root) {
+                child.fee = *next;
+                child.evidence_root = *root;
+                child.time = *due / 1000;
+                fed->next = std::async(std::launch::async, [door = feed, most = feed_limit, chain = local.chain_id,
+                        threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
+                    next.batch = door->take(most, (64 << 20) - 16384);
+                    if (next.batch.raw.empty()) return std::move(next);
+                    auto root = std::async(std::launch::async, [&] { return transaction_root(next.batch.raw); });
+                    next.done = execute_block(next.accounts, next.state, next.header, chain, next.batch.raw, rewards, nullptr, nullptr,
+                                              &next.refused, next.batch.senders, &next.after, threads);
+                    next.root = root.get();
+                    return std::move(next);
+                });
+            }
+        }
     }
     return block;
 }

@@ -407,9 +407,10 @@ int main(int, char** argv) {
         auto decide = [&](const Data& block) {
             const auto id = block_header(block)->hash;
             const auto commit = certificate(VotePhase::commit, id, view);
-            if (!voter.reserve(block, view, view, proof, proposal(block, view), now) ||
-                !voter.reserve_commit(view, certificate(VotePhase::prepare, id, view), block) ||
-                voter.enter_commit(view, commit, block) != view + 1) return false;
+            for (const auto* one : {&voter, &plain})
+                if (!one->reserve(block, view, view, proof, proposal(block, view), now) ||
+                    !one->reserve_commit(view, certificate(VotePhase::prepare, id, view), block) ||
+                    one->enter_commit(view, commit, block) != view + 1) return false;
             proof = commit;
             now += 8;
             ++view;
@@ -422,6 +423,26 @@ int main(int, char** argv) {
         CHECK(decide(*rest));
         auto empty = feed_block(); // The decision on a child completes the history of its parent.
         CHECK(empty && rpc_block(*empty)->transactions.empty() && decide(*empty));
+        // With the time of the next block known in advance, its batch is executed while the votes come in.
+        now = std::max<int64_t>(now, zero.time + (time(nullptr) - int64_t(zero.time)) / 8 * 8 + 80);
+        std::array<std::vector<Data>, 3> lists;
+        for (unsigned char n = 0; n < 3; ++n)
+            for (unsigned char i = 10; i < senders; ++i) lists[n].push_back(transaction(i, 4 + n, Address{67, n, i}, 300'000));
+        const auto all = static_cast<unsigned char>(lists[0].size());
+        const auto same = [&](const std::optional<Data>& block, const std::vector<Data>& list) {
+            return block && block == plain.build_block(view, proof, now, list, sign, ProfileVoter::Batch::exact);
+        };
+        CHECK(give(lists[0]) && answers(all, 0) && give(lists[1]) && answers(all, 0) && give(lists[2]));
+        const auto first = feed_block();
+        CHECK(same(first, lists[0]) && answers(all, 0) && !voter.execution_count().ahead && decide(*first));
+        CHECK(same(feed_block(), lists[1]) && voter.execution_count().ahead == 1);
+        // A block without votes gives back its batch and the one executed after it, in their order.
+        now += 8;
+        ++view;
+        const auto second = feed_block();
+        CHECK(same(second, lists[1]) && voter.execution_count().ahead == 1 && decide(*second));
+        const auto third = feed_block();
+        CHECK(same(third, lists[2]) && voter.execution_count().ahead == 2 && decide(*third));
         close(fd);
         door.reset();
         voter.keep_history({}); // Writes what is left.
