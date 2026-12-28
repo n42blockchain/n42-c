@@ -54,10 +54,20 @@ Data identity(const RoundOne& voter) {
     return bytes;
 }
 
+// The bytes of a block, shared with those that were read or synced last.
+struct Body {
+    std::shared_ptr<const Data> kept{};
+    auto data() const { return kept ? kept->data() : nullptr; }
+    size_t size() const { return kept ? kept->size() : 0; }
+    auto begin() const { return data(); }
+    auto end() const { return data() + size(); }
+};
+
 struct Record {
     VoteWatermarks marks;
     Hash voted_block{};
-    Data lock_qc{}, block{};
+    Data lock_qc{};
+    Body block{};
     VotePhase phase{VotePhase::prepare};
     std::optional<Certificate> lock{};
     uint64_t height{};
@@ -86,7 +96,7 @@ struct Record {
         phase = domain;
         lock = cert;
         lock_qc.assign(qc.begin(), qc.end());
-        block.assign(raw.begin(), raw.end());
+        block.kept = std::make_shared<const Data>(raw.begin(), raw.end());
     }
 };
 
@@ -177,7 +187,17 @@ bool save(const RoundOne& voter, const Record& record, uint64_t prepared = 0) {
     return persist_with(voter, journal(voter, prepared), std::move(bytes), record.lock ? Bytes(record.block) : Bytes{});
 }
 
-std::optional<Data> read_checked(const RoundOne& voter, const std::filesystem::path& path) {
+struct Read {
+    Data bytes;
+    std::shared_ptr<const Data> body{}; // The block at the end of the bytes, if they only name it.
+
+    std::optional<Bytes> block(Bytes tail) const {
+        if (!body) return tail;
+        return tail.empty() ? std::optional<Bytes>(*body) : std::nullopt;
+    }
+};
+
+std::optional<Read> read_shared(const RoundOne& voter, const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     const auto length = static_cast<size_t>(file.tellg());
     Hash checksum;
@@ -187,7 +207,7 @@ std::optional<Data> read_checked(const RoundOne& voter, const std::filesystem::p
     if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
         !file.read(reinterpret_cast<char*>(checksum.data()), checksum.size()) ||
         file.peek() != EOF || file.bad() || checksum != keccak(bytes)) return {};
-    if (bytes.front() != names_body) return bytes;
+    if (bytes.front() != names_body) return Read{std::move(bytes)};
     Hash hash;
     if (bytes.size() < 1 + hash.size()) return {};
     std::copy_n(bytes.begin() + 1, hash.size(), hash.begin());
@@ -198,16 +218,22 @@ std::optional<Data> read_checked(const RoundOne& voter, const std::filesystem::p
         return {};
     }
     bytes.erase(bytes.begin(), bytes.begin() + 1 + hash.size());
-    append(bytes, *block);
-    return bytes;
+    return Read{std::move(bytes), std::move(block)};
+}
+
+std::optional<Data> read_checked(const RoundOne& voter, const std::filesystem::path& path) {
+    auto read = read_shared(voter, path);
+    if (!read) return {};
+    if (read->body) append(read->bytes, *read->body);
+    return std::move(read->bytes);
 }
 
 std::optional<Record> load(const RoundOne& voter, bool replay = false, uint64_t prepared = 0) {
     auto prefix = identity(voter);
     const auto base = prefix.size() + 4 * 8 + 32;
-    auto data = read_checked(voter, journal(voter, prepared));
-    if (!data || data->size() < base || !std::equal(prefix.begin(), prefix.end(), data->begin())) return {};
-    Bytes bytes = *data;
+    auto data = read_shared(voter, journal(voter, prepared));
+    if (!data || data->bytes.size() < base || !std::equal(prefix.begin(), prefix.end(), data->bytes.begin())) return {};
+    Bytes bytes = data->bytes;
     auto p = bytes.data() + prefix.size();
     Record record{{load_little_u64(p), load_little_u64(p + 8),
                    load_little_u64(p + 16), load_little_u64(p + 24)}};
@@ -216,22 +242,24 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false, uint64_t 
     std::copy_n(p + 32, 32, record.voted_block.begin());
     Bytes tail = bytes.subspan(base);
     // A learned PrepareQC can be newer than our last CommitVote.
-    if (!tail.empty()) {
+    if (!tail.empty() || data->body) {
         auto qc = take(tail);
         if (qc && qc->empty()) {
             record.phase = VotePhase::commit;
             qc = take(tail);
         }
-        if (!qc || tail.empty()) return {};
+        if (!qc || (tail.empty() && !data->body)) return {};
         // Legacy entries start directly with the block RLP list.
-        if (tail.front() < 0xc0) {
+        if (!tail.empty() && tail.front() < 0xc0) {
             auto head = take(tail);
             if (!head || head->size() != 40) return {};
             record.height = load_little_u64(head->data());
             if (!record.height) return {};
             std::copy_n(head->begin() + 8, 32, record.tip.begin());
         }
-        if (tail.empty() || tail.size() > max_block) return {};
+        const auto block = data->block(tail);
+        if (!block || block->empty() || block->size() > max_block) return {};
+        tail = *block;
         record.lock = decode_qc(*qc);
         auto h = block_header(tail);
         if (!record.lock || !h || !h->number || h->hash != record.lock->block || h->view > record.lock->view ||
@@ -244,7 +272,7 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false, uint64_t 
         record.lock_height = h->number;
         record.lock_parent = h->parent;
         append(record.lock_qc, *qc);
-        append(record.block, tail);
+        record.block.kept = data->body ? data->body : std::make_shared<const Data>(tail.begin(), tail.end());
     } else if (record.marks.committed) return {};
     if (prepared && prepared != record.lock_height) return {};
     return record;
@@ -502,7 +530,7 @@ Data RoundOne::locked_block(const Hash& hash) const {
         record = load(*this, true, record->lock_height - 1);
         if (!record) return {};
     }
-    return std::move(record->block);
+    return {record->block.begin(), record->block.end()};
 }
 
 // Only the final block needs a CommitQC. Its hash commits the entire replayed ancestry.
@@ -551,7 +579,7 @@ Data RoundOne::locked_block(std::optional<uint64_t> view, bool require_commit_vo
     auto record = load(*this, true);
     if (!record || !record->lock || (view && record->lock->view != *view) || record->tip == record->lock->block ||
         (require_commit_vote && record->marks.committed != view)) return {};
-    return std::move(record->block);
+    return {record->block.begin(), record->block.end()};
 }
 
 std::optional<Data> RoundOne::reserve_commit(uint64_t current, Bytes prepare_qc, Bytes block,
@@ -723,12 +751,14 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* t
             !verify_commit_qc(*child, keys, chain_id, genesis) || !void_views->certified) return {};
     }
     for (uint64_t n = start; n <= record->height; ++n) {
-        auto bytes = read_checked(*this, decision_path(*this, n));
+        auto bytes = read_shared(*this, decision_path(*this, n));
         if (!bytes) return {};
-        Bytes raw = *bytes;
+        Bytes raw = bytes->bytes;
         auto prepare = take(raw);
         auto commit = take(raw);
-        if (!prepare || !commit || raw.size() > max_block) return {};
+        const auto block = bytes->block(raw);
+        if (!prepare || !commit || !block || block->size() > max_block) return {};
+        raw = *block;
         auto h = block_header(raw);
         if (!h || h->number != n || ((n > start || start == 1) && h->parent != parent)) return {};
         parent = h->hash;
