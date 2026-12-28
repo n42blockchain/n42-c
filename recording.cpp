@@ -10,7 +10,9 @@
 #include "transaction.hpp"
 #include <algorithm>
 #include <charconv>
+#include <future>
 #include <sstream>
+#include <thread>
 
 namespace n42 {
 using namespace codec;
@@ -93,6 +95,22 @@ static Header recorded_header(std::istringstream& row) {
     return *h;
 }
 
+// Only independent checks run here. The caller keeps transactions in block order.
+static bool check_batch(std::span<const Bytes> batch, const auto& check) {
+    if (batch.size() < 8) return std::ranges::all_of(batch, check);
+    const auto count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    auto run = [&](size_t start) {
+        for (size_t i = start; i < batch.size(); i += count)
+            if (!check(batch[i])) return false;
+        return true;
+    };
+    std::vector<std::future<bool>> jobs;
+    for (unsigned i = 1; i < count; ++i) jobs.push_back(std::async(run, i));
+    bool valid = run(0);
+    for (auto& job : jobs) valid &= job.get();
+    return valid;
+}
+
 static std::optional<RecordingStats> verify_blocks(const boost::json::object& genesis, std::istream* input,
                                                 Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
                                                 std::istream* history, uint64_t* failed_row,
@@ -172,15 +190,23 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         ++stats.blocks;
         return true;
     };
-    auto accept_tx = [&](Data bytes) {
-        raw.push_back(std::move(bytes));
-        auto tx = decode_transaction(raw.back(), chain_id, chain.back().limit, false, nullptr,
+    auto check_tx = [&](Bytes bytes) {
+        auto tx = decode_transaction(bytes, chain_id, chain.back().limit, false, nullptr,
                                      {.newest = chain.back().number >= falcon ? 5 : 4});
-        if (tx && tx->type == 5 && ++falcons > chain.back().limit / falcon_share) return false;
         auto sender = tx ? recover_sender(*tx) : std::nullopt;
-        if (!sender || !check_gas(*tx, *sender, chain.back().fee)) return false;
+        return sender && check_gas(*tx, *sender, chain.back().fee);
+    };
+    auto accept_tx = [&](Data bytes, std::vector<Bytes>* batch = nullptr) {
+        raw.push_back(std::move(bytes));
         ++stats.transactions;
-        return true;
+        if (!raw.back().empty() && raw.back().front() == 5) {
+            if (++falcons > chain.back().limit / falcon_share) return false;
+            if (batch) {
+                batch->push_back(raw.back());
+                return true;
+            }
+        }
+        return check_tx(raw.back());
     };
     auto accept_body = [&](Bytes encoded) {
         auto fields = take(encoded, true).value();
@@ -196,10 +222,12 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             if (stats.blocks > headers->size()) headers->push_back(std::move(encoded_header));
             else if (headers->back() != encoded_header) return false;
         }
+        std::vector<Bytes> batch;
         while (!txs.empty()) {
             auto tx = take(txs).value();
-            if (raw.size() >= chain.back().limit / minimum_tx_gas || !accept_tx(Data(tx.begin(), tx.end()))) return false;
+            if (raw.size() >= chain.back().limit / minimum_tx_gas || !accept_tx(Data(tx.begin(), tx.end()), &batch)) return false;
         }
+        if (!check_batch(batch, check_tx)) return false;
         while (!rewards.empty()) {
             auto entry = take(rewards, true).value();
             auto recipient = take(entry).value();

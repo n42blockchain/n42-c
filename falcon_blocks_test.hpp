@@ -1,3 +1,50 @@
+// Check the signature stage apart from nonce execution, including every worker's rejection.
+{
+    auto chain = g;
+    auto& cfg = chain.at("config").as_object();
+    cfg["chainId"] = 7742;
+    cfg["pqTxBlock"] = 1;
+    cfg.at("hotstuff").as_object()["gasLimit"] = 30'000'000;
+    chain["gasLimit"] = "0x1c9c380";
+    chain["extraData"] = hex(config_digest(cfg).value());
+    const auto zero = decode_header(block_zero(chain).value()).value();
+    RoundOne seat{dir / "falcon-batch", 7742, zero.hash, unhex(members[0].at("blsKey").as_string())};
+    CHECK(fs::create_directory(seat.directory) && seat.initialize({}));
+    secret = secrets[0];
+    const auto empty = ProfileVoter(seat, chain).build_empty_block(1, {}, zero.time + 8, sign).value();
+    std::vector<Data> batch(375, falcon_transaction(0));
+    batch[17] = falcon_transaction(1);
+    auto accepts = [&] {
+        Bytes bytes = empty;
+        auto body = take(bytes, true).value();
+        auto header = take(body, true).value();
+        if (!take(body, true)) return false;
+        std::array<Bytes, 24> fields;
+        for (auto& f : fields) f = take(header).value();
+        const auto root = transaction_root(batch);
+        fields[4] = root;
+        Data extra(fields[12].begin(), fields[12].end());
+        std::ranges::copy(sign(seal_hash(fields)), extra.end() - 96);
+        fields[12] = extra;
+        Data encoded, txs;
+        for (auto f : fields) append(encoded, rlp(f));
+        for (auto& tx : batch) append(txs, rlp(tx));
+        auto out = list(encoded);
+        append(out, list(txs));
+        append(out, body);
+        std::array blocks{list(out)};
+        return verify_local_chain(chain, zero, blocks, block_header(blocks[0])->hash,
+            [&](const Header&, const Header*, std::span<const Data> raw, auto) { return std::ranges::equal(raw, batch); });
+    };
+    CHECK(accepts());
+    for (auto i : {0, 1, 2, 3, 4, 5, 6, 7, 187, 374}) {
+        batch[i].back() ^= 1;
+        CHECK(!accepts());
+        batch[i].back() ^= 1;
+    }
+    std::ranges::reverse(batch);
+    CHECK(accepts());
+}
 // Falcon transactions from block 2 on, through RPC, pool, proposal, vote, decision and restart.
 {
     auto chain = g;
