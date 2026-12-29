@@ -53,20 +53,18 @@ static Hash slot_key(const Address& address, const Hash& slot) {
 
 std::vector<Account*> Accounts::load(const std::vector<Address>& keys, unsigned threads) {
     if (!base || !can_share()) return {};
-    struct Place { size_t index; };
-    std::array<std::vector<Place>, 256> shards;
-    for (size_t i = 0; i < keys.size(); ++i) shards[keys[i].front()].push_back({i});
+    ByteGroups groups(keys.size(), threads, [&](size_t i) { return keys[i].front(); });
     // Repeated addresses share the same place in transaction order.
     std::vector<Account*> found(keys.size());
-    in_parallel(shards.size(), 1, threads, [&](size_t i, size_t) {
-        auto& shard = shards[i];
-        std::ranges::sort(shard, {}, [&](const Place& p) -> const Address& { return keys[p.index]; });
+    in_parallel(256, 1, threads, [&](size_t i, size_t) {
+        const auto group = groups[i];
+        std::ranges::sort(group, {}, [&](uint32_t place) -> const Address& { return keys[place]; });
         auto& part = entries.part(i);
         auto hint = part.begin();
         const Address* last = nullptr;
         Account* current = nullptr;
-        for (const auto& p : shard) {
-            const auto& key = keys[p.index];
+        for (const auto place : group) {
+            const auto& key = keys[place];
             if (!last || *last != key) {
                 current = nullptr;
                 if (const auto* old = peek(key)) {
@@ -76,7 +74,7 @@ std::vector<Account*> Accounts::load(const std::vector<Address>& keys, unsigned 
                 }
                 last = &key;
             }
-            found[p.index] = current;
+            found[place] = current;
         }
     });
     return found;

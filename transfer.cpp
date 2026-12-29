@@ -91,26 +91,29 @@ bool execute_transfers(Accounts& accounts, TransferGas& gas, const Header& h, st
     constexpr uint64_t paid = 21'000;
     if (txs.empty() || places.size() != 2 * txs.size() || txs.size() > h.limit / paid) return false;
     struct Shard {
-        std::vector<size_t> sends, receives;
         std::unordered_map<Account*, Account> payers;
         Fee tips{};
         bool valid{};
     };
     std::array<Shard, 256> shards;
-    for (size_t i = 0; i < txs.size(); ++i) {
-        const auto& [tx, from] = txs[i];
-        if (tx.type > 2 || tx.gas != paid || !tx.to || !tx.value || from == h.maker ||
-            !places[2 * i] || !places[2 * i + 1]) return false;
-        shards[from.front()].sends.push_back(i);
-        shards[tx.to->front()].receives.push_back(i);
-    }
+    std::atomic<bool> plain = true;
+    in_parallel(txs.size(), 1024, threads, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            const auto& [tx, from] = txs[i];
+            if (tx.type > 2 || tx.gas != paid || !tx.to || !tx.value || from == h.maker ||
+                !places[2 * i] || !places[2 * i + 1]) plain = false;
+        }
+    });
+    if (!plain) return false;
+    ByteGroups sends(txs.size(), threads, [&](size_t i) { return txs[i].sender.front(); });
+    ByteGroups receives(txs.size(), threads, [&](size_t i) { return txs[i].tx.to->front(); });
     receipts.resize(txs.size());
     in_parallel(shards.size(), 1, threads, [&](size_t at, size_t) {
         auto& shard = shards[at];
         Accounts fees;
         Account sink;
         sink.balance = 1; // All actual recipients must already exist.
-        for (auto i : shard.sends) {
+        for (const size_t i : sends[at]) {
             auto* source = places[2 * i];
             auto [it, inserted] = shard.payers.try_emplace(source);
             if (inserted) {
@@ -124,7 +127,7 @@ bool execute_transfers(Accounts& accounts, TransferGas& gas, const Header& h, st
             receipt->cumulative_gas = (i + 1) * paid;
             receipts[i] = std::move(*receipt);
         }
-        for (auto i : shard.receives) {
+        for (const size_t i : receives[at]) {
             auto* target = places[2 * i + 1];
             if (target->empty() || !target->code.empty() || shard.payers.contains(target)) return;
         }
@@ -141,7 +144,7 @@ bool execute_transfers(Accounts& accounts, TransferGas& gas, const Header& h, st
             source->nonce = after.nonce;
             source->balance = after.balance;
         }
-        for (auto i : shards[at].receives) credit(*places[2 * i + 1], txs[i].tx.value);
+        for (const size_t i : receives[at]) credit(*places[2 * i + 1], txs[i].tx.value);
     });
     for (const auto& shard : shards) if (shard.tips) credit(accounts[h.maker], shard.tips);
     gas = {txs.size() * paid, txs.size() * paid, 0};

@@ -1,4 +1,5 @@
 #include "vm_block.hpp"
+#include "parallel.hpp"
 #include "void_views.hpp"
 #include "block_zero.hpp"
 #include "allocation.hpp"
@@ -76,12 +77,13 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     if (!run_system_calls(staged, h, chain, nullptr, {}, rules)) return fail(h, "pre-transaction system call");
     std::vector<Account*> places;
     if (threads > 1 && !senders.empty()) {
-        std::vector<Address> needed;
-        needed.reserve(2 * senders.size());
-        for (const auto& one : senders) {
-            needed.push_back(one.sender);
-            needed.push_back(one.tx.to.value_or(one.sender));
-        }
+        std::vector<Address> needed(2 * senders.size());
+        in_parallel(senders.size(), 1024, threads, [&](size_t from, size_t to) {
+            for (size_t i = from; i < to; ++i) {
+                needed[2 * i] = senders[i].sender;
+                needed[2 * i + 1] = senders[i].tx.to.value_or(senders[i].sender);
+            }
+        });
         places = staged.load(needed, threads);
     }
     result.receipts.reserve(raw.size());
