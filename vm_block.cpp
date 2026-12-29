@@ -2338,7 +2338,7 @@ std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
     if (push_stream && !(push_stream & 1)) return {};
     auto vote = propose_peers(peers, *block, current, justify, at, sign, now ? push_stream : 0);
     if (!vote) return {};
-    // A voter asks for the block when it gets the proposal. With the feed that is the only copy on the way.
+    // Feed voters can still request the full block by hash.
     if (!now && !feed) PeerSocket::queue_push(peers, push_stream, local.genesis, *block);
     return LeaderProposal{std::move(*block), std::move(*vote)};
 }
@@ -2497,6 +2497,9 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
             if (publishing(peer) && !PeerStream(peer, push_stream).push_block(local.genesis, block))
                 peer.drop("push");
     }
+    if (fed && fed->block == h->hash && !fed->batch.hashes.empty())
+        for (PeerSocket& peer : peers)
+            if (publishing(peer)) peer.publish_manifest(block, fed->batch.hashes);
     if (!publish_to_peers(peers, packet) || !publish_to_peers(peers, reply)) return {};
     return ConsensusResult{current, std::move(reply)};
 }

@@ -183,6 +183,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         ++options;
         node_log() << "Using experimental frame roots.\n";
     }
+    const bool relay_frames = frames && options < argc && std::string_view(argv[options]) == "--frame-relay";
+    if (relay_frames) ++options;
+    std::shared_ptr<Feed> frame_feed;
     if (trust) {
         voter.vote_unexecuted(threads, frames);
         node_log() << "This seat votes WITHOUT executing blocks. It trusts the results of the leader.\n";
@@ -193,7 +196,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         size_t limit{};
         if (options + 2 >= argc || !number(argv[options + 1], door) || !number(argv[options + 2], limit) || !limit) return 1;
         options += 3;
-        auto feed = std::make_shared<Feed>(door, local.chain_id, zero.limit, threads, 4 * limit, frames);
+        auto feed = std::make_shared<Feed>(door, local.chain_id, zero.limit, threads, 4 * limit, frames, relay_frames);
+        if (relay_frames) frame_feed = feed;
         node_log() << "Feed listening on 127.0.0.1:" << feed->port() << '\n';
         voter.load_from(std::move(feed), limit);
     }
@@ -298,6 +302,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (route.pin.size() != 32 && route.pin.size() != 33) return 1;
     }
     if (follow && !retry) return 1;
+    auto frame_inbox = relay_frames ? std::make_shared<FrameInbox>(routes.size()) : nullptr;
     StateLock* relay_lock = nullptr;
     std::deque<codec::Hash> submitted;
     std::deque<std::pair<codec::Hash, uint64_t>> retries;
@@ -458,6 +463,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (!route.link) continue;
             voter.serve(route.link->peer);
             route.link->peer.route = &route - routes.data();
+            route.link->peer.frame_feed = frame_feed;
+            route.link->peer.frame_inbox = frame_inbox;
             peers.emplace_back(route.link->peer);
             // The commit proof may have moved past the height advertised at handshake.
             if (follow || refresh_heads) {

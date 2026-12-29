@@ -41,7 +41,8 @@ public:
         codec::Data hashes;
     };
     // Listens on 127.0.0.1. It reads on while it holds fewer than `room` transactions.
-    Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned threads, size_t room, bool prepare = false);
+    Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned threads, size_t room, bool prepare = false, bool relay = false);
+    std::shared_ptr<const codec::Data> next_frame(uint64_t& cursor);
     ~Feed();
     uint16_t port() const { return bound; }
     // Whole frames, the oldest first, up to that many transactions and encoded bytes.
@@ -64,7 +65,10 @@ private:
 
     uint64_t chain, gas_limit;
     size_t room;
-    bool prepare;
+    bool prepare, relay;
+    uint64_t oldest{};
+    size_t queued{};
+    std::deque<std::shared_ptr<const codec::Data>> ready;
     std::chrono::steady_clock::time_point next{}; // Of take.
     int listener{-1}, peer{-1};
     uint16_t bound{};

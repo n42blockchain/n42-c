@@ -10,6 +10,8 @@
 #include <openssl/evp.h>
 
 namespace n42 {
+class Feed;
+class FrameInbox;
 enum class PoolResult;
 struct ViewProof {
     uint8_t kind{}; // 1 PrepareQC, 2 CommitQC, 3 Timeout certificate.
@@ -87,6 +89,8 @@ class PeerSocket {
     std::optional<codec::Hash> gossip_genesis;
     codec::Data consensus_topic, block_topic, tx_topic, incoming, pushed;
     codec::Hash pushed_hash{};
+    codec::Data frame_topic, manifest;
+    uint64_t frame_cursor{};
     std::shared_ptr<BlockSpace> cached;
     std::optional<codec::Hash> pending_push;
     uint32_t pending_stream{};
@@ -201,7 +205,10 @@ public:
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* refused = nullptr,
                                Clock::time_point until = Clock::time_point::max(), Clock::time_point last = {});
     bool lookup_refused{}; // The last proposal_block brought no answer, or a refusal.
-    size_t route{}; // For the log.
+    size_t route{};
+    std::shared_ptr<Feed> frame_feed;
+    std::shared_ptr<FrameInbox> frame_inbox;
+    void publish_manifest(codec::Bytes block, codec::Bytes hashes);
     bool subscribed_to(const codec::Hash& genesis) const {
         return gossip_out && gossip_genesis == genesis;
     }

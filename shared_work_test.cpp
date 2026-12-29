@@ -1,6 +1,8 @@
 // A voter that shares executions and bodies must act like one that does neither.
 #include "block_zero.hpp"
 #include "feed.hpp"
+#include "peer.hpp"
+#include <future>
 #include "trie.hpp"
 #include "genesis.hpp"
 #include "rpc.hpp"
@@ -399,7 +401,7 @@ int main(int, char** argv) {
         try { voter.load_from(std::make_shared<Feed>(0, chain, zero.limit, 1, 1), 1); } catch (const std::invalid_argument&) { refused = true; }
         CHECK(refused);
         voter.share_executions(2);
-        auto door = std::make_shared<Feed>(0, chain, zero.limit, 2, 41, true);
+        auto door = std::make_shared<Feed>(0, chain, zero.limit, 2, 41, true, true);
         voter.load_from(door, 41);
         voter.keep_history(std::make_shared<History>(root / "history"));
         {
@@ -490,6 +492,43 @@ int main(int, char** argv) {
             const auto id = block_header(*expected)->hash;
             const auto& first_part = parts[0];
             const auto& second_part = parts[1];
+            // Send the recovered frames over an encrypted route before naming them.
+            {
+                using namespace std::chrono_literals;
+                int fd[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+                timeval timeout{3, 0};
+                for (int s : fd) {
+                    CHECK(!setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout));
+                    CHECK(!setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout));
+                }
+                NoiseIdentity caller, receiver;
+                PeerSocket source(fd[0], zero.hash), target(fd[1], zero.hash);
+                source.frame_feed = door;
+                unsigned lookups = 0;
+                source.lookup = [&](uint64_t, const Hash* hash) {
+                    ++lookups;
+                    return hash && *hash == id ? *expected : Data{};
+                };
+                target.frame_inbox = std::make_shared<FrameInbox>(1);
+                auto listening = std::async(std::launch::async, [&] {
+                    if (!target.noise(caller.public_key(), receiver, true) || !target.subscribe(1)) return false;
+                    target.deadline = std::chrono::steady_clock::now() + 3s;
+                    auto vote = target.next_publication(zero.hash);
+                    if (!vote || vote->packet != Data{1} || target.proposal_block(3, id) != *expected) return false;
+                    target.frame_inbox = std::make_shared<FrameInbox>(1);
+                    return target.proposal_block(5, id) == *expected && target.publish_vote(Data{2});
+                });
+                CHECK(source.noise(receiver.public_key(), caller) && source.subscribe(1));
+                source.deadline = std::chrono::steady_clock::now() + 150ms;
+                CHECK(!source.next_publication(zero.hash) && source.expired);
+                source.publish_manifest(*expected, hashes);
+                CHECK(source.publish_vote(Data{1}));
+                source.deadline = std::chrono::steady_clock::now() + 3s;
+                auto ack = source.next_publication(zero.hash);
+                CHECK(ack && ack->packet == Data{2} && listening.get() && lookups == 1);
+                for (int s : fd) close(s);
+            }
             FrameInbox inbox{2};
             std::vector<Hash> missing;
             auto assemble = [&] { return inbox.assemble(id, header, hashes, paid, missing); };

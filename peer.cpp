@@ -1,4 +1,5 @@
 #include "peer.hpp"
+#include "feed.hpp"
 #include "pool.hpp"
 #include "voting.hpp"
 #include <algorithm>
@@ -1089,6 +1090,8 @@ bool PeerSocket::scan_controls() {
 PeerSocket::PeerSocket(int socket, const Hash& genesis) : fd(socket), gossip_genesis(genesis) {
     std::string name = "/n42/";
     boost::algorithm::hex_lower(genesis.begin(), genesis.begin() + 4, std::back_inserter(name));
+    auto frames = name + "/feed_frames/1";
+    frame_topic.assign(frames.begin(), frames.end());
     auto blocks = name + "/block/ssz_snappy";
     block_topic.assign(blocks.begin(), blocks.end());
     auto tx = name + "/transaction_v2/ssz_snappy";
@@ -1360,6 +1363,13 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             }
             if (peer.pending_push) wake = std::min(wake, now + std::chrono::milliseconds(20));
             auto& writer = peer.gossip_writer();
+            if (!writer.id && peer.frame_feed && writer.credit && peer.unsent.empty()) {
+                if (auto part = peer.frame_feed->next_frame(peer.frame_cursor)) {
+                    writer.id = peer.gossip_out;
+                    writer.outgoing = std::make_shared<Data>(publication(peer.frame_topic, *part));
+                    writer.progress = now;
+                } else wake = std::min(wake, now + std::chrono::milliseconds(2));
+            }
             if (!writer.id && !peer.tx_out.empty()) {
                 if (peer.retry[2] == Clock::time_point{}) {
                     writer.id = peer.gossip_out;
@@ -1481,7 +1491,8 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             PeerSocket& peer = peers[index];
             if (peer.disconnected || !(sockets[index].revents & POLLOUT)) continue;
             auto slot = std::ranges::find_if(peer.inbound, ready_slot);
-            if (parallel && peer.unsent.empty() && slot != std::end(peer.inbound) && slot->by_hash && !slot->left) {
+            if (parallel && peer.unsent.empty() && slot != std::end(peer.inbound) && !slot->left &&
+                (slot->by_hash || (peer.frame_feed && slot == &peer.gossip_writer() && slot->outgoing))) {
                 auto& sender = senders[count];
                 if (!sender) sender = std::make_unique<Sender>();
                 sender->peer = &peer;
@@ -1536,6 +1547,13 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
             if (tag == 18 && packet.empty()) packet = value;
             else if (tag == 34 && topic.empty()) topic = value;
             else return {}; // No author, sequence number, signature or key.
+        }
+        if (frame_inbox && !packet.empty() && std::ranges::equal(topic, frame_topic)) {
+            fields = 0;
+            // A frame starts with an RLP byte string. A manifest is an RLP list.
+            if (packet.front() < 0xc0) frame_inbox->accept(route, packet);
+            else if (packet.size() <= 65536) manifest.assign(packet.begin(), packet.end());
+            continue;
         }
         if (transactions && std::ranges::equal(topic, tx_topic)) {
             fields = 0;
@@ -1673,11 +1691,43 @@ Data PeerStream::commit_proof() {
     return proof.kind == 2 ? std::move(proof.bytes) : Data{};
 }
 
+void PeerSocket::publish_manifest(Bytes block, Bytes hashes) {
+    if (!frame_feed || hashes.empty() || hashes.size() > 1024 * 32) return;
+    auto fields = take(block, true);
+    if (!fields || !block.empty()) return;
+    auto header = take(*fields, true);
+    if (!header || !take(*fields, true) || !take(*fields, true)) return;
+    auto data = list(*header);
+    append(data, rlp(hashes));
+    append(data, *fields); // Rewards.
+    auto frame = publication(frame_topic, list(data));
+    auto& writer = gossip_writer();
+    if (writer.id || !unsent.empty() || writer.credit < frame.size() || frame.size() > 65536) return;
+    writer.credit -= frame.size();
+    PeerStream(*this, gossip_out).write(frame);
+}
+
 Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused, Clock::time_point until,
                                 Clock::time_point last) {
     lookup_refused = false;
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
+    if (frame_inbox && !manifest.empty()) {
+        Bytes input = manifest;
+        auto fields = take(input, true);
+        if (fields && input.empty()) {
+            auto header = take(*fields, true);
+            auto hashes = take(*fields);
+            auto paid = take(*fields, true);
+            if (header && hashes && paid && fields->empty()) {
+                std::vector<Hash> missing;
+                auto body = frame_inbox->assemble(hash, list(*header), *hashes, *paid, missing);
+                if (round_timing()) node_log() << "RoundTiming frames fd=" << fd << " bytes=" << body.size()
+                                               << " missing=" << missing.size() << '\n';
+                if (!body.empty()) return body;
+            }
+        }
+    }
     PeerStream request(*this, stream);
     const PeerStream::Until limit(request, until, last);
     auto body = request.block_by_hash(*gossip_genesis, hash);

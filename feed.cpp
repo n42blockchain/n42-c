@@ -85,8 +85,8 @@ static bool receive_all(int fd, std::span<unsigned char> bytes) {
     return true;
 }
 
-Feed::Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned count, size_t room, bool prepare)
-    : chain(chain), gas_limit(gas_limit), room(room), prepare(prepare) {
+Feed::Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned count, size_t room, bool prepare, bool relay)
+    : chain(chain), gas_limit(gas_limit), room(room), prepare(prepare), relay(relay) {
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -189,6 +189,14 @@ bool Feed::decode(Frame& frame) const {
     return true;
 }
 
+std::shared_ptr<const codec::Data> Feed::next_frame(uint64_t& cursor) {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock) return {};
+    cursor = std::max(cursor, oldest);
+    if (cursor - oldest >= ready.size()) return {};
+    return ready[cursor++ - oldest];
+}
+
 void Feed::recover() {
     std::unique_lock lock(mutex);
     for (;;) {
@@ -198,10 +206,22 @@ void Feed::recover() {
         lock.unlock();
         const bool whole = decode(*frame);
         frame->bytes = {};
+        std::shared_ptr<const codec::Data> part;
+        if (relay && whole && !frame->batch.parts.empty() && frame->batch.parts.front().size() <= (1 << 20) - 128)
+            part = std::make_shared<const codec::Data>(frame->batch.parts.front());
         lock.lock();
         if (!whole) {
             frame->batch = {};
             frame->size = 0;
+        }
+        if (part) {
+            while (ready.size() >= 1024 || queued + part->size() > 64 << 20) {
+                queued -= ready.front()->size();
+                ready.pop_front();
+                ++oldest;
+            }
+            queued += part->size();
+            ready.push_back(std::move(part));
         }
         frame->ready = true;
         held -= frame->count - frame->batch.raw.size();
