@@ -1852,10 +1852,16 @@ std::optional<uint64_t> ProfileVoter::run_views(
     using namespace std::chrono;
     if (!next || !sign || peers.empty()) return {};
     auto& timer = peers.front().get();
+    // A question to a peer doesn't outlast the view.
+    auto end_view = [&](steady_clock::time_point end) {
+        timer.deadline = end;
+        for (PeerSocket& peer : peers) peer.answers_until = end;
+    };
     struct Reset {
         PeerSocket& peer;
-        ~Reset() { peer.deadline = steady_clock::time_point::max(); peer.expired = false; }
-    } reset{timer};
+        const decltype(end_view)& end;
+        ~Reset() { end(steady_clock::time_point::max()); peer.expired = false; }
+    } reset{timer, end_view};
     auto& timed_view = pace.view;
     auto& timeouts = pace.timeouts;
     uint64_t persisted_view;
@@ -1863,7 +1869,7 @@ std::optional<uint64_t> ProfileVoter::run_views(
     if (!tip || tip->view == UINT64_MAX) return {};
     auto finalized = tip->view;
     if (finalized > pace.finalized) pace = {0, finalized};
-    if (automatic && timed_view) timer.deadline = pace.deadline;
+    if (automatic && timed_view) end_view(pace.deadline);
     // AM38 item 9: resume unfinished votes, but never propose in the saved view.
     const auto proposal_floor = current ? 0 : persisted_view;
     if (!current) current = std::max(finalized + 1, proposal_floor);
@@ -1882,8 +1888,9 @@ std::optional<uint64_t> ProfileVoter::run_views(
         if (!tick) return current;
         auto arm = [&](uint64_t wait) {
             auto now = steady_clock::now();
-            pace.deadline = timer.deadline = now + milliseconds(std::min<uint64_t>(wait,
+            pace.deadline = now + milliseconds(std::min<uint64_t>(wait,
                 duration_cast<milliseconds>(steady_clock::time_point::max() - now).count()));
+            end_view(pace.deadline);
             timer.expired = false;
         };
         // A live finite run must also wait through slots longer than the socket idle timeout.

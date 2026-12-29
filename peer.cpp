@@ -128,7 +128,7 @@ bool PeerSocket::read_raw(std::span<unsigned char> bytes) {
         if (read_until != Clock::time_point::max()) {
             // The rest of a frame. Without it the record order is lost, so the connection goes.
             pollfd input{fd, POLLIN, 0};
-            auto ready = poll(&input, 1, milliseconds_to(read_until));
+            auto ready = poll(&input, 1, milliseconds_to(std::min(read_until, Clock::now() + frame_limit)));
             if (ready < 0 && errno == EINTR) continue;
             if (ready <= 0) return drop("recv");
         }
@@ -466,6 +466,13 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     return reply.write(message, true);
 }
 
+bool PeerStream::receive(std::span<unsigned char> bytes) {
+    socket.read_until = deadline == PeerSocket::Clock::time_point::max() ? last : std::max(deadline, last);
+    const bool ok = socket.receive(bytes);
+    socket.read_until = PeerSocket::Clock::time_point::max();
+    return ok;
+}
+
 bool PeerStream::next_frame(bool await_credit) {
     constexpr uint32_t window = 256 << 10;
     if (remaining || ended || failed) return !await_credit && !failed;
@@ -491,22 +498,26 @@ bool PeerStream::next_frame(bool await_credit) {
             if (socket.controls >= 128) return socket.drop("yamux-control-limit");
             return true;
         }
-        // Between frames, a late answer costs only this stream.
-        if (deadline != PeerSocket::Clock::time_point::max()) {
+        // Between frames, a late answer costs only this stream. Gossip takes only frames that are here.
+        if (id) {
+            const bool open = deadline == PeerSocket::Clock::time_point::max();
             const bool buffered = socket.offset != socket.pending.size();
             pollfd input{socket.fd, POLLIN, 0};
-            int left, ready;
+            int ready;
             do {
-                left = milliseconds_to(deadline);
-                ready = !left ? 0 : buffered ? 1 : poll(&input, 1, left);
+                const auto now = PeerSocket::Clock::now();
+                const auto end = open ? last : deadline;
+                ready = now >= end ? 0 : buffered ? 1 :
+                    poll(&input, 1, milliseconds_to(bounded ? end : std::min(end, now + PeerSocket::frame_limit)));
             } while (ready < 0 && errno == EINTR);
             if (ready <= 0) {
+                if (open || PeerSocket::Clock::now() < deadline) return socket.drop("recv");
                 abandon();
                 return false;
             }
         }
         uint32_t words[3];
-        if (!socket.receive({reinterpret_cast<unsigned char*>(words), sizeof words})) return false;
+        if (!receive({reinterpret_cast<unsigned char*>(words), sizeof words})) return false;
         auto tag = ntohl(words[0]), stream = socket.stream_id(ntohl(words[1])), value = ntohl(words[2]);
         auto kind = tag >> 16, flags = tag & 0xffff;
         if (kind == ping && !stream && flags == syn) {
@@ -521,7 +532,7 @@ bool PeerStream::next_frame(bool await_credit) {
             if (kind == data && value > window) return socket.drop("yamux-window");
             Data payload(kind == data ? value : 0);
             auto before = socket.incoming.size();
-            if (!socket.receive(payload)) return false;
+            if (!receive(payload)) return false;
             if (!socket.respond(stream, flags, payload, kind == update ? value : 0, !id))
                 return socket.drop("yamux-respond stream=" + std::to_string(ntohl(words[1])));
             if (!id && socket.incoming.size() > before) {
@@ -565,7 +576,7 @@ bool PeerStream::next_frame(bool await_credit) {
             if (kind == data) {
                 if (value > window) return socket.drop("late-window");
                 Data late(value);
-                if (!socket.receive(late)) return false;
+                if (!receive(late)) return false;
             }
             continue;
         }
@@ -591,11 +602,11 @@ bool PeerStream::next_frame(bool await_credit) {
 }
 
 bool PeerStream::read(std::span<unsigned char> bytes) {
-    if (!id) return socket.receive(bytes);
+    if (!id) return receive(bytes);
     while (!bytes.empty()) {
         if (!next_frame() || !remaining) return false;
         auto n = std::min<size_t>(remaining, bytes.size());
-        if (!socket.receive(bytes.first(n))) return false;
+        if (!receive(bytes.first(n))) return false;
         remaining -= n;
         bytes = bytes.subspan(n);
     }
@@ -1543,7 +1554,7 @@ std::optional<uint64_t> PeerStream::read_status() {
     if (code) {
         Data reason(remaining);
         remaining = 0;
-        refused = socket.receive(reason);
+        refused = receive(reason);
         return {};
     }
     auto remote = read_chunk(*this, status_size);
@@ -1574,7 +1585,7 @@ bool PeerStream::ask_status() {
 }
 
 std::optional<uint64_t> PeerStream::status(std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point last) {
-    const Until limit(*this, until, last);
+    limit(until, last);
     return echoed("/rpc/status/1/ssz_snappy") ? read_status() : std::nullopt;
 }
 
@@ -1585,7 +1596,7 @@ bool PeerStream::ask_view_proof(uint64_t view) {
 }
 
 ViewProof PeerStream::view_proof(std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point last) {
-    const Until limit(*this, until, last);
+    limit(until, last);
     if (!echoed("/rpc/view_cert/1/ssz_snappy")) return {};
     unsigned char code;
     if (!read({&code, 1})) return {};
@@ -1603,7 +1614,7 @@ ViewProof PeerStream::view_proof(std::chrono::steady_clock::time_point until, st
 }
 
 Data PeerStream::commit_proof() {
-    auto proof = ask_view_proof(0) ? view_proof() : ViewProof{};
+    auto proof = ask_view_proof(0) ? view_proof(PeerSocket::Clock::now() + PeerSocket::frame_limit) : ViewProof{};
     return proof.kind == 2 ? std::move(proof.bytes) : Data{};
 }
 
@@ -1613,7 +1624,7 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
     PeerStream request(*this, stream);
-    const PeerStream::Until limit(request, until, last);
+    request.limit(until, last);
     auto body = request.block_by_hash(*gossip_genesis, hash);
     lookup_refused = request.refused;
     if (refused) *refused = request.refused;
@@ -1688,7 +1699,7 @@ void PeerStream::abandon() {
 }
 
 bool PeerStream::request_range(uint64_t start, uint64_t count, PeerSocket::Clock::time_point until) {
-    deadline = until;
+    limit(until, {});
     if (!start || !count || count > 1024 || !negotiate("/rpc/bodies_by_range/1/ssz_snappy")) return false;
     codec::Data request(52);
     request[0] = 20;
@@ -1705,7 +1716,7 @@ codec::Data PeerStream::read_body(const codec::Hash& genesis) {
         // A reason follows the code. Leave the connection at the next frame.
         Data reason(remaining);
         remaining = 0;
-        refused = socket.receive(reason);
+        refused = receive(reason);
         return {};
     }
     if (!read(digest) || !std::equal(std::begin(digest), std::end(digest), genesis.begin())) return {};
