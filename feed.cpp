@@ -168,6 +168,10 @@ bool Feed::read(int fd) {
 
 bool Feed::decode(Frame& frame) const {
     auto left = codec::Bytes(frame.bytes).subspan(head, frame.bytes.size() - head - tail);
+    std::vector<Transaction> decoded;
+    std::vector<codec::Bytes> kept;
+    decoded.reserve(frame.count);
+    kept.reserve(frame.count);
     for (uint32_t i = 0; i < frame.count; ++i) {
         if (left.size() < 2) return false;
         const size_t size = load_little_u16(left.data());
@@ -175,13 +179,18 @@ bool Feed::decode(Frame& frame) const {
         const auto raw = left.subspan(2, size);
         left = left.subspan(2 + size);
         auto tx = decode_transaction(raw, chain, gas_limit);
-        auto sender = tx ? recover_sender(*tx) : std::nullopt;
-        if (!sender) continue;
-        frame.size += raw.size() + 5; // With the longest prefix it can get in the block.
-        frame.batch.raw.emplace_back(raw.begin(), raw.end());
-        frame.batch.senders.push_back({std::move(*tx), *sender});
+        if (!tx) continue;
+        decoded.push_back(std::move(*tx));
+        kept.push_back(raw);
     }
     if (!left.empty()) return false;
+    const auto senders = recover_senders(decoded);
+    for (size_t i = 0; i < decoded.size(); ++i) {
+        if (!senders[i]) continue;
+        frame.size += kept[i].size() + 5; // With the longest prefix it can get in the block.
+        frame.batch.raw.emplace_back(kept[i].begin(), kept[i].end());
+        frame.batch.senders.push_back({std::move(decoded[i]), *senders[i]});
+    }
     if (prepare && frame.batch.raw.size() == frame_size) {
         auto& part = frame.batch.parts.emplace_back();
         part.reserve(frame.size);

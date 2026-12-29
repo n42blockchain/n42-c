@@ -35,6 +35,8 @@ struct TransactionRules {
     bool limits = true;  // Amsterdam's on gas and init code. The EVM checks those of the others.
 };
 std::optional<Address> recover_sender(const Transaction& tx, const TransactionRules& rules = {});
+// The same for many, eight at a time where the processor can. libsecp256k1 does all that this leaves.
+std::vector<std::optional<Address>> recover_senders(std::span<const Transaction> all);
 struct Signed {
     Transaction tx;
     Address sender;

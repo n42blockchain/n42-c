@@ -1,4 +1,5 @@
 #include "transaction.hpp"
+#include "eight_keys.h"
 #include "falcon.hpp"
 #include "parallel.hpp"
 #include <algorithm>
@@ -48,6 +49,42 @@ std::optional<Address> recover_sender(const Transaction& tx, const TransactionRu
         return address_of(key);
     }
     return recover(tx.signing_hash, tx.parity, tx.r, tx.s, !rules.low_s);
+}
+
+std::vector<std::optional<Address>> recover_senders(std::span<const Transaction> all) {
+    using Multiples = uint64_t[n42_multiples][8];
+    static const auto* multiples = [] {
+        auto* out = new Multiples[1];
+        n42_generator_multiples(*out);
+        return out;
+    }();
+    static const Fee half{"0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0"};
+    std::vector<std::optional<Address>> result(all.size());
+    std::array<n42_signature, 8> lanes;
+    std::array<size_t, 8> places;
+    unsigned count = 0;
+    auto run = [&] {
+        const auto done = n42_recover_keys(*multiples, lanes.data(), count);
+        for (unsigned i = 0; i < count; ++i)
+            result[places[i]] = done >> i & 1 ? address_of(lanes[i].key) : recover_sender(all[places[i]]);
+        count = 0;
+    };
+    for (size_t i = 0; i < all.size(); ++i) {
+        const auto& tx = all[i];
+        if (tx.type == 5 || tx.parity > 1 || !tx.r || !tx.s || tx.s > half) {
+            result[i] = recover_sender(tx);
+            continue;
+        }
+        auto& lane = lanes[count] = {};
+        std::ranges::copy(tx.signing_hash, lane.hash);
+        export_bits(tx.r, lane.r + 31 - boost::multiprecision::msb(tx.r) / 8, 8);
+        export_bits(tx.s, lane.s + 31 - boost::multiprecision::msb(tx.s) / 8, 8);
+        lane.parity = tx.parity;
+        places[count++] = i;
+        if (count == lanes.size()) run();
+    }
+    if (count) run();
+    return result;
 }
 
 std::optional<Address> recover_authority(const Authorization& a) {
