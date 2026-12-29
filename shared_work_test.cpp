@@ -649,8 +649,15 @@ int main(int, char** argv) {
         ++view;
         const auto second = feed_block();
         CHECK(same(second, lists[1]) && voter.execution_count().ahead == 1 && decide(*second));
+        std::vector<Data> fourth;
+        for (unsigned char i = 10; i < senders; ++i) fourth.push_back(transaction(i, 7, Address{68}, 300'000));
+        CHECK(give(fourth) && answers(all, 0));
         const auto third = feed_block();
         CHECK(same(third, lists[2]) && voter.execution_count().ahead == 2 && decide(*third));
+        // Another leader extends the decided third block. Only the fourth batch is still pending.
+        auto other = plain.build_block(view, proof, now, {}, sign, ProfileVoter::Batch::exact);
+        CHECK(other && decide(*other));
+        CHECK(same(feed_block(), fourth));
         close(fd);
         door.reset();
         voter.keep_history({}); // Writes what is left.

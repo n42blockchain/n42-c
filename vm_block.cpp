@@ -299,6 +299,7 @@ struct ProfileVoter::Fed {
         Header after{};
     };
     std::future<Next> next{};
+    bool decided{};
 };
 
 void ProfileVoter::settle() const {
@@ -523,6 +524,7 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
         cached->block = confirmed.block;
     } else cached = std::make_shared<Confirmed>(std::move(confirmed));
     auto& current = *cached;
+    if (fed && fed->block == current.block) fed->decided = true;
     if (executions) executions->decided(current);
     // Scale the interval with live state, bounded to limit restart work.
     const auto interval = std::clamp<size_t>(current.tree.live() / 96, 32, 256);
@@ -1999,7 +2001,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         if (fed && fed->block != parent.hash) {
             if (ahead) feed->give_back(std::move(ahead->batch));
             ahead.reset();
-            feed->give_back(std::move(fed->batch));
+            if (!fed->decided) feed->give_back(std::move(fed->batch));
         }
         if (ahead && ahead->batch.raw.empty()) ahead.reset();
         fed = std::make_shared<Fed>(Fed{{}, ahead ? std::move(ahead->batch) : feed->take(feed_limit, (64 << 20) - 16384)});
