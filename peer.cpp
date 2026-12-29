@@ -41,6 +41,12 @@ void BlockSpace::shrink(size_t n) {
 
 BlockSpace::~BlockSpace() { available += bytes; }
 
+// Of a yamux frame with the bytes that belong to it, up to the largest window.
+static size_t frame_size(Bytes header) {
+    const auto n = uint32_t(header[8]) << 24 | header[9] << 16 | header[10] << 8 | header[11];
+    return 12 + (!header[0] && !header[1] && n <= 256 << 10 ? n : 0);
+}
+
 static int milliseconds_to(std::chrono::steady_clock::time_point end) {
     auto left = std::chrono::ceil<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()).count();
     return std::clamp<int64_t>(left, 0, INT_MAX);
@@ -111,6 +117,39 @@ bool PeerSocket::drain() {
     }
     if (vote_wait != Clock::time_point{} && unsent.size() < bytes.size()) vote_wait = last_write;
     return ok;
+}
+
+// Whether next_frame can read a frame without waiting. It refuses a longer one by its header.
+bool PeerSocket::frame_whole() const {
+    const auto plain = Bytes(pending).subspan(offset);
+    return plain.size() >= 12 && plain.size() >= frame_size(plain);
+}
+
+// Takes what has arrived of one frame, and waits for nothing.
+bool PeerSocket::take_frame() {
+    while (!frame_whole()) {
+        const auto have = pending.size() - offset;
+        auto& into = encrypted ? record : pending;
+        const auto old = into.size();
+        const auto n = encrypted ? missing() : (have < 12 ? 12 : frame_size(Bytes(pending).subspan(offset))) - have;
+        into.resize(old + n);
+        const auto got = recv(fd, into.data() + old, n, MSG_DONTWAIT);
+        const auto error = errno;
+        into.resize(old + std::max<ssize_t>(got, 0));
+        if (got < 0 && error == EINTR) continue;
+        if (got < 0 && (error == EAGAIN || error == EWOULDBLOCK)) {
+            if (frame_since == Clock::time_point{} && (have || !record.empty())) frame_since = Clock::now();
+            return false;
+        }
+        if (got <= 0) return drop(got ? "recv" : "eof");
+        if (encrypted && !missing()) {
+            const auto packet = std::move(record);
+            record.clear();
+            if (!open_record(Bytes(packet).subspan(2))) return false;
+        }
+    }
+    frame_since = {};
+    return true;
 }
 
 bool PeerSocket::read_raw(std::span<unsigned char> bytes) {
@@ -1418,13 +1457,13 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
     }
     auto& timer = peers.front().get();
     timer.expired = false;
-    // A vote waits only while this loop runs, not while the caller executes a block.
+    // A vote or a frame waits only while this loop runs, not while the caller executes a block.
     struct Pause {
         std::span<const std::reference_wrapper<PeerSocket>> peers;
         explicit Pause(std::span<const std::reference_wrapper<PeerSocket>> all) : peers(all) {
             for (PeerSocket& peer : peers)
-                if (peer.vote_wait != Clock::time_point{})
-                    peer.vote_wait += Clock::now() - std::max(peer.vote_wait, peer.paused);
+                for (auto* since : {&peer.vote_wait, &peer.frame_since})
+                    if (*since != Clock::time_point{}) *since += Clock::now() - std::max(*since, peer.paused);
         }
         ~Pause() { for (PeerSocket& peer : peers) peer.paused = Clock::now(); }
     } pause{peers};
@@ -1527,6 +1566,15 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                     wake = std::min(wake, due);
                 }
             }
+            if (peer.frame_since != Clock::time_point{}) {
+                auto due = peer.frame_since + PeerSocket::frame_limit;
+                if (now >= due) {
+                    peer.drop("frame-stalled");
+                    sockets[i].fd = -1;
+                    continue;
+                }
+                wake = std::min(wake, due);
+            }
             if (!peer.unsent.empty() || std::ranges::any_of(peer.inbound, ready_slot)) sockets[i].events |= POLLOUT;
             if (std::ranges::any_of(peer.inbound, &Inbound::building)) wake = std::min(wake, now + std::chrono::milliseconds(2));
             active = true;
@@ -1561,7 +1609,7 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
                 if (!accept || accept(*packet)) return packet;
                 peer.defer(std::move(*packet));
             }
-            buffered |= peer.offset < peer.pending.size();
+            buffered |= peer.frame_whole();
         }
         auto limit = timeout < 0 ? Clock::time_point::max() : idle + std::chrono::milliseconds(timeout);
         if (timer.deadline != Clock::time_point::max()) limit = timer.deadline;
@@ -1608,7 +1656,11 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         for (size_t i = 0; i < peers.size(); ++i) {
             auto index = (first_read + i) % peers.size();
             PeerSocket& peer = peers[index];
-            if (peer.disconnected || (!(sockets[index].revents & ~POLLOUT) && peer.offset == peer.pending.size())) continue;
+            if (peer.disconnected || (!(sockets[index].revents & ~POLLOUT) && !peer.frame_whole())) continue;
+            if (!peer.take_frame()) {
+                if (peer.disconnected) return {};
+                continue;
+            }
             if (!PeerStream(peer).next_frame()) return fail(peer, "yamux");
             idle = Clock::now();
             timer.next_read = index + 1;

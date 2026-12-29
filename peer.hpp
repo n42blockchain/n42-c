@@ -79,12 +79,16 @@ class PeerSocket {
     bool encrypted{}, responder{};
     codec::Hash sending{}, receiving{};
     uint64_t sent{}, received{};
-    codec::Data pending;
+    codec::Data record, pending; // A record that has begun with its length, and the plaintext.
     size_t offset{};
     bool send_raw(codec::Bytes bytes);
     bool read_raw(std::span<unsigned char> bytes);
     bool send_packet(codec::Bytes bytes);
     codec::Data read_packet();
+    size_t missing() const; // Bytes of the record, or of its length first.
+    bool open_record(codec::Bytes packet);
+    bool frame_whole() const;
+    bool take_frame();
     codec::Data identity_field, remote_key;
     codec::Data local_status;
     std::optional<codec::Hash> gossip_genesis;
@@ -98,6 +102,7 @@ class PeerSocket {
     uint32_t pending_stream{};
     size_t cursor{}, rpc_end{}, scanned{};
     using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::seconds frame_limit{5}; // For the rest of a record or frame that has begun.
     Clock::time_point retry[3]{}; // Consensus, decisions, transactions. Zero means active.
     bool graft(bool subscribe, Clock::time_point now);
     bool scan_controls();
@@ -116,7 +121,7 @@ class PeerSocket {
         int64_t first{}, last{}, wait{}, decrypt{}, unpack{};
     };
     std::optional<BodyRead> reading;
-    Clock::time_point last_write = Clock::now(), vote_wait{}, paused{}, read_until = Clock::time_point::max();
+    Clock::time_point last_write = Clock::now(), vote_wait{}, frame_since{}, paused{}, read_until = Clock::time_point::max();
     bool drain();
     // One frame, while a vote or other work waits. A peer that sends half a frame is dropped, and holds nothing up.
     void read_beside();
