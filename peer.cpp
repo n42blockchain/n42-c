@@ -552,16 +552,17 @@ bool PeerStream::next_frame(bool await_credit) {
         if (!(stream & 1)) {
             if (kind == data && value > window) return socket.drop("yamux-window");
             Data payload(kind == data ? value : 0);
-            auto before = socket.incoming.size();
             if (!socket.receive(payload)) return false;
             if (!socket.respond(stream, flags, payload, kind == update ? value : 0, !id))
                 return socket.drop("yamux-respond stream=" + std::to_string(ntohl(words[1])));
-            if (!id && socket.incoming.size() > before) {
+            // A relayed frame can be consumed immediately without growing incoming.
+            const bool gossip = stream == socket.gossip_in && !payload.empty();
+            if (!id && gossip) {
                 socket.controls = socket.pushes = 0;
                 return true;
             }
             // Interleaved gossip and block bodies share a data frame budget, separate from controls.
-            if ((kind == update && value) || socket.incoming.size() > before ||
+            if ((kind == update && value) || gossip ||
                 (!payload.empty() && std::ranges::any_of(socket.inbound, [&](const auto& slot) {
                     return slot.id == stream && slot.push;
                 }))) {
@@ -1073,6 +1074,19 @@ bool PeerSocket::scan_controls() {
         if (!n) return partial;
         if (pos + n > incoming.size()) break;
         Bytes rpc = Bytes(incoming).subspan(pos, n);
+        // The relay sends one frame per RPC. Drain it into the bounded route cache even
+        // while another stream owns the reader. Leave manifests and votes in wire order.
+        if (frame_inbox) {
+            Bytes rest = rpc, message, packet, topic;
+            unsigned char tag;
+            if (take_field(rest, tag, message) && tag == 18 && rest.empty() &&
+                take_field(message, tag, packet) && tag == 18 && !packet.empty() && packet.front() < 0xc0 &&
+                take_field(message, tag, topic) && tag == 34 && message.empty() && std::ranges::equal(topic, frame_topic) &&
+                frame_inbox->accept(route, packet)) {
+                incoming.erase(incoming.begin() + scanned, incoming.begin() + pos + n);
+                continue;
+            }
+        }
         while (!rpc.empty()) {
             unsigned char tag;
             Bytes control;

@@ -1,4 +1,5 @@
 #include "peer.hpp"
+#include "feed.hpp"
 #include "peer_test_chunk.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -562,6 +563,39 @@ static int turns() {
 
 namespace n42 {
 struct TransferTest {
+    static int relay_during_request() {
+        const auto topic = "/n42/07070707/feed_frames/1";
+        Data part;
+        for (int i = 0; i < 500; ++i) add(part, rlp(Data(1500, 1)));
+        const auto vote = publication(votes, Data{3});
+        for (bool relay : {true, false}) {
+            Link link;
+            auto& peer = *link.node;
+            if (relay) peer.frame_inbox = std::make_shared<FrameInbox>(1);
+            // A body RPC is reading the socket. Consensus has not consumed the earlier vote.
+            CHECK(peer.respond(2, 0, vote, 0, false));
+            bool ok = true;
+            for (int i = 0; i < 4 && ok; ++i) {
+                part.back() = i;
+                auto packet = publication(topic, part);
+                for (Bytes rest = packet; !rest.empty();) {
+                    auto n = std::min<size_t>(rest.size(), 16384);
+                    if (!(ok = peer.respond(2, 0, rest.first(n), 0, false))) break;
+                    rest = rest.subspan(n);
+                }
+            }
+            if (!relay) {
+                CHECK(!ok && peer.disconnected);
+                continue;
+            }
+            CHECK(ok && peer.incoming == vote);
+            bool incomplete = false;
+            auto read = peer.read_publication(incomplete);
+            CHECK(read && read->packet == Data{3});
+        }
+        return 0;
+    }
+
     static int parallel_replies() {
         Link links[6];
         std::vector<std::reference_wrapper<PeerSocket>> peers;
@@ -755,6 +789,7 @@ static int transfer_budget() {
 
 int main() {
     CHECK(!stream_credit());
+    CHECK(!TransferTest::relay_during_request());
     CHECK(!TransferTest::parallel_replies());
     CHECK(!TransferTest::timed_reply());
     CHECK(!TransferTest::lookup_during_push());
