@@ -168,7 +168,6 @@ static bool threads() {
     return true;
 }
 
-// A copy shortens the list of nodes while blocks go on.
 // Each root is asked for before and after each change, and compared with a tree that took the same batches and never gave one.
 static bool kept_roots() {
     std::vector<StateTree::Batch> taken;
@@ -239,6 +238,7 @@ static bool kept_roots() {
     return same(*again) && !bytes.empty();
 }
 
+// A copy shortens the list of nodes while blocks go on.
 static bool lending() {
     StateTree state(true), plain(true);
     StateTree::Batch live;
