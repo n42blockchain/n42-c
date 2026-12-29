@@ -93,7 +93,8 @@ void StateTree::freeze() {
 
 // A branch goes on from states that are committed one after another. A fork adds only leaves, one for each slot.
 void StateTree::drop_committed(const StateTree& target) {
-    const auto count = std::atomic_ref(target.next).load(); // The target may be taking over an older fork.
+    // Apple libc++ cannot load through atomic_ref<const size_t>.
+    const auto count = std::atomic_ref(const_cast<size_t&>(target.next)).load(); // The target may be taking over an older fork.
     if (!proof || count <= proven) return;
     proof->erase(proof->begin(), proof->begin() + std::min(count - proven, proof->size()));
     proven = count;
