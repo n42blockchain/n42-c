@@ -1,6 +1,7 @@
 #include "accounts.hpp"
 #include "journal.hpp"
 #include "allocation.hpp"
+#include <latch>
 #include <thread>
 #include <fstream>
 #include <iostream>
@@ -151,10 +152,23 @@ int main(int argc, char** argv) {
             auto after_tree = trees[1], alone_tree = trees[1];
             run(alone, alone_tree);
             {
-                std::jthread running([&] { run(after, after_tree); });
+                // In every other round the trees alone, so that no lock of the accounts puts them in an order.
+                const auto leaves = ordered_changes(blocks[1], alone, 4);
+                std::latch both(2);
+                std::jthread running([&] {
+                    both.arrive_and_wait();
+                    if (round % 2) after_tree.apply_ordered(leaves, 4);
+                    else run(after, after_tree);
+                });
+                both.arrive_and_wait();
                 for (unsigned i = 0; i < 2; ++i) {
                     trees[i].commit_to(slots, 2, true);
-                    blocks[i].commit_to(accounts, 2, true);
+                    if (round % 2 == 0) blocks[i].commit_to(accounts, 2, true);
+                }
+                if (round % 2) {
+                    running.join();
+                    after = alone;
+                    for (auto& block : blocks) block.commit_to(accounts, 2, true);
                 }
             }
             accounts.cut();
