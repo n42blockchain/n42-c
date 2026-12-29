@@ -73,6 +73,11 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     };
     const BlockRules rules{.osaka = h.time < forks.amsterdam, .falcon = true};
     if (h.time < forks.osaka) return fail(h, "its time is before osakaTime");
+    std::optional<ExecutionTeam> team;
+    if (chain == 1220 && threads > 1 && !ExecutionTeam::current) {
+        const auto* enabled = std::getenv("N42_EXEC_TEAM");
+        if (enabled && std::string_view(enabled) == "1") team.emplace(threads);
+    }
     auto staged = accounts;
     if (!run_system_calls(staged, h, chain, nullptr, {}, rules)) return fail(h, "pre-transaction system call");
     std::vector<Account*> places;

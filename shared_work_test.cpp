@@ -3,6 +3,7 @@
 #include "checkpoint.hpp"
 #include "feed.hpp"
 #include "peer.hpp"
+#include "parallel.hpp"
 #include <future>
 #include "trie.hpp"
 #include "genesis.hpp"
@@ -14,6 +15,7 @@
 #include "vm_block.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <barrier>
 #include <blst.h>
 #include <boost/algorithm/hex.hpp>
 #include <boost/json.hpp>
@@ -45,6 +47,30 @@ static size_t bodies(const fs::path& dir) {
 }
 
 int main(int, char** argv) {
+    {
+        ExecutionTeam team(4);
+        std::barrier meet(4);
+        std::atomic<unsigned> started{};
+        const auto caller = std::this_thread::get_id();
+        for (int step = 0; step < 4; ++step) {
+            bool caught = false;
+            try {
+                in_parallel(4, 1, 4, [&](size_t, size_t) {
+                    static thread_local const auto id = ++started;
+                    const auto here = std::this_thread::get_id();
+                    meet.arrive_and_wait();
+                    if (id > 4) throw std::logic_error("worker replaced");
+                    if (step == 1 && here != caller) throw std::runtime_error("worker");
+                    if (step == 3 && here == caller) throw std::runtime_error("caller");
+                    in_parallel(8, 1, 4, [&](size_t, size_t) {
+                        if (std::this_thread::get_id() != here) throw std::logic_error("nested worker");
+                    });
+                });
+            } catch (const std::runtime_error&) { caught = true; }
+            CHECK(caught == (step == 1 || step == 3) && started == 4);
+        }
+    }
+    CHECK(!ExecutionTeam::current);
     std::ifstream input(argv[1]);
     auto genesis = boost::json::parse(input).as_object();
     constexpr uint64_t chain = 1220;
