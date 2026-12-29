@@ -28,7 +28,7 @@ struct SharedWork {
     unsigned threads;
     std::function<bool(codec::Bytes)> checked; // These exact block bytes passed before. The visitor gets no body then.
     std::vector<Signed> senders; // Of the body that the visitor gets.
-    bool unexecuted{}; // Leave the senders out.
+    bool unexecuted{}; // Leave out senders and, with frame roots, the transaction copies.
 };
 
 // With a verified checkpoint, the first body must match its certified header.
