@@ -354,7 +354,13 @@
                         const bool visible = at == writes && fault != JournalFault::full && fault != JournalFault::file_sync;
                         const auto height = range ? 3 : 1;
                         const auto& head = range ? tip_id : first_hash;
-                        CHECK(member.height() == (visible ? height : 0));
+                        const auto wanted = visible ? height : 0;
+                        const auto found = member.height();
+                        if (found != wanted) {
+                            std::cerr << "range=" << range << " at=" << at << " fault=" << static_cast<int>(fault)
+                                      << " wanted=" << wanted << " found=" << (found ? std::to_string(*found) : "none") << '\n';
+                            return 1;
+                        }
                         CHECK(open().recover().value().block == (visible ? head : zero.hash));
                         CHECK(!open().reserve(tip, 12, 12, old_qc, proposal, zero.time + 24));
                         CHECK(!open().reserve_commit(12, tip_qc, tip));
