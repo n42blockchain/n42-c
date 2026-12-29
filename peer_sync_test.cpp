@@ -418,7 +418,25 @@ int main(int argc, char** argv) {
     char directory[] = "/tmp/n42-peer-XXXXXX";
     store = mkdtemp(directory);
     if (!store) return 1;
-    auto ok = restart();
+    // The header after the head may never carry its certificate. A setting that was saved in time still holds after a restart.
+    auto again = [&] {
+        range = "6:0x1bc690862bb9e7ef6662157371ecb02e951ce443301f9835a6849795f8e3924b:6:7";
+        head = "6:0x1bc690862bb9e7ef6662157371ecb02e951ce443301f9835a6849795f8e3924b";
+        success = "{\"importedHeight\":5,\"checkedTransactions\":2}\n";
+        stored_reply = Bytes(answer).first(last);
+        if (!run(0, 0, true)) return false;
+        success = "{\"importedHeight\":5,\"checkedTransactions\":0}\n";
+        stored_reply = Bytes(answer).first(last).subspan(sixth);
+        const bool ok = run(0, 0, true);
+        range = nullptr;
+        return ok;
+    };
+    auto ok = again();
+    std::filesystem::remove_all(directory);
+    if (!ok) return 1;
+    std::filesystem::create_directory(directory);
+    head = trusted;
+    ok = restart();
     std::filesystem::remove_all(directory);
     if (!ok) return 1;
     store = nullptr;

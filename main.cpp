@@ -968,8 +968,9 @@ static int run(int argc, char** argv) try {
             if (!saved || !std::ranges::equal(saved->hash, pin)) return 1;
         }
     }
-    // An old history can end before the header carrying the configured commit.
-    bool pending = n42::void_views && headers.size() >= n42::void_views->number && !n42::void_views->certified;
+    // An old history can end before the header carrying the configured commit. A setting that is saved already holds.
+    bool pending = n42::void_views && headers.size() >= n42::void_views->number && !n42::void_views->certified &&
+                   !std::filesystem::exists(store / "void-views");
     if (sync && !n42::save_void_views(pending ? std::filesystem::path{} : store)) return 1;
 
 #endif
