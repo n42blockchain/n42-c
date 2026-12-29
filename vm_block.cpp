@@ -1575,6 +1575,11 @@ std::optional<Data> ProfileVoter::collect_peers(std::span<const std::reference_w
     return std::move(result->packet);
 }
 
+static bool fast_qc(uint64_t chain) {
+    const auto* enabled = std::getenv("N42_FAST_QC");
+    return chain == 1220 && enabled && std::string_view(enabled) == "1";
+}
+
 std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<const std::reference_wrapper<PeerSocket>> peers,
     Bytes local_vote, Bytes block, uint64_t finalized, RoundCheck* check) const {
     const auto quorum = quorum_size(keys.size());
@@ -1596,7 +1601,25 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
     const auto view = boost::endian::load_little_u64(votes.front().data() + 5);
     Data locked;
     std::optional<uint64_t> highest;
-    while (votes.size() < quorum) {
+    const bool fast = fast_qc(local.chain_id);
+    for (;;) {
+        if (votes.size() == quorum) {
+            size_t checked = 0;
+            if (fast) certificate = collect_votes(votes);
+            if (!certificate) certificate = collect_votes(votes, &checked);
+            if (certificate) {
+                source = nullptr;
+                break;
+            }
+            if (!checked || checked >= origins.size()) return {};
+            drop_route(origins[checked]);
+            if (!fast) return {};
+            positions[boost::endian::load_little_u32(votes[checked].data() + 49)] = quorum;
+            votes.erase(votes.begin() + checked);
+            origins.erase(origins.begin() + checked);
+            for (auto& pos : positions) if (pos > checked && pos < quorum) --pos;
+            continue;
+        }
         bool proof_packet = false;
         uint64_t timeout_view = 0;
         auto packet = next_consensus(peers, local, view, finalized, keys.size(), [&](Bytes bare, bool) {
@@ -1711,15 +1734,8 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
         votes.push_back(std::move(vote));
     }
     Data decisions;
-    const bool from_peer = certificate.has_value();
-    if (!certificate) {
-        size_t checked = 0;
-        certificate = collect_votes(votes, &checked);
-        if (!certificate) return drop_route(checked < origins.size() ? origins[checked] : nullptr);
-        source = nullptr;
-    }
     auto active = view;
-    if (from_peer || certificate->front() == 7) {
+    if (source || certificate->front() == 7) {
         using namespace boost::endian;
         Bytes bare = *certificate, qc;
         auto input = bare.subspan(49);
@@ -1785,6 +1801,7 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes, siz
     store_little_u32(qc.data() + 144, qc.size() - 148);
     store_little_u16(qc.data() + 148, keys.size());
     blst_p2 aggregate{};
+    const bool joined = !checked && fast_qc(local.chain_id);
     for (Bytes vote : votes) {
         if (!is_vote(vote) || !same_round(first, vote) || refuses_message(vote)) return {};
         auto index = load_little_u32(vote.data() + 49);
@@ -1800,8 +1817,9 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes, siz
         auto& bits = qc[150 + index / 8];
         auto bit = 1u << (index % 8);
         if (bits & bit) return {};
-        const auto start = round_timing() ? round_ns() : 0;
-        const bool valid = verify_bls_signature(keys[index], message, signature);
+        if (signature.size() != 96) return {};
+        const auto start = !joined && round_timing() ? round_ns() : 0;
+        const bool valid = joined || verify_bls_signature(keys[index], message, signature);
         if (start) {
             const auto end = round_ns();
             node_log() << "RoundTiming verify view=" << view << " phase=" << (phase == VotePhase::prepare ? "prepare" : "commit")

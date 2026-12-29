@@ -410,6 +410,8 @@ The local four-seat `profile_voting` test launches two CLI processes on fresh sc
 
 For U1-H speed tests on chain 1220 only, use `--vote-header` on the voting seats. It is off by default. With the frame-root workload use `--share-executions 4 --vote-header --frame-root` on each voter and keep the executing leader unchanged. Use fresh directories for the header voters. Do not combine this mode with `--vote-unexecuted`, `--frame-relay`, `--feed`, `--history` or `--rpc-port`.
 
+On chain 1220, `N42_FAST_QC=1` checks the aggregate prepare or commit certificate first. If verification fails, the collector checks individual votes, drops the route of a bad vote and continues collecting in the same round. This is off by default.
+
 On chain 1220, set `N42_PUSH_HEADER=1` on the leader and header voters to include the sealed header in the same gossip RPC as the proposal. It is off by default. Only header voters subscribe. Each connection keeps one header and uses the normal lookup on a miss. Vote checks and durable writes are unchanged.
 
 Header voters use `/rpc/test_headers/1` for both hash and range requests. They check header links, time, leader, seal, evidence, reward commitment, proposal signatures and quorum proofs. They sync vote records and keep headers inline for restart. They cannot verify transaction availability, transaction roots against bodies or execution results. They cannot propose. Restart these directories with the same switch. Replay the executing leader's chain to verify the workload. With `N42_ROUND_TIMING=1`, `RoundTiming header` reports the header transfer.

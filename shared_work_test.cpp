@@ -64,13 +64,13 @@ int main(int, char** argv) {
         keys.push_back(key);
         if (!i) own = key;
     }
-    auto sign_by = [&](Bytes message, int count) {
+    auto sign_by = [&](Bytes message, int count, int first = 0) {
         static constexpr unsigned char dst[] = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
         blst_p2 hash, sum{};
         blst_hash_to_g2(&hash, message.data(), message.size(), dst, sizeof dst - 1, nullptr, 0);
         for (int i = 0; i < count; ++i) {
             blst_p2 one;
-            blst_sign_pk_in_g1(&one, &hash, &signers[i]);
+            blst_sign_pk_in_g1(&one, &hash, &signers[first + i]);
             blst_p2_add_or_double(&sum, &sum, &one);
         }
         Data out(96);
@@ -167,6 +167,50 @@ int main(int, char** argv) {
     };
     CHECK(!plain.execution_count().blocks);
 
+    // Bad shares cost the sending route. Later good shares still form the same certificate.
+    {
+        auto vote = [&](unsigned char i, Hash hash) {
+            Data bare(157);
+            bare[0] = 2;
+            bare[1] = 152;
+            bare[5] = 1;
+            bare[13] = 32;
+            std::ranges::copy(hash, bare.begin() + 17);
+            bare[49] = i;
+            bare[53] = 96;
+            auto sig = sign_by(vote_message(VotePhase::prepare, chain, zero.hash, 1, hash), 1, i);
+            std::ranges::copy(sig, bare.begin() + 57);
+            return encode_consensus_gossip(bare);
+        };
+        std::array good{vote(0, zero.hash), vote(1, zero.hash), vote(2, zero.hash)};
+        CHECK(!unsetenv("N42_FAST_QC"));
+        auto expected = plain.collect_gossip(good);
+        CHECK(expected && !setenv("N42_FAST_QC", "1", 1));
+        for (unsigned bad = 0; bad <= 2; ++bad) {
+            int a[2], b[2];
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, a) && !socketpair(AF_UNIX, SOCK_STREAM, 0, b));
+            PeerSocket x(a[0], zero.hash), y(a[1], zero.hash), u(b[0], zero.hash), v(b[1], zero.hash);
+            std::array routes{std::ref(x), std::ref(y), std::ref(u), std::ref(v)};
+            for (auto i : {0, 2}) {
+                NoiseIdentity caller, receiver;
+                auto sub = std::async(std::launch::async, [&] { return routes[i].get().noise(caller.public_key(), receiver, true) && routes[i].get().subscribe(1); });
+                CHECK(routes[i + 1].get().noise(receiver.public_key(), caller) && routes[i + 1].get().subscribe(1) && sub.get());
+            }
+            x.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            for (unsigned i = 0; i < bad; ++i) {
+                auto wrong = decode_consensus_gossip(good[0]);
+                wrong[49] = bad == 1 ? 3 : i + 1;
+                PeerSocket::Publication{encode_consensus_gossip(wrong), false, routes[i]}.retain();
+            }
+            PeerSocket::Publication{good[1], false, u}.retain();
+            PeerSocket::Publication{vote(3, Hash{1}), false, u}.retain();
+            PeerSocket::Publication{good[2], false, v}.retain();
+            CHECK(plain.collect_peers(routes, good[0]) == expected);
+            CHECK(x.disconnected == (bad > 0) && y.disconnected == (bad > 1) && !u.disconnected && !v.disconnected);
+            for (int fd : {a[0], a[1], b[0], b[1]}) close(fd);
+        }
+        CHECK(!unsetenv("N42_FAST_QC"));
+    }
     auto certificate = [&](VotePhase phase, const Hash& block, uint64_t view) {
         Data qc(151);
         qc[0] = view;
