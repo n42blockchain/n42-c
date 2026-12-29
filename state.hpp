@@ -31,6 +31,7 @@ class StateTree {
 
 public:
     // A block supplies its final value per key. nullopt deletes that key.
+    using Leaves = std::vector<std::pair<codec::Hash, std::optional<codec::Data>>>;
     using Batch = std::map<codec::Hash, std::optional<codec::Data>>;
     StateTree() = default;
     explicit StateTree(bool track) { if (track) proof.emplace(); }
@@ -51,6 +52,8 @@ public:
     };
     static codec::Hash key(std::span<const unsigned char> name);
     // The result does not depend on the number of threads.
+    // As for apply, with distinct keys already in ascending order.
+    void apply_ordered(const Leaves& batch, unsigned threads);
     void apply(const Batch& batch, unsigned threads = 1);
     // Only the latest reversible batch can be rolled back. An ordinary apply commits the history.
     [[nodiscard]] Undo apply_reversible(const Batch& batch);
@@ -60,7 +63,7 @@ public:
     size_t live() const { return active.size(); }
 
 private:
-    void write(const Batch& batch, Undo* undo, unsigned threads);
+    void write(const auto& batch, Undo* undo, unsigned threads);
     void drop_committed(const StateTree& target);
     void push_live(std::span<const codec::Hash> leaves, unsigned threads);
     void push(Node node);

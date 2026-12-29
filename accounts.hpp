@@ -192,6 +192,7 @@ public:
 };
 std::optional<Accounts> read_accounts(const boost::json::object& alloc);
 boost::json::object write_accounts(const Accounts& accounts);
+StateTree::Leaves ordered_changes(const Accounts& before, const Accounts& after, unsigned threads);
 StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned threads = 1);
 // When `after` is a fork, only the accounts it has loaded are compared, and `before` may be what it is a fork of.
 // With `empties`, an empty account is something other than none.

@@ -1,5 +1,7 @@
 #include "transfer.hpp"
 #include "gas.hpp"
+#include "parallel.hpp"
+#include <unordered_map>
 #include <algorithm>
 
 namespace n42 {
@@ -82,5 +84,67 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     }
     if (cost->tip) credit(accounts[h.maker], cost->tip * paid);
     return receipt;
+}
+
+bool execute_transfers(Accounts& accounts, TransferGas& gas, const Header& h, std::span<const Signed> txs,
+                       std::span<Account* const> places, unsigned threads, std::vector<Receipt>& receipts, bool osaka) {
+    constexpr uint64_t paid = 21'000;
+    if (txs.empty() || places.size() != 2 * txs.size() || txs.size() > h.limit / paid) return false;
+    struct Shard {
+        std::vector<size_t> sends, receives;
+        std::unordered_map<Account*, Account> payers;
+        Fee tips{};
+        bool valid{};
+    };
+    std::array<Shard, 256> shards;
+    for (size_t i = 0; i < txs.size(); ++i) {
+        const auto& [tx, from] = txs[i];
+        if (tx.type != 2 || tx.gas != paid || !tx.to || !tx.value || from == h.maker ||
+            !places[2 * i] || !places[2 * i + 1]) return false;
+        shards[from.front()].sends.push_back(i);
+        shards[tx.to->front()].receives.push_back(i);
+    }
+    receipts.resize(txs.size());
+    in_parallel(shards.size(), 1, threads, [&](size_t at, size_t) {
+        auto& shard = shards[at];
+        Accounts fees;
+        Account sink;
+        sink.balance = 1; // All actual recipients must already exist.
+        for (auto i : shard.sends) {
+            auto* source = places[2 * i];
+            auto [it, inserted] = shard.payers.try_emplace(source);
+            if (inserted) {
+                if (!source->code.empty()) return;
+                it->second.nonce = source->nonce;
+                it->second.balance = source->balance;
+            }
+            TransferGas one;
+            auto receipt = execute_transfer(fees, one, h, txs[i], &it->second, &sink, osaka);
+            if (!receipt || !receipt->success || one.paid != paid || one.regular != paid || one.state) return;
+            receipt->cumulative_gas = (i + 1) * paid;
+            receipts[i] = std::move(*receipt);
+        }
+        for (auto i : shard.receives) {
+            auto* target = places[2 * i + 1];
+            if (target->empty() || !target->code.empty() || shard.payers.contains(target)) return;
+        }
+        if (const auto* maker = fees.peek(h.maker)) shard.tips = maker->balance;
+        shard.valid = true;
+    });
+    if (!std::ranges::all_of(shards, &Shard::valid)) {
+        receipts.clear();
+        return false;
+    }
+    // No recipient funds a payer. Each account is written by just one shard.
+    in_parallel(shards.size(), 1, threads, [&](size_t at, size_t) {
+        for (const auto& [source, after] : shards[at].payers) {
+            source->nonce = after.nonce;
+            source->balance = after.balance;
+        }
+        for (auto i : shards[at].receives) credit(*places[2 * i + 1], txs[i].tx.value);
+    });
+    for (const auto& shard : shards) if (shard.tips) credit(accounts[h.maker], shard.tips);
+    gas = {txs.size() * paid, txs.size() * paid, 0};
+    return true;
 }
 }

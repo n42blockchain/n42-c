@@ -4,12 +4,76 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <random>
 
 using namespace n42;
 using namespace n42::codec;
 
+static bool compare_transfers(size_t n, bool osaka) {
+    Header h{};
+    h.limit = 21'000 * n;
+    h.fee = 5;
+    h.maker = Address{250};
+    std::mt19937 rng(n);
+    Accounts initial;
+    std::vector<Signed> txs(n);
+    std::vector<Address> keys;
+    std::array<uint64_t, 32> nonces{};
+    for (auto& [tx, sender] : txs) {
+        const auto i = rng() % nonces.size();
+        sender = Address{static_cast<unsigned char>(i + 1)};
+        tx.to = Address{static_cast<unsigned char>(100 + rng() % 50)};
+        tx.type = 2;
+        tx.value = 1 + rng() % 100;
+        tx.gas = 21'000;
+        tx.tip = rng() % 6;
+        tx.fee = 9;
+        tx.nonce = nonces[i]++;
+        initial[sender].balance = 1'000'000'000;
+        initial[*tx.to].balance = 1;
+        keys.push_back(sender);
+        keys.push_back(*tx.to);
+    }
+    auto serial = initial.fork(), parallel = initial.fork();
+    auto places = parallel.load(keys, 4);
+    TransferGas gas, expected;
+    std::vector<Receipt> receipts, reference;
+    for (const auto& one : txs) {
+        auto receipt = execute_transfer(serial, expected, h, one, nullptr, nullptr, osaka);
+        if (!receipt) return false;
+        reference.push_back(std::move(*receipt));
+    }
+    auto& last = txs.back().tx;
+    const auto original = last;
+    auto* recipient = places.back();
+    for (int i = 0; i < 7; ++i) {
+        if (i == 0) ++last.nonce;
+        if (i == 1) last.type = 4;
+        if (i == 2) last.value = 2'000'000'000;
+        if (i == 3) {
+            last.to = txs.front().sender;
+            places.back() = places.front();
+        }
+        if (i == 4) recipient->code = {0};
+        if (i == 5) places.back() = nullptr;
+        if (i == 6) --h.limit;
+        if (execute_transfers(parallel, gas, h, txs, places, 4, receipts, osaka)) return false;
+        if (i == 6) ++h.limit;
+        recipient->code = {};
+        if (!receipts.empty() || gas.paid || !changes(initial.fork(), parallel).empty()) return false;
+        last = original;
+        places.back() = recipient;
+    }
+    return execute_transfers(parallel, gas, h, txs, places, 4, receipts, osaka) &&
+        gas.paid == expected.paid && gas.regular == expected.regular && gas.state == expected.state &&
+        receipts_root(receipts) == receipts_root(reference) && logs_bloom(receipts) == logs_bloom(reference) &&
+        changes(initial.fork(), serial) == changes(initial.fork(), parallel);
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return 1;
+    for (size_t n : {127, 128, 129, 255, 256, 257, 1025})
+        if (!compare_transfers(n, false) || !compare_transfers(n, true)) return 1;
     std::string dir(argv[1]);
     std::ifstream genesis(dir + "/genesis/logs.json"), blocks(dir + "/execute-blocks.txt");
     auto accounts = read_accounts(boost::json::parse(genesis).at("alloc").as_object()).value();

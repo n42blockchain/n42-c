@@ -24,6 +24,34 @@ int main(int argc, char** argv) {
     auto accounts = read_accounts(boost::json::parse(genesis).at("alloc").as_object());
     if (!accounts || !changes(*accounts, *accounts).empty()) return 1;
 
+    // Compare the ordered batch with independent map updates across twig and RLP boundaries.
+    {
+        Accounts before;
+        StateTree flat, mapped;
+        for (size_t n : {127, 128, 129, 255, 256, 257, 2047, 2048, 2049, 8193, 0}) {
+            Accounts after;
+            for (size_t i = 0; i < n; ++i) {
+                Address address;
+                std::copy_n(keccak(rlp(i)).begin(), address.size(), address.begin());
+                auto& a = after[address];
+                if (i % 31 == 0) a.storage[{}] = keccak(rlp(n));
+                a.balance = i + n;
+            }
+            auto ordered = ordered_changes(before, after, 4);
+            auto batch = changes(before, after);
+            if (ordered.size() != batch.size()) return 1;
+            auto it = batch.begin();
+            for (const auto& [key, value] : ordered) {
+                if (it->first != key || it->second != value) return 1;
+                ++it;
+            }
+            flat.apply_ordered(ordered, 4);
+            mapped.apply(batch);
+            if (flat.root() != mapped.root() || flat.slots() != mapped.slots()) return 1;
+            before = std::move(after);
+        }
+    }
+
     Accounts before;
     StateTree tree;
     std::string root;

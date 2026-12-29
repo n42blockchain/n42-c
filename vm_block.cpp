@@ -86,7 +86,9 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     }
     result.receipts.reserve(raw.size());
     TransferGas gas;
-    for (const auto& bytes : raw) {
+    const bool parallel = !places.empty() && raw.size() >= 512 &&
+        execute_transfers(staged, gas, h, senders, places, threads, result.receipts, rules.osaka);
+    if (!parallel) for (const auto& bytes : raw) {
         const auto* known = senders.empty() ? nullptr : &senders[&bytes - raw.data()];
         auto* const* place = places.empty() ? nullptr : &places[2 * (&bytes - raw.data())];
         auto receipt = known ? execute_transfer(staged, gas, h, *known, place ? place[0] : nullptr, place ? place[1] : nullptr, rules.osaka)
@@ -120,15 +122,16 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         receipts = std::async(std::launch::async, [&] { return receipts_root(result.receipts, threads); });
         bloom = std::async(std::launch::async, [&] { return logs_bloom(result.receipts, threads); });
     }
-    auto writes = changes(accounts, staged, threads);
     if (child) {
+        auto writes = changes(accounts, staged, threads);
         auto undo = state.apply_reversible(writes);
         if (child->state_root != state.root()) {
             if (!state.rollback(std::move(undo))) throw std::logic_error("state rollback failed");
             return fail(*child, "state root mismatch");
         }
         if (journal) codec::append(*journal, encode_batch(writes));
-    } else state.apply(writes, threads);
+    } else if (threads > 1) state.apply_ordered(ordered_changes(accounts, staged, threads), threads);
+    else state.apply(changes(accounts, staged));
     if (next) {
         next->state_root = state.root(threads);
         next->used = result.used;
