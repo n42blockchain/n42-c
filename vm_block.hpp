@@ -35,6 +35,9 @@ struct ReplayVM {
 
 // Serialized local voting on direct successors of the durable committed tip.
 class ProfileVoter {
+public:
+    size_t range_limit = 256 << 20; // Of the blocks that one answer brings, and one more.
+private:
     RoundOne local;
     Pool* pending_pool;
     struct Queries;

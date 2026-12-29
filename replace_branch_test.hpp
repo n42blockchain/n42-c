@@ -301,14 +301,15 @@
             const auto committed = cert(VotePhase::commit, 12, tip_id);
             secret = keys[1];
             const auto proposal = sign(vote_message(VotePhase::proposal, 7742, zero.hash, 12, tip_id));
-            auto publish = [&](const RoundOne& member, bool range) {
+            auto publish = [&](const RoundOne& member, bool range, Bytes cut = {}) {
                 ProfileVoter voter(member, chain);
+                if (!cut.empty()) voter.range_limit = 1;
                 if (!range) return voter.enter_commit(15, late, first) == 15;
                 int link[2];
                 if (socketpair(AF_UNIX, SOCK_STREAM, 0, link)) return false;
                 PeerSocket client(link[0], zero.hash), remote(link[1]);
                 Data bodies, answer{0}, proof(37);
-                for (Bytes block : {Bytes(first), Bytes(old), Bytes(tip)}) {
+                for (Bytes block : {Bytes(first), cut.empty() ? Bytes(old) : cut, Bytes(tip)}) {
                     bodies.push_back(0);
                     append(bodies, Bytes(zero.hash).first(4));
                     chunk(bodies, block);
@@ -324,10 +325,23 @@
                 uint32_t stream = 5;
                 bool ok = reply(7, "/rpc/bodies_by_range/1/ssz_snappy", bodies) &&
                           reply(9, "/rpc/view_cert/1/ssz_snappy", answer) && voter.catch_up(client, stream, 3);
+                if (client.disconnected) ok = !cut.empty(); // A cut keeps the connection.
                 close(link[0]);
                 close(link[1]);
                 return ok;
             };
+            {
+                // An answer that is too large is cut after two blocks. The second one certifies the first, which stays.
+                auto maker = seat(1, "cut-maker"), member = seat(2, "cut");
+                CHECK(fs::create_directory(maker.directory) && maker.initialize({}));
+                CHECK(ProfileVoter(maker, chain).enter_commit(10, late, first) == 10);
+                secret = keys[1];
+                const auto child = ProfileVoter(maker, chain).build_empty_block(10, late, zero.time + 16, sign);
+                CHECK(child);
+                CHECK(fs::create_directory(member.directory) && member.initialize({}));
+                CHECK(!publish(member, true, *child) && member.height() == 1);
+                CHECK(ProfileVoter(member, chain).recover().value().block == first_hash);
+            }
             // Late Decide writes 2, 1, 2, 1 and round1. Range writes 1, 2, 3 and round1.
             unsigned trial = 0;
             for (bool range : {false, true}) {

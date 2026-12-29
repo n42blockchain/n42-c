@@ -2886,10 +2886,11 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     PeerStream range(peer, stream += 2);
     // A peer that refuses is honest. Only silence and wrong data count.
     auto stopped = [&] {
-        fault = !range.was_refused();
+        fault = !range.was_refused() || range.was_silent();
         return false;
     };
-    if (!range.request_range(*height + 1, count)) return stopped();
+    // One answer has bounds in time and memory. The next question asks for the blocks beyond them.
+    if (!range.request_range(*height + 1, count, std::chrono::steady_clock::now() + std::chrono::seconds(30))) return stopped();
     std::vector<Data> blocks;
     auto voter = local;
     ReplayVM vm(local.chain_id, forks);
@@ -2898,14 +2899,22 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     auto tip = history(voter, vm, recovered, anchor, nullptr, nullptr);
     if (!tip) return false;
     while (!recovered.empty() && block_header(*recovered.back())->hash != tip->block) recovered.pop_back();
-
+    size_t bytes = 0;
+    bool cut = false;
     for (uint64_t i = 0; i < count; ++i) {
-        auto block = range.read_body(local.genesis);
+        // The last of two blocks certifies the others.
+        if (bytes > range_limit && i >= 2) range.abandon();
+        auto block = range.was_silent() ? Data{} : range.read_body(local.genesis);
+        if ((cut = range.was_silent()) && i >= 2) {
+            count = i;
+            break;
+        }
+        bytes += block.size();
         auto h = block_header(block);
         if (!h || h->number != *height + i + 1 || h->view <= tip->view) return stopped();
         blocks.push_back(std::move(block));
     }
-    if (!range.finished()) return stopped();
+    if (!cut && !range.finished()) return stopped();
     // The proof can be for a newer block, or come from another peer.
     auto proof = count == head - *height ? PeerStream(peer, stream += 2).commit_proof() : Data{};
     auto cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
