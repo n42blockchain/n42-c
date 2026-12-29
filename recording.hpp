@@ -31,10 +31,10 @@ struct SharedWork {
     bool unexecuted{}; // Leave the senders out.
 };
 
-// With a verified checkpoint, the first body must match its certified header.
+// With a verified checkpoint, the first body must match its certified header, and `older` tells of the blocks before it.
 bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const codec::Data> blocks,
                         const codec::Hash& head, const BlockVisitor& visit, const codec::Hash* saved = nullptr,
-                        SharedWork* shared = nullptr, unsigned frame_threads = 0);
+                        const OlderAncestor& older = {}, SharedWork* shared = nullptr, unsigned frame_threads = 0);
 
 class PeerSocket;
 // Stage visitor effects privately until the complete range matches a trusted head.

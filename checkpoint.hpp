@@ -10,6 +10,12 @@ struct Checkpoint {
     codec::Data journal;
 };
 
+#ifdef N42_TEST_FAIL_DIR_SYNC
+enum class JournalFault { none, full, file_sync, renamed, dir_sync, synced };
+inline JournalFault journal_fault{};
+inline unsigned journal_write{};
+#endif
+
 enum class PublishResult { failed, renamed_unsynced, synced };
 PublishResult save_headers(const std::filesystem::path& path, std::string_view headers);
 

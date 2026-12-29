@@ -33,6 +33,20 @@ public:
     std::string peer_id() const;
 };
 
+// One process runs one node. All owners of the same transfer share its reservation.
+class BlockSpace {
+    size_t bytes;
+    explicit BlockSpace(size_t n) : bytes(n) {}
+public:
+    static constexpr size_t limit = 512 << 20;
+    static std::shared_ptr<BlockSpace> take(size_t n);
+    BlockSpace(const BlockSpace&) = delete;
+    BlockSpace& operator=(const BlockSpace&) = delete;
+    size_t size() const { return bytes; }
+    void shrink(size_t n);
+    ~BlockSpace();
+};
+
 // One borrowed connection. Keep transport counters and unread plaintext across streams.
 class PeerSocket {
     int fd;
@@ -50,6 +64,9 @@ class PeerSocket {
     std::optional<codec::Hash> gossip_genesis;
     codec::Data consensus_topic, block_topic, tx_topic, incoming, pushed;
     codec::Hash pushed_hash{};
+    std::shared_ptr<BlockSpace> cached;
+    std::optional<codec::Hash> pending_push;
+    uint32_t pending_stream{};
     size_t cursor{}, rpc_end{}, scanned{};
     using Clock = std::chrono::steady_clock;
     Clock::time_point retry[3]{}; // Consensus, decisions, transactions. Zero means active.
@@ -79,6 +96,9 @@ class PeerSocket {
         uint64_t next_block{}, left{};
         Clock::time_point progress{};
         std::shared_ptr<const codec::Data> outgoing;
+        std::shared_ptr<BlockSpace> space;
+        bool waiting{}, finished{};
+        Clock::time_point queued{}, granted{};
     } inbound[6]; // Four inbound streams, then block gossip and a local push.
     Inbound& gossip_writer() { return inbound[4]; }
     Inbound& push_writer() { return inbound[5]; }
@@ -86,7 +106,12 @@ class PeerSocket {
     Clock::time_point refill{}, proof_refill{};
     unsigned requests{};
     bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes, uint32_t increase, bool shared);
+    void next_body(Inbound& slot);
     bool flush_blocks(Inbound& slot, bool shared);
+    bool reserve(Inbound& slot, bool shared);
+    static bool schedule(std::span<const std::reference_wrapper<PeerSocket>> peers,
+                         Clock::time_point now, Clock::time_point& wake);
+    friend struct TransferTest;
     friend class PeerStream;
 public:
     // The first socket owns the absolute deadline for a serialized group read.
@@ -120,35 +145,31 @@ public:
         uint64_t replay_after{};
         uint64_t held_view{};
         bool held_for_collection{};
+        uint64_t lacks_body{}; // The view whose vote collection has no body for it. Only a reader that can fetch takes it.
         bool put_back{};
         bool retain_timeout() {
             inspected_timeout = true;
             return retain();
         }
         bool retain() {
-            auto& queue = source.get().deferred;
-            // It was taken before, so it is not counted with those that wait unread. The oldest one gives way.
-            auto again = [](const Publication& item) { return item.put_back; };
-            if (std::ranges::count_if(queue, again) == 32) {
-                auto oldest = std::ranges::find_if(queue.rbegin(), queue.rend(), again);
-                queue.erase(std::next(oldest).base());
-            }
             put_back = true;
-            queue.insert(queue.begin(), *this);
+            source.get().defer(*this);
             return true;
         }
     };
 private:
     std::vector<Publication> deferred;
+    void defer(Publication item);
     std::optional<Publication> read_publication(bool& incomplete);
 public:
     std::optional<Publication> next_publication(const codec::Hash& genesis,
         const std::function<bool(const Publication&)>& accept = {});
     static std::optional<Publication> next_from(std::span<const std::reference_wrapper<PeerSocket>> peers,
         const codec::Hash& genesis, const std::function<bool(const Publication&)>& accept);
-    // Past the deadline it resets the stream and sets refused. The connection stays, unless it is inside a frame.
+    // Past `until` it resets the stream and sets refused. The connection stays, unless a frame that has begun does not
+    // end by `last`.
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* refused = nullptr,
-                               Clock::time_point until = Clock::time_point::max());
+                               Clock::time_point until = Clock::time_point::max(), Clock::time_point last = {});
     bool lookup_refused{}; // The last proposal_block brought no answer, or a refusal.
     size_t route{}; // For the log.
     bool subscribed_to(const codec::Hash& genesis) const {
@@ -182,9 +203,19 @@ class PeerStream {
     PeerSocket& socket;
     uint32_t id;
     uint32_t remaining{}, consumed{}, credit{256 << 10};
-    bool ended{}, failed{}, refused{};
+    bool ended{}, failed{}, refused{}, silent{};
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     friend class PeerSocket;
+    // For one whole answer. No frame is awaited past `until`, and one that has begun must end by `last`.
+    struct Until {
+        PeerSocket& socket;
+        Until(PeerStream& stream, std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point last)
+            : socket(stream.socket) {
+            stream.deadline = until;
+            socket.read_until = std::max(until, last);
+        }
+        ~Until() { socket.read_until = std::chrono::steady_clock::time_point::max(); }
+    };
     bool next_frame(bool await_credit = false);
     bool ask(std::string_view protocol, codec::Bytes request);
     bool echoed(std::string_view protocol);
@@ -193,6 +224,7 @@ public:
     PeerStream(PeerSocket& connection, uint32_t stream = 0) : socket(connection), id(stream) {}
     // The peer answered with a code or reset the stream, or the deadline passed. The connection can go on.
     bool was_refused() const { return refused; }
+    bool was_silent() const { return silent; } // Only the deadline.
     bool negotiate(std::string_view protocol);
     bool write(codec::Bytes bytes, bool finish = false);
     bool read(std::span<unsigned char> bytes);
@@ -200,9 +232,11 @@ public:
     std::optional<uint64_t> status();
     // Ask several peers first and read the answers later, each on its own stream.
     bool ask_status();
-    std::optional<uint64_t> status(std::chrono::steady_clock::time_point until);
+    // Past `until` the peer was silent. A frame that has begun may still end by `last`, else the connection goes.
+    std::optional<uint64_t> status(std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point last = {});
     bool ask_view_proof(uint64_t view);
-    ViewProof view_proof(std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
+    ViewProof view_proof(std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max(),
+                         std::chrono::steady_clock::time_point last = {});
     codec::Data commit_proof();
     bool identify();
     bool push_block(const codec::Hash& genesis, codec::Bytes block);

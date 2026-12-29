@@ -354,7 +354,7 @@ int main(int argc, char** argv) {
         }
         if (listed != pool.size()) return false;
         waiting += listed;
-        auto done = execute_block(vm.accounts, vm.state, h, chain, raw, paid, child);
+        auto done = execute_block(vm.accounts, vm.state, h, chain, {}, raw, paid, child);
         if (!done) return false;
         for (const auto& receipt : done->receipts) logs += receipt.logs.size();
         used.push_back(done->used);

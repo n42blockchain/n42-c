@@ -8,6 +8,8 @@ struct PoolLimits {
     uint64_t gas; // Gas limit of the chain's blocks.
     uint64_t gas_one = 1 << 25; // Declared gas of one transaction, and of one sender in a block.
     size_t longest = 540'000, authorizations = 128;
+    bool blobs = false; // Whether blob transactions are taken, without the blobs.
+    bool amsterdam = true; // Whether to check the least gas as Amsterdam has it. The caller checks that of another fork.
     uint64_t ahead = 64; // Distinct nonces from the account's next one.
     // Bytes approximate memory use, which exceeds the encoded size.
     size_t count = 65'536, bytes = 256 << 20;
@@ -16,12 +18,20 @@ struct PoolLimits {
     size_t count_each_in_all = 256, bytes_each_in_all = 16 << 20;
     uint64_t least_tip = 1'000'000;
     unsigned least_fee = 50; // Percent of the base fee.
+    uint64_t amsterdam_from = 0; // Blocks before this time have Osaka's least gas.
+    uint64_t falcon_from = UINT64_MAX; // The first block that may have Falcon transactions.
 };
 
 enum class PoolResult {
     added, too_long, known, invalid, no_chain, has_code, used_nonce, too_far_ahead, too_cheap, too_much_gas,
     too_many_authorizations, own_authorization, balance, not_raised, gap, sender_full, full
 };
+inline constexpr const char* pool_reasons[] = {
+    "", "transaction too long", "already known", "invalid transaction", "transaction names no chain",
+    "sender has code", "nonce too low", "nonce too high", "transaction underpriced", "gas limit too high",
+    "too many authorizations", "authorization by the sender", "insufficient funds for gas * price + value",
+    "replacement transaction underpriced", "too many transactions behind nonce gaps",
+    "too many transactions from this sender", "transaction pool is full"};
 
 // Pending transactions without IO, clock or threads. The caller supplies the state and base fee.
 class Pool {
@@ -31,13 +41,14 @@ public:
 
     Pool(uint64_t chain, PoolLimits limits) : chain(chain), limits(limits) {}
 
-    // State after the last block, final or not, and the next block's base fee. A refusal changes nothing.
-    PoolResult add(codec::Bytes raw, const State& state, const Fee& base_fee);
+    // State after the last block, final or not, and the next block's base fee, number and time. A refusal changes nothing.
+    PoolResult add(codec::Bytes raw, const State& state, const Fee& base_fee, uint64_t number = 0,
+                   uint64_t time = UINT64_MAX);
 
     // Best tips first within the block's declared gas and bytes, then earlier arrivals. The state precedes the block
     // on any branch. The block number rotates who goes first when an authority also sends.
     std::vector<codec::Data> pick(const State& state, uint64_t number, const Fee& base_fee, uint64_t gas,
-                                  size_t bytes) const;
+                                  size_t bytes, uint64_t blobs = 0, const Fee& blob_fee = 0) const;
 
     // Call only for final blocks, with the accounts they changed. Entries of replaced blocks are still here.
     void advance(Changes changed);

@@ -159,8 +159,67 @@ static bool threads() {
     return true;
 }
 
+// A copy shortens the list of nodes while blocks go on.
+static bool lending() {
+    StateTree state(true), plain(true);
+    StateTree::Batch live;
+    auto apply = [&](const StateTree::Batch& batch, bool forked = false) {
+        plain.apply(batch);
+        if (forked) {
+            auto fork = state.fork();
+            fork.apply(batch);
+            fork.commit_to(state);
+        } else state.apply(batch);
+        for (const auto& [name, value] : batch) {
+            if (value) live[name] = value;
+            else live.erase(name);
+        }
+    };
+    auto same = [&] {
+        auto left = state, right = plain;
+        const auto bytes = left.snapshot();
+        const auto again = StateTree::restore(bytes, live);
+        return state.root() == plain.root() && bytes == right.snapshot() && again && again->root() == state.root();
+    };
+    for (int i = 0; i < 5000; ++i) apply({{key(i % 7), little(i)}, {key(100 + i), little(i)}});
+    for (int round = 0; round < 3; ++round) {
+        auto copy = state.lend();
+        // Meanwhile come changes and deletions of what the copy holds, over the end of a twig.
+        for (int i = 0; i < 1500; ++i)
+            apply({{key(i % 7), little(i + round)}, {key(100 + 1500 * round + i), std::nullopt}, {key(9000 + i), little(round)}}, i % 2);
+        const auto root = state.root();
+        (void)copy.snapshot();
+        auto twice = copy;
+        if (!state.shorten(std::move(copy)) || state.root() != root || !same()) return false;
+        if (state.shorten(std::move(twice)) || !same()) return false; // Once only.
+    }
+    // Not after the front has changed, nor into another tree.
+    auto late = state.lend();
+    (void)state.snapshot();
+    if (state.shorten(std::move(late)) || !same()) return false;
+    auto undo = state.apply_reversible({{key(1), little(1)}});
+    late = state.lend();
+    if (!state.rollback(std::move(undo)) || state.shorten(std::move(late)) || !same()) return false;
+    // An undo from before the list became shorter is void.
+    undo = state.apply_reversible({{key(1), little(5)}});
+    plain.apply({{key(1), little(5)}});
+    live[key(1)] = little(5);
+    late = state.lend();
+    (void)late.snapshot();
+    if (!state.shorten(std::move(late)) || state.rollback(std::move(undo)) || !same()) return false;
+    // Of two copies only the last one, and none of another tree that also lent one.
+    late = state.lend();
+    apply({{key(2), little(3)}});
+    auto last = state.lend();
+    auto other = plain.lend();
+    auto foreign = last;
+    if (state.shorten(std::move(late)) || plain.shorten(std::move(foreign)) || state.shorten(std::move(other))) return false;
+    (void)last.snapshot();
+    return state.shorten(std::move(last)) && !state.shorten(StateTree()) && same();
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2 || !reversible_batches() || !threads() || !long_branch() || !snapshots()) return 1;
+    if (argc != 2 || !reversible_batches() || !threads() || !long_branch() || !snapshots() || !lending()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;

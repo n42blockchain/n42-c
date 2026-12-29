@@ -1,5 +1,6 @@
 #include "block_zero.hpp"
 #include "header.hpp"
+#include "genesis.hpp"
 #include "json_input.hpp"
 #include "recording.hpp"
 #include "peer.hpp"
@@ -167,7 +168,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         return 1;
     }
     RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, std::move(pub)};
-    Pool pool(local.chain_id, PoolLimits{zero.limit});
+    Pool pool(local.chain_id, PoolLimits{.gas = zero.limit, .amsterdam_from = fork_times(genesis.at("config").as_object()).amsterdam, .falcon_from = falcon_from(genesis.at("config").as_object())});
     int options = 6;
     unsigned threads{};
     if (internal && options < argc && std::string_view(argv[options]) == "--share-executions") {
@@ -217,9 +218,13 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     NoiseIdentity sender = named ? NoiseIdentity(argv[options + 1]) : NoiseIdentity();
     if (named) node_log() << "Peer ID " << sender.peer_id() << '\n';
     if (fresh && !local.initialize({})) return 1;
+    local.remove_cut_saves();
     if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
     auto sign = [&](codec::Bytes message) {
-        if (internal) return key.sign(message);
+        if (internal) {
+            node_log() << "own signature " << describe_signature(message) << '\n';
+            return key.sign(message);
+        }
         std::cout << hex(message) << std::endl;
         std::string signature;
         if (!std::cout || !std::getline(std::cin, signature) || signature.size() != 194)
@@ -464,8 +469,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         // Silent peers share one second. An answer that came in time may still wait behind them.
         const auto answers = steady_clock::now() + seconds(1);
         for (auto& [link, question] : asked) {
-            auto height = question.status(std::max(answers, steady_clock::now() + milliseconds(20)));
-            link->silent = height ? 0 : link->silent + 1;
+            auto height = question.status(std::max(answers, steady_clock::now() + milliseconds(20)), answers + milliseconds(500));
+            link->silent = question.was_silent() ? link->silent + 1 : 0;
             // Without an answer it is no source this time.
             link->height = height.value_or(0);
             if (!height && (!question.was_refused() || link->silent == 3)) link->peer.drop("status");

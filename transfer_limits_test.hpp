@@ -3,10 +3,10 @@
     auto ctx = std::unique_ptr<secp256k1_context, decltype(&secp256k1_context_destroy)>(
         secp256k1_context_create(SECP256K1_CONTEXT_NONE), secp256k1_context_destroy);
     auto key = keccak(Data{'n','4','2','-','7','7','4','2'});
-    auto transfer = [&](Address to, uint64_t nonce, uint64_t gas, unsigned slots, unsigned value, Bytes input = {}) {
+    auto transfer = [&](std::optional<Address> to, uint64_t nonce, uint64_t gas, unsigned slots, unsigned value, Bytes input = {}, unsigned authorizations = 0) {
         Data fields;
         for (uint64_t n : std::array<uint64_t, 5>{7742, nonce, 1, 2'000'000'000, gas}) append(fields, rlp(n));
-        append(fields, rlp(to));
+        append(fields, to ? rlp(*to) : rlp(Bytes{}));
         append(fields, rlp(value));
         append(fields, rlp(input));
         Data access;
@@ -18,12 +18,21 @@
                 slot[31] = i;
                 append(keys, rlp(slot));
             }
-            auto entry = rlp(to);
+            auto entry = rlp(*to);
             append(entry, list(keys));
             access = list(entry);
         }
         append(fields, list(access));
-        Data raw{2};
+        const unsigned char type = authorizations ? 4 : 2;
+        if (authorizations) { // Of nobody, but they cost gas.
+            Data one, all;
+            append(one, rlp(7742));
+            append(one, rlp(to.value()));
+            for (int n : {0, 0, 1, 1}) append(one, rlp(n));
+            while (authorizations--) append(all, list(one));
+            append(fields, list(all));
+        }
+        Data raw{type};
         append(raw, list(fields));
         secp256k1_ecdsa_recoverable_signature sig;
         if (!secp256k1_ecdsa_sign_recoverable(ctx.get(), &sig, keccak(raw).data(), key.data(), nullptr, nullptr))
@@ -248,4 +257,5 @@
         close(fds[0]);
         close(fds[1]);
     }
+#include "amsterdam_time_test.hpp"
 }

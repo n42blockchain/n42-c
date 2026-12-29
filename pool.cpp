@@ -8,7 +8,7 @@ using namespace codec;
 namespace {
 // Take the most a transaction can cost. A 256-bit value plus gas could overflow a single sum.
 bool spend(Fee& left, const Transaction& tx) {
-    const Fee gas = tx.fee * tx.gas;
+    const Fee gas = tx.fee * tx.gas + tx.blob_fee * (tx.blobs.size() * 131072);
     if (left < tx.value || left - tx.value < gas) return false;
     left -= tx.value + gas;
     return true;
@@ -18,25 +18,26 @@ bool raised(const Fee& old, const Fee& now) { return now > old && now * 10 >= ol
 
 // Short lists can take several times the memory of their encoding.
 size_t memory(const Transaction& tx, Bytes raw) {
-    size_t size = 1024 + raw.size() + tx.data.size() + tx.authorizations.size() * (sizeof(Authorization) + sizeof(Address));
+    size_t size = 1024 + raw.size() + tx.data.size() + tx.falcon.size() + tx.authorizations.size() * (sizeof(Authorization) + sizeof(Address));
     for (const auto& entry : tx.access) size += sizeof(entry) + entry.second.size() * sizeof(Hash);
     return size;
 }
 }
 
-PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee) {
+PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee, uint64_t number, uint64_t time) {
     using enum PoolResult;
     if (raw.size() > limits.longest) return too_long;
     // Gossip repeats most transactions. Recovering a signer costs far more than this hash.
     const auto hash = keccak(raw);
     if (places.contains(hash)) return known;
-    auto tx = decode_transaction(raw, chain, limits.gas);
+    auto tx = decode_transaction(raw, chain, limits.gas, limits.blobs, nullptr, {.newest = number >= limits.falcon_from ? 5 : 4});
     if (!tx) return invalid;
+    if (tx->blob_fee >> 128 != 0) return balance; // Nobody has as much, and the cost would wrap around.
     if (!tx->chain) return no_chain; // AM19 refuses a block that has one.
     if (tx->gas > limits.gas_one) return too_much_gas;
     if (tx->authorizations.size() > limits.authorizations) return too_many_authorizations;
     const auto sender = recover_sender(*tx);
-    if (!sender || !check_gas(*tx, *sender, 0)) return invalid;
+    if (!sender || (limits.amsterdam && !check_gas(*tx, *sender, 0, time < limits.amsterdam_from))) return invalid;
     const auto account = state(*sender);
     if (account.has_code) return has_code;
     if (tx->nonce < account.nonce) return used_nonce;
@@ -193,20 +194,21 @@ Pool::Names Pool::go_first(const std::vector<const Entry*>& chosen, uint64_t num
 }
 
 std::vector<Data> Pool::pick(const State& state, uint64_t number, const Fee& base_fee, uint64_t gas,
-                             size_t bytes) const {
+                             size_t bytes, uint64_t blobs, const Fee& blob_fee) const {
     struct Turn { SenderState account; uint64_t gas_left; };
     std::map<Address, SenderState> accounts;
-    auto select = [&](Names first, bool trial, uint64_t gas, size_t bytes) {
+    auto select = [&](Names first, bool trial, uint64_t gas, size_t bytes, uint64_t blobs) {
         std::map<Address, Turn> turns;
         std::map<std::pair<Fee, uint64_t>, const Entry*> order; // Paid tip and age. The best is last.
         std::vector<const Entry*> chosen, aside;
         Names taken;
+        uint64_t falcons = gas / falcon_share;
         // What has no room now has none later.
         auto has_room = [&](const Entry& entry) {
-            return entry.tx.gas <= gas && entry.raw.size() + 9 <= bytes; // Longest RLP prefix.
+            return entry.tx.gas <= gas && entry.raw.size() + 9 <= bytes && entry.tx.blobs.size() <= blobs && (entry.tx.type != 5 || falcons); // Longest RLP prefix.
         };
         auto offer = [&](const Entry& entry) {
-            if (entry.tx.fee >= base_fee && has_room(entry))
+            if (entry.tx.fee >= base_fee && (entry.tx.blobs.empty() || entry.tx.blob_fee >= blob_fee) && has_room(entry))
                 order.emplace(std::pair{std::min(entry.tx.tip, Fee(entry.tx.fee - base_fee)), entry.age}, &entry);
         };
         auto offer_next = [&](const Address& sender, uint64_t nonce) {
@@ -248,6 +250,8 @@ std::vector<Data> Pool::pick(const State& state, uint64_t number, const Fee& bas
             gas -= entry.tx.gas;
             gas_left -= entry.tx.gas;
             bytes -= entry.raw.size() + 9;
+            blobs -= entry.tx.blobs.size();
+            falcons -= entry.tx.type == 5;
             if (carriers) taken.add(entry);
             chosen.push_back(&entry);
             offer_next(sender, account.nonce);
@@ -255,8 +259,8 @@ std::vector<Data> Pool::pick(const State& state, uint64_t number, const Fee& bas
         return chosen;
     };
     // Only entries that would all be chosen by their tips can keep each other out.
-    auto chosen = select({}, carriers, gas, bytes);
-    if (carriers) chosen = select(go_first(chosen, number), false, gas, bytes);
+    auto chosen = select({}, carriers, gas, bytes, blobs);
+    if (carriers) chosen = select(go_first(chosen, number), false, gas, bytes, blobs);
     std::vector<Data> raw;
     for (const auto* entry : chosen) raw.push_back(entry->raw);
     return raw;

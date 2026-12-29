@@ -1,10 +1,15 @@
 #include "http.hpp"
+#include "deep_stack.hpp"
 #include <algorithm>
 #include <boost/asio.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
+#include <boost/json.hpp>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <thread>
 
 namespace n42 {
@@ -20,11 +25,15 @@ struct HttpServer::State {
     asio::io_context io{1};
     tcp::acceptor acceptor{io};
     size_t connections = 0;
-    asio::thread_pool workers;
+    asio::thread_pool workers{0};
+    std::vector<std::jthread> threads; // Of the workers. Their answers may run the EVM.
     std::thread thread;
 
     State(std::function<std::string(std::string_view)> a, HttpLimits l, std::function<HttpSession()> s)
-        : answer(std::move(a)), limits(std::move(l)), session(std::move(s)), workers(limits.threads) {}
+        : answer(std::move(a)), limits(std::move(l)), session(std::move(s)) {
+        for (size_t i = 0; i < limits.threads; ++i)
+            threads.emplace_back([this] { on_deep_stack([this] { workers.attach(); }); });
+    }
     ~State() {
         io.stop();
         if (thread.joinable()) thread.join();
@@ -46,6 +55,42 @@ std::string host_name(std::string_view host) {
     if (host.starts_with('[')) return std::string(host.substr(1, host.find(']') - 1));
     return std::string(host.substr(0, host.find(':')));
 }
+
+// Empty unless it is base64url without padding.
+std::string base64url(std::string text) {
+    if (text.empty() || text.size() % 4 == 1 || text.find_first_of("+/=") != text.npos) return {};
+    std::ranges::replace(text, '-', '+');
+    std::ranges::replace(text, '_', '/');
+    const auto missing = (4 - text.size() % 4) % 4;
+    text.append(missing, '=');
+    std::string out(text.size() / 4 * 3, 0);
+    if (EVP_DecodeBlock(reinterpret_cast<unsigned char*>(out.data()), reinterpret_cast<const unsigned char*>(text.data()), int(text.size())) < 0) return {};
+    out.resize(out.size() - missing);
+    return out;
+}
+
+bool authorized(std::string_view field, const std::array<unsigned char, 32>& secret) {
+    constexpr std::string_view scheme = "Bearer ";
+    if (!field.starts_with(scheme)) return false;
+    field.remove_prefix(scheme.size());
+    const auto first = field.find('.'), last = field.rfind('.');
+    if (first == last) return false; // Also when there is none.
+    const auto mac = base64url(std::string(field.substr(last + 1)));
+    unsigned char right[32];
+    if (mac.size() != sizeof right || !HMAC(EVP_sha256(), secret.data(), int(secret.size()), reinterpret_cast<const unsigned char*>(field.data()), last, right, nullptr) ||
+        CRYPTO_memcmp(mac.data(), right, sizeof right)) return false;
+    boost::system::error_code failure;
+    const auto head = boost::json::parse(base64url(std::string(field.substr(0, first))), failure);
+    if (failure) return false;
+    const auto claims = boost::json::parse(base64url(std::string(field.substr(first + 1, last - first - 1))), failure);
+    if (failure || !head.is_object() || !claims.is_object()) return false;
+    const auto* kind = head.get_object().if_contains("alg");
+    const auto* issued = claims.get_object().if_contains("iat");
+    if (!kind || *kind != "HS256" || !issued) return false;
+    const auto time = issued->to_number<int64_t>(failure);
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    return !failure && time >= now - 60 && time <= now + 60;
+}
 }
 
 // Everything that the header alone tells.
@@ -59,6 +104,8 @@ http::status HttpServer::State::judge(const http::request<http::string_body>& re
         if (failure && std::ranges::none_of(limits.hosts, [&](const auto& host) { return same(host, name); }))
             return http::status::forbidden;
     }
+    if (limits.secret && (request.count(http::field::authorization) != 1 || !authorized(request[http::field::authorization], *limits.secret)))
+        return http::status::unauthorized;
     // Browsers let any page open a WebSocket, but name the page's origin.
     if (upgrade) return request.count(http::field::origin) ? http::status::forbidden : http::status::ok;
     // Browsers send this type to another origin only after a check that is never answered here.

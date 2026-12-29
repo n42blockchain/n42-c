@@ -2,6 +2,7 @@
 #include "accounts.hpp"
 #include "execution.hpp"
 #include "pool.hpp"
+#include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
 #include <atomic>
 #include <condition_variable>
@@ -17,6 +18,10 @@ struct RpcBlock {
     std::vector<Reward> rewards;
     std::vector<Receipt> receipts;
     std::optional<Undo> undo{}; // Of the accounts. Without it, no state before this block is available.
+    // Header and withdrawals as shown, where they are not Profile 1's.
+    std::optional<boost::json::object> shown{};
+    BlockRules rules{}; // For calls in its context. With a revision, they have the terms of Ethereum's clients.
+    std::vector<codec::Hash> roots{}; // After each transaction, where receipts have them instead of the outcome.
 };
 
 struct RpcLimits {
@@ -61,8 +66,18 @@ public:
     }
 };
 
+// Lets changes and other queries in for a while.
+struct Pause {
+    StateLock* lock;
+    explicit Pause(StateLock* l) : lock(l) { if (lock) lock->unlock(); }
+    ~Pause() { if (lock) lock->lock_query(); }
+    Pause(const Pause&) = delete;
+};
+
 class RpcSession;
 struct Touched;
+class Tracer;
+struct CallOutcome;
 
 // JSON-RPC over final blocks. The accounts are those after the newest block. The caller supplies the transport.
 class Rpc {
@@ -79,12 +94,20 @@ public:
     // it, several threads may call `answer`. Hold it to change the accounts or the pool and to call `add`.
     StateLock* lock{};
     std::atomic<bool> ready{true};
+    uint64_t falcon_from = UINT64_MAX; // The first block that may have Falcon transactions.
+    uint64_t amsterdam_from = 0; // The time of the first Amsterdam block of Profile 1. The slots tell which rules the next one has.
+    uint64_t genesis_time = 0, interval = 0;
+    // Heights of these names, or none yet. Without them every block is final.
+    struct Named { std::optional<uint64_t> safe, finalized; };
+    std::optional<Named> named;
+    // Answers debug_getRaw*, eth_baseFee and other methods of the client that this class does not know, given the block
+    // that the first parameter names, if any. Without it they are unknown.
+    std::function<std::optional<boost::json::value>(std::string_view method, const boost::json::array& params, const RpcBlock* block)> more;
     // Called with each transaction that the pool took from a caller, under the lock.
     std::function<void(codec::Bytes)> publish;
 
 private:
     friend class RpcSession;
-    struct Execution;
     struct View;
     struct Query { // An empty place matches anything.
         std::set<Address> addresses;
@@ -128,7 +151,8 @@ private:
     boost::json::value logs(const Query& query, uint64_t first, uint64_t last, Budget& left) const;
     boost::json::value new_filter(const boost::json::object& wanted);
     boost::json::value fees(const boost::json::array& params, Budget& left) const;
-    Execution execute(const boost::json::object& call, const boost::json::value* block, uint64_t gas, Budget& left, Touched* list = {});
+    CallOutcome execute(const boost::json::object& call, const boost::json::value* block, uint64_t gas, Budget& left, Touched* list = {});
+    boost::json::value trace_call(const boost::json::array& params, Budget& left);
     boost::json::value access_list(const boost::json::object& call, const boost::json::value* block, Budget& left);
     uint64_t estimate(const boost::json::object& call, const boost::json::value* block, Budget& left);
 };

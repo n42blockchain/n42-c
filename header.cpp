@@ -2,6 +2,7 @@
 #include "header.hpp"
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <blake3.h>
 #include <blst.h>
 #include <openssl/sha.h>
@@ -107,14 +108,14 @@ std::optional<Header> decode_header(Bytes encoded) {
 }
 
 bool check_committee(const Header& h, std::span<const Address> validators, uint64_t tenure,
-                     std::span<const Header> ancestors) {
+                     std::span<const Header> ancestors, const OlderAncestor& older) {
     const auto proposer = leader(validators.size(), tenure, h.view);
     if (!tenure || !proposer || h.maker != validators[*proposer]) return false;
     if (!h.qc) return true;
     if (h.qc->members != validators.size() || ancestors.empty() || ancestors.back().hash != h.parent)
         return false;
     return std::ranges::any_of(ancestors.rbegin(), ancestors.rend(),
-                               [&](const Header& a) { return a.hash == h.qc->block; });
+                               [&](const Header& a) { return a.hash == h.qc->block; }) || (older && older(*h.qc));
 }
 
 bool check_evidence(const Header& child, const Header& parent, const CommitteePool& pool) {
@@ -217,5 +218,19 @@ bool links(const Header& child, const Header& parent, uint64_t genesis_time, uin
         if (child.time - parent.time < step || (child.time - genesis_time) % step) return false;
     }
     return next_fee(parent.fee, parent.used, parent.limit) == child.fee;
+}
+
+std::optional<uint64_t> next_slot(uint64_t genesis, uint64_t parent, uint64_t interval) {
+    using namespace std::chrono;
+    const uint64_t limit = floor<milliseconds>(system_clock::time_point::max()).time_since_epoch().count();
+    if (!interval || parent < genesis || parent > limit / 1000) return {};
+    const auto entry = ceil<milliseconds>(system_clock::now().time_since_epoch()).count();
+    if (entry < 0) return {};
+    const auto start = genesis * 1000;
+    auto slots = [interval](uint64_t ms) { return ms / interval + (ms % interval != 0); };
+    const auto elapsed = std::max<uint64_t>(entry, start) - start;
+    const auto slot = std::max(slots(parent * 1000 - start) + 1, slots(elapsed));
+    if (slot > (limit - start) / interval) return {};
+    return start + slot * interval;
 }
 }

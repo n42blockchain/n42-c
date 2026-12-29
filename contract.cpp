@@ -8,44 +8,76 @@
 namespace n42 {
 namespace vmstate = evmone::state;
 
-std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
-                                        std::string* reason, evmc_vm* tracer) {
-    auto tx = decode_transaction(raw, chain, h.limit);
-    auto sender = tx ? recover_sender(*tx) : std::nullopt;
-    if (!sender) return {};
-    return execute_contract(accounts, gas, h, chain, Signed{std::move(*tx), *sender}, reason, tracer);
+TransactionRules transaction_rules(int revision) {
+    return {revision < EVMC_BERLIN ? 0 : revision < EVMC_LONDON ? 1 : revision < EVMC_CANCUN ? 2 : revision < EVMC_PRAGUE ? 3 : 4,
+            revision >= EVMC_SPURIOUS_DRAGON, revision >= EVMC_HOMESTEAD, revision >= EVMC_AMSTERDAM};
 }
 
-std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain,
-                                        const Signed& known, std::string* reason, evmc_vm* tracer) {
-    const auto* tx = &known.tx;
-    const auto* sender = &known.sender;
-    if (h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit) return {};
-
+static vmstate::Transaction evm_input(const Transaction& tx, const Address& sender, uint64_t chain) {
     vmstate::Transaction input{};
-    input.type = static_cast<vmstate::Transaction::Type>(tx->type);
-    input.sender = std::bit_cast<evmc::address>(*sender);
-    if (tx->to) input.to = std::bit_cast<evmc::address>(*tx->to);
+    input.type = tx.type == 5 ? vmstate::Transaction::Type::eip1559 : static_cast<vmstate::Transaction::Type>(tx.type);
+    input.sender = std::bit_cast<evmc::address>(sender);
+    if (tx.to) input.to = std::bit_cast<evmc::address>(*tx.to);
     input.chain_id = chain;
-    input.nonce = tx->nonce;
-    input.gas_limit = tx->gas;
-    input.max_gas_price = word(tx->fee);
-    input.max_priority_gas_price = word(tx->tip);
-    input.value = word(tx->value);
-    input.data.assign(tx->data.begin(), tx->data.end());
-    for (const auto& [addr, keys] : tx->access) {
+    input.nonce = tx.nonce;
+    input.gas_limit = tx.gas;
+    input.max_gas_price = word(tx.fee);
+    input.max_priority_gas_price = word(tx.tip);
+    input.value = word(tx.value);
+    input.data.assign(tx.data.begin(), tx.data.end());
+    for (const auto& [addr, keys] : tx.access) {
         auto& slots = input.access_list.emplace_back().second;
         input.access_list.back().first = std::bit_cast<evmc::address>(addr);
         for (const auto& key : keys) slots.push_back(std::bit_cast<evmc::bytes32>(key));
     }
-    for (const auto& a : tx->authorizations)
+    for (const auto& a : tx.authorizations)
         input.authorization_list.push_back({word(a.chain), std::bit_cast<evmc::address>(a.address),
                                             a.nonce, a.parity, word(a.r), word(a.s)});
 
-    WorldView view(accounts, h);
-    auto block = block_info(h, chain);
-    auto check = vmstate::validate_transaction(view, block, input, EVMC_AMSTERDAM,
-                                              h.limit - gas.regular, h.limit - gas.state, 0);
+    input.max_blob_gas_price = word(tx.blob_fee);
+    for (const auto& hash : tx.blobs) input.blob_hashes.push_back(std::bit_cast<evmc::bytes32>(hash));
+    return input;
+}
+
+bool fits_fork(const Transaction& tx, const Address& sender, int revision) {
+    Accounts rich;
+    rich[sender].nonce = tx.nonce;
+    rich[sender].balance = ~Fee{};
+    const Header h{};
+    const WorldView view(rich, h);
+    vmstate::BlockInfo block{};
+    block.blob_base_fee = 0;
+    const auto check = vmstate::validate_transaction(view, block, evm_input(tx, sender, block.chain_id), static_cast<evmc_revision>(revision),
+                                                     INT64_MAX, INT64_MAX, INT64_MAX);
+    return std::holds_alternative<vmstate::TransactionProperties>(check);
+}
+
+std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
+                                        std::string* reason, evmc_vm* tracer, const BlockRules& rules) {
+    std::string_view refusal;
+    const auto revision = revision_of(rules);
+    auto kinds = rules.revision ? transaction_rules(revision) : TransactionRules{};
+    if (rules.falcon) kinds.newest = 5;
+    auto tx = decode_transaction(raw, chain, h.limit, rules.blob_limit || rules.revision, &refusal, kinds);
+    if (!tx && reason) *reason = refusal;
+    if (!tx) return {};
+    auto sender = recover_sender(*tx, kinds);
+    if (!sender) {
+        if (reason) *reason = "TransactionException.INVALID_SIGNATURE_VRS";
+        return {};
+    }
+    return execute_contract(accounts, gas, h, chain, Signed{std::move(*tx), *sender}, reason, tracer, rules);
+}
+
+std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, const Signed& known,
+                                        std::string* reason, evmc_vm* tracer, const BlockRules& rules) {
+    if (h.fee > UINT64_MAX || std::max(gas.regular, gas.state) > h.limit || gas.blob > rules.blob_limit) return {};
+    const auto revision = revision_of(rules);
+    const auto input = evm_input(known.tx, known.sender, chain);
+    WorldView view(accounts, h, rules.empty_accounts);
+    auto block = block_info(h, chain, rules);
+    auto check = vmstate::validate_transaction(view, block, input, revision,
+                                              h.limit - gas.regular, h.limit - gas.state, rules.blob_limit - gas.blob);
     auto props = std::get_if<vmstate::TransactionProperties>(&check);
     if (!props) {
         if (reason) *reason = std::get<std::error_code>(check).message();
@@ -53,17 +85,31 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
     }
     evmc::VM vm{tracer ? tracer : create_vm()};
     if (!vm || !vm.is_abi_compatible()) return {};
-    auto result = vmstate::transition(view, block, view, input, EVMC_AMSTERDAM, vm, *props);
+    auto result = vmstate::transition(view, block, rules.hashes ? *rules.hashes : view, input, revision, vm, *props);
     if (result.status < 0 || gas.paid > UINT64_MAX - result.gas_used) return {};
     // It would make the block invalid.
-    if (!vmstate::collect_deposit_requests({&result, 1})) {
+    auto named = vmstate::TransactionReceipt{};
+    if (rules.deposits) {
+        named.logs = result.logs;
+        for (auto& log : named.logs) {
+            const bool same = log.addr == std::bit_cast<evmc::address>(*rules.deposits);
+            log.addr = same ? vmstate::DEPOSIT_CONTRACT_ADDRESS : evmc::address{};
+        }
+    }
+    if (!vmstate::collect_deposit_requests({rules.deposits ? &named : &result, 1})) {
         if (reason) *reason = "malformed deposit event";
         return {};
     }
-    apply_diff(accounts, result.state_diff);
+    return settle(accounts, gas, result, input.blob_gas_used(), rules);
+}
+
+Receipt settle(Accounts& accounts, TransferGas& gas, const vmstate::TransactionReceipt& result, uint64_t blob_gas, const BlockRules& rules) {
+    apply_diff(accounts, result.state_diff, rules.empty_accounts);
+    if (rules.access) rules.access->record(result.state_diff);
     gas.paid += result.gas_used;
     gas.regular += result.block_gas_used - result.state_gas_used;
     gas.state += result.state_gas_used;
+    gas.blob += blob_gas;
     Receipt receipt{result.status == EVMC_SUCCESS, gas.paid, {}};
     for (const auto& log : result.logs) {
         auto& entry = receipt.logs.emplace_back();

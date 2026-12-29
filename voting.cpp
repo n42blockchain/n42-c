@@ -303,8 +303,7 @@ bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, 
             if (h->parent != record.lock_parent) return false;
         } else {
             auto replaced = load(voter, true, h->number);
-            if (!replaced || replaced->height != record.height || replaced->tip != record.tip ||
-                replaced->lock_parent != h->parent) return false;
+            if (!replaced || replaced->height > record.height || replaced->lock_parent != h->parent) return false;
         }
     }
     // Sync the old lock before round1 starts referring to it as an ancestor.
@@ -373,8 +372,8 @@ bool prepared_branch(const RoundOne& voter, const Record& record, std::span<cons
     auto parent = record.height ? record.tip : voter.genesis;
     for (auto n = record.height + 1; n < record.lock_height; ++n) {
         auto prior = load(voter, true, n);
-        if (!prior || prior->height != record.height || prior->tip != record.tip ||
-            prior->lock->view <= view || prior->lock_parent != parent ||
+        // An entry can be older than the tip, when a late Decide published a block below it.
+        if (!prior || prior->height > record.height || prior->lock->view <= view || prior->lock_parent != parent ||
             !verify_qc(prior->lock_qc, keys, voter.chain_id, voter.genesis, prior->phase)) return false;
         parent = prior->lock->block;
         view = prior->lock->view;
@@ -391,7 +390,7 @@ bool save_tip(const RoundOne& voter, Record& record, uint64_t height, const Hash
     record.tip = hash;
     if (!save(voter, record)) return false;
     std::error_code ec;
-    for (; next < record.lock_height; ++next) std::filesystem::remove(journal(voter, next), ec);
+    for (; next < record.lock_height && next <= height; ++next) std::filesystem::remove(journal(voter, next), ec);
     return true;
 }
 
@@ -410,6 +409,23 @@ std::optional<Header> block_header(Bytes raw) {
     auto header = take(*fields, true);
     if (!header) return {};
     return decode_header(list(*header));
+}
+
+void RoundOne::remove_cut_saves() const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return;
+    std::error_code error;
+    std::vector<std::filesystem::path> cut;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+        const auto name = entry.path().filename().string();
+        const auto dot = name.rfind('.'); // mkstemp() put six letters or digits after it.
+        const auto of = name.substr(0, dot);
+        if ((of == "confirmed.chk" || of == "rpc-0.chk" || of == "rpc-1.chk") && name.size() == dot + 7 &&
+            std::all_of(name.begin() + dot + 1, name.end(), [](unsigned char c) { return std::isalnum(c); }) &&
+            entry.symlink_status(error).type() == std::filesystem::file_type::regular) cut.push_back(entry.path());
+    }
+    for (const auto& path : cut)
+        if (std::filesystem::remove(path, error)) node_log() << "Removed " << path.filename().string() << ", a state save that was cut short\n";
 }
 
 bool RoundOne::initialize(VoteWatermarks marks) const {
@@ -499,6 +515,21 @@ Data RoundOne::decision_block(uint64_t number) const {
     Bytes raw = *bytes;
     if (!take(raw) || !take(raw)) return {};
     return {raw.begin(), raw.end()};
+}
+
+// The other block that is published, or saved under a lock that is not older than the CommitQC, at its height. Else zero.
+Hash RoundOne::rival_of(uint64_t number, const Certificate& commit) const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return {};
+    auto record = load(*this, true);
+    if (!record || !record->lock || !number || number > record->lock_height) return {};
+    Data raw;
+    if (number <= record->height) raw = decision_block(number);
+    else if (record->lock->view < commit.view) return {}; // The CommitQC may still replace that branch.
+    else if (number == record->lock_height) raw.assign(record->block.begin(), record->block.end());
+    else if (auto prior = load(*this, true, number)) raw.assign(prior->block.begin(), prior->block.end());
+    auto h = block_header(raw);
+    return h && h->hash != commit.block ? h->hash : Hash{};
 }
 
 Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
@@ -665,6 +696,23 @@ std::optional<uint64_t> RoundOne::enter_commit(uint64_t current, Bytes commit, B
     // A late decision may arrive after voting or timing out in the current view.
     if (target == UINT64_MAX || target <= record->marks.floor ||
         target < record->marks.voted || target < record->marks.timed_out) return {};
+
+    // A late Decide can name a block at or below a higher lock. Publish that far and keep the lock.
+    if (record->lock && cert->view < record->lock->view && h->number > record->height && h->number <= record->lock_height) {
+        const bool below = h->number < record->lock_height;
+        auto named = below ? load(*this, true, h->number) : record;
+        auto next = *record;
+        next.height = h->number;
+        next.tip = h->hash;
+        // What stays above has to be readable after a restart before anything is written over.
+        if (!named || !named->lock || named->lock->block != cert->block || !std::ranges::equal(named->block, block) ||
+            (below && !prepared_branch(*this, next, keys, cert->view, true)) ||
+            !prepared_branch(*this, *record, keys, 0, true) ||
+            !write_decision(*this, h->number, block, {}, commit)) return {};
+        record->marks.floor = target - 1;
+        if (!save_tip(*this, *record, h->number, h->hash)) return {};
+        return target;
+    }
 
     // Retry a published decision or finish a matching PrepareQC without losing it.
     if (record->lock && record->lock->view == cert->view) {

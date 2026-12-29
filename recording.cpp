@@ -1,4 +1,6 @@
+#include "voting.hpp"
 #include "gas.hpp"
+#include "genesis.hpp"
 #include "allocation.hpp"
 #include "block_zero.hpp"
 #include "execution.hpp"
@@ -11,6 +13,7 @@
 #include <charconv>
 #include <future>
 #include <sstream>
+#include <thread>
 
 namespace n42 {
 using namespace codec;
@@ -93,6 +96,22 @@ static Header recorded_header(std::istringstream& row) {
     return *h;
 }
 
+// Only independent checks run here. The caller keeps transactions in block order.
+static bool check_batch(std::span<const Bytes> batch, const auto& check) {
+    if (batch.size() < 8) return std::ranges::all_of(batch, check);
+    const auto count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    auto run = [&](size_t start) {
+        for (size_t i = start; i < batch.size(); i += count)
+            if (!check(batch[i])) return false;
+        return true;
+    };
+    std::vector<std::future<bool>> jobs;
+    for (unsigned i = 1; i < count; ++i) jobs.push_back(std::async(run, i));
+    bool valid = run(0);
+    for (auto& job : jobs) valid &= job.get();
+    return valid;
+}
+
 static std::optional<RecordingStats> verify_blocks(const boost::json::object& genesis, std::istream* input,
                                                 Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
                                                 std::istream* history, uint64_t* failed_row,
@@ -100,7 +119,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
                                                 std::vector<Data>* headers = nullptr, std::span<const Data> local = {},
                                                 uint64_t anchor = 0, const Hash* saved = nullptr, const Header* trusted_zero = nullptr,
-                                                SharedWork* shared = nullptr, unsigned frame_threads = 0) try {
+                                                const OlderAncestor& older = {}, SharedWork* shared = nullptr, unsigned frame_threads = 0) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
@@ -132,8 +151,11 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     }
     const auto chain_id = config.at("chainId").to_number<uint64_t>();
     if (frame_threads && chain_id != 1220) return {};
+    const auto falcon = falcon_from(config.as_object());
+    const auto forks = fork_times(config.as_object());
     std::vector<Reward> paid;
     std::vector<Data> raw;
+    uint64_t falcons = 0; // In raw.
     bool checked = false;
     auto root_of_body = [&] { return frame_threads ? frame_root(raw, frame_threads) : transaction_root(raw); };
     Hash shared_root; // Of the transactions in raw, with shared work.
@@ -146,16 +168,24 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     };
     auto accept_header = [&](Header h) {
         const auto& parent = chain.back();
+        // Only a verified certificate is worth the search.
+        auto signed_older = [&](const Certificate& qc) {
+            return saved && older && verify_commit_qc(h, keys, chain_id, chain.front().hash) && older(qc);
+        };
         const bool empty = parent.number && (parent.number <= headers_only
             ? parent.tx_root == transaction_root({}) : raw.empty());
         if (unexpected_height && history && stats.blocks < headers_only && h.number != stats.blocks + 1)
             *unexpected_height = h.number;
+        if (h.time < forks.osaka) {
+            node_log() << "Refused block at height " << h.number << ", its time is before osakaTime " << forks.osaka << '\n';
+            return false;
+        }
         if (saved && !stats.blocks) {
             if (h.hash != *saved) return false;
         } else if ((!trusted_zero && empty && h.receipts_root != receipts_root({})) ||
                    !links(h, parent, chain.front().time, interval) ||
                    !check_evidence(h, parent, pool) ||
-                   !check_committee(h, members, tenure, chain)) return false;
+                   !check_committee(h, members, tenure, chain, signed_older)) return false;
         auto proposer = leader(keys.size(), tenure, h.view);
         if (!proposer || h.maker != members[*proposer] || !verify_seal(h, keys[*proposer])) return false;
         if (h.qc) {
@@ -165,19 +195,30 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         }
         if (!body_ok(&h)) return false;
         raw.clear();
+        falcons = 0;
         paid.clear();
         checked = false;
         chain.push_back(std::move(h));
         ++stats.blocks;
         return true;
     };
-    auto accept_tx = [&](Data bytes) {
-        raw.push_back(std::move(bytes));
-        auto tx = decode_transaction(raw.back(), chain_id, chain.back().limit);
+    auto kinds = [&] { return TransactionRules{.newest = chain.back().number >= falcon ? 5 : 4}; };
+    auto check_tx = [&](Bytes bytes) {
+        auto tx = decode_transaction(bytes, chain_id, chain.back().limit, false, nullptr, kinds());
         auto sender = tx ? recover_sender(*tx) : std::nullopt;
-        if (!sender || !check_gas(*tx, *sender, chain.back().fee)) return false;
+        return sender && check_gas(*tx, *sender, chain.back().fee, chain.back().time < forks.amsterdam);
+    };
+    auto accept_tx = [&](Data bytes, std::vector<Bytes>* batch = nullptr) {
+        raw.push_back(std::move(bytes));
         ++stats.transactions;
-        return true;
+        if (!raw.back().empty() && raw.back().front() == 5) {
+            if (++falcons > chain.back().limit / falcon_share) return false;
+            if (batch) {
+                batch->push_back(raw.back());
+                return true;
+            }
+        }
+        return check_tx(raw.back());
     };
     auto accept_body = [&](Bytes encoded) {
         const auto block = encoded;
@@ -198,22 +239,27 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             checked = true;
             return true;
         }
+        std::vector<Bytes> batch;
         while (!txs.empty()) {
             auto tx = take(txs).value();
             if (raw.size() >= chain.back().limit / minimum_tx_gas) return false;
-            if (shared) raw.emplace_back(tx.begin(), tx.end());
-            else if (!accept_tx(Data(tx.begin(), tx.end()))) return false;
+            if (shared) {
+                raw.emplace_back(tx.begin(), tx.end());
+                falcons += !tx.empty() && tx.front() == 5;
+            } else if (!accept_tx(Data(tx.begin(), tx.end()), &batch)) return false;
         }
         if (shared) {
+            if (falcons > chain.back().limit / falcon_share) return false;
             shared->senders.clear();
             auto root = std::async(std::launch::async, root_of_body);
-            if (!shared->unexecuted) for (auto& known : recover_all(raw, chain_id, chain.back().limit, shared->threads)) {
-                if (!known || !check_gas(known->tx, known->sender, chain.back().fee)) return false;
+            if (!shared->unexecuted) for (auto& known : recover_all(raw, chain_id, chain.back().limit, shared->threads, kinds())) {
+                if (!known || !check_gas(known->tx, known->sender, chain.back().fee, chain.back().time < forks.amsterdam)) return false;
                 shared->senders.push_back(std::move(*known));
             }
             stats.transactions += raw.size();
             shared_root = root.get();
         }
+        if (!check_batch(batch, check_tx)) return false;
         while (!rewards.empty()) {
             auto entry = take(rewards, true).value();
             auto recipient = take(entry).value();
@@ -293,9 +339,10 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
 }
 
 bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const Data> blocks,
-                        const Hash& head, const BlockVisitor& visit, const Hash* saved, SharedWork* shared, unsigned frame_threads) {
+                        const Hash& head, const BlockVisitor& visit, const Hash* saved, const OlderAncestor& older,
+                        SharedWork* shared, unsigned frame_threads) {
     return visit && verify_blocks(genesis, nullptr, head, visit, 0, nullptr, nullptr, nullptr,
-                                  {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved, &zero, shared, frame_threads).has_value();
+                                  {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved, &zero, older, shared, frame_threads).has_value();
 }
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
@@ -303,7 +350,7 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
                                                 std::istream* history, uint64_t* failed_row,
                                                 std::optional<uint64_t>* unexpected_height, unsigned frame_threads) {
     return verify_blocks(genesis, &input, expected_head, visit, headers_only, history, failed_row,
-                         unexpected_height, {}, 0, nullptr, 0, nullptr, {}, 0, nullptr, nullptr, nullptr, frame_threads);
+                         unexpected_height, {}, 0, nullptr, 0, nullptr, {}, 0, nullptr, nullptr, {}, nullptr, frame_threads);
 }
 
 std::optional<RecordingStats> verify_range(const boost::json::object& genesis, std::span<const int> ranges, uint64_t count,

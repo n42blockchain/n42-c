@@ -58,6 +58,8 @@
         CHECK(member.reserve(bodies[2], 2, 2, commits[1], proposal_for(tip), tip.time));
         CHECK(member.reserve_commit(2, proof(VotePhase::prepare, tip), bodies[2]));
         CHECK(member.enter_commit(2, commits[2], bodies[2]));
+        member = ProfileVoter(seat, chain); // The end of the first one waits for its save.
+        CHECK(member.recover());
         auto snapshot = [&] {
             std::map<fs::path, std::string> files;
             for (const auto& entry : fs::recursive_directory_iterator(seat.directory)) {

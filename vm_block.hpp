@@ -1,4 +1,5 @@
 #pragma once
+#include "genesis.hpp"
 #include "transfer.hpp"
 #include "voting.hpp"
 #include <chrono>
@@ -18,12 +19,13 @@ inline uint64_t wall_seconds() {
 }
 
 struct ReplayVM {
-    explicit ReplayVM(uint64_t chain) : chain_id(chain) {}
+    ReplayVM(uint64_t chain, const ForkTimes& forks) : chain_id(chain), forks(forks) {}
     explicit ReplayVM(const boost::json::object& genesis, bool record = false, bool snapshots = false);
     bool apply(const Header& h, const Header* child, std::span<const codec::Data> raw,
                std::span<const Reward> paid);
 
     uint64_t chain_id;
+    ForkTimes forks;
     Accounts accounts;
     StateTree state;
     std::optional<codec::Data> journal;
@@ -41,6 +43,7 @@ class ProfileVoter {
     std::vector<Address> members;
     std::vector<codec::Data> keys;
     uint64_t tenure, epoch_length;
+    ForkTimes forks;
     ViewTiming timing;
 
     std::optional<codec::Data> encode_certificate(codec::Bytes certificate, codec::Data* decisions) const;
@@ -52,6 +55,8 @@ class ProfileVoter {
         codec::Bytes block, VotePhase phase, uint64_t carrier = 0, bool allow_locked_parent = false) const;
     struct Confirmed;
     mutable std::shared_ptr<Confirmed> cached;
+    struct Saving;
+    mutable std::shared_ptr<Saving> saving; // Of the confirmed state.
     // A relay of the same proposal or its PrepareQC may not serve the body.
     mutable codec::Hash proposal_hash{};
     mutable codec::Data proposal_body;
@@ -86,6 +91,7 @@ class ProfileVoter {
     struct BuildContext;
     std::optional<Certificate> history(RoundOne& voter, ReplayVM& vm, std::vector<codec::Data>& blocks,
         std::optional<codec::Hash>& anchor, codec::Data* proof, uint64_t* persisted_view, codec::Data* high = nullptr) const;
+    bool names_older(const Certificate& qc, const Header& anchor) const;
     std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {},
         Confirmed* confirmed = nullptr, uint64_t* persisted_view = nullptr, BuildContext* build = nullptr,
         Certificate* lock = nullptr) const;
@@ -240,7 +246,7 @@ struct BlockResult {
 // With `next` it gets the fields that the next header repeats. The receipts root and the bloom are then computed
 // beside the state. The bloom and the state each use up to `threads` threads.
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
-    uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
+    uint64_t chain, const ForkTimes& forks, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child = nullptr, codec::Data* journal = nullptr, std::vector<size_t>* refused = nullptr,
     std::span<const Signed> senders = {}, Header* next = nullptr, unsigned threads = 1);
 }

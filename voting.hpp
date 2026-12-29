@@ -56,6 +56,8 @@ struct RoundOne {
 
     // Provision once for a new signer. Never initialize during recovery.
     bool initialize(VoteWatermarks marks) const;
+    // Only at a start: removes the temporary files of state saves that a kill cut short.
+    void remove_cut_saves() const;
 
     // Caller supplies a fully checked block, authenticated justify, current lock,
     // verified ancestry and the trusted leader key. Sign only the returned bytes.
@@ -74,6 +76,7 @@ private:
     std::optional<uint64_t> lock_view() const;
     codec::Data highest_qc() const;
     codec::Data decision_block(uint64_t number) const;
+    codec::Hash rival_of(uint64_t number, const Certificate& commit) const;
     codec::Data recent(uint64_t number, const codec::Hash* hash, codec::Bytes proposal) const;
     std::optional<uint64_t> lock_time() const;
     codec::Data locked_block(const codec::Hash& hash) const;

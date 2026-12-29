@@ -1,4 +1,5 @@
 #include "pool.hpp"
+#include "falcon_data_test.hpp"
 #include "gas.hpp"
 #include <algorithm>
 #include <iostream>
@@ -22,6 +23,7 @@ struct Spec {
     uint8_t type = 2;
     size_t data{};
     std::vector<unsigned> signers{}; // Keys that authorize delegation.
+    Data blob_fee{};
 };
 
 Hash key(unsigned id) { return keccak(Data{'p', 'o', 'o', 'l', static_cast<unsigned char>(id)}); }
@@ -57,6 +59,11 @@ Data make(unsigned id, const Spec& s) {
         return list(fields);
     }
     append(fields, list({}));
+    if (s.type == 3) {
+        append(fields, rlp(s.blob_fee));
+        Hash blob{1};
+        append(fields, list(rlp(blob)));
+    }
     if (s.type == 4) {
         Data all;
         for (auto signer : s.signers) {
@@ -147,6 +154,24 @@ int main() {
         CHECK(pool.pick(state, 0, gwei / 4, usual.gas, room).size() == 2);
         accounts[who[0]].nonce = 0;
     }
+    { // A blob fee whose product wraps around to a cost of nothing.
+        auto limits = usual;
+        limits.blobs = true;
+        Pool pool(chain, limits);
+        const Fee fee = 0 - Fee(10 * gwei);
+        Data wide(32);
+        for (size_t i = 0; i < 32; ++i) wide[i] = static_cast<unsigned char>((fee >> (8 * (31 - i))) & 0xff);
+        CHECK(pool.add(make(9, {.gas = 131'072, .type = 3, .blob_fee = wide}), state, base) == balance);
+        // The first of a sender with too many blobs or too low a fee for them leaves the room to others.
+        const auto first = make(0, {.gas = 131'072, .type = 3, .blob_fee = {1}}), other = make(1, {.tip = 2 * gwei, .gas = 131'072, .type = 3, .blob_fee = {3}});
+        const auto next = make(0, {.nonce = 1}), plain = make(2, {.gas = usual.gas - 131'072});
+        for (const auto& raw : {first, next, other, plain}) CHECK(pool.add(raw, state, base) == added);
+        CHECK((pool.pick(state, 2, base, usual.gas, room, 1, 1) == List{other, plain}));
+        CHECK((pool.pick(state, 2, base, usual.gas, room, 2, 2) == List{other, plain}));
+        CHECK((pool.pick(state, 2, base, usual.gas, room, 2, 1) == List{other, first, next}));
+        CHECK(pick(pool) == List{plain});
+    }
+
     { // The balance covers the whole queue. A replacement releases what it replaces.
         Pool pool(chain, usual);
         const Fee each = Fee(10 * gwei) * 100'000;
@@ -390,5 +415,13 @@ int main() {
     for (auto& a : who) gone.push_back({a, {UINT64_MAX, 0, false}});
     pool.advance(gone);
     CHECK(!pool.size() && !pool.bytes());
+    // A block has room for one of the two Falcon transactions and then takes another type, whatever it pays.
+    Pool few(chain, {.gas = 150'000, .falcon_from = 3});
+    const auto rich = [](const Address&) { return SenderState{0, ether, false}; };
+    const auto cheap = make(1, {.tip = gwei / 2, .gas = 50'000});
+    CHECK(few.add(falcon_transaction(0), rich, 1, 2) == PoolResult::invalid);
+    for (const auto& raw : {falcon_transaction(0), falcon_transaction(1), cheap}) CHECK(few.add(raw, rich, 1, 3) == PoolResult::added);
+    CHECK((few.pick(rich, 3, 1, 150'000, 1 << 20) == std::vector{falcon_transaction(0), cheap}) && few.size() == 3);
+    CHECK(few.pick(rich, 3, 1, 160'000, 1 << 20).size() == 3);
     std::cout << "Pool rules and " << taken << " random selections passed (" << seen.size() << " added, " << refused << " refused)\n";
 }

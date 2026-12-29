@@ -58,6 +58,7 @@ struct AccountUndo {
     Fee balance{};
     Code code;
     std::map<codec::Hash, codec::Hash> storage;
+    bool none{}; // There was no account at all. Only told on request.
 };
 using Undo = std::map<Address, AccountUndo>;
 
@@ -183,6 +184,7 @@ public:
     auto end() { return entries.end(); }
     auto begin() const { return entries.cbegin(); }
     auto end() const { return entries.cend(); }
+    void erase(const Address& key) { entries.erase(key); } // Not for a fork.
     void drop_empty() { std::erase_if(entries, [](const auto& item) { return item.second.empty(); }); }
     auto size() const { return entries.size(); }
     auto try_emplace(const Address& key) { return entries.try_emplace(key); }
@@ -193,5 +195,6 @@ std::optional<Accounts> read_accounts(const boost::json::object& alloc);
 boost::json::object write_accounts(const Accounts& accounts);
 StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned threads = 1);
 // When `after` is a fork, only the accounts it has loaded are compared, and `before` may be what it is a fork of.
-Undo undo(const Accounts& before, const Accounts& after);
+// With `empties`, an empty account is something other than none.
+Undo undo(const Accounts& before, const Accounts& after, bool empties = false);
 }

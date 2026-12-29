@@ -14,6 +14,12 @@ using namespace codec;
 
 static bool write_all(int fd, Bytes bytes) {
     while (!bytes.empty()) {
+#ifdef N42_TEST_FAIL_DIR_SYNC
+        if (journal_fault == JournalFault::full && !journal_write) {
+            errno = ENOSPC;
+            return false;
+        }
+#endif
         auto n = write(fd, bytes.data(), bytes.size());
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
@@ -29,19 +35,35 @@ static PublishResult publish(const fs::path& path, std::string_view text, Bytes 
     int fd = mkstemp(temp.data());
     auto result = PublishResult::failed;
     if (fd >= 0) {
-        bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()}) &&
-                  write_all(fd, journal) && fsync(fd) == 0;
+        int sync_file = fd;
+#ifdef N42_TEST_FAIL_DIR_SYNC
+        auto fault = JournalFault::none;
+        if (journal_write && (path.filename() == "round1" || path.filename().string().starts_with("decision-")) &&
+            !--journal_write) fault = journal_fault;
+        if (fault == JournalFault::file_sync) sync_file = -1;
+#endif
+        bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()});
+#ifdef N42_TEST_FAIL_DIR_SYNC
+        if (auto name = std::getenv("N42_TEST_HOLD_WRITE"); name && path.filename() == name)
+            while (fs::exists(path.string() + ".hold")) usleep(1000);
+#endif
+        ok = ok && write_all(fd, journal) && fsync(sync_file) == 0;
         if (close(fd) != 0) ok = false;
         if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
         if (!ok) unlink(temp.c_str());
         else {
             int sync_fd = dir;
 #ifdef N42_TEST_FAIL_DIR_SYNC
+            if (fault == JournalFault::renamed) raise(SIGKILL);
+            if (fault == JournalFault::dir_sync) sync_fd = -1;
             if (auto name = std::getenv("N42_TEST_KILL_AFTER_RENAME"); name && path.filename() == name) raise(SIGKILL);
             if (auto name = std::getenv("N42_TEST_FAIL_DIR_SYNC"); name && path.filename() == name) sync_fd = -1;
 #endif
             result = fsync(sync_fd) == 0 ? PublishResult::synced : PublishResult::renamed_unsynced;
         }
+#ifdef N42_TEST_FAIL_DIR_SYNC
+        if (fault == JournalFault::synced && result == PublishResult::synced) raise(SIGKILL);
+#endif
     }
     close(dir);
     return result;

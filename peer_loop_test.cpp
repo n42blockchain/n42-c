@@ -1,10 +1,12 @@
 #include "peer.hpp"
+#include "peer_test_chunk.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <ctime>
 #include <future>
 #include <iostream>
+#include <mutex>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -115,6 +117,25 @@ struct Link {
 };
 static auto background(auto work) { return std::async(std::launch::async, std::move(work)); }
 
+// A pending ping echo must not delay data or change the advertised stream credit.
+static int stream_credit() {
+    Link link;
+    constexpr unsigned half = 128 << 10;
+    auto sent = background([&] {
+        return link.remote->send_all(frame(0, 1, {}, 2, 42)) &&
+               link.remote->send_all(frame(3, 0, Data(half, 7))) &&
+               link.remote->send_all(frame(3, 4, Data(2 * half, 7)));
+    });
+    const Link::End end{link};
+    Data body(3 * half);
+    CHECK(PeerStream(*link.node, 3).read(body) && sent.get() && body == Data(body.size(), 7));
+    auto expected = frame(0, 2, {}, 2, 42);
+    add(expected, frame(3, 0, {}, 1, half));
+    Data reply(expected.size());
+    CHECK(recv(link.fd[1], reply.data(), reply.size(), MSG_DONTWAIT) == ssize_t(reply.size()) && reply == expected);
+    return 0;
+}
+
 // A lookup that gets no answer in time ends its own stream. A late answer does not disturb the connection.
 static int late_answer() {
     for (int answers : {0, 1, 2, 3}) { // Frames that come before the peer goes silent.
@@ -195,11 +216,85 @@ static int statuses() {
     const std::array<std::optional<uint64_t>, 3> expected{std::nullopt, std::nullopt, 5};
     for (int at = 0; at < 3; ++at) {
         CHECK(asked[at].status(std::max(begin + 300ms, steady_clock::now() + 20ms)) == expected[at]);
-        CHECK(asked[at].was_refused() == (at < 2) && !nodes[at]->disconnected);
+        CHECK(asked[at].was_refused() == (at < 2) && asked[at].was_silent() == !at && !nodes[at]->disconnected);
     }
     const auto took = steady_clock::now() - begin;
     CHECK(took >= 300ms && took < 2s);
+    // A frame that has begun in time may end 200 ms late. The link stays. It is an answer, or the peer was silent.
+    for (int at : {0, 1}) {
+        PeerStream question(*nodes[at], 5);
+        CHECK(question.ask_status());
+        Data late;
+        if (at) late = frame(3, 0, Data(1000, 1)); // Still of the question before.
+        else {
+            Data body{0};
+            add(body, request(*remotes[at]));
+            late = frame(5, 4, body);
+            CHECK(remotes[at]->send_all(frame(5, 2, hello)) && remotes[at]->send_all(frame(5, 0, protocol)));
+        }
+        CHECK(remotes[at]->send_all(Bytes(late).first(20)));
+        const auto start = steady_clock::now();
+        auto rest = background([&] {
+            std::this_thread::sleep_until(start + 500ms);
+            return remotes[at]->send_all(Bytes(late).subspan(20));
+        });
+        const auto height = question.status(start + 300ms, start + 800ms);
+        const auto waited = steady_clock::now() - start;
+        CHECK(rest.get() && waited >= 500ms && waited < 750ms && !nodes[at]->disconnected);
+        CHECK(height == (at ? std::nullopt : std::optional<uint64_t>(5)) && question.was_silent() == bool(at));
+    }
+    // The same budget applies when the echo's header arrives before its payload.
+    PeerStream split(*nodes[2], 5);
+    CHECK(split.ask_status());
+    const auto echo = frame(5, 2, hello);
+    CHECK(remotes[2]->send_all(Bytes(echo).first(12)));
+    auto delayed = background([&] {
+        std::this_thread::sleep_for(1500ms);
+        remotes[2]->send_all(Bytes(echo).subspan(12));
+    });
+    const auto start = steady_clock::now();
+    const auto height = split.status(start + 1s);
+    const auto elapsed = steady_clock::now() - start;
+    delayed.get();
+    CHECK(!height && elapsed >= 900ms && elapsed < 1350ms);
     for (auto& pair : fd) for (int end : pair) close(end);
+    return 0;
+}
+
+// An answer that comes byte by byte inside one frame costs the link half a second after the time for all answers.
+// Peers share that half second.
+static int slow_answers() {
+    for (bool proof : {false, true}) {
+        std::array<Link, 2> links;
+        const auto protocol = line(proof ? "/rpc/view_cert/1/ssz_snappy" : "/rpc/status/1/ssz_snappy");
+        std::atomic_bool stop = false;
+        std::vector<std::future<void>> writing;
+        for (auto& link : links) {
+            link.remote->send_all(frame(3, 2, line("/multistream/1.0.0")));
+            link.remote->send_all(frame(3, 0, protocol));
+            writing.push_back(background([&] {
+                Data body(100);
+                body[1] = 72; // A good length, so that only the time can end it.
+                const auto reply = frame(3, 4, body);
+                for (size_t i = 0; i < reply.size() && !stop; ++i) {
+                    if (!link.remote->send_all(Bytes(reply).subspan(i, 1))) break;
+                    std::this_thread::sleep_for(100ms);
+                }
+            }));
+        }
+        const auto begin = steady_clock::now();
+        for (auto& link : links) {
+            PeerStream question(*link.node, 3);
+            const auto until = std::max(begin + 1s, steady_clock::now() + 20ms);
+            if (proof) CHECK(!question.view_proof(until, begin + 1500ms).kind);
+            else CHECK(!question.status(until, begin + 1500ms));
+            // Inside a frame the record order cannot be kept.
+            CHECK(link.node->disconnected);
+        }
+        const auto took = steady_clock::now() - begin;
+        stop = true;
+        CHECK(took >= 1500ms && took < 1900ms);
+    }
     return 0;
 }
 
@@ -242,6 +337,33 @@ static int lost_route() {
 }
 
 // The idle loop sends a local batch on its topic. The queue is bounded and closed without a subscription.
+static int publication_order() {
+    Link link(true);
+    auto& node = *link.node;
+    node.deadline = steady_clock::now() + 3s;
+    const std::array<Data, 1> batch{Data{2, 1, 2, 3}};
+    Data rpc;
+    for (int i = 0; i < 33; ++i) add(rpc, publication(transactions, encode_tx_gossip(batch)));
+    add(rpc, publication("/n42/h2/4/ssz_snappy", Data{7}));
+    CHECK(link.remote->send_all(frame(2, 0, rpc)));
+    auto decide = node.next_publication(genesis);
+    CHECK(decide && decide->decisions && node.has_transactions() && !node.deferred_evictions);
+    CHECK(decide->retain());
+    PeerSocket::Publication inspected{Data{5}, false, node};
+    CHECK(inspected.retain_timeout());
+    for (unsigned char i = 1; i <= 31; ++i) {
+        PeerSocket::Publication pending{Data{i}, false, node};
+        CHECK(pending.retain());
+    }
+    for (unsigned char i = 31; i; --i) {
+        auto got = node.next_publication(genesis);
+        CHECK(got && !got->decisions && got->packet == Data{i});
+    }
+    auto last = node.next_publication(genesis);
+    CHECK(last && last->decisions && last->packet == decide->packet);
+    return 0;
+}
+
 static int local_transaction() {
     Link on(true), off;
     const Data raw{2, 1, 2, 3};
@@ -257,6 +379,8 @@ static int local_transaction() {
     on.node->local_transactions = {};
     CHECK(sent);
     off.run(50ms);
+    const timeval limit{2, 0};
+    CHECK(!setsockopt(on.fd[1], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit));
     auto got = on.next();
     CHECK(got && got->stream == 1 && got->body == publication(transactions, encode_tx_gossip(batch)));
     unsigned char extra;
@@ -359,6 +483,7 @@ static int flood() {
     std::array both{std::ref(*loud.node), std::ref(*quiet.node)};
     PeerSocket::queue_push(std::span(both).last(1), 3, genesis, Data(20'000'000, 9));
     std::atomic_bool stop = false, vote = false, reply = false;
+    std::mutex quiet_write;
     auto reading = background([&] {
         Data end;
         while (auto got = quiet.next()) {
@@ -369,6 +494,7 @@ static int flood() {
                 if (end.size() > 400) end.erase(end.begin(), end.end() - 400);
                 if (!std::ranges::search(end, Data(100, 201)).empty()) vote = true;
             }
+            std::lock_guard lock(quiet_write);
             quiet.remote->send_all(frame(got->stream, 0, {}, 1, got->body.size()));
         }
     });
@@ -377,11 +503,15 @@ static int flood() {
     auto writing = background([&] {
         Data many;
         while (many.size() < 1 << 20) add(many, frame(2, 0, publication(transactions, Data(60, 1))));
-        while (!stop && loud.remote->send_all(many)) {}
+        PeerSocket sender(loud.fd[1]); // The reader and writer keep separate state on shutdown.
+        while (!stop && sender.send_all(many)) {}
     });
     const Link::End end_loud{loud}, end_quiet{quiet};
     std::this_thread::sleep_for(100ms);
-    quiet.request_block(4);
+    {
+        std::lock_guard lock(quiet_write);
+        quiet.request_block(4);
+    }
     CHECK(quiet.node->publish_vote(Data(100, 201)));
     loud.node->deadline = steady_clock::now() + 4s;
     PeerSocket::next_from(both, genesis, {});
@@ -430,9 +560,158 @@ static int turns() {
     return 0;
 }
 
+namespace n42 {
+struct TransferTest {
+    static int lookup_during_push() {
+        Link link;
+        auto& node = *link.node;
+        unsigned calls = 0;
+        node.lookup = [&](uint64_t, const Hash*) { ++calls; return Data{42}; };
+        CHECK(node.respond(4, 1, line("/multistream/1.0.0"), 0, true));
+        CHECK(node.respond(4, 0, line("/rpc/block_push/1/ssz_snappy"), 0, true));
+        CHECK(node.respond(4, 0, Data(140 << 10), 0, true));
+        link.request_block(6);
+        link.run(100ms);
+        CHECK(calls == 1 && node.inbound[1].space && !node.inbound[2].id);
+        return 0;
+    }
+
+    static int ranges() {
+        Link a, b, c, d;
+        std::array peers{std::ref(*a.node), std::ref(*b.node), std::ref(*c.node), std::ref(*d.node)};
+        Data raw(52), query;
+        raw[0] = 20;
+        raw[4] = 3;
+        raw[12] = raw[44] = 1;
+        chunk(query, raw);
+        for (PeerSocket& node : peers) {
+            node.lookup = [](uint64_t, const Hash*) { return Data(64, 42); };
+            CHECK(node.respond(4, 1, line("/multistream/1.0.0"), 0, true));
+            CHECK(node.respond(4, 0, line("/rpc/bodies_by_range/1/ssz_snappy"), 0, true));
+            CHECK(node.respond(4, 4, query, 0, true));
+            CHECK(node.requests == 7);
+        }
+        auto now = steady_clock::now(), wake = now + 10s;
+        for (int body = 1; body <= 3; ++body, now += 3s) {
+            for (size_t i = 0; i < peers.size(); ++i) CHECK(PeerSocket::schedule(peers, now, wake));
+            for (PeerSocket& node : peers) {
+                auto& slot = node.inbound[1];
+                CHECK(slot.id == 4 && slot.space && slot.granted == now);
+                CHECK(node.flush_blocks(slot, true));
+                CHECK(body == 3 ? !slot.id : slot.left == uint64_t(3 - body) && !slot.space);
+            }
+        }
+        return 0;
+    }
+
+    // Use a simulated clock and reservations, without waiting for a real timeout.
+    static int run() {
+        Link a, b, c;
+        auto start = steady_clock::now(), wake = start + 10s;
+        std::array peers{std::ref(*b.node), std::ref(*a.node), std::ref(*c.node)};
+        auto& first = a.node->inbound[3];
+        auto& second = b.node->inbound[3];
+        first.id = second.id = 8;
+        first.push = second.push = true;
+        CHECK(a.node->reserve(first, false) && b.node->reserve(second, false));
+        CHECK(first.space->size() == 193 << 20);
+        first.granted = start;
+        second.granted = start + 1s;
+        CHECK(PeerSocket::schedule(peers, start + 6s, wake) && first.space && second.space);
+        auto& cache = c.node->pushed;
+        cache = Data{42};
+        c.node->cached = BlockSpace::take(cache.size());
+        unsigned calls = 0;
+        c.node->lookup = [&](uint64_t, const Hash*) { ++calls; return Data{42}; };
+        c.request_block(4);
+        c.run(50ms);
+        CHECK(!calls && !cache.empty());
+        first.progress = start + 4900ms;
+        CHECK(PeerSocket::schedule(peers, start + 4999ms, wake) && first.space);
+        CHECK(PeerSocket::schedule(peers, start + 5s, wake) && !first.space && second.space);
+        CHECK(PeerSocket::schedule(peers, start + 5s, wake) && calls == 1 && !cache.empty());
+        CHECK(!a.node->disconnected && !b.node->disconnected && !c.node->disconnected);
+        auto& range = b.node->inbound[2];
+        range.range = true;
+        CHECK(b.node->reserve(range, false));
+        CHECK(range.space->size() == 129 << 20);
+        auto& other = b.node->inbound[1];
+        other.by_hash = true;
+        CHECK(!b.node->reserve(other, false) && other.waiting && !other.space);
+        return 0;
+    }
+};
+}
+
+static int transfer_order() {
+    Link first, second;
+    auto reserved = BlockSpace::take(BlockSpace::limit);
+    CHECK(reserved);
+    std::vector<int> order;
+    auto queue = [&](Link& link, int index) {
+        link.node->lookup = [&, index](uint64_t, const Hash*) {
+            order.push_back(index);
+            return Data(64, 42);
+        };
+        link.request_block(4);
+        link.run(50ms);
+    };
+    queue(first, 1);
+    queue(second, 2);
+    CHECK(order.empty());
+    reserved.reset();
+    std::array peers{std::ref(*second.node), std::ref(*first.node)};
+    second.node->deadline = steady_clock::now() + 200ms;
+    PeerSocket::next_from(peers, genesis, {});
+    CHECK((order == std::vector<int>{1, 2}));
+    CHECK(!first.node->disconnected && !second.node->disconnected);
+    return 0;
+}
+
+static int transfer_budget() {
+    // Reserve the budget without allocating the payloads. A second owner keeps the reservation alive.
+    auto first = BlockSpace::take(BlockSpace::limit);
+    CHECK(first);
+    auto last = first;
+    first.reset();
+    Link link;
+    unsigned lookups = 0;
+    link.node->lookup = [&](uint64_t, const Hash*) { ++lookups; return Data(64, 42); };
+    link.request_block(4);
+    CHECK(link.remote->send_all(frame(2, 0, publication(votes, Data{1}))));
+    link.node->deadline = steady_clock::now() + 1s;
+    auto vote = link.node->next_publication(genesis);
+    CHECK(vote && vote->packet == Data{1} && !lookups && !link.node->disconnected);
+    last.reset();
+    link.run(100ms);
+    CHECK(lookups == 1 && !link.node->disconnected && BlockSpace::take(BlockSpace::limit));
+    return 0;
+}
+
 int main() {
+    CHECK(!stream_credit());
+    CHECK(!TransferTest::lookup_during_push());
+    CHECK(!TransferTest::ranges());
+    CHECK(!TransferTest::run());
+    CHECK(!transfer_order());
+    CHECK(!transfer_budget());
+    {
+        // Three distinct maximum-sized replies share a budget, but not a connection.
+        Link links[3];
+        for (auto& link : links) {
+            link.node->lookup = [](uint64_t, const Hash*) { return Data(64 << 20, 42); };
+            link.request_block(4);
+            CHECK(link.remote->send_all(frame(2, 0, publication(votes, Data{1}))));
+            link.node->deadline = steady_clock::now() + 10s;
+            auto vote = link.node->next_publication(genesis);
+            CHECK(vote && vote->packet == Data{1} && !link.node->disconnected);
+        }
+        CHECK(!BlockSpace::take(BlockSpace::limit - (192 << 20)));
+        CHECK(BlockSpace::take(BlockSpace::limit - (195 << 20)));
+    }
+    CHECK(BlockSpace::take(BlockSpace::limit));
     std::vector<std::future<int>> all;
-    for (auto* one : {late_answer, statuses, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {publication_order, late_answer, statuses, slow_answers, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;

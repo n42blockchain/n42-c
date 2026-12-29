@@ -31,19 +31,26 @@ std::optional<codec::Hash> config_digest(const object& c) try {
         return raw;
     };
 
-    if (c.size() != 24 || !number(c, "chainId") || number(c, "n42Profile") != 1 ||
+    const bool falcon = c.contains("pqTxBlock");
+    if (falcon) data.back() = 2;
+    if (c.size() != 24u + falcon || !number(c, "chainId") || number(c, "n42Profile") != 1 ||
         !c.at("terminalTotalDifficultyPassed").as_bool() ||
         c.at("consensus") != "hotstuff" || c.at("stateScheme") != "qmdb") return {};
     integer(number(c, "chainId"));
     integer(1, 1);
     for (auto key : {"homesteadBlock", "eip150Block", "eip155Block", "eip158Block",
                      "byzantiumBlock", "constantinopleBlock", "petersburgBlock", "istanbulBlock",
-                     "berlinBlock", "londonBlock", "mergeNetsplitBlock", "terminalTotalDifficulty",
-                     "shanghaiTime", "cancunTime", "pragueTime", "osakaTime", "amsterdamTime"})
+                     "berlinBlock", "londonBlock", "mergeNetsplitBlock", "terminalTotalDifficulty"})
         if (number(c, key)) return {};
     data.insert(data.end(), 11 * 8 + 32, 0);
     integer(1, 1);
-    data.insert(data.end(), 5 * 8, 0);
+    const auto forks = fork_times(c);
+    if (forks.osaka > forks.amsterdam) return {};
+    for (auto key : {"shanghaiTime", "cancunTime", "pragueTime", "osakaTime"}) {
+        if (number(c, key) != forks.osaka) return {};
+        integer(forks.osaka);
+    }
+    integer(forks.amsterdam);
 
     const auto& schedule = c.at("blobSchedule").as_object();
     if (schedule.size() != 3) return {};
@@ -95,6 +102,7 @@ std::optional<codec::Hash> config_digest(const object& c) try {
     integer(static_cast<uint64_t>(reward >> 64));
     integer(static_cast<uint64_t>(reward));
     bytes(h, "devFaucetAddress", 20);
+    if (falcon) integer(number(c, "pqTxBlock"));
     return codec::keccak(data);
 } catch (const boost::system::system_error&) {
     return {};
@@ -102,5 +110,14 @@ std::optional<codec::Hash> config_digest(const object& c) try {
     return {};
 } catch (const std::out_of_range&) {
     return {};
+}
+
+ForkTimes fork_times(const object& c) {
+    return {number(c, "osakaTime"), number(c, "amsterdamTime")};
+}
+
+uint64_t falcon_from(const object& c) {
+    const auto* height = c.if_contains("pqTxBlock");
+    return height ? height->to_number<uint64_t>() : UINT64_MAX;
 }
 }

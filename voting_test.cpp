@@ -18,12 +18,15 @@
 #include "checkpoint.hpp"
 #include "peer.hpp"
 #include "pool.hpp"
+#include "falcon_data_test.hpp"
 #include "rpc.hpp"
 #include "peer_test_chunk.hpp"
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <chrono>
+#include <ctime>
+#include "gas.hpp"
 #include "genesis.hpp"
 #include "block_zero.hpp"
 #include <boost/algorithm/hex.hpp>
@@ -32,9 +35,11 @@
 #include <blst.h>
 #include <algorithm>
 #include <csignal>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -587,7 +592,10 @@ int main(int argc, char** argv) {
             };
             if (view == 1) {
 #include "bad_child_test.hpp"
+#include "old_certificate_test.hpp"
 #include "branch_test.hpp"
+#include "falcon_blocks_test.hpp"
+#include "falcon_gaps_test.hpp"
 #include "replace_branch_test.hpp"
 #include "transfer_limits_test.hpp"
                 RoundOne isolated{dir / "execution", vm.chain_id, genesis, a.voter_key};
@@ -1424,6 +1432,7 @@ int main(int argc, char** argv) {
                 if (view != 1) CHECK(script.send_all(frame(2, 0, publication(topic, left_timeout))));
             }
             if (view == 1) {
+#include "vote_rules_test.hpp"
 #include "publish_test.hpp"
 #include "lookup_test.hpp"
             }
@@ -1696,6 +1705,34 @@ int main(int argc, char** argv) {
                         client_peer.disconnected = false; // Reuse the connection after each rejection.
                         return collector.collect_peer(client_peer, vote);
                     };
+                    if (view == 10 && request.front() == 1) {
+                        // Of two different votes of one signer the false one costs its route, whichever comes first.
+                        auto fake = decode_consensus_gossip(left->vote);
+                        std::ranges::copy(Bytes(decode_consensus_gossip(right->vote)).subspan(57, 96), fake.begin() + 57);
+                        for (bool fake_first : {true, false}) {
+                            int honest[2], lying[2];
+                            if (socketpair(AF_UNIX, SOCK_STREAM, 0, honest) || socketpair(AF_UNIX, SOCK_STREAM, 0, lying)) return Data{};
+                            PeerSocket good(honest[0], genesis), good_end(honest[1]), bad(lying[0], genesis), bad_end(lying[1]);
+                            if (connect_peer(good, good_end, honest[1]) || connect_peer(bad, bad_end, lying[1]) ||
+                                !good_end.send_all(frame(2, 0, publication(topic, left->vote))) ||
+                                !bad_end.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(fake))))) return Data{};
+                            std::thread last([&] {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                                good_end.send_all(frame(2, 0, publication(topic, right->vote)));
+                            });
+                            std::array routes{std::ref(fake_first ? bad : good), std::ref(fake_first ? good : bad)};
+                            good.deadline = bad.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                            auto result = collector.collect_peers(routes, reply);
+                            last.join();
+                            const bool kept = result == expected && !good.disconnected && bad.disconnected;
+                            for (int fd : {honest[0], honest[1], lying[0], lying[1]}) close(fd);
+                            if (!kept) {
+                                std::cerr << "false vote first=" << fake_first << " certificate=" << bool(result)
+                                          << " good dropped=" << good.disconnected << " bad dropped=" << bad.disconnected << '\n';
+                                return Data{};
+                            }
+                        }
+                    }
                     if (view == 1) {
                         unsigned char extra;
                         auto bad = decode_consensus_gossip(right->vote);
@@ -1732,6 +1769,7 @@ int main(int argc, char** argv) {
                     // Keep all three remote routes in view 14, even though only two votes are needed.
                     std::array routes{std::ref(client_peer), std::ref(other_peer), std::ref(idle_peer)};
                     auto peers = std::span(routes).first(view == 14 ? 3 : 2);
+                    const auto plain = right->vote;
                     if (view == 10 || view == 11) {
                         // n42-ra also relays the last TC in subsequent views.
                         auto attached = decode_consensus_gossip(right->vote);
@@ -1747,6 +1785,8 @@ int main(int argc, char** argv) {
                     }
                     // Reuse the scripted connection after the rejected certificates and shares.
                     client_peer.disconnected = false;
+                    // A signer may repeat its vote with a TC attached, before the next signer. It counts once.
+                    if (view == 11 && (!send(topic, plain) || !send(topic, right->vote))) return Data{};
                     // The same vote may arrive on both routes before the next signer.
                     if (view == 10 && !other_script.send_all(frame(2, 0, publication(topic, left->vote))))
                         return Data{};
@@ -2138,6 +2178,7 @@ int main(int argc, char** argv) {
                     close(route[1]);
                     close(signer[1]);
                     CHECK(dup2(signer[0], 0) == 0 && dup2(signer[0], 1) == 1);
+                    if (internal) dup2(open((dir / "run.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600), 2);
                     execl(argv[2], argv[2], internal ? "run" : "peer-vote", config_path.c_str(), node.directory.c_str(),
                           internal ? key_path.c_str() : hex(node.voter_key).c_str(), std::to_string(view + 1).c_str(),
                           ("yamux:" + std::to_string(route[0])).c_str(), view == 1 ? "--new" : nullptr, nullptr);
@@ -2159,10 +2200,65 @@ int main(int argc, char** argv) {
                 std::string requests(expected.size() + 1, 0);
                 CHECK(recv(signer[1], requests.data(), requests.size(), MSG_WAITALL) == ssize_t(expected.size()));
                 CHECK(requests.substr(0, expected.size()) == expected);
+                if (internal) {
+                    std::ifstream file(dir / "run.log");
+                    std::vector<std::string> signed_lines;
+                    for (std::string text; std::getline(file, text);)
+                        if (const auto at = text.find("own signature "); at != text.npos) signed_lines.push_back(text.substr(at));
+                    const auto at = " view=" + std::to_string(view) + " block=" + hex(h.hash);
+                    CHECK(signed_lines == std::vector({"own signature kind=vote" + at, "own signature kind=commit_vote" + at}));
+                }
                 close(signer[1]);
                 close(route[1]);
                 CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
                 CHECK(!ProfileVoter(node, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
+            }
+            if (view == 1) for (int slow : {0, 1, 2}) {
+                // Relays that are inside a frame when their second ends. 0: it ends soon and the link stays. 1: two whose
+                // frames never end share one half second. 2: the deadline of the view comes first.
+                using namespace std::chrono;
+                auto node = b;
+                node.directory = dir / ("slow-relay-" + std::to_string(slow));
+                CHECK(fs::create_directory(node.directory) && node.initialize({}));
+                int links[3][2];
+                std::vector<std::unique_ptr<PeerSocket>> clients, remotes;
+                std::vector<std::reference_wrapper<PeerSocket>> routes;
+                for (auto& link : links) {
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                    clients.push_back(std::make_unique<PeerSocket>(link[0], genesis));
+                    remotes.push_back(std::make_unique<PeerSocket>(link[1]));
+                    CHECK(!connect_peer(*clients.back(), *remotes.back(), link[1]));
+                    routes.emplace_back(*clients.back());
+                }
+                Data response{0};
+                append(response, Bytes(genesis).first(4));
+                chunk(response, block);
+                auto answer = [&](PeerSocket& remote) {
+                    return remote.send_all(frame(7, 2, hello)) && remote.send_all(frame(7, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                           remote.send_all(frame(7, 4, response));
+                };
+                const auto part = frame(7, 2, hello);
+                CHECK(remotes[0]->send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer)))));
+                CHECK(remotes[0]->send_all(Bytes(part).first(15)));
+                CHECK(slow == 1 ? remotes[1]->send_all(Bytes(part).first(15)) : answer(*remotes[1]));
+                CHECK(answer(*remotes[2]));
+                const auto start = steady_clock::now();
+                auto rest = std::async(std::launch::async, [&] {
+                    if (slow) return true;
+                    std::this_thread::sleep_until(start + milliseconds(1200));
+                    return remotes[0]->send_all(Bytes(part).subspan(15));
+                });
+                if (slow == 2) clients[0]->deadline = start + milliseconds(1200);
+                auto previous = secret;
+                secret = secrets[1];
+                auto result = ProfileVoter(node, g).vote_peers(routes, 7, view, h.time, sign);
+                secret = previous;
+                const auto took = duration_cast<milliseconds>(steady_clock::now() - start).count();
+                CHECK(rest.get() && clients[0]->disconnected == (slow > 0) && clients[1]->disconnected == (slow == 1));
+                CHECK(!clients[2]->disconnected && (slow == 2 || (result && !result->vote.empty())));
+                const std::pair<int, int> limits[]{{1200, 1450}, {2450, 2800}, {1150, 1400}};
+                CHECK(took >= limits[slow].first && took < limits[slow].second);
+                for (auto& link : links) for (int fd : link) close(fd);
             }
             if (view == 10) {
                 auto behind = wire;
@@ -2484,6 +2580,10 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(changing, g).run_views(active, 0, tick, sign, true, &clock) == (round + 1) * 10);
                     CHECK(clock.timeouts == round + 1);
                 }
+                // A timeout newer than the last certificate must survive restart.
+                CHECK(ProfileVoter(changing, g).reserve_timeout(51));
+                CHECK(ProfileVoter(changing, g).run_views(links, 0,
+                    [](uint64_t, bool) { return std::optional<ProfileVoter::Tick>{}; }, sign) == 51);
                 RoundOne behind = late;
                 behind.directory = dir / "late-timeout";
                 CHECK(fs::create_directory(behind.directory) && behind.initialize({}));
@@ -3583,7 +3683,7 @@ int main(int argc, char** argv) {
             justify = decision;
             if (view == 2) {
                 CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "confirmed.chk", 1) == 0);
-                CHECK(!voter().decide(justify));
+                CHECK(voter().decide(justify)); // The decision doesn't depend on this save.
                 CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
                 CHECK(fs::remove(dir / "confirmed.chk"));
             } else CHECK(voter().decide(justify));
@@ -3613,7 +3713,7 @@ int main(int argc, char** argv) {
                 fs::rename(dir / "archived", dir / "decision-1");
                 void_views.reset();
             }
-            auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, txs, rewards);
+            auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, {}, txs, rewards);
             CHECK(result);
             if (view <= 2) {
                 Address to{};
@@ -3721,6 +3821,16 @@ int main(int argc, char** argv) {
     };
     CHECK(!vote(1, first));
     CHECK(voter.initialize({.floor = 1}));
+    CHECK(voter.height() == 0);
+    auto changed = voter;
+    changed.chain_id++;
+    CHECK(!changed.height());
+    changed = voter;
+    changed.genesis[0] ^= 1;
+    CHECK(!changed.height());
+    changed = voter;
+    changed.voter_key.back() ^= 1;
+    CHECK(!changed.height());
     CHECK(!vote(1, first));
     CHECK(!vote(2, first, true));
     lock = {1, Hash{8}, 1};
@@ -3728,6 +3838,16 @@ int main(int argc, char** argv) {
     lock = {3, first.hash, 1};
     CHECK(!vote(2, first));
     lock = justify;
+    // Another process owns the journal until it releases the directory lock.
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0);
+    auto contender = fork();
+    CHECK(contender >= 0);
+    if (!contender) _exit(vote(2, first) ? 1 : 0);
+    int status;
+    CHECK(waitpid(contender, &status, 0) == contender && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(close(fd) == 0);
+    CHECK(fs::copy_file(dir / "round1", dir / "round1.tmp001")); // Stale after the child votes.
     auto child = fork();
     CHECK(child >= 0);
     if (!child) {
@@ -3742,7 +3862,6 @@ int main(int argc, char** argv) {
         if (!msg || *msg != expected || !verify_bls_signature(key, expected, sign(*msg))) _exit(1);
         _exit(0);
     }
-    int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(!voter.initialize({}));
     CHECK(!vote(2, first) && !vote(2, conflict));
@@ -3802,11 +3921,11 @@ int main(int argc, char** argv) {
         }
         StateTree state;
         state.apply(changes({}, accounts));
-        auto result = execute_block(accounts, state, first, voter.chain_id, {}, {}, next ? &second : nullptr);
+        auto result = execute_block(accounts, state, first, voter.chain_id, {}, {}, {}, next ? &second : nullptr);
         if (!result) return {};
         state_root = state.root();
         requests = result->requests;
-        if (next && !execute_block(accounts, state, second, voter.chain_id, {}, {})) return {};
+        if (next && !execute_block(accounts, state, second, voter.chain_id, {}, {}, {})) return {};
 #endif
         ++imports;
         history.push_back(next ? second.hash : first.hash);

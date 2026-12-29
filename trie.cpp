@@ -2,6 +2,7 @@
 #include "trie.hpp"
 #include <algorithm>
 #include <array>
+#include <map>
 
 namespace n42 {
 using namespace codec;
@@ -75,5 +76,53 @@ Hash transaction_root(std::span<const Data> transactions) {
         }
     }
     return keccak(node(entries, 0));
+}
+
+static Data nibbles(const Hash& key) {
+    Data out;
+    for (auto byte : key) {
+        out.push_back(byte >> 4);
+        out.push_back(byte & 15);
+    }
+    return out;
+}
+
+static std::vector<Entry> hashed_entries(std::vector<std::pair<Hash, Data>>& values) {
+    std::ranges::sort(values);
+    std::vector<Entry> entries;
+    entries.reserve(values.size());
+    for (const auto& [key, value] : values) entries.emplace_back(nibbles(key), value);
+    return entries;
+}
+
+Hash hashed_root(std::vector<std::pair<Hash, Data>> values) {
+    return values.empty() ? keccak(rlp(0)) : keccak(node(hashed_entries(values), 0));
+}
+
+std::vector<std::vector<Data>> hashed_proofs(std::vector<std::pair<Hash, Data>> values, std::span<const Hash> keys) {
+    const auto entries = hashed_entries(values);
+    std::map<std::pair<const Entry*, size_t>, Data> made; // By first entry and depth. The paths share the upper nodes.
+    std::vector<std::vector<Data>> out;
+    for (const auto& key : keys) {
+        auto& proof = out.emplace_back();
+        const auto path = nibbles(key);
+        std::span<const Entry> group = entries;
+        for (size_t depth = 0; !group.empty();) {
+            auto& encoded = made[{group.data(), depth}];
+            if (encoded.empty()) encoded = node(group, depth);
+            if (!depth || encoded.size() >= 32) proof.push_back(encoded); // A smaller one is inside its parent.
+            const auto &first = group.front().path, &last = group.back().path;
+            auto end = depth;
+            while (end < path.size() && first[end] == last[end]) ++end;
+            if (group.size() == 1 || !std::equal(first.begin() + depth, first.begin() + end, path.begin() + depth)) break;
+            if (end == depth) {
+                const auto same = std::ranges::equal_range(group, path[depth], {}, [&](const Entry& e) { return e.path[depth]; });
+                group = {same.begin(), same.end()};
+                ++end;
+            }
+            depth = end;
+        }
+    }
+    return out;
 }
 }

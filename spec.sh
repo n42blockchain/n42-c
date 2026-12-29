@@ -13,25 +13,35 @@ if [ ! -f fixtures.tar.gz ]; then
 fi
 echo '46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24  fixtures.tar.gz' | shasum -a 256 -c -
 ulimit -s 65520
-tar -xzf fixtures.tar.gz fixtures/blockchain_tests/for_amsterdam fixtures/state_tests/for_amsterdam
-status=0
-if [ "${1-}" = --native ]; then
-    : >native.summary
-    : >native.cases
+if [ "${1-}" != --native ]; then
+    tar -xzf fixtures.tar.gz fixtures/blockchain_tests/for_amsterdam fixtures/state_tests/for_amsterdam
+    status=0
+    for suite in blockchain_tests state_tests; do
+        ./spec_test fixtures/$suite/for_amsterdam || status=$?
+    done
+    exit "$status"
 fi
-for suite in blockchain_tests state_tests; do
-    dir=fixtures/$suite/for_amsterdam
-    if [ "${1-}" = --native ]; then
-        ./spec_test "$dir" "$@" >>native.summary 2>>native.cases || [ "$?" -eq 1 ] || exit 1
-    else
-        ./spec_test "$dir" "$@" || status=$?
-    fi
+all="transaction_tests state_tests blockchain_tests blockchain_tests_engine blockchain_tests_engine_reorg"
+rm -rf fixtures native.*
+tar -xzf fixtures.tar.gz $(printf 'fixtures/%s ' $all)
+mkdir native.d
+# Each network of each suite on its own. The exit status of the runner tells only whether there is a difference.
+(cd fixtures && ls -d $(printf '%s/for_* ' $all)) | xargs -P 16 -I{} sh -c '
+    out=native.d/$(echo {} | tr / .)
+    ./spec_test fixtures/{} --native >$out.summary 2>$out.cases || [ "$?" -eq 1 ] || echo {} >>native.failed'
+[ ! -f native.failed ] || exit 1
+export LC_ALL=C
+: >native.summary
+for suite in $all; do
+    # The counts of its networks together.
+    cat native.d/$suite.for_*.summary | awk -v suite=$suite '
+        /^tests=/ {for (i = 1; i <= NF; ++i) {split($i, f, "="); if (!(f[1] in n)) order[++k] = f[1]; n[f[1]] += f[2]}; next}
+        {split($1, f, "="); sub(/^[^ ]+ /, ""); m[f[1] " " $0] += f[2]}
+        END {line = suite; for (i = 1; i <= k; ++i) line = line " " order[i] "=" n[order[i]]; print line
+             for (r in m) {split(r, f, " "); sub(/^[^ ]+ /, "", r); print suite " " f[1] "=" m[f[1] " " r] " " r}}' | sort >>native.summary
 done
-if [ "${1-}" = --native ]; then
-    export LC_ALL=C
-    awk '$1 == "FAIL" {print $NF}' native.cases | sort | uniq -c | awk '{print "different=" $1 " reason=" $2}' >>native.summary
-    sort native.cases | shasum -a 256 | awk '{print "cases=" $1}' >>native.summary
-    cat native.summary
-    diff -u "$expected" native.summary
-fi
-exit "$status"
+cat native.d/*.cases >native.cases
+awk '$1 == "FAIL" {print $NF}' native.cases | sort | uniq -c | awk '{print "different=" $1 " reason=" $2}' >>native.summary
+sort native.cases | shasum -a 256 | awk '{print "cases=" $1}' >>native.summary
+cat native.summary
+diff -u "$expected" native.summary

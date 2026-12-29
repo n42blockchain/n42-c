@@ -101,6 +101,10 @@ static bool transactions() {
 }
 
 int main(int argc, char** argv) {
+    Data message(5 + 8192, 1);
+    if (n42::decode_consensus_gossip(n42::encode_consensus_gossip(message)) != message) return 1;
+    message.push_back(1);
+    if (!n42::encode_consensus_gossip(message).empty()) return 1;
     if (!transactions()) return 1;
     for (bool shared : {false, true}) if (!inbound(false, shared) || !inbound(true, shared)) return 1;
     if (argc != 2) return 1;
