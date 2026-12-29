@@ -21,7 +21,7 @@ std::optional<RecordingStats> verify_recording(const boost::json::object& genesi
                                                 codec::Bytes expected_head, const BlockVisitor& visit = {},
                                                 uint64_t headers_only = 0, std::istream* history = nullptr,
                                                 uint64_t* failed_row = nullptr,
-                                                std::optional<uint64_t>* unexpected_height = nullptr);
+                                                std::optional<uint64_t>* unexpected_height = nullptr, unsigned frame_threads = 0);
 
 // Spares a voter the second check of a body and the second recovery of its senders.
 struct SharedWork {
@@ -34,7 +34,7 @@ struct SharedWork {
 // With a verified checkpoint, the first body must match its certified header.
 bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const codec::Data> blocks,
                         const codec::Hash& head, const BlockVisitor& visit, const codec::Hash* saved = nullptr,
-                        SharedWork* shared = nullptr);
+                        SharedWork* shared = nullptr, unsigned frame_threads = 0);
 
 class PeerSocket;
 // Stage visitor effects privately until the complete range matches a trusted head.

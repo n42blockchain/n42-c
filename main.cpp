@@ -175,11 +175,17 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         local.bodies = std::make_shared<RoundOne::Bodies>(); // The voter gets a copy that shares it.
     }
     ProfileVoter voter(local, genesis, follow ? nullptr : &pool);
-    if (local.bodies && options < argc && std::string_view(argv[options]) == "--vote-unexecuted") {
+    const bool trust = local.bodies && options < argc && std::string_view(argv[options]) == "--vote-unexecuted";
+    if (trust) ++options;
+    const bool frames = local.bodies && options < argc && std::string_view(argv[options]) == "--frame-root";
+    if (frames) {
         ++options;
-        voter.vote_unexecuted(threads);
+        node_log() << "Using experimental frame roots.\n";
+    }
+    if (trust) {
+        voter.vote_unexecuted(threads, frames);
         node_log() << "This seat votes WITHOUT executing blocks. It trusts the results of the leader.\n";
-    } else if (local.bodies) voter.share_executions(threads);
+    } else if (local.bodies) voter.share_executions(threads, frames);
     // Both need shared executions, which only test chains allow.
     if (local.bodies && options < argc && std::string_view(argv[options]) == "--feed") {
         uint16_t door{};
@@ -554,6 +560,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
 static int run(int argc, char** argv) try {
     const std::string_view command = argc > 1 ? argv[1] : "";
     bool sync = false, voting = false;
+    const bool frames = (command == "verify-recording" || command == "execute-recording") &&
+                        argc >= 6 && std::string_view(argv[argc - 1]) == "--frame-root";
+    if (frames) --argc;
     bool recording = argc == 5 && command == "verify-recording";
     bool from_stdin = false;
 #ifdef N42_WITH_VM
@@ -780,7 +789,7 @@ static int run(int argc, char** argv) try {
         }
 #endif
         auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only, cached_headers,
-                                            &failed_row, &unexpected_height);
+                                            &failed_row, &unexpected_height, frames ? 1 : 0);
         if (from_stdin && std::ferror(stdin)) return read_error();
         if (!result) {
 #ifdef N42_WITH_VM

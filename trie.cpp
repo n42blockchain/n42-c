@@ -47,6 +47,19 @@ static Data node(std::span<const Entry> entries, size_t depth) {
     return list(payload);
 }
 
+Hash frame_root(std::span<const Data> transactions, unsigned threads) {
+    if (transactions.empty()) return transaction_root({});
+    const auto count = (transactions.size() + frame_size - 1) / frame_size;
+    Data hashes(count * 32);
+    in_parallel(count, 1, threads, [&](size_t i, size_t) {
+        Data encoded;
+        auto rest = transactions.subspan(i * frame_size);
+        for (const auto& tx : rest.first(std::min(rest.size(), frame_size))) append(encoded, rlp(tx));
+        std::ranges::copy(keccak(encoded), hashes.begin() + i * 32);
+    });
+    return keccak(hashes);
+}
+
 Hash transaction_root(std::span<const Data> transactions) {
     if (transactions.empty()) return keccak(rlp(0));
     std::vector<Entry> entries;

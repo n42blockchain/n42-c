@@ -255,20 +255,22 @@ struct ProfileVoter::Executions {
     }
 };
 
-void ProfileVoter::share_executions(unsigned threads) {
+void ProfileVoter::share_executions(unsigned threads, bool frames) {
     // No chain with real seats may depend on this.
     const auto chain = local.chain_id;
     if (!threads || (chain != 7742 && chain != 1220 && (chain < 1300 || chain > 1399)))
         throw std::invalid_argument("shared executions are for test chains only");
+    if (frames && chain != 1220) throw std::invalid_argument("frame roots require chain 1220");
+    frame_threads = frames ? threads : 0;
     executions = std::make_shared<Executions>(Executions{threads});
     if (!local.bodies) local.bodies = std::make_shared<RoundOne::Bodies>();
 }
 
-void ProfileVoter::vote_unexecuted(unsigned threads) {
+void ProfileVoter::vote_unexecuted(unsigned threads, bool frames) {
     // The constructor has refused a genesis with other settings or with a fork after its start.
     if (local.chain_id != 1220 || local.voter_key.empty())
         throw std::invalid_argument("votes without execution are for load tests on chain 1220 only");
-    share_executions(threads);
+    share_executions(threads, frames);
     unexecuted = true;
 }
 
@@ -651,7 +653,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             }
             if (child && child->hash == head && !candidate.empty()) refused_child = true;
             return false;
-        }, anchor ? &*anchor : nullptr, executions ? &work : nullptr)) return {};
+        }, anchor ? &*anchor : nullptr, executions ? &work : nullptr, frame_threads)) return {};
     if (build && last_run) {
         vm.accounts = last_run->accounts;
         vm.state = last_run->state;
@@ -1956,7 +1958,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     Data fields;
     auto field = [&](const auto& value) { append(fields, rlp(value)); };
     field(h.parent); field(Hash{}); field(maker); field(h.state_root);
-    field(ahead ? ahead->root : transaction_root(transactions)); field(h.receipts_root); field(h.bloom); field(0);
+    field(ahead ? ahead->root : frame_threads ? frame_root(transactions, frame_threads) : transaction_root(transactions)); field(h.receipts_root); field(h.bloom); field(0);
     field(h.number); field(h.limit); field(h.used); field(h.time); field(extra);
     auto seal_offset = fields.size() - 96;
     field(Hash{}); field(Data(8)); field(fee_bytes); field(keccak(paid)); field(0); field(0);
@@ -2045,10 +2047,12 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
                 child.evidence_root = *root;
                 child.time = *due / 1000;
                 fed->next = std::async(std::launch::async, [door = feed, most = feed_limit, chain = local.chain_id,
-                        threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
+                        frame_threads = frame_threads, threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
                     next.batch = door->take(most, (64 << 20) - 16384);
                     if (next.batch.raw.empty()) return std::move(next);
-                    auto root = std::async(std::launch::async, [&] { return transaction_root(next.batch.raw); });
+                    auto root = std::async(std::launch::async, [&] {
+                        return frame_threads ? frame_root(next.batch.raw, frame_threads) : transaction_root(next.batch.raw);
+                    });
                     next.done = execute_block(next.accounts, next.state, next.header, chain, next.batch.raw, rewards, nullptr, nullptr,
                                               &next.refused, next.batch.senders, &next.after, threads);
                     next.root = root.get();
@@ -2491,7 +2495,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
                 confirmed.after_execution(probe.accounts, pending_pool);
             }
             return true;
-        }, anchor ? &*anchor : nullptr)) return false;
+        }, anchor ? &*anchor : nullptr, nullptr, frame_threads)) return false;
     fault = false;
     confirmed.height = last->number;
     confirmed.block = last->hash;

@@ -76,6 +76,7 @@ class ProfileVoter {
     struct Executions;
     std::shared_ptr<Executions> executions; // Empty unless share_executions was called.
     bool unexecuted{};
+    unsigned frame_threads{};
     std::shared_ptr<Feed> feed;
     size_t feed_limit{}; // Transactions in a block.
     struct Fed;
@@ -96,10 +97,10 @@ public:
     Rpc& enable_rpc(const RpcLimits& limits, std::function<void()> stop);
     // Experimental. Execute each block once, recover its senders on that many threads and store its bytes once.
     // Throws except on test chains.
-    void share_executions(unsigned threads);
+    void share_executions(unsigned threads, bool frames = false);
     // For load tests on chain 1220: vote on what the leader executed. All checks that need no execution stay.
     // Implies share_executions. Such a seat never leads.
-    void vote_unexecuted(unsigned threads);
+    void vote_unexecuted(unsigned threads, bool frames = false);
     // For load tests, after share_executions: blocks take their transactions from the feed, up to `limit` each.
     void load_from(std::shared_ptr<Feed> source, size_t limit);
     // After share_executions: each decided block adds what its accounts were before it.

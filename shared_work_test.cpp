@@ -1,6 +1,7 @@
 // A voter that shares executions and bodies must act like one that does neither.
 #include "block_zero.hpp"
 #include "feed.hpp"
+#include "trie.hpp"
 #include "genesis.hpp"
 #include "rpc.hpp"
 #include "history.hpp"
@@ -149,6 +150,33 @@ int main(int, char** argv) {
             list.push_back(transaction(i, nonce, Address{target, i}, 300'000));
         return list;
     };
+    {
+        std::vector<Data> txs;
+        for (unsigned i = 0; i < 1001; ++i) txs.push_back(rlp(i));
+        for (size_t n : {0, 127, 128, 129, 255, 256, 257, 499, 500, 501, 1000, 1001}) {
+            Data hashes;
+            for (size_t i = 0; i < n;) {
+                Data part;
+                const auto end = std::min(i + 500, n);
+                while (i < end) append(part, rlp(txs[i++]));
+                append(hashes, keccak(part));
+            }
+            CHECK(frame_root(std::span(txs).first(n), 4) == (n ? keccak(hashes) : transaction_root({})));
+        }
+        RoundOne seat{root / "frames", chain, zero.hash, own};
+        fs::create_directory(seat.directory);
+        CHECK(seat.initialize({}));
+        ProfileVoter leader(seat, genesis);
+        leader.share_executions(4, true);
+        auto list = transfers(0, 60);
+        auto block = leader.build_block(view, proof, now + 8, list, sign);
+        CHECK(block && block_header(*block)->tx_root == frame_root(list, 1));
+        const auto sig = proposal(*block, view);
+        CHECK(!plain.reserve(*block, view, view, proof, sig, now + 8));
+        ProfileVoter reader(seat, genesis);
+        reader.share_executions(2, true);
+        CHECK(reader.reserve(*block, view, view, proof, sig, now + 8));
+    }
     // One round of both voters. Each result must be the same.
     auto round = [&](std::vector<Data> list) -> bool {
         now += 8;
