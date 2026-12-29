@@ -24,6 +24,9 @@
 #include <set>
 #include <thread>
 #include <blst.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <boost/json.hpp>
 #include <boost/endian/conversion.hpp>
 
@@ -168,14 +171,21 @@ struct ProfileVoter::Saving {
                        << ", a restart uses the one before\n";
         };
         try {
-            running = std::async(std::launch::async, [=, copy = tree.lend()]() mutable {
+            // The caller waits for both copies.
+            auto entries = std::async(std::launch::async, [&] { return Accounts(accounts); });
+            auto lent = tree.lend();
+            running = std::async(std::launch::async, [=, state = entries.get(), copy = std::move(lent)]() mutable {
                 try {
-                    if (!save_validator_state(path, height, accounts, copy)) failed();
-                    return std::move(copy);
+                    if (!save_validator_state(path, height, state, copy)) failed();
                 } catch (const std::exception&) {
                     failed();
-                    return StateTree();
+                    copy = {};
                 }
+                state = {}; // The future would keep it until the next save.
+#ifdef __GLIBC__
+                malloc_trim(0);
+#endif
+                return std::move(copy);
             });
         } catch (const std::exception&) {
             failed();
