@@ -30,6 +30,11 @@ Hash StateTree::key(std::span<const unsigned char> name) {
     return result;
 }
 
+void StateTree::apply_ordered(const Leaves& batch, unsigned threads) {
+    version.reset();
+    write(batch, nullptr, threads);
+}
+
 void StateTree::apply(const Batch& batch, unsigned threads) {
     version.reset();
     write(batch, nullptr, threads);
@@ -125,10 +130,10 @@ void StateTree::push_live(std::span<const Hash> leaves, unsigned threads) {
     while (!leaves.empty()) one();
 }
 
-void StateTree::write(const Batch& batch, Undo* undo, unsigned threads) {
+void StateTree::write(const auto& batch, Undo* undo, unsigned threads) {
     if (base) drop_committed(*base);
     struct Change {
-        const Batch::value_type* entry;
+        const std::ranges::range_value_t<decltype(batch)>* entry;
         size_t slot = SIZE_MAX;
         Hash leaf{};
     };

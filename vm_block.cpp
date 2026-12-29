@@ -115,15 +115,16 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         receipts = std::async(std::launch::async, [&] { return receipts_root(result.receipts, threads); });
         bloom = std::async(std::launch::async, [&] { return logs_bloom(result.receipts, threads); });
     }
-    auto writes = changes(accounts, staged, threads);
     if (child) {
+        auto writes = changes(accounts, staged, threads);
         auto undo = state.apply_reversible(writes);
         if (child->state_root != state.root()) {
             if (!state.rollback(std::move(undo))) throw std::logic_error("state rollback failed");
             return fail(*child, "state root mismatch");
         }
         if (journal) codec::append(*journal, encode_batch(writes));
-    } else state.apply(writes, threads);
+    } else if (threads > 1) state.apply_ordered(ordered_changes(accounts, staged, threads), threads);
+    else state.apply(changes(accounts, staged));
     if (next) {
         next->state_root = state.root(threads);
         next->used = result.used;

@@ -92,13 +92,13 @@ std::vector<Account*> Accounts::load(const std::vector<Address>& keys, unsigned 
     return found;
 }
 
-StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned threads) {
+StateTree::Leaves ordered_changes(const Accounts& before, const Accounts& after, unsigned threads) {
     const Account empty;
     auto touched = after.touched(before);
     for (auto& [address, account] : touched) if (account->empty()) account = &empty;
     for (const auto& [address, account] : before)
         if (!after.contains(address)) touched.emplace_back(&address, &empty);
-    using Leaves = std::vector<std::pair<Hash, std::optional<Data>>>;
+    using Leaves = StateTree::Leaves;
     auto diff = [](Leaves& batch, const Address& address, const Account& old, const Account& now) {
         const auto start = batch.size();
         // Walk the two ordered slot maps once.
@@ -128,9 +128,31 @@ StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned
             diff(parts[from / step], *address, old ? *old : empty, *now);
         }
     });
+    size_t count = 0;
+    for (const auto& part : parts) count += part.size();
     Leaves all;
-    for (auto& part : parts) std::ranges::move(part, std::back_inserter(all));
-    std::ranges::sort(all, {}, &Leaves::value_type::first);
+    if (threads > 1 && count >= 4096) {
+        // Each first byte owns a contiguous range in the final key order.
+        std::array<size_t, 257> ends{};
+        for (const auto& part : parts)
+            for (const auto& leaf : part) ++ends[leaf.first.front() + 1];
+        for (size_t i = 1; i < ends.size(); ++i) ends[i] += ends[i - 1];
+        all.resize(count);
+        for (auto& part : parts)
+            for (auto& leaf : part) all[ends[leaf.first.front()]++] = std::move(leaf);
+        in_parallel(256, 1, threads, [&](size_t i, size_t) {
+            std::ranges::sort(all.begin() + (i ? ends[i - 1] : 0), all.begin() + ends[i], {}, &Leaves::value_type::first);
+        });
+    } else {
+        all.reserve(count);
+        for (auto& part : parts) std::ranges::move(part, std::back_inserter(all));
+        std::ranges::sort(all, {}, &Leaves::value_type::first);
+    }
+    return all;
+}
+
+StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned threads) {
+    auto all = ordered_changes(before, after, threads);
     StateTree::Batch batch;
     for (auto& leaf : all) batch.emplace_hint(batch.end(), std::move(leaf));
     return batch;
