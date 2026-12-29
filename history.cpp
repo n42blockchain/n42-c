@@ -33,7 +33,12 @@ History::History(const std::filesystem::path& path)
             waiting.pop_front();
             changed.notify_all();
             lock.unlock();
-            const bool saved = write_all(fd, bytes) && !fdatasync(fd);
+            const bool saved = write_all(fd, bytes) &&
+#ifdef __APPLE__
+                               !fsync(fd);
+#else
+                               !fdatasync(fd);
+#endif
             node_log() << (saved ? "History height=" : "History failed height=") << height
                        << " accounts=" << (bytes.size() - 16) / row << '\n';
             lock.lock();

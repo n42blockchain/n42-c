@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <boost/endian/conversion.hpp>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -41,6 +42,15 @@ Feed::Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned count, si
     for (unsigned i = 0; i < count; ++i) threads.emplace_back([this] { recover(); });
     threads.emplace_back([this] {
         for (;;) {
+#ifdef __APPLE__
+            // On macOS shutdown does not wake accept on a listening socket.
+            pollfd ready{listener, POLLIN, 0};
+            if (poll(&ready, 1, 100) <= 0) {
+                std::lock_guard lock(mutex);
+                if (closing) return;
+                continue;
+            }
+#endif
             const int fd = accept(listener, nullptr, nullptr);
             {
                 std::lock_guard lock(mutex);
