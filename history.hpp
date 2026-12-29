@@ -21,7 +21,8 @@ public:
     explicit History(const std::filesystem::path& path); // It must not exist yet.
     ~History();                                          // Writes what is left.
     // The first call says where the history begins. After a gap in the heights nothing more is added.
-    void add(uint64_t height, const Accounts& before, const Accounts& after, unsigned threads);
+    void add(uint64_t height, const Accounts& before, const Accounts& after);
+    uint64_t height() const { return last; } // Only the producer reads this.
     // What the account was before that block. Empty if no block from there on changed it. Throws std::out_of_range
     // for a block before the history begins.
     static std::optional<Entry> before(const std::filesystem::path& path, const Address& address, uint64_t height);
@@ -32,7 +33,8 @@ private:
     bool closing{}, failed{};
     std::mutex mutex;
     std::condition_variable changed;
-    std::deque<std::pair<uint64_t, codec::Data>> waiting;
+    std::map<Address, Entry> current;
+    std::deque<std::pair<uint64_t, std::shared_ptr<const std::map<Address, Account>>>> waiting;
     std::thread writer;
 };
 }

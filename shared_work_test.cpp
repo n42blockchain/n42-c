@@ -1,5 +1,6 @@
 // A voter that shares executions and bodies must act like one that does neither.
 #include "block_zero.hpp"
+#include "checkpoint.hpp"
 #include "feed.hpp"
 #include "peer.hpp"
 #include <future>
@@ -428,6 +429,36 @@ int main(int, char** argv) {
         unsetenv("N42_TEST_FAIL_DIR_SYNC");
         CHECK(ProfileVoter(seat, genesis).recover());
     }
+    // The decision and tip are durable. Kill before the parent history can be queued.
+    {
+        const auto dir = root / "history-crash";
+        fs::copy(shared_seat.directory, dir);
+        RoundOne seat{dir, chain, zero.hash, own};
+        const auto commit = certificate(VotePhase::commit, hash, view);
+        const auto child = fork();
+        if (!child) {
+            ProfileVoter voter(seat, genesis);
+            voter.share_executions(2);
+            voter.keep_history(std::make_shared<History>(root / "cut-history"));
+            if (!voter.reserve_commit(view, prepare, block)) _exit(1);
+            journal_fault = JournalFault::synced;
+            journal_write = 2;
+            voter.enter_commit(view, commit, block);
+            _exit(2);
+        }
+        int status{};
+        CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+        CHECK(seat.height() == block_header(block)->number && fs::file_size(root / "cut-history") == 0);
+        ProfileVoter restart(seat, genesis);
+        restart.share_executions(2);
+        restart.keep_history(std::make_shared<History>(root / "rebuilt"));
+        const auto tip = restart.recover();
+        CHECK(tip && tip->block == hash);
+        restart.keep_history({});
+        const auto first = History::before(root / "rebuilt", account(1), 1);
+        const auto second = History::before(root / "rebuilt", account(1), 3);
+        CHECK(first && first->nonce == 0 && second && second->nonce == 1);
+    }
     for (bool after_body : {false, true}) {
         const auto dir = root / (after_body ? "between" : "before");
         fs::copy(shared_seat.directory, dir);
@@ -739,15 +770,16 @@ int main(int, char** argv) {
         close(fd);
         door.reset();
         voter.keep_history({}); // Writes what is left.
+        std::ifstream rebuilt(root / "rebuilt", std::ios::binary), live(root / "history", std::ios::binary);
+        CHECK(fs::file_size(root / "rebuilt") <= fs::file_size(root / "history"));
+        CHECK(rebuilt && live && std::equal(std::istreambuf_iterator<char>(rebuilt), {}, std::istreambuf_iterator<char>(live)));
         const auto from = block_header(*again)->number;
         const auto sender = recover_sender(*decode_transaction(list[2], chain, zero.limit)).value();
         const auto was = [&](const Address& address, uint64_t height) { return History::before(root / "history", address, height); };
         CHECK(was(sender, from)->nonce == 3 && was(sender, from + 1)->nonce == 4 && !was(sender, from + 2));
         CHECK(was(sender, from)->balance > was(sender, from + 1)->balance);
         CHECK(was(Address{64, 2}, from) == History::Entry{} && !was(Address{64, 2}, from + 1));
-        refused = false;
-        try { was(sender, 1); } catch (const std::out_of_range&) { refused = true; }
-        CHECK(refused);
+        CHECK(was(sender, 1)->nonce == 0);
         refused = false;
         try { History twice(root / "history"); } catch (const std::runtime_error&) { refused = true; }
         CHECK(refused);

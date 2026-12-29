@@ -514,6 +514,21 @@ bool ProfileVoter::remember(Confirmed&& confirmed, int64_t journal_start) const 
     confirmed.senders.clear();
     settle();
     const auto merging = journal_start ? round_ns() : 0;
+    if (account_history && !account_history->height() && confirmed.height > 1 &&
+        (!cached || cached->height != 1 || confirmed.height > 2)) {
+        // A checkpoint can skip decisions whose history rows never reached disk.
+        ReplayVM past(genesis);
+        for (uint64_t n = 1; n < confirmed.height; ++n) {
+            auto block = rpc_block(local.decision_block(n));
+            auto after = past.accounts.fork();
+            if (!block || block->header.number != n || block->header.state_root != past.state.root() ||
+                !execute_block(after, past.state, block->header, past.chain_id, past.forks, block->transactions, block->rewards))
+                throw std::runtime_error("Cannot rebuild account history");
+            after.freeze();
+            account_history->add(n, past.accounts, after);
+            after.commit_to(past.accounts);
+        }
+    }
     // Decision files are the durable suffix. A failed or cut save leaves the previous one usable.
     if (cached) {
         if (cached.use_count() > 1) {
@@ -524,9 +539,9 @@ bool ProfileVoter::remember(Confirmed&& confirmed, int64_t journal_start) const 
             // The tree shares nothing with the accounts. An early exit waits for it too, and get() passes on what it throws.
             auto tree = std::async(executions ? std::launch::async : std::launch::deferred,
                                    [&] { confirmed.tree.commit_to(cached->tree); });
-            if (account_history && confirmed.height > cached->height)
+            if (account_history && confirmed.height > cached->height && confirmed.height - 1 > account_history->height())
                 // Both are states before their block, so the changes are those of the block in between.
-                account_history->add(confirmed.height - 1, cached->accounts, confirmed.accounts, executions->threads);
+                account_history->add(confirmed.height - 1, cached->accounts, confirmed.accounts);
             confirmed.accounts.commit_to(cached->accounts);
             tree.get();
         }

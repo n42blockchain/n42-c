@@ -159,6 +159,15 @@ public:
         }
         return all;
     }
+    // Keep only the immutable entries, never the borrowed base or mutable links between layers.
+    std::shared_ptr<const Map> history_changes(const Accounts& before) const {
+        if (entries.empty() && below && !below->committed && below != before.below &&
+            (!below->below || below->below->committed || below->below == before.below))
+            return {below, &below->entries};
+        auto copy = std::make_shared<Map>();
+        for (const auto& [address, account] : touched(before)) copy->emplace_hint(copy->end(), *address, *account);
+        return copy;
+    }
     // Nothing may read the target or a fork of it meanwhile.
     void commit_to(Accounts& target) {
         std::vector<const Layer*> line;

@@ -1,5 +1,4 @@
 #include "history.hpp"
-#include "parallel.hpp"
 #include "voting.hpp"
 #include <boost/endian/conversion.hpp>
 #include <fcntl.h>
@@ -29,10 +28,27 @@ History::History(const std::filesystem::path& path)
         for (;;) {
             changed.wait(lock, [&] { return closing || !waiting.empty(); });
             if (waiting.empty()) return;
-            auto [height, bytes] = std::move(waiting.front());
+            auto [height, changes] = std::move(waiting.front());
             waiting.pop_front();
             changed.notify_all();
             lock.unlock();
+            codec::Data bytes(16);
+            bytes.reserve(16 + changes->size() * row);
+            auto hint = current.begin();
+            for (const auto& [address, account] : *changes) {
+                auto it = current.try_emplace(hint, address);
+                hint = std::next(it);
+                const Entry now{account.nonce, account.balance};
+                if (it->second == now) continue;
+                codec::append(bytes, address);
+                bytes.resize(bytes.size() + row - address.size());
+                auto* at = bytes.data() + bytes.size() - row + address.size();
+                store_little_u64(at, it->second.nonce);
+                export_bits(it->second.balance, at + 8, 8, false);
+                it->second = now;
+            }
+            store_little_u64(bytes.data(), height);
+            store_little_u64(bytes.data() + 8, (bytes.size() - 16) / row);
             const bool saved = write_all(fd, bytes) &&
 #ifdef __APPLE__
                                !fsync(fd);
@@ -61,28 +77,10 @@ History::~History() {
     close(fd);
 }
 
-void History::add(uint64_t height, const Accounts& before, const Accounts& after, unsigned threads) {
-    const auto touched = after.touched(before);
-    constexpr size_t step = 256;
-    std::vector<codec::Data> parts((touched.size() + step - 1) / step);
-    in_parallel(touched.size(), step, before.can_share() ? threads : 1, [&](size_t from, size_t to) {
-        auto& part = parts[from / step];
-        for (size_t i = from; i < to; ++i) {
-            const auto [address, now] = touched[i];
-            const auto* old = before.peek(*address);
-            const Entry was = old ? Entry{old->nonce, old->balance} : Entry{};
-            if (was == Entry{now->nonce, now->balance}) continue;
-            codec::append(part, *address);
-            part.resize(part.size() + row - address->size());
-            auto* at = part.data() + part.size() - row + address->size();
-            store_little_u64(at, was.nonce);
-            export_bits(was.balance, at + 8, 8, false);
-        }
-    });
-    codec::Data bytes(16);
-    for (const auto& part : parts) codec::append(bytes, part);
-    store_little_u64(bytes.data(), height);
-    store_little_u64(bytes.data() + 8, (bytes.size() - 16) / row);
+void History::add(uint64_t height, const Accounts& before, const Accounts& after) {
+    if (!last) for (const auto& [key, account] : before)
+        current.emplace_hint(current.end(), key, Entry{account.nonce, account.balance});
+    auto changes = after.history_changes(before);
     std::unique_lock lock(mutex);
     changed.wait(lock, [&] { return failed || waiting.size() < 8; }); // A slow disk holds up the blocks, not the memory.
     if (failed) return;
@@ -92,7 +90,7 @@ void History::add(uint64_t height, const Accounts& before, const Accounts& after
         return;
     }
     last = height;
-    waiting.emplace_back(height, std::move(bytes));
+    waiting.emplace_back(height, std::move(changes));
     changed.notify_all();
 }
 
