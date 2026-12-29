@@ -139,7 +139,9 @@ int main(int argc, char** argv) {
         // Loading ahead gives what the lookups give, and changes nothing that is there.
         auto loaded = parent;
         loaded[two].balance = 5;
-        loaded.load({three, Address{6}, two, one, three, gone}, 4);
+        auto places = loaded.load({three, Address{6}, two, one, three, gone}, 4);
+        if (places != std::vector<Account*>{&loaded.at(three), nullptr, &loaded.at(two), &loaded.at(one),
+                                            &loaded.at(three), &loaded.at(gone)}) return 1;
         if (loaded.size() != 4 || loaded.at(two).balance != 5 || loaded.at(three).balance != 32 || loaded.at(gone).nonce != 7 ||
             loaded.contains(Address{6})) return 1;
         sibling = {}; // The dropped block leaves nothing in its parent, the child or the base.

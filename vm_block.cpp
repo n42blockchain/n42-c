@@ -68,17 +68,17 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         return {};
     };
     auto staged = accounts;
-    std::vector<Address> needed; // Of each transaction the sender and the recipient.
+    if (!run_system_calls(staged, h, chain)) return fail(h, "pre-transaction system call");
+    std::vector<Account*> places;
     if (threads > 1 && !senders.empty()) {
+        std::vector<Address> needed;
         needed.reserve(2 * senders.size());
         for (const auto& one : senders) {
             needed.push_back(one.sender);
             needed.push_back(one.tx.to.value_or(one.sender));
         }
-        staged.load(needed, threads);
+        places = staged.load(needed, threads);
     }
-    if (!run_system_calls(staged, h, chain)) return fail(h, "pre-transaction system call");
-    auto places = staged.places(needed, threads);
     result.receipts.reserve(raw.size());
     TransferGas gas;
     for (const auto& bytes : raw) {
