@@ -327,14 +327,19 @@ struct ProfileVoter::Fed {
         std::optional<BlockResult> done{};
         Header after{};
     };
+    std::shared_ptr<const Executions::One> parent{}; // Of the next batch.
     std::future<Next> next{};
     bool decided{};
 };
 
 void ProfileVoter::settle() const {
-    if (!fed || !fed->next.valid()) return;
-    feed->hurry(true);
-    fed->next.wait();
+    if (fed && fed->next.valid()) {
+        feed->hurry(true);
+        fed->next.wait();
+    }
+    if (!cached) return;
+    cached->accounts.cut();
+    cached->tree.cut();
 }
 
 void ProfileVoter::load_from(std::shared_ptr<Feed> source, size_t limit) {
@@ -537,7 +542,10 @@ bool ProfileVoter::remember(Confirmed&& confirmed, int64_t journal_start) const 
         }
     } else if (pending_pool) pending_pool->advance(confirmed.senders);
     confirmed.senders.clear();
-    settle();
+    // The next batch finds all that this merge changes in its own layers, so both can go on.
+    const bool beside = fed && fed->next.valid() && cached && cached.use_count() == 1 &&
+                        fed->parent->accounts.covers(confirmed.accounts) && fed->parent->state.covers(confirmed.tree);
+    if (!beside) settle();
     const auto merging = journal_start ? round_ns() : 0;
     if (account_history && !account_history->height() && confirmed.height > 1 &&
         (!cached || cached->height != 1 || confirmed.height > 2)) {
@@ -563,11 +571,11 @@ bool ProfileVoter::remember(Confirmed&& confirmed, int64_t journal_start) const 
         if (!unexecuted) {
             // The tree shares nothing with the accounts. An early exit waits for it too, and get() passes on what it throws.
             auto tree = std::async(executions ? std::launch::async : std::launch::deferred,
-                                   [&] { confirmed.tree.commit_to(cached->tree, executions ? executions->threads : 1); });
+                                   [&] { confirmed.tree.commit_to(cached->tree, executions ? executions->threads : 1, beside); });
             if (account_history && confirmed.height > cached->height && confirmed.height - 1 > account_history->height())
                 // Both are states before their block, so the changes are those of the block in between.
                 account_history->add(confirmed.height - 1, cached->accounts, confirmed.accounts);
-            confirmed.accounts.commit_to(cached->accounts, executions ? executions->threads : 1);
+            confirmed.accounts.commit_to(cached->accounts, executions ? executions->threads : 1, beside);
             tree.get();
         }
         cached->height = confirmed.height;
@@ -2082,6 +2090,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     std::optional<Fed::Next> ahead;
     if (from_feed) {
         if (fed && fed->next.valid()) ahead = fed->next.get();
+        settle();
         if (fed && fed->block != parent.hash) {
             if (ahead) feed->give_back(std::move(ahead->batch));
             ahead.reset();
@@ -2301,6 +2310,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
                 child.evidence_root = *root;
                 child.time = *due / 1000;
                 feed->hurry(false);
+                fed->parent = one;
                 fed->next = std::async(std::launch::async, [door = feed, most = feed_limit, chain = local.chain_id, forks = forks,
                         frame_threads = frame_threads, threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
                     next.batch = door->take(most, (64 << 20) - 16384, true);

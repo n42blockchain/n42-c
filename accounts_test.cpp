@@ -1,6 +1,7 @@
 #include "accounts.hpp"
 #include "journal.hpp"
 #include "allocation.hpp"
+#include <thread>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -116,6 +117,57 @@ int main(int argc, char** argv) {
             if (!again || again->root() != next.root()) return 1;
         }
         if (!changes(merged[0], merged[1]).empty()) return 1;
+        // The base takes over both blocks while a third one runs above them. Both ways end the same.
+        auto run = [&](Accounts& accounts, StateTree& state) {
+            const auto parent = accounts;
+            accounts.load(wanted, 4);
+            for (size_t i = 0; i < 9000; i += 3) accounts[address(i)].nonce += i;
+            for (size_t i = 0; i < 400; ++i) accounts[address(i * 13)] = {};
+            state.apply_ordered(ordered_changes(parent, accounts, 4), 4);
+        };
+        auto third = second;
+        auto top = next;
+        if (!third.covers(second) || !top.covers(next) || !third.covers(first) || first.covers(second) || tree.covers(next)) return 1;
+        run(third, top);
+        for (unsigned round = 0; round < 8; ++round) {
+            auto accounts = base;
+            auto slots = saved;
+            std::array<Accounts, 2> blocks{accounts.fork(), {}};
+            std::array<StateTree, 2> trees{slots.fork(), {}};
+            for (unsigned i = 0; i < 2; ++i) {
+                if (i) {
+                    blocks[1] = blocks[0];
+                    trees[1] = trees[0];
+                }
+                const auto parent = blocks[i];
+                blocks[i].load(wanted, 4);
+                for (size_t n = i; n < 7000; n += 2 + i) blocks[i][address(n)].balance += n;
+                if (i) for (size_t n = 0; n < 300; ++n) blocks[i][address(n * 11)] = {};
+                trees[i].apply_ordered(ordered_changes(parent, blocks[i], 4), 4);
+                blocks[i].freeze();
+                trees[i].freeze();
+            }
+            auto after = blocks[1], alone = blocks[1];
+            auto after_tree = trees[1], alone_tree = trees[1];
+            run(alone, alone_tree);
+            {
+                std::jthread running([&] { run(after, after_tree); });
+                for (unsigned i = 0; i < 2; ++i) {
+                    trees[i].commit_to(slots, 2, true);
+                    blocks[i].commit_to(accounts, 2, true);
+                }
+            }
+            accounts.cut();
+            slots.cut();
+            if (after_tree.root() != alone_tree.root() || !changes(after, alone).empty()) return 1;
+            after.freeze();
+            after_tree.freeze();
+            after.commit_to(accounts, 4);
+            after_tree.commit_to(slots, 4);
+            accounts.drop_empty();
+            const auto again = StateTree::restore(slots.snapshot(), changes({}, accounts));
+            if (!again || again->root() != alone_tree.root()) return 1;
+        }
     }
 
     Accounts before;

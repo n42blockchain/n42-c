@@ -22,6 +22,7 @@ class StateTree {
     using Slots = SplitMap<codec::Hash, size_t>;
     Slots active;
     std::shared_ptr<const Layer<Slots>> below; // Of a fork.
+    std::shared_ptr<const Layer<Slots>> taken_over; // Of a base: the last layer that it took over, until cut().
     const StateTree* base{};
     size_t next = 0, proven = 0; // The nodes of a fork begin at this slot, those before are in its base.
     // Validators retain the hashes needed to prove live slots in a compact snapshot.
@@ -42,7 +43,10 @@ public:
     StateTree fork() const &;
     // Ends the block of a fork. Copies then share its slots and hold only what they change themselves.
     void freeze();
-    void commit_to(StateTree& target, unsigned threads = 1);
+    // As for the accounts.
+    void commit_to(StateTree& target, unsigned threads = 1, bool beside = false);
+    bool covers(const StateTree& older) const { return older.active.empty() && Layer<Slots>::covers(below.get(), older.below.get()); }
+    void cut() { if (auto last = std::exchange(taken_over, {})) last->commit(); }
     codec::Data snapshot();
     // A copy whose snapshot() may run on another thread. shorten() then takes over the list that it left.
     StateTree lend();

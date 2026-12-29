@@ -1,6 +1,7 @@
 #include "state.hpp"
 #include "parallel.hpp"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <blake3.h>
 
@@ -92,20 +93,22 @@ void StateTree::freeze() {
 
 // A branch goes on from states that are committed one after another. A fork adds only leaves, one for each slot.
 void StateTree::drop_committed(const StateTree& target) {
-    if (!proof || target.next <= proven) return;
-    proof->erase(proof->begin(), proof->begin() + std::min(target.next - proven, proof->size()));
-    proven = target.next;
+    const auto count = std::atomic_ref(target.next).load(); // The target may be taking over an older fork.
+    if (!proof || count <= proven) return;
+    proof->erase(proof->begin(), proof->begin() + std::min(count - proven, proof->size()));
+    proven = count;
 }
 
-void StateTree::commit_to(StateTree& target, unsigned threads) {
+void StateTree::commit_to(StateTree& target, unsigned threads, bool beside) {
     drop_committed(target);
     target.twigs = std::move(twigs);
     target.frontier = frontier;
-    target.next = next;
+    std::atomic_ref(target.next).store(next);
     target.version.reset();
     const auto line = Layer<Slots>::line(below.get());
     in_parallel(256, 1, threads, [&](size_t i, size_t) {
         auto& to = target.active.part(i);
+        std::lock_guard guard(target.active.gate(i));
         auto merge = [&](const Slots& from) {
             auto hint = to.begin();
             for (const auto& [key, slot] : from.part(i)) {
@@ -117,7 +120,8 @@ void StateTree::commit_to(StateTree& target, unsigned threads) {
         for (const auto* layer : line) merge(layer->entries);
         merge(active);
     });
-    if (base == &target && !line.empty()) line.back()->commit();
+    if (base == &target && !line.empty()) target.taken_over = std::move(below);
+    if (!beside) target.cut();
     if (proof) target.proof->insert(target.proof->end(), proof->begin(), proof->end());
 }
 
@@ -169,8 +173,10 @@ void StateTree::write(const auto& batch, Undo* undo, unsigned threads) {
         for (auto& [key, value, slot, leaf] : parts[i]) {
             if (auto old = known.find(*key); old != known.end()) slot = old->second;
             else if (const auto* found = Layer<Slots>::find(below.get(), *key)) slot = found->second;
-            else if (base)
+            else if (base) {
+                std::shared_lock guard(base->active.gate(i));
                 if (auto saved = base->active.find(*key); saved != base->active.end()) slot = saved->second;
+            }
             if (!*value) continue;
             leaf = leaf_hash(*key, **value);
             ++places[i + 1];

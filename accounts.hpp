@@ -71,12 +71,15 @@ private:
     using Layer = n42::Layer<Map>; // Also what the block only loaded.
     mutable Map entries;
     std::shared_ptr<const Layer> below;
+    std::shared_ptr<const Layer> taken; // Of a base: the last layer that it took over, until cut().
     const Map* base{};
     std::function<std::optional<Account>(const Address&)> source;
     std::vector<const Undo*> undone;
 
     const Account* saved(const Address& key) const {
         if (const auto* found = Layer::find(below.get(), key)) return &found->second;
+        // The place outlasts the lock: a merge changes only what the layers above have, and it erases nothing.
+        std::shared_lock guard(base->gate(key.front()));
         const auto it = base->find(key);
         return it == base->end() ? nullptr : &it->second;
     }
@@ -169,8 +172,12 @@ public:
         for (const auto& [address, account] : touched(before)) copy->emplace(*address, *account);
         return copy;
     }
-    // Nothing may read the target or a fork of it meanwhile.
-    void commit_to(Accounts& target, unsigned threads = 1);
+    // Nothing may read the target or a fork of it meanwhile. With `beside`, forks that cover this one may, and until
+    // they end the target must not be cut().
+    void commit_to(Accounts& target, unsigned threads = 1, bool beside = false);
+    bool covers(const Accounts& older) const { return older.entries.empty() && Layer::covers(below.get(), older.below.get()); }
+    // Frees the layers that the base has too. Nothing may read a fork meanwhile.
+    void cut() { if (auto last = std::exchange(taken, {})) last->commit(); }
     auto find(const Address& key) { return lookup(key); }
     Map::const_iterator find(const Address& key) const { return lookup(key); }
     bool contains(const Address& key) const { return lookup(key) != entries.end(); }
