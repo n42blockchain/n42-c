@@ -413,7 +413,7 @@ For U1-H speed tests on chain 1220 only, use `--vote-header` on the voting seats
 
 On chain 1220, `N42_EXEC_TEAM=1` reuses the same workers across the parallel steps of one block execution. The caller counts toward the thread limit. Nested steps run on the calling thread. Workers join before execution returns. This is off by default.
 
-On chain 1220, `N42_FAST_QC=1` checks the aggregate prepare or commit certificate first. If verification fails, the collector checks individual votes, drops the route of a bad vote and continues collecting in the same round. This is off by default.
+On chain 1220, `N42_FAST_QC=1` checks the aggregate prepare or commit certificate first. If verification fails, the collector checks individual votes, drops the route of a bad vote and continues collecting in the same round. It shortens the time from seal to final block; no gain in throughput was measured. This is off by default.
 
 On chain 1220, set `N42_PUSH_HEADER=1` on the leader and header voters to include the sealed header in the same gossip RPC as the proposal. It is off by default. Only header voters subscribe. Each connection keeps one header and uses the normal lookup on a miss. Vote checks and durable writes are unchanged.
 
