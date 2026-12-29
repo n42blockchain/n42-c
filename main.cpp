@@ -456,6 +456,10 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             node_log() << "Stopping node at a round boundary\n";
             return 0;
         }
+        if (record_unwritable) {
+            node_log() << "Stopping node, the vote record can't be written. Look at the disk, then start again\n";
+            return 1;
+        }
         check_clock();
         if (retry) refresh();
         std::vector<std::reference_wrapper<PeerSocket>> peers;
@@ -530,7 +534,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             check_clock();
             if (retry && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
             shown_view = view;
-            if (stopping || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
+            if (stopping || record_unwritable || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
             if (relay_view != view) {
                 relay_view = view;
                 messages = 0;

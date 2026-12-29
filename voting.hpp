@@ -1,6 +1,7 @@
 #pragma once
 #include "header.hpp"
 #include "codec.hpp"
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
@@ -8,6 +9,7 @@
 namespace n42 {
 std::ostream& node_log();
 enum class VotePhase;
+extern std::atomic_bool record_unwritable; // A write of the vote record or of a decision has failed.
 std::optional<Header> block_header(codec::Bytes raw);
 
 struct TimeoutVote {

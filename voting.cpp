@@ -29,6 +29,8 @@ std::ostream& node_log() {
                      << std::setw(6) << us << std::setfill(' ') << "Z ";
 }
 
+std::atomic_bool record_unwritable{};
+
 namespace {
 bool above_floor(uint64_t view) {
     return !void_views || view > void_views->through;
@@ -98,6 +100,7 @@ auto journal(const RoundOne& voter, uint64_t prepared) {
 bool persist(const std::filesystem::path& path, Bytes bytes) {
     auto result = save_headers(path, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
     if (result == PublishResult::synced) return true;
+    record_unwritable = true;
     node_log() << (result == PublishResult::renamed_unsynced ? "Cannot sync " : "Cannot write ")
               << path.filename().string() << ", check free space and permissions\n";
     return false;

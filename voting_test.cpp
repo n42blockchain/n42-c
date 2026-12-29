@@ -3899,7 +3899,8 @@ int main(int argc, char** argv) {
         signal(SIGXFSZ, SIG_IGN);
         rlimit limit{16, 16};
         if (setrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
-        _exit(vote(3, conflict) ? 1 : 0);
+        if (record_unwritable) _exit(3);
+        _exit(vote(3, conflict) || !record_unwritable ? 1 : 0);
     }
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(!vote(2, conflict) && vote(3, conflict));
