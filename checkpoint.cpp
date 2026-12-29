@@ -48,12 +48,17 @@ static PublishResult publish(const fs::path& path, const std::function<bool(int)
             !--journal_write) fault = journal_fault;
         if (fault == JournalFault::file_sync) sync_file = -1;
 #endif
-        bool ok = text(fd);
+        bool ok = false;
+        try {
+            ok = text(fd);
 #ifdef N42_TEST_FAIL_DIR_SYNC
-        if (auto name = std::getenv("N42_TEST_HOLD_WRITE"); name && path.filename() == name)
-            while (fs::exists(path.string() + ".hold")) usleep(1000);
+            if (auto name = std::getenv("N42_TEST_HOLD_WRITE"); name && path.filename() == name)
+                while (fs::exists(path.string() + ".hold")) usleep(1000);
 #endif
-        ok = ok && journal(fd) && fsync(sync_file) == 0;
+            ok = ok && journal(fd) && fsync(sync_file) == 0;
+        } catch (const std::exception&) { // No memory for a part. The file goes, as after a failed write.
+            ok = false;
+        }
         if (close(fd) != 0) ok = false;
         if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
         if (!ok) unlink(temp.c_str());

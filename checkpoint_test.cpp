@@ -89,6 +89,12 @@ int main() {
         _exit(save_validator_state(path, 8, many, big) ? 1 : 0);
     }
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) return 1;
+    // Nor does a write that throws leave anything: this tree has no list to write.
+    StateTree listless;
+    const auto files = [] { return std::distance(fs::directory_iterator("/dev/fd"), {}); };
+    const auto open = files();
+    if (save_validator_state(path, 8, many, listless) || files() != open ||
+        std::distance(fs::directory_iterator(dir), {}) != 1) return 1;
     uint64_t height{};
     bool compact{};
     auto saved = read_validator_state(path, height, compact);
