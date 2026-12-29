@@ -26,6 +26,9 @@ class StateTree {
     std::shared_ptr<Version> version;
     // How many of the first nodes a copy took to shorten them. The copy holds the same object in `taken`.
     std::shared_ptr<const size_t> lent, taken;
+    // The live keys by slot, all that a copy needs of `active`.
+    using Leaves = std::vector<std::pair<size_t, codec::Hash>>;
+    Leaves leaves;
 
 public:
     // A block supplies its final value per key. nullopt deletes that key.
@@ -35,7 +38,7 @@ public:
     StateTree fork() const &;
     void commit_to(StateTree& target);
     codec::Data snapshot();
-    // A copy whose snapshot() may run on another thread. shorten() then takes over the list that it left.
+    // A copy only for one snapshot(), which may run on another thread. shorten() then takes over the list that it left.
     StateTree lend();
     // False when this tree no longer begins with what the copy took. It then keeps its own list.
     bool shorten(StateTree&& copy);
@@ -59,6 +62,7 @@ public:
 private:
     void write(const Batch& batch, Undo* undo);
     void push(Node node);
+    Leaves live_leaves() const;
     void clear_bit(size_t slot);
 };
 }

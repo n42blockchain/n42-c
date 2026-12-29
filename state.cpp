@@ -140,9 +140,18 @@ bool StateTree::rollback(Undo&& undo) {
 // carry a key instead of a hash so restore must derive them from the accounts.
 StateTree StateTree::lend() {
     lent = std::make_shared<const size_t>(proof.value().size());
-    auto copy = *this;
+    StateTree copy;
+    copy.proof = proof;
+    copy.leaves = live_leaves();
     copy.taken = lent;
     return copy;
+}
+
+StateTree::Leaves StateTree::live_leaves() const {
+    Leaves result;
+    result.reserve(active.size());
+    for (const auto& [key, slot] : active) result.emplace_back(slot, key);
+    return result;
 }
 
 bool StateTree::shorten(StateTree&& copy) {
@@ -159,17 +168,21 @@ Data StateTree::snapshot() {
     version.reset();
     lent.reset();
     auto& nodes = proof.value();
-    std::map<size_t, Hash> keys;
-    for (const auto& [key, slot] : active) keys.emplace(slot, key);
+    const auto keys = [&] {
+        auto result = taken ? std::move(leaves) : live_leaves();
+        std::ranges::sort(result);
+        return result;
+    }();
+    auto key = keys.begin();
     Data out;
+    out.reserve(nodes.size() * 33);
     size_t slot = 0, kept = 0, barrier = 0;
     for (Node node : nodes) {
         slot += size_t{1} << node.level;
-        auto key = keys.find(slot - 1);
-        if (key != keys.end()) {
+        if (key != keys.end() && key->first == slot - 1) {
             barrier = kept + 1;
             out.push_back(255);
-            append(out, key->second);
+            append(out, key++->second);
         } else {
             while (kept > barrier && node.level < frontier.size() &&
                    nodes[kept - 1].level == node.level && slot % (size_t{2} << node.level) == 0) {
