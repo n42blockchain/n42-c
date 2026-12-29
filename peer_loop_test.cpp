@@ -148,6 +148,21 @@ static int slow_frame() {
     return 0;
 }
 
+// A frame that has begun here can end in the answer to a question. Then nothing is stalled.
+static int split_frame() {
+    Link link;
+    const auto bytes = frame(2, 0, publication(votes, Data{1}));
+    const auto half = bytes.size() / 2;
+    link.remote->send_all(Bytes(bytes).first(half));
+    link.run(100ms);
+    link.remote->send_all(Bytes(bytes).subspan(half));
+    Data all(bytes.size());
+    CHECK(link.node->receive(all) && all == bytes);
+    link.run(6s);
+    CHECK(!link.node->disconnected);
+    return 0;
+}
+
 // A pending ping echo must not delay data or change the advertised stream credit.
 static int stream_credit() {
     Link link;
@@ -742,7 +757,7 @@ int main() {
     }
     CHECK(BlockSpace::take(BlockSpace::limit));
     std::vector<std::future<int>> all;
-    for (auto* one : {publication_order, late_answer, statuses, slow_answers, slow_frame, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {publication_order, late_answer, statuses, slow_answers, slow_frame, split_frame, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;

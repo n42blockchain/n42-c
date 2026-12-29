@@ -300,6 +300,7 @@ bool PeerSocket::send_all(Bytes bytes) {
 }
 
 bool PeerSocket::receive(std::span<unsigned char> bytes) {
+    frame_since = {}; // This reads the rest, with a deadline of its own.
     while (!bytes.empty()) {
         if (offset == pending.size()) {
             if (!encrypted) return read_raw(bytes);
