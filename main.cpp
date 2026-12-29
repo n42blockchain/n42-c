@@ -15,6 +15,7 @@
 #include <blst.h>
 #include <openssl/crypto.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include "void_views.hpp"
 #include "seal.hpp"
@@ -112,17 +113,24 @@ static int open_tcp(std::string_view route) {
 
 struct SigningKey {
     blst_scalar secret{};
-    ~SigningKey() { OPENSSL_cleanse(&secret, sizeof(secret)); }
+    int fd = -1; // Holds the lock on the key file, one process for one key.
+    ~SigningKey() {
+        OPENSSL_cleanse(&secret, sizeof(secret));
+        if (fd >= 0) close(fd);
+    }
 
     n42::codec::Data load(const char* path) {
-        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd < 0) return {};
+        if (flock(fd, LOCK_EX | LOCK_NB)) {
+            n42::node_log() << "Another process uses this key file\n";
+            return {};
+        }
         struct stat st{};
         unsigned char bytes[32];
         char text[68]{}; // Raw bytes, or hex with or without 0x and a newline.
         bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
                      (st.st_mode & 07777) == 0600 && st.st_size < ssize_t(sizeof(text)) && read(fd, text, sizeof(text)) == st.st_size;
-        close(fd);
         if (valid && st.st_size == sizeof(bytes)) std::copy_n(text, sizeof(bytes), bytes);
         else if (valid) {
             const char* digits = text + (text[0] == '0' && text[1] == 'x' ? 2 : 0);
@@ -209,6 +217,14 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     NoiseIdentity sender = named ? NoiseIdentity(argv[options + 1]) : NoiseIdentity();
     if (named) node_log() << "Peer ID " << sender.peer_id() << '\n';
     if (fresh && !local.initialize({}) && !voter.join()) return 1;
+    struct Running {
+        int fd;
+        ~Running() { if (fd >= 0) close(fd); }
+    } running{open((local.directory / "running").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600)};
+    if (running.fd < 0 || flock(running.fd, LOCK_EX | LOCK_NB)) {
+        node_log() << "Another process runs in this directory, or it can't be written\n";
+        return 1;
+    }
     local.remove_cut_saves();
     if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
     auto sign = [&](codec::Bytes message) {

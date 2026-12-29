@@ -2136,10 +2136,27 @@ int main(int argc, char** argv) {
                     fs::permissions(key_path, fs::perms::owner_read | fs::perms::owner_write);
                 }
                 if (internal && view == 2) {
-                    // The same key as text.
+                    // The same key as text. Beside a process that holds the directory nothing starts.
                     Hash bytes;
                     blst_bendian_from_scalar(bytes.data(), &secrets[1]);
                     CHECK(std::ofstream(key_path) << hex(bytes) << '\n');
+                    for (const auto& [file, said] : {std::pair{node.directory / "running", "Another process runs in this directory"},
+                                                     std::pair{key_path, "Another process uses this key file"}}) {
+                        const int held = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+                        CHECK(held >= 0 && !flock(held, LOCK_EX | LOCK_NB));
+                        const auto child = fork();
+                        CHECK(child >= 0);
+                        if (!child) {
+                            dup2(open((dir / "second.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600), 2);
+                            execl(argv[2], argv[2], "run", config_path.c_str(), node.directory.c_str(), key_path.c_str(), "3", "yamux:999", nullptr);
+                            _exit(127);
+                        }
+                        int code;
+                        CHECK(waitpid(child, &code, 0) == child && WIFEXITED(code) && WEXITSTATUS(code) == 1);
+                        std::ifstream log(dir / "second.log");
+                        CHECK(std::string(std::istreambuf_iterator<char>(log), {}).find(said) != std::string::npos);
+                        close(held);
+                    }
                 }
                 int route[2], signer[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, route));

@@ -355,7 +355,7 @@ To sign inside the node, use a disposable committee and an empty voter directory
 ./build/vm/n42-c run GENESIS DIRECTORY BLS_KEY_FILE forever --noise-key NOISE_PEM listen:PORT noise:PUBLIC_KEY --new
 ```
 
-Omit `--new` to resume. The voter saves and syncs each vote reservation before sending its signature. The same stop views, pinned routes and void views apply to both commands.
+Omit `--new` to resume. The node locks its key file and the file `running` in its directory for as long as it runs. A second process with either one ends at once. A copy of the key elsewhere is not noticed. The voter saves and syncs each vote reservation before sending its signature. The same stop views, pinned routes and void views apply to both commands.
 
 The node writes UTC timestamps with microseconds to standard error. For live votes, compare the proposal, replay, vote and Prepared lines by view. Repeated deliveries can report an existing vote. `run` also logs each signature as `own signature kind=KIND view=N block=0xHASH`, where KIND is `proposal`, `vote`, `commit_vote`, `timeout` or `new_view`. The last two have `block=none`. The seal of a built block has only `kind=seal hash=0xHASH`. The same line can come again when a message is signed again, so two lines conflict only if their hashes differ for one kind and view. A reported clock step leaves the vote history and monotonic deadlines intact. Use SIGINT or SIGTERM to stop `run` at a round boundary. After SIGKILL, resume the same directory without `--new`.
 
