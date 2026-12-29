@@ -61,13 +61,12 @@ void append(Data& out, Bytes bytes) {
     out.insert(out.end(), bytes.begin(), bytes.end());
 }
 
-static Data encode(Bytes bytes, unsigned tag) {
+static Data prefix(size_t n, unsigned tag, size_t reserve) {
     Data out;
-    out.reserve(bytes.size() + 9);
+    out.reserve(reserve + 9);
     out.resize(1);
-    if (bytes.size() <= 55) out[0] = tag + bytes.size();
+    if (n <= 55) out[0] = tag + n;
     else {
-        auto n = bytes.size();
         while (n) {
             out.push_back(n & 255);
             n >>= 8;
@@ -75,6 +74,13 @@ static Data encode(Bytes bytes, unsigned tag) {
         std::reverse(out.begin() + 1, out.end());
         out[0] = tag + 55 + out.size() - 1;
     }
+    return out;
+}
+
+Data list_prefix(size_t size) { return prefix(size, 0xc0, 0); }
+
+static Data encode(Bytes bytes, unsigned tag) {
+    auto out = prefix(bytes.size(), tag, bytes.size());
     append(out, bytes);
     return out;
 }

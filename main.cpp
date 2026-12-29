@@ -193,7 +193,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         size_t limit{};
         if (options + 2 >= argc || !number(argv[options + 1], door) || !number(argv[options + 2], limit) || !limit) return 1;
         options += 3;
-        auto feed = std::make_shared<Feed>(door, local.chain_id, zero.limit, threads, 4 * limit);
+        auto feed = std::make_shared<Feed>(door, local.chain_id, zero.limit, threads, 4 * limit, frames);
         node_log() << "Feed listening on 127.0.0.1:" << feed->port() << '\n';
         voter.load_from(std::move(feed), limit);
     }

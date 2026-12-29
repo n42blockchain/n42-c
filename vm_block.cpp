@@ -73,17 +73,17 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     const BlockRules rules{.osaka = h.time < forks.amsterdam, .falcon = true};
     if (h.time < forks.osaka) return fail(h, "its time is before osakaTime");
     auto staged = accounts;
-    std::vector<Address> needed; // Of each transaction the sender and the recipient.
+    if (!run_system_calls(staged, h, chain, nullptr, {}, rules)) return fail(h, "pre-transaction system call");
+    std::vector<Account*> places;
     if (threads > 1 && !senders.empty()) {
+        std::vector<Address> needed;
         needed.reserve(2 * senders.size());
         for (const auto& one : senders) {
             needed.push_back(one.sender);
             needed.push_back(one.tx.to.value_or(one.sender));
         }
-        staged.load(needed, threads);
+        places = staged.load(needed, threads);
     }
-    if (!run_system_calls(staged, h, chain, nullptr, {}, rules)) return fail(h, "pre-transaction system call");
-    auto places = staged.places(needed, threads);
     result.receipts.reserve(raw.size());
     TransferGas gas;
     for (const auto& bytes : raw) {
@@ -2052,8 +2052,9 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         transactions = selected;
     }
     if (transactions.size() > h.limit / minimum_tx_gas) return {};
+    const auto* prepared = from_feed && frame_threads && !fed->batch.parts.empty() ? &fed->batch : nullptr;
     Data encoded;
-    for (const auto& tx : transactions) {
+    if (!prepared) for (const auto& tx : transactions) {
         if (tx.size() > (64 << 20) - encoded.size()) return {};
         append(encoded, rlp(tx));
         if (encoded.size() > 64 << 20) return {};
@@ -2068,7 +2069,9 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     Data fields;
     auto field = [&](const auto& value) { append(fields, rlp(value)); };
     field(h.parent); field(Hash{}); field(maker); field(h.state_root);
-    field(ahead ? ahead->root : frame_threads ? frame_root(transactions, frame_threads) : transaction_root(transactions)); field(h.receipts_root); field(h.bloom); field(0);
+    field(ahead ? ahead->root : prepared ? keccak(prepared->hashes) :
+          frame_threads ? frame_root(transactions, frame_threads) : transaction_root(transactions));
+    field(h.receipts_root); field(h.bloom); field(0);
     field(h.number); field(h.limit); field(h.used); field(h.time); field(extra);
     auto seal_offset = fields.size() - 96;
     field(Hash{}); field(Data(8)); field(fee_bytes); field(keccak(paid)); field(0); field(0);
@@ -2077,11 +2080,21 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto header = decode_header(body);
     if (!header) return {};
     seal_offset += body.size() - fields.size();
-    append(body, list(encoded));
-    body.push_back(0xc0);
-    append(body, list(paid));
-    auto block = list(body);
-    if (block.size() > 64 << 20) return {};
+    size_t size = encoded.size();
+    if (prepared) for (const auto& part : prepared->parts) size += part.size();
+    const auto prefix = list_prefix(size);
+    const auto payments = list(paid);
+    const auto payload = body.size() + prefix.size() + size + 1 + payments.size();
+    auto block = list_prefix(payload);
+    if (block.size() + payload > 64 << 20) return {};
+    seal_offset += block.size();
+    block.reserve(block.size() + payload);
+    append(block, body);
+    append(block, prefix);
+    if (prepared) for (const auto& part : prepared->parts) append(block, part);
+    else append(block, encoded);
+    block.push_back(0xc0);
+    append(block, payments);
     std::optional<BlockResult> done;
     Header after; // Only the fields that the next header repeats.
     if (ahead) {
@@ -2128,7 +2141,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     }
     auto seal = sign(header->seal_hash);
     if (!verify_bls_signature(local.voter_key, header->seal_hash, seal)) return {};
-    std::ranges::copy(seal, block.begin() + (block.size() - body.size()) + seal_offset);
+    std::ranges::copy(seal, block.begin() + seal_offset);
     if (executions && done) {
         // The seal is no input of the execution.
         executions->borrow(cached ? cached->id : 0);
@@ -2138,7 +2151,8 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     }
     if (from_feed) {
         fed->block = block_header(block).value().hash;
-        fed->batch = {std::move(picked), std::move(senders)};
+        fed->batch.raw = std::move(picked);
+        fed->batch.senders = std::move(senders);
         node_log() << "Fed block view=" << current << " height=" << h.number << " transactions=" << fed->batch.raw.size()
                    << " bytes=" << block.size() << " build_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - began).count() << (ahead ? " ahead" : "") << '\n';
@@ -2161,6 +2175,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
                     next.batch = door->take(most, (64 << 20) - 16384);
                     if (next.batch.raw.empty()) return std::move(next);
                     auto root = std::async(std::launch::async, [&] {
+                        if (frame_threads && !next.batch.parts.empty()) return keccak(next.batch.hashes);
                         return frame_threads ? frame_root(next.batch.raw, frame_threads) : transaction_root(next.batch.raw);
                     });
                     next.done = execute_block(next.accounts, next.state, next.header, chain, forks, next.batch.raw, rewards, nullptr, nullptr,

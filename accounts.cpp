@@ -51,24 +51,44 @@ static Hash slot_key(const Address& address, const Hash& slot) {
     return StateTree::key(key);
 }
 
-void Accounts::load(std::vector<Address> keys, unsigned threads) {
-    if (!base || !can_share()) return;
-    std::ranges::sort(keys);
-    keys.erase(std::ranges::unique(keys).begin(), keys.end());
-    std::vector<const Account*> found(keys.size());
-    in_parallel(keys.size(), 256, threads, [&](size_t from, size_t to) {
-        for (size_t i = from; i < to; ++i) found[i] = peek(keys[i]);
+std::vector<Account*> Accounts::load(const std::vector<Address>& keys, unsigned threads) {
+    if (!base || !can_share()) return {};
+    struct Place {
+        size_t index;
+        const Account* old{};
+    };
+    std::array<std::vector<Place>, 256> shards;
+    for (size_t i = 0; i < keys.size(); ++i) shards[keys[i].front()].push_back({i});
+    in_parallel(shards.size(), 1, threads, [&](size_t i, size_t) {
+        auto& shard = shards[i];
+        std::ranges::sort(shard, {}, [&](const Place& p) -> const Address& { return keys[p.index]; });
+        const Address* last = nullptr;
+        for (auto& p : shard) {
+            const auto& key = keys[p.index];
+            if (!last || *last != key) p.old = peek(key);
+            last = &key;
+        }
     });
-    for (size_t i = 0; i < keys.size(); ++i)
-        if (found[i]) entries.emplace_hint(entries.end(), keys[i], *found[i]);
-}
-
-std::vector<Account*> Accounts::places(std::span<const Address> keys, unsigned threads) {
+    // Insert once in address order. Repeated addresses share the same place in transaction order.
     std::vector<Account*> found(keys.size());
-    in_parallel(keys.size(), 256, threads, [&](size_t from, size_t to) {
-        for (size_t i = from; i < to; ++i)
-            if (const auto it = entries.find(keys[i]); it != entries.end()) found[i] = &it->second;
-    });
+    auto hint = entries.begin();
+    for (const auto& shard : shards) {
+        const Address* last = nullptr;
+        Account* current = nullptr;
+        for (const auto& p : shard) {
+            const auto& key = keys[p.index];
+            if (!last || *last != key) {
+                current = nullptr;
+                if (p.old) {
+                    hint = entries.emplace_hint(hint, key, *p.old);
+                    current = &hint->second;
+                    ++hint;
+                }
+                last = &key;
+            }
+            found[p.index] = current;
+        }
+    }
     return found;
 }
 

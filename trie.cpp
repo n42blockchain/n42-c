@@ -48,17 +48,27 @@ static Data node(std::span<const Entry> entries, size_t depth) {
     return list(payload);
 }
 
-Hash frame_root(std::span<const Data> transactions, unsigned threads) {
-    if (transactions.empty()) return transaction_root({});
-    const auto count = (transactions.size() + frame_size - 1) / frame_size;
+static Hash join_frames(size_t count, unsigned threads, const auto& digest) {
+    if (!count) return transaction_root({});
     Data hashes(count * 32);
     in_parallel(count, 1, threads, [&](size_t i, size_t) {
+        std::ranges::copy(digest(i), hashes.begin() + i * 32);
+    });
+    return keccak(hashes);
+}
+
+Hash encoded_frame_root(std::span<const Bytes> parts, unsigned threads) {
+    return join_frames(parts.size(), threads, [&](size_t i) { return keccak(parts[i]); });
+}
+
+Hash frame_root(std::span<const Data> transactions, unsigned threads) {
+    const auto count = (transactions.size() + frame_size - 1) / frame_size;
+    return join_frames(count, threads, [&](size_t i) {
         Data encoded;
         auto rest = transactions.subspan(i * frame_size);
         for (const auto& tx : rest.first(std::min(rest.size(), frame_size))) append(encoded, rlp(tx));
-        std::ranges::copy(keccak(encoded), hashes.begin() + i * 32);
+        return keccak(encoded);
     });
-    return keccak(hashes);
 }
 
 Hash transaction_root(std::span<const Data> transactions) {

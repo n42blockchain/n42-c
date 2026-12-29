@@ -19,9 +19,12 @@ public:
     struct Batch {
         std::vector<codec::Data> raw;
         std::vector<Signed> senders;
+        // Available only for complete groups of 500. Rebuild from raw after any refusal.
+        std::vector<codec::Data> parts;
+        codec::Data hashes;
     };
     // Listens on 127.0.0.1. It reads on while it holds fewer than `room` transactions.
-    Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned threads, size_t room);
+    Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned threads, size_t room, bool prepare = false);
     ~Feed();
     uint16_t port() const { return bound; }
     // Whole frames, the oldest first, up to that many transactions and encoded bytes.
@@ -44,6 +47,7 @@ private:
 
     uint64_t chain, gas_limit;
     size_t room;
+    bool prepare;
     std::chrono::steady_clock::time_point next{}; // Of take.
     int listener{-1}, peer{-1};
     uint16_t bound{};

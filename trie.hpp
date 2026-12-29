@@ -4,6 +4,7 @@
 namespace n42 {
 codec::Hash transaction_root(std::span<const codec::Data> transactions);
 inline constexpr size_t frame_size = 500;
+codec::Hash encoded_frame_root(std::span<const codec::Bytes> parts, unsigned threads);
 codec::Hash frame_root(std::span<const codec::Data> transactions, unsigned threads);
 // For distinct hashed keys in any order.
 codec::Hash hashed_root(std::vector<std::pair<codec::Hash, codec::Data>> values);
