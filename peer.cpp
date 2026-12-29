@@ -2023,6 +2023,8 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
         }
     }
     PeerStream request(*this, stream);
+    // One member that is slow must leave time in the view for the block of another.
+    if (until == Clock::time_point::max()) until = last = std::min(answers_until, Clock::now() + std::chrono::seconds(3));
     request.limit(until, last);
     auto body = request.block_by_hash(*gossip_genesis, hash);
     lookup_refused = request.refused;
