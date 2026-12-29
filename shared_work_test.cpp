@@ -4,6 +4,7 @@
 #include "trie.hpp"
 #include "genesis.hpp"
 #include "rpc.hpp"
+#include "recording.hpp"
 #include "history.hpp"
 #include "seal.hpp"
 #include "transaction.hpp"
@@ -466,6 +467,19 @@ int main(int, char** argv) {
             auto expected = serial.build_block(1, {}, zero.time + 8, full, sign);
             leader.load_from(door, 1000);
             CHECK(expected && expected == leader.build_block(1, {}, zero.time + 8, {}, sign, ProfileVoter::Batch::contract_pool));
+            // The body-only voter checks the frame hashes without handing transactions to execution.
+            SharedWork work{2, [](Bytes) { return false; }, {}, true};
+            auto check = [&](const Data& block) {
+                return verify_local_chain(genesis, zero, std::span(&block, 1), block_header(*expected)->hash,
+                    [](const Header&, const Header*, auto raw, auto paid) { return raw.empty() && !paid.empty(); },
+                    nullptr, {}, &work, 2);
+            };
+            CHECK(check(*expected));
+            auto changed = *expected;
+            auto match = std::ranges::search(changed, full.back());
+            CHECK(!match.empty());
+            match.back() ^= 1;
+            CHECK(!check(changed));
             // The child carries the roots, gas and bloom of the payment block.
             const auto id = block_header(*expected)->hash;
             const auto prepare = certificate(VotePhase::prepare, id, 1);

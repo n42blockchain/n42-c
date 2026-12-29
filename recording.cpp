@@ -155,7 +155,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     const auto forks = fork_times(config.as_object());
     std::vector<Reward> paid;
     std::vector<Data> raw;
-    uint64_t falcons = 0; // In raw.
+    uint64_t falcons = 0; // In the current body.
     bool checked = false;
     auto root_of_body = [&] { return frame_threads ? frame_root(raw, frame_threads) : transaction_root(raw); };
     Hash shared_root; // Of the transactions in raw, with shared work.
@@ -242,13 +242,14 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         std::vector<Bytes> batch;
         std::vector<Bytes> parts;
         auto part = txs;
+        size_t tx_count = 0;
         while (!txs.empty()) {
             auto tx = take(txs).value();
-            if (raw.size() >= chain.back().limit / minimum_tx_gas) return false;
+            if (++tx_count > chain.back().limit / minimum_tx_gas) return false;
             if (shared) {
-                raw.emplace_back(tx.begin(), tx.end());
+                if (!frame_threads || !shared->unexecuted) raw.emplace_back(tx.begin(), tx.end());
                 falcons += !tx.empty() && tx.front() == 5;
-                if (frame_threads && (raw.size() % frame_size == 0 || txs.empty())) {
+                if (frame_threads && (tx_count % frame_size == 0 || txs.empty())) {
                     parts.push_back(part.first(part.size() - txs.size()));
                     part = txs;
                 }
@@ -264,7 +265,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                 if (!known || !check_gas(known->tx, known->sender, chain.back().fee, chain.back().time < forks.amsterdam)) return false;
                 shared->senders.push_back(std::move(*known));
             }
-            stats.transactions += raw.size();
+            stats.transactions += tx_count;
             shared_root = root.get();
         }
         if (!check_batch(batch, check_tx)) return false;
