@@ -2584,11 +2584,12 @@ int main(int argc, char** argv) {
                     close(pair[0]);
                     close(pair[1]);
                 }
-                {
-                    // A member names a block and then sends it byte by byte. The timeout vote still leaves when the view ends.
+                // A member names a block and then sends it byte by byte. The timeout vote still leaves when the view ends,
+                // and in a longer view the vote for the block of another member.
+                for (bool longer : {false, true}) {
                     using namespace std::chrono;
                     auto node = late;
-                    node.directory = dir / "slow-body";
+                    node.directory = dir / (longer ? "slow-body-longer" : "slow-body");
                     CHECK(fs::create_directory(node.directory) && node.initialize({}));
                     int pairs[2][2];
                     for (auto& pair : pairs) CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
@@ -2600,33 +2601,40 @@ int main(int argc, char** argv) {
                         slow_remote.send_all(frame(61, 2, hello));
                         const auto body = frame(61, 0, by_hash);
                         for (size_t i = 0; i < body.size() && !stop; ++i) {
+                            if (longer && i == 2) {
+                                quiet_remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(offer))));
+                                quiet_remote.send_all(frame(63, 2, hello));
+                                quiet_remote.send_all(frame(63, 0, by_hash));
+                                quiet_remote.send_all(frame(63, 4, answer));
+                            }
                             if (!slow_remote.send_all(Bytes(body).subspan(i, 1))) break;
                             std::this_thread::sleep_for(500ms);
                         }
                     });
                     const auto begin = steady_clock::now();
-                    ProfileVoter::ViewClock clock{1, 0, 0, begin + 2s};
+                    ProfileVoter::ViewClock clock{1, 0, 0, begin + (longer ? 10s : 2s)};
                     steady_clock::duration took{};
+                    bool voted = false;
+                    uint32_t stream = 59;
                     auto timed_sign = [&](Bytes message) {
                         took = steady_clock::now() - begin;
+                        voted = std::ranges::equal(message, vote_message(VotePhase::prepare, vm.chain_id, genesis, 1, h.hash));
                         for (auto& pair : pairs) shutdown(pair[1], SHUT_RDWR); // Nothing more is awaited.
                         return sign(message);
                     };
                     auto tick = [&](uint64_t at, bool) -> std::optional<ProfileVoter::Tick> {
                         if (at != 1 || took.count()) return {};
-                        return ProfileVoter::Tick{std::nullopt, {}, 61};
+                        return ProfileVoter::Tick{std::nullopt, {}, stream += 2};
                     };
-                    bool asked = false;
                     for (int turn = 0; turn < 3 && !took.count(); ++turn) {
                         std::vector<std::reference_wrapper<PeerSocket>> peers;
                         for (PeerSocket* peer : {&quiet, &slow}) if (!peer->disconnected) peers.push_back(*peer);
                         ProfileVoter(node, g).run_views(peers, 0, tick, timed_sign, true, &clock);
-                        asked |= slow.disconnected && took < 3s;
                     }
                     stop = true;
                     writing.join();
                     for (auto& pair : pairs) for (int end : pair) close(end);
-                    CHECK(asked && took >= 1900ms && took < 3s);
+                    CHECK(voted == longer && took >= (longer ? 2900ms : 1900ms) && took < (longer ? 4500ms : 3000ms));
                 }
                 // Keep the same live session as an extra route leaves and rejoins.
                 RoundOne changing = late;
