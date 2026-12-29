@@ -117,6 +117,37 @@ struct Link {
 };
 static auto background(auto work) { return std::async(std::launch::async, std::move(work)); }
 
+// A frame that comes byte by byte holds up neither the deadline nor another peer, and ends its connection in time.
+static int slow_frame() {
+    Link slow, other;
+    const std::reference_wrapper<PeerSocket> peers[]{*slow.node, *other.node};
+    const auto bytes = frame(2, 0, publication(votes, Data(100, 1)));
+    std::atomic_bool end{};
+    auto sent = background([&] {
+        for (size_t i = 0; i < bytes.size() && !end; ++i) {
+            send(slow.fd[1], &bytes[i], 1, MSG_NOSIGNAL);
+            std::this_thread::sleep_for(100ms);
+        }
+        return true;
+    });
+    const Link::End ends[]{{slow}, {other}};
+    auto turn = [&](milliseconds time) {
+        slow.node->deadline = steady_clock::now() + time;
+        return PeerSocket::next_from(peers, genesis, {});
+    };
+    const auto start = steady_clock::now();
+    const bool nothing = !turn(300ms) && slow.node->expired && steady_clock::now() - start < 1s;
+    other.remote->send_all(frame(2, 0, publication(votes, Data{2})));
+    const auto vote = turn(300ms);
+    const bool kept = !slow.node->disconnected;
+    while (!slow.node->disconnected && steady_clock::now() - start < 8s) turn(1s);
+    end = true;
+    sent.wait();
+    CHECK(nothing && vote && vote->packet == Data{2} && kept);
+    CHECK(slow.node->disconnected && !other.node->disconnected && steady_clock::now() - start < 6s);
+    return 0;
+}
+
 // A pending ping echo must not delay data or change the advertised stream credit.
 static int stream_credit() {
     Link link;
@@ -711,7 +742,7 @@ int main() {
     }
     CHECK(BlockSpace::take(BlockSpace::limit));
     std::vector<std::future<int>> all;
-    for (auto* one : {publication_order, late_answer, statuses, slow_answers, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {publication_order, late_answer, statuses, slow_answers, slow_frame, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;

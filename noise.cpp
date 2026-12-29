@@ -182,12 +182,43 @@ bool PeerSocket::send_packet(Bytes bytes) {
     return send_raw(packet);
 }
 
+size_t PeerSocket::missing() const {
+    return (record.size() < 2 ? 2 : 2 + record[0] * 256 + record[1]) - record.size();
+}
+
 Data PeerSocket::read_packet() {
-    unsigned char length[2];
-    if (!read_raw(length)) return {};
-    Data packet(length[0] * 256 + length[1]);
-    if (!read_raw(packet)) return {};
+    auto more = [&](size_t n) {
+        const auto old = record.size();
+        record.resize(old + n);
+        return read_raw(std::span(record).subspan(old));
+    };
+    // A record that has begun has one deadline for all of it.
+    if (record.empty() && !more(1)) return {};
+    const auto until = read_until;
+    read_until = std::min(until, Clock::now() + frame_limit);
+    bool ok = true;
+    while (ok && missing()) ok = more(missing());
+    read_until = until;
+    Data packet;
+    if (ok) packet.assign(record.begin() + 2, record.end());
+    record.clear();
     return packet;
+}
+
+bool PeerSocket::open_record(Bytes packet) {
+    try {
+        auto plain = crypt(false, receiving, received++, {}, packet);
+        if (plain.empty()) return drop("record");
+        if (offset == pending.size()) pending = std::move(plain);
+        else {
+            pending.erase(pending.begin(), pending.begin() + offset);
+            append(pending, plain);
+        }
+        offset = 0;
+        return true;
+    } catch (const std::runtime_error&) {
+        return drop("record");
+    }
 }
 
 bool PeerSocket::noise(Bytes identity, const NoiseIdentity& sender, bool accept) {
@@ -269,18 +300,11 @@ bool PeerSocket::send_all(Bytes bytes) {
 }
 
 bool PeerSocket::receive(std::span<unsigned char> bytes) {
-    if (!encrypted) return read_raw(bytes);
     while (!bytes.empty()) {
         if (offset == pending.size()) {
+            if (!encrypted) return read_raw(bytes);
             auto packet = read_packet();
-            if (packet.empty()) return false;
-            try {
-                pending = crypt(false, receiving, received++, {}, packet);
-            } catch (const std::runtime_error&) {
-                pending.clear();
-            }
-            if (pending.empty()) return drop("record");
-            offset = 0;
+            if (packet.empty() || !open_record(packet)) return false;
         }
         auto n = std::min(bytes.size(), pending.size() - offset);
         std::copy_n(pending.data() + offset, n, bytes.data());
