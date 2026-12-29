@@ -326,6 +326,7 @@ struct ProfileVoter::Fed {
         Accounts accounts;
         StateTree state;
         Feed::Batch batch{};
+        Data packed{};
         Hash root{};
         std::vector<size_t> refused{};
         std::optional<BlockResult> done{};
@@ -2234,18 +2235,24 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     auto block = list_prefix(payload);
     if (block.size() + payload > 64 << 20) return {};
     seal_offset += block.size();
-    block.reserve(block.size() + payload);
+    const auto offset = block.size() + body.size() + prefix.size();
+    const bool packed = ahead && prepared && ahead->packed.size() == offset + size;
+    if (!packed) block.reserve(block.size() + payload);
     append(block, body);
     append(block, prefix);
     auto finish_body = [&] {
-        if (prepared) for (const auto& part : prepared->parts) append(block, part);
+        if (packed) {
+            std::ranges::copy(block, ahead->packed.begin());
+            block = std::move(ahead->packed);
+            ++executions->count.prepacked;
+        } else if (prepared) for (const auto& part : prepared->parts) append(block, part);
         else append(block, encoded);
         block.push_back(0xc0);
         append(block, payments);
     };
     // The completed execution and the seal only need the header, not the encoded frames.
     std::future<void> writing;
-    if (ahead && prepared) writing = std::async(std::launch::async, finish_body);
+    if (ahead && prepared && !packed) writing = std::async(std::launch::async, finish_body);
     else finish_body();
     std::optional<BlockResult> done;
     Header after; // Only the fields that the next header repeats.
@@ -2337,12 +2344,25 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
                 child.time = *due / 1000;
                 feed->hurry(false);
                 fed->parent = one;
+                const auto* enabled = std::getenv("N42_PREPACK");
+                const bool pack = local.chain_id == 1220 && enabled && std::string_view(enabled) == "1";
                 fed->next = std::async(std::launch::async, [door = feed, most = feed_limit, chain = local.chain_id, forks = forks,
-                        frame_threads = frame_threads, threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
+                        pack, offset, tail = 1 + payments.size(), frame_threads = frame_threads,
+                        threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
                     next.batch = door->take(most, (64 << 20) - 16384, true);
                     if (next.batch.raw.empty()) return std::move(next);
                     auto root = std::async(std::launch::async, [&] {
-                        if (frame_threads && !next.batch.parts.empty()) return keccak(next.batch.hashes);
+                        if (frame_threads && !next.batch.parts.empty()) {
+                            // Guess only the prefix length. The actual header is written after execution.
+                            if (pack) {
+                                size_t capacity = offset + tail;
+                                for (const auto& part : next.batch.parts) capacity += part.size();
+                                next.packed.reserve(capacity);
+                                next.packed.resize(offset);
+                                for (const auto& part : next.batch.parts) append(next.packed, part);
+                            }
+                            return keccak(next.batch.hashes);
+                        }
                         return frame_threads ? frame_root(next.batch.raw, frame_threads) : transaction_root(next.batch.raw);
                     });
                     next.done = execute_block(next.accounts, next.state, next.header, chain, forks, next.batch.raw, rewards, nullptr, nullptr,

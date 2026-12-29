@@ -118,7 +118,7 @@ public:
     void load_from(std::shared_ptr<Feed> source, size_t limit);
     // After share_executions: each decided block adds what its accounts were before it.
     void keep_history(std::shared_ptr<History> history);
-    struct ExecutionCount { size_t blocks, reused, ahead, borrowed; };
+    struct ExecutionCount { size_t blocks, reused, ahead, borrowed, prepacked; };
     ExecutionCount execution_count() const;
     void serve(PeerSocket& peer) const;
     std::optional<uint64_t> recover_view(std::span<const std::reference_wrapper<PeerSocket>> peers,

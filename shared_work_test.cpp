@@ -855,6 +855,30 @@ int main(int, char** argv) {
             auto child = serial.build_block(2, commit, zero.time + 16, {}, sign);
             CHECK(child && block_header(*child)->used == 21'000 * full.size());
             CHECK(child == leader.build_block(2, commit, zero.time + 16, {}, sign));
+            // The gas field shrinks on block 3. Only block 4 can use the previous prefix length.
+            std::array<Feed::Batch, 3> batches;
+            std::array<std::vector<Data>, 3> lists;
+            for (size_t n = 0; n < lists.size(); ++n) {
+                for (size_t i = 1000 + n * 500; i < 1500 + n * 500; ++i)
+                    lists[n].push_back(transaction(i % payers, i / payers, first, 21'000));
+                CHECK(give(lists[n]) && answers(500, 0));
+                batches[n] = door->take(500, 1 << 20);
+            }
+            for (auto& batch : std::views::reverse(batches)) door->give_back(std::move(batch));
+            leader.load_from(door, 500);
+            CHECK(!setenv("N42_PREPACK", "1", 1));
+            auto qc = commit;
+            auto slot = *next_slot(zero.time, zero.time + 8, 8000) / 1000 + 80;
+            for (uint64_t v = 2; v <= 4; ++v, slot += 8) {
+                auto block = leader.build_block(v, qc, slot, {}, sign, ProfileVoter::Batch::contract_pool);
+                CHECK(block && block == serial.build_block(v, qc, slot, lists[v - 2], sign));
+                CHECK(leader.execution_count().prepacked == (v == 4));
+                auto hash = block_header(*block)->hash;
+                auto next = certificate(VotePhase::commit, hash, v);
+                for (auto* node : {&serial, &leader}) CHECK(node->enter_commit(v, next, *block) == v + 1);
+                qc = next;
+            }
+            CHECK(!unsetenv("N42_PREPACK"));
         }
         auto list = transfers(3, 64);
         list[0] = transaction(0, 4, Address{64}, 300'000);
