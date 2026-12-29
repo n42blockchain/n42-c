@@ -517,7 +517,12 @@ int main(int, char** argv) {
                     auto vote = target.next_publication(zero.hash);
                     if (!vote || vote->packet != Data{1} || target.proposal_block(3, id) != *expected) return false;
                     target.frame_inbox = std::make_shared<FrameInbox>(1);
-                    return target.proposal_block(5, id) == *expected && target.publish_vote(Data{2});
+                    if (!target.frame_inbox->accept(0, first_part) ||
+                        target.proposal_block(5, id, nullptr, target.deadline, {}, true) != *expected) return false;
+                    target.frame_inbox = std::make_shared<FrameInbox>(1);
+                    if (!target.publish_vote(Data{2}) || !target.next_publication(zero.hash)) return false;
+                    return target.proposal_block(9, id, nullptr, target.deadline, {}, true) == *expected &&
+                           target.publish_vote(Data{4});
                 });
                 CHECK(source.noise(receiver.public_key(), caller) && source.subscribe(1));
                 source.deadline = std::chrono::steady_clock::now() + 150ms;
@@ -526,7 +531,12 @@ int main(int, char** argv) {
                 CHECK(source.publish_vote(Data{1}));
                 source.deadline = std::chrono::steady_clock::now() + 3s;
                 auto ack = source.next_publication(zero.hash);
-                CHECK(ack && ack->packet == Data{2} && listening.get() && lookups == 1);
+                CHECK(ack && ack->packet == Data{2} && lookups == 0);
+                // No retained frames at the proposer. Repair must fall back to the full block.
+                source.frame_feed = std::make_shared<Feed>(0, chain, zero.limit, 1, 1);
+                CHECK(source.publish_vote(Data{3}));
+                ack = source.next_publication(zero.hash);
+                CHECK(ack && ack->packet == Data{4} && listening.get() && lookups == 1);
                 for (int s : fd) close(s);
             }
             FrameInbox inbox{2};

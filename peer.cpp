@@ -296,6 +296,21 @@ bool PeerSocket::schedule(std::span<const std::reference_wrapper<PeerSocket>> pe
     return true;
 }
 
+static Data answer_frames(Feed& feed, Bytes hashes) {
+    if (hashes.empty() || hashes.size() % 32) return {};
+    Data reply;
+    while (!hashes.empty()) {
+        auto part = feed.find_frame(hashes.first(32));
+        if (!part) return Data(4);
+        auto at = reply.size();
+        reply.resize(at + 4);
+        boost::endian::store_little_u32(reply.data() + at, part->size());
+        append(reply, *part);
+        hashes = hashes.subspan(32);
+    }
+    return reply;
+}
+
 bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t increase, bool shared) {
     auto slots = std::span(inbound).first(gossip_genesis ? 4 : 2);
     auto slot = std::ranges::find(slots, stream, &Inbound::id);
@@ -325,6 +340,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     constexpr std::string_view status = "\x19/rpc/status/1/ssz_snappy\n";
     constexpr std::string_view mesh = "\x0f/meshsub/1.2.0\n";
     constexpr std::string_view push = "\x1d/rpc/block_push/1/ssz_snappy\n";
+    constexpr std::string_view frames = "\x13/rpc/feed_frames/1\n";
     constexpr std::string_view by_hash = "\x20/rpc/block_by_hash/1/ssz_snappy\n";
     constexpr std::string_view cert = "\x1c/rpc/view_cert/1/ssz_snappy\n";
     constexpr std::string_view range = "\x22/rpc/bodies_by_range/1/ssz_snappy\n";
@@ -337,6 +353,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
             slot->push = true;
         }
         if (lookup && gossip_genesis && matched == hello.size()) {
+            slot->frames = frame_feed && bytes.front() == frames.front();
             slot->cert = view_proof && bytes.front() == cert.front();
             slot->by_hash = bytes.front() == by_hash.front();
             slot->range = bytes.front() == range.front();
@@ -344,7 +361,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         bool first = matched < hello.size();
         // Identify and meshsub share the length and leading slash.
         if (gossip_genesis && matched == hello.size() + 2 && bytes.front() == 'm') slot->mesh = true;
-        auto line = first ? hello : slot->cert ? cert : slot->by_hash ? by_hash : slot->range ? range :
+        auto line = first ? hello : slot->frames ? frames : slot->cert ? cert : slot->by_hash ? by_hash : slot->range ? range :
                     slot->push ? push : slot->status ? status : slot->mesh ? mesh : identify;
         auto pos = first ? matched : matched - hello.size();
         if (pos == line.size()) break;
@@ -362,8 +379,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         if (pos + 1 == line.size() && !reply.write({reinterpret_cast<const unsigned char*>(line.data()), line.size()}))
             return false;
     }
-    if (slot->by_hash || slot->range || slot->cert) {
-        if (matched != hello.size() + (slot->cert ? cert : slot->by_hash ? by_hash : range).size()) return !(flags & fin) || reject();
+    if (slot->by_hash || slot->range || slot->cert || slot->frames) {
+        if (matched != hello.size() + (slot->frames ? frames : slot->cert ? cert : slot->by_hash ? by_hash : range).size()) return !(flags & fin) || reject();
         if (slot->request.size() + bytes.size() > 512) return reject();
         append(slot->request, bytes);
         if (!(flags & fin)) return true;
@@ -381,8 +398,9 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         // One lookup and one framed reply. Each range body gets a fresh reservation.
         if (!slot->cert && !reserve(*slot, shared)) return true;
         if (slot->cert) proof_refill = now + std::chrono::seconds(1);
-        auto response = slot->cert ? answer_proof(*this, slot->request) :
-                                     answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left, slot->timing.get());
+        auto response = slot->frames ? answer_frames(*frame_feed, slot->request) :
+                        slot->cert ? answer_proof(*this, slot->request) :
+                        answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left, slot->timing.get());
         if (slot->timing) {
             slot->timing->built = round_ns();
             slot->timing->bytes = response.size();
@@ -1708,7 +1726,7 @@ void PeerSocket::publish_manifest(Bytes block, Bytes hashes) {
 }
 
 Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused, Clock::time_point until,
-                                Clock::time_point last) {
+                                Clock::time_point last, bool repair) {
     lookup_refused = false;
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
@@ -1721,9 +1739,32 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
             auto paid = take(*fields, true);
             if (header && hashes && paid && fields->empty()) {
                 std::vector<Hash> missing;
-                auto body = frame_inbox->assemble(hash, list(*header), *hashes, *paid, missing);
+                auto assemble = [&] { return frame_inbox->assemble(hash, list(*header), *hashes, *paid, missing); };
+                auto body = assemble();
+                size_t requested = 0;
+                // A single request fits the 512-byte inbound RPC limit. Leave larger gaps to the body RPC.
+                if (repair && !missing.empty() && missing.size() <= 16 && stream <= UINT32_MAX - 2) {
+                    PeerStream query(*this, stream);
+                    stream += 2;
+                    const auto end = std::min(until, Clock::now() + std::chrono::milliseconds(200));
+                    const PeerStream::Until limit(query, end, end);
+                    Data request;
+                    for (const auto& id : missing) append(request, id);
+                    if (query.negotiate("/rpc/feed_frames/1") && query.write(request, true)) {
+                        requested = missing.size();
+                        for (size_t i = 0; i < requested; ++i) {
+                            unsigned char length[4];
+                            if (!query.read(length)) break;
+                            const auto n = boost::endian::load_little_u32(length);
+                            if (!n || n > 1 << 20) break;
+                            Data part(n);
+                            if (!query.read(part) || !frame_inbox->accept(route, part)) break;
+                        }
+                        if (query.finished()) body = assemble();
+                    }
+                }
                 if (round_timing()) node_log() << "RoundTiming frames fd=" << fd << " bytes=" << body.size()
-                                               << " missing=" << missing.size() << '\n';
+                                               << " requested=" << requested << " missing=" << missing.size() << '\n';
                 if (!body.empty()) return body;
             }
         }

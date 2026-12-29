@@ -189,12 +189,19 @@ bool Feed::decode(Frame& frame) const {
     return true;
 }
 
+std::shared_ptr<const codec::Data> Feed::find_frame(codec::Bytes hash) {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (lock) for (const auto& [id, part] : ready)
+        if (std::ranges::equal(hash, id)) return part;
+    return {};
+}
+
 std::shared_ptr<const codec::Data> Feed::next_frame(uint64_t& cursor) {
     std::unique_lock lock(mutex, std::try_to_lock);
     if (!lock) return {};
     cursor = std::max(cursor, oldest);
     if (cursor - oldest >= ready.size()) return {};
-    return ready[cursor++ - oldest];
+    return ready[cursor++ - oldest].second;
 }
 
 void Feed::recover() {
@@ -216,12 +223,14 @@ void Feed::recover() {
         }
         if (part) {
             while (ready.size() >= 1024 || queued + part->size() > 64 << 20) {
-                queued -= ready.front()->size();
+                queued -= ready.front().second->size();
                 ready.pop_front();
                 ++oldest;
             }
             queued += part->size();
-            ready.push_back(std::move(part));
+            codec::Hash hash;
+            std::ranges::copy(frame->batch.hashes, hash.begin());
+            ready.emplace_back(hash, std::move(part));
         }
         frame->ready = true;
         held -= frame->count - frame->batch.raw.size();

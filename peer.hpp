@@ -121,7 +121,7 @@ class PeerSocket {
     struct Inbound {
         uint32_t id{};
         size_t matched{}, consumed{};
-        bool status{}, mesh{}, push{}, by_hash{}, range{}, cert{}, unsupported{};
+        bool status{}, mesh{}, push{}, by_hash{}, frames{}, range{}, cert{}, unsupported{};
         codec::Data request;
         uint32_t credit{256 << 10};
         size_t sent{};
@@ -200,10 +200,11 @@ public:
         const std::function<bool(const Publication&)>& accept = {});
     static std::optional<Publication> next_from(std::span<const std::reference_wrapper<PeerSocket>> peers,
         const codec::Hash& genesis, const std::function<bool(const Publication&)>& accept);
+    // With repair, reserve the next odd stream as well for full-body fallback.
     // Past `until` it resets the stream and sets refused. The connection stays, unless a frame that has begun does not
     // end by `last`.
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* refused = nullptr,
-                               Clock::time_point until = Clock::time_point::max(), Clock::time_point last = {});
+                               Clock::time_point until = Clock::time_point::max(), Clock::time_point last = {}, bool repair = false);
     bool lookup_refused{}; // The last proposal_block brought no answer, or a refusal.
     size_t route{};
     std::shared_ptr<Feed> frame_feed;

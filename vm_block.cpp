@@ -1292,7 +1292,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
             auto until = relay ? std::min(end, steady_clock::now() + seconds(1)) : steady_clock::time_point::max();
             bool refused = false;
             // Frames that have begun by then share one half second for the whole round.
-            auto body = peer.proposal_block(lookup_stream, hash, &refused, until, relay ? std::min(end, until + grace) : until);
+            auto body = peer.proposal_block(lookup_stream, hash, &refused, until, relay ? std::min(end, until + grace) : until, vote_kind == 1 && &peer == &source);
             if (const auto now = steady_clock::now(); now > until) grace -= std::min(grace, now - until);
             lookup_refused = body.empty() && (lookup_refused || refused);
             return body;
