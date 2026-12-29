@@ -117,6 +117,25 @@ struct Link {
 };
 static auto background(auto work) { return std::async(std::launch::async, std::move(work)); }
 
+// A pending ping echo must not delay data or change the advertised stream credit.
+static int stream_credit() {
+    Link link;
+    constexpr unsigned half = 128 << 10;
+    auto sent = background([&] {
+        return link.remote->send_all(frame(0, 1, {}, 2, 42)) &&
+               link.remote->send_all(frame(3, 0, Data(half, 7))) &&
+               link.remote->send_all(frame(3, 4, Data(2 * half, 7)));
+    });
+    const Link::End end{link};
+    Data body(3 * half);
+    CHECK(PeerStream(*link.node, 3).read(body) && sent.get() && body == Data(body.size(), 7));
+    auto expected = frame(0, 2, {}, 2, 42);
+    add(expected, frame(3, 0, {}, 1, half));
+    Data reply(expected.size());
+    CHECK(recv(link.fd[1], reply.data(), reply.size(), MSG_DONTWAIT) == ssize_t(reply.size()) && reply == expected);
+    return 0;
+}
+
 // A lookup that gets no answer in time ends its own stream. A late answer does not disturb the connection.
 static int late_answer() {
     for (int answers : {0, 1, 2, 3}) { // Frames that come before the peer goes silent.
@@ -360,6 +379,8 @@ static int local_transaction() {
     on.node->local_transactions = {};
     CHECK(sent);
     off.run(50ms);
+    const timeval limit{2, 0};
+    CHECK(!setsockopt(on.fd[1], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit));
     auto got = on.next();
     CHECK(got && got->stream == 1 && got->body == publication(transactions, encode_tx_gossip(batch)));
     unsigned char extra;
@@ -568,6 +589,7 @@ struct TransferTest {
             CHECK(node.respond(4, 1, line("/multistream/1.0.0"), 0, true));
             CHECK(node.respond(4, 0, line("/rpc/bodies_by_range/1/ssz_snappy"), 0, true));
             CHECK(node.respond(4, 4, query, 0, true));
+            CHECK(node.requests == 7);
         }
         auto now = steady_clock::now(), wake = now + 10s;
         for (int body = 1; body <= 3; ++body, now += 3s) {
@@ -592,6 +614,7 @@ struct TransferTest {
         first.id = second.id = 8;
         first.push = second.push = true;
         CHECK(a.node->reserve(first, false) && b.node->reserve(second, false));
+        CHECK(first.space->size() == 193 << 20);
         first.granted = start;
         second.granted = start + 1s;
         CHECK(PeerSocket::schedule(peers, start + 6s, wake) && first.space && second.space);
@@ -611,6 +634,7 @@ struct TransferTest {
         auto& range = b.node->inbound[2];
         range.range = true;
         CHECK(b.node->reserve(range, false));
+        CHECK(range.space->size() == 129 << 20);
         auto& other = b.node->inbound[1];
         other.by_hash = true;
         CHECK(!b.node->reserve(other, false) && other.waiting && !other.space);
@@ -665,6 +689,7 @@ static int transfer_budget() {
 }
 
 int main() {
+    CHECK(!stream_credit());
     CHECK(!TransferTest::lookup_during_push());
     CHECK(!TransferTest::ranges());
     CHECK(!TransferTest::run());
