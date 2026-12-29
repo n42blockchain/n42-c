@@ -39,7 +39,7 @@ static std::string hex(Bytes bytes) {
 static size_t bodies(const fs::path& dir) {
     return std::ranges::count_if(fs::directory_iterator(dir), [](const auto& entry) {
         const auto name = entry.path().filename().string();
-        return name.starts_with("body-") && name.size() == 69;
+        return name.starts_with("body-") && (name.size() == 69 || name.size() == 72);
     });
 }
 
@@ -412,6 +412,48 @@ int main(int, char** argv) {
         now -= 8;
     }
 
+    // Read a multi-piece lock without the writer's cache, including a legacy whole-body name.
+    {
+        const auto dir = root / "pieces";
+        RoundOne seat{dir, chain, zero.hash, own};
+        CHECK(fs::create_directory(dir) && seat.initialize({}));
+        ProfileVoter node(seat, genesis);
+        node.share_executions(4);
+        constexpr size_t piece = 1 << 20;
+        std::vector<Data> batch;
+        for (unsigned i = 0; i < 1200; ++i)
+            batch.push_back(transaction(i % senders, i / senders, Address{8}, 200000, Data(1700)));
+        auto raw = node.build_block(1, {}, zero.time + 8, batch, sign);
+        CHECK(raw && raw->size() > 2 * piece && raw->size() < 3 * piece);
+        CHECK(node.reserve(*raw, 1, 1, {}, proposal(*raw, 1), zero.time + 8));
+        CHECK(node.reserve_commit(1, certificate(VotePhase::prepare, block_header(*raw)->hash, 1), *raw));
+        Data hashes;
+        for (auto part : {Bytes(*raw).first(piece), Bytes(*raw).subspan(piece, piece), Bytes(*raw).subspan(2 * piece)})
+            append(hashes, keccak(part));
+        const auto file = dir / ("body-p1-" + hex(keccak(hashes)).substr(2));
+        CHECK(fs::exists(file) && seat.height());
+        auto write_file = [](const fs::path& path, const Data& bytes) {
+            return save_headers(path, {reinterpret_cast<const char*>(bytes.data()), bytes.size()}) == PublishResult::synced;
+        };
+        for (size_t pos : {size_t{0}, piece, raw->size() - 1}) {
+            (*raw)[pos] ^= 1;
+            CHECK(write_file(file, *raw) && !seat.height());
+            (*raw)[pos] ^= 1;
+        }
+        CHECK(write_file(file, *raw));
+        fs::resize_file(file, 2 * piece);
+        CHECK(!seat.height());
+        const auto old = keccak(*raw);
+        CHECK(write_file(dir / ("body-" + hex(old).substr(2)), *raw));
+        std::ifstream input(dir / "round1", std::ios::binary);
+        Data record(std::istreambuf_iterator<char>(input), {});
+        CHECK(record.size() > 65 && record.front() == 1);
+        record.resize(record.size() - 32);
+        record.front() = 0;
+        std::ranges::copy(old, record.begin() + 1);
+        append(record, keccak(record));
+        CHECK(write_file(dir / "round1", record) && seat.height());
+    }
     // A crash around the two writes of a commit vote.
     now += 8;
     auto block = plain.build_block(view, proof, now, {}, sign).value();

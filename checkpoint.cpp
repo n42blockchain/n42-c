@@ -1,5 +1,6 @@
 #include "checkpoint.hpp"
 #include "json_input.hpp"
+#include "peer.hpp"
 #include <boost/json/serialize.hpp>
 #include <boost/endian/conversion.hpp>
 #include <cstdlib>
@@ -28,7 +29,7 @@ static bool write_all(int fd, Bytes bytes) {
     return true;
 }
 
-static PublishResult publish(const fs::path& path, std::string_view text, Bytes journal) {
+static PublishResult publish(const fs::path& path, std::string_view text, Bytes journal, PublishTiming* timing = nullptr) {
     auto temp = path.string() + ".XXXXXX";
     int dir = open(path.has_parent_path() ? path.parent_path().c_str() : ".", O_RDONLY | O_DIRECTORY);
     if (dir < 0) return PublishResult::failed;
@@ -42,12 +43,21 @@ static PublishResult publish(const fs::path& path, std::string_view text, Bytes 
             !--journal_write) fault = journal_fault;
         if (fault == JournalFault::file_sync) sync_file = -1;
 #endif
+        auto sync = [&](int file) {
+            const auto start = timing ? round_ns() : 0;
+            const auto result = fsync(file);
+            if (timing) timing->fsync_ns += round_ns() - start;
+            return result;
+        };
+        const auto start = timing ? round_ns() : 0;
         bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()});
 #ifdef N42_TEST_FAIL_DIR_SYNC
         if (auto name = std::getenv("N42_TEST_HOLD_WRITE"); name && path.filename() == name)
             while (fs::exists(path.string() + ".hold")) usleep(1000);
 #endif
-        ok = ok && write_all(fd, journal) && fsync(sync_file) == 0;
+        ok = ok && write_all(fd, journal);
+        if (timing) timing->write_ns = round_ns() - start;
+        ok = ok && sync(sync_file) == 0;
         if (close(fd) != 0) ok = false;
         if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
         if (!ok) unlink(temp.c_str());
@@ -59,7 +69,7 @@ static PublishResult publish(const fs::path& path, std::string_view text, Bytes 
             if (auto name = std::getenv("N42_TEST_KILL_AFTER_RENAME"); name && path.filename() == name) raise(SIGKILL);
             if (auto name = std::getenv("N42_TEST_FAIL_DIR_SYNC"); name && path.filename() == name) sync_fd = -1;
 #endif
-            result = fsync(sync_fd) == 0 ? PublishResult::synced : PublishResult::renamed_unsynced;
+            result = sync(sync_fd) == 0 ? PublishResult::synced : PublishResult::renamed_unsynced;
         }
 #ifdef N42_TEST_FAIL_DIR_SYNC
         if (fault == JournalFault::synced && result == PublishResult::synced) raise(SIGKILL);
@@ -69,8 +79,8 @@ static PublishResult publish(const fs::path& path, std::string_view text, Bytes 
     return result;
 }
 
-PublishResult save_headers(const fs::path& path, std::string_view headers) {
-    return publish(path, headers, {});
+PublishResult save_headers(const fs::path& path, std::string_view headers, PublishTiming* timing) {
+    return publish(path, headers, {}, timing);
 }
 
 PublishResult publish_checkpoint(const fs::path& path, Bytes journal, std::span<const Hash> roots,

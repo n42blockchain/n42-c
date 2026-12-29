@@ -289,6 +289,7 @@ void ProfileVoter::share_executions(unsigned threads, bool frames) {
     frame_threads = frames ? threads : 0;
     executions = std::make_shared<Executions>(Executions{threads});
     if (!local.bodies) local.bodies = std::make_shared<RoundOne::Bodies>();
+    local.bodies->threads = threads;
 }
 
 void ProfileVoter::vote_unexecuted(unsigned threads, bool frames) {

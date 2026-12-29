@@ -2,6 +2,8 @@
 #include "void_views.hpp"
 #include "checkpoint.hpp"
 #include "seal.hpp"
+#include "peer.hpp"
+#include "trie.hpp"
 #include <algorithm>
 #include <boost/algorithm/hex.hpp>
 #include <boost/endian/conversion.hpp>
@@ -106,19 +108,28 @@ auto journal(const RoundOne& voter, uint64_t prepared) {
     return voter.directory / (prepared ? "prepare-" + std::to_string(prepared) : "round1");
 }
 
-bool persist(const std::filesystem::path& path, Bytes bytes) {
-    auto result = save_headers(path, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+bool persist(const std::filesystem::path& path, Bytes bytes, PublishTiming* timing = nullptr) {
+    auto result = save_headers(path, {reinterpret_cast<const char*>(bytes.data()), bytes.size()}, timing);
     if (result == PublishResult::synced) return true;
     node_log() << (result == PublishResult::renamed_unsynced ? "Cannot sync " : "Cannot write ")
               << path.filename().string() << ", check free space and permissions\n";
     return false;
 }
 
-// No record or decision starts with this byte. The hash of the block's file follows, then all but the block.
-constexpr unsigned char names_body = 0;
+// Inline records and decisions start with neither tag. The digest follows the tag.
+constexpr unsigned char names_body = 0, names_pieces = 1;
+constexpr size_t piece_size = 1 << 20;
 
-auto body_path(const std::filesystem::path& directory, const Hash& hash) {
-    std::string name = "body-";
+Hash body_digest(Bytes block, bool pieces, unsigned threads) {
+    if (!pieces) return keccak(block);
+    std::vector<Bytes> parts;
+    for (size_t i = 0; i < block.size(); i += piece_size)
+        parts.push_back(block.subspan(i, std::min(piece_size, block.size() - i)));
+    return encoded_frame_root(parts, threads);
+}
+
+auto body_path(const std::filesystem::path& directory, const Hash& hash, bool pieces) {
+    std::string name = pieces ? "body-p1-" : "body-";
     boost::algorithm::hex_lower(hash.begin(), hash.end(), std::back_inserter(name));
     return directory / name;
 }
@@ -138,8 +149,14 @@ std::optional<Hash> save_body(const RoundOne& voter, Bytes block) {
     if (auto hash = lookup()) return hash;
     std::lock_guard writer(voter.bodies->writer);
     if (auto hash = lookup()) return hash; // Another writer may have synced it while we waited.
-    const auto hash = keccak(block);
-    if (!persist(body_path(voter.directory, hash), block)) return {};
+    const bool pieces = block.size() > piece_size;
+    const auto start = round_timing() ? round_ns() : 0;
+    const auto hash = body_digest(block, pieces, voter.bodies->threads);
+    const auto hashed = start ? round_ns() : 0;
+    PublishTiming timing;
+    if (!persist(body_path(voter.directory, hash, pieces), block, start ? &timing : nullptr)) return {};
+    if (start) node_log() << "RoundTiming save_body bytes=" << block.size() << " hash_us=" << (hashed - start) / 1000
+                          << " write_us=" << timing.write_ns / 1000 << " fsync_us=" << timing.fsync_ns / 1000 << '\n';
     auto copy = std::make_shared<const Data>(block.begin(), block.end());
     std::lock_guard guard(voter.bodies->mutex);
     if (synced.size() == 4) synced.erase(synced.begin());
@@ -147,18 +164,19 @@ std::optional<Hash> save_body(const RoundOne& voter, Bytes block) {
     return hash;
 }
 
-std::shared_ptr<const Data> read_body(const RoundOne& voter, const Hash& hash) {
+std::shared_ptr<const Data> read_body(const RoundOne& voter, const Hash& hash, bool pieces) {
     if (voter.bodies) {
         std::lock_guard guard(voter.bodies->mutex);
         for (const auto& [known, bytes] : voter.bodies->synced)
-            if (known == hash) return bytes;
+            if (known == hash && (bytes->size() > piece_size) == pieces) return bytes;
     }
-    std::ifstream file(body_path(voter.directory, hash), std::ios::binary | std::ios::ate);
+    std::ifstream file(body_path(voter.directory, hash, pieces), std::ios::binary | std::ios::ate);
     const auto length = static_cast<size_t>(file.tellg());
-    if (!file || length > max_block) return {};
+    if (!file || length > max_block || (pieces && length <= piece_size)) return {};
     auto bytes = std::make_shared<Data>(length);
     file.seekg(0);
-    if (!file.read(reinterpret_cast<char*>(bytes->data()), length) || keccak(*bytes) != hash) return {};
+    if (!file.read(reinterpret_cast<char*>(bytes->data()), length) ||
+        body_digest(*bytes, pieces, voter.bodies ? voter.bodies->threads : 1) != hash) return {};
     return bytes;
 }
 
@@ -166,7 +184,7 @@ bool persist_with(const RoundOne& voter, const std::filesystem::path& path, Data
     if (voter.bodies && !block.empty()) {
         auto hash = save_body(voter, block);
         if (!hash) return false;
-        Data named{names_body};
+        Data named{block.size() > piece_size ? names_pieces : names_body};
         append(named, *hash);
         append(named, bytes);
         bytes = std::move(named);
@@ -218,13 +236,14 @@ std::optional<Read> read_shared(const RoundOne& voter, const std::filesystem::pa
     if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
         !file.read(reinterpret_cast<char*>(checksum.data()), checksum.size()) ||
         file.peek() != EOF || file.bad() || checksum != keccak(bytes)) return {};
-    if (bytes.front() != names_body) return Read{std::move(bytes)};
+    const bool pieces = bytes.front() == names_pieces;
+    if (!pieces && bytes.front() != names_body) return Read{std::move(bytes)};
     Hash hash;
     if (bytes.size() < 1 + hash.size()) return {};
     std::copy_n(bytes.begin() + 1, hash.size(), hash.begin());
-    auto block = read_body(voter, hash);
+    auto block = read_body(voter, hash, pieces);
     if (!block) {
-        node_log() << "Missing or damaged " << body_path(voter.directory, hash).filename().string() << ", named by "
+        node_log() << "Missing or damaged " << body_path(voter.directory, hash, pieces).filename().string() << ", named by "
                    << path.filename().string() << '\n';
         return {};
     }

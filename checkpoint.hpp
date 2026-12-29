@@ -17,7 +17,8 @@ inline unsigned journal_write{};
 #endif
 
 enum class PublishResult { failed, renamed_unsynced, synced };
-PublishResult save_headers(const std::filesystem::path& path, std::string_view headers);
+struct PublishTiming { int64_t write_ns{}, fsync_ns{}; };
+PublishResult save_headers(const std::filesystem::path& path, std::string_view headers, PublishTiming* timing = nullptr);
 
 // Supply roots from trusted headers, starting with genesis. Use one writer per path.
 PublishResult publish_checkpoint(const std::filesystem::path& path, codec::Bytes journal,

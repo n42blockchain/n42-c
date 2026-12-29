@@ -27,9 +27,10 @@ struct RoundOne {
     // Called under the directory lock, including on recovery. Must be idempotent.
     std::function<std::optional<codec::Hash>(codec::Bytes)> import_block{};
 
-    // With this, records name a block by the Keccak hash of its bytes, which stand once in their own file.
+    // With this, records name a block by its digest. The bytes stand once in their own file.
     // Without it they hold the bytes. Both forms are always read.
     struct Bodies {
+        unsigned threads{1};
         std::mutex writer, mutex;
         std::vector<std::pair<codec::Hash, std::shared_ptr<const codec::Data>>> synced; // The last ones.
     };
