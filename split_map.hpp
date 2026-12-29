@@ -140,9 +140,10 @@ struct Layer {
         for (; layer && !layer->committed; layer = layer->below.get()) all.insert(all.begin(), layer);
         return all;
     }
-    void commit() const {
+    // Returns the layers below. The last owner frees them, entry by entry.
+    std::shared_ptr<const Layer> commit() const {
         committed = true;
-        below.reset();
+        return std::move(below);
     }
     // Whether a fork above `top` finds all that `layer` and those below it have before it asks the base.
     static bool covers(const Layer* top, const Layer* layer) {

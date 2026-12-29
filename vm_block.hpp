@@ -90,7 +90,8 @@ class ProfileVoter {
     size_t feed_limit{}; // Transactions in a block.
     struct Fed;
     mutable std::shared_ptr<Fed> fed; // The last batch and the block that got it.
-    void settle() const; // Before `cached` goes, or changes under the next batch.
+    using Old = std::pair<std::shared_ptr<const void>, std::shared_ptr<const void>>;
+    Old settle() const; // Before `cached` goes, or changes under the next batch. Returns the layers that it needs no more.
     std::shared_ptr<History> account_history;
     struct BuildContext;
     using ReplayBlocks = std::vector<std::shared_ptr<const codec::Data>>;

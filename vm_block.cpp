@@ -356,14 +356,13 @@ struct ProfileVoter::Fed {
     bool decided{};
 };
 
-void ProfileVoter::settle() const {
+ProfileVoter::Old ProfileVoter::settle() const {
     if (fed && fed->next.valid()) {
         feed->hurry(true);
         fed->next.wait();
     }
-    if (!cached) return;
-    cached->accounts.cut();
-    cached->tree.cut();
+    if (!cached) return {};
+    return {cached->accounts.cut(), cached->tree.cut()};
 }
 
 void ProfileVoter::load_from(std::shared_ptr<Feed> source, size_t limit) {
@@ -2157,9 +2156,14 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
     const auto began = std::chrono::steady_clock::now();
     const bool from_feed = feed && batch == Batch::contract_pool && transactions.empty();
     std::optional<Fed::Next> ahead;
+    Old old; // The next batch frees them beside its execution. That takes too long for this thread.
     if (from_feed) {
+        const auto waiting = round_timing() ? round_ns() : 0;
         if (fed && fed->next.valid()) ahead = fed->next.get();
-        settle();
+        const auto executed = waiting ? round_ns() : 0;
+        old = settle();
+        if (waiting) node_log() << "RoundTiming next wait_us=" << (executed - waiting) / 1000
+                                << " settle_us=" << (round_ns() - executed) / 1000 << '\n';
         if (fed && fed->block != parent.hash) {
             if (ahead) feed->give_back(std::move(ahead->batch));
             ahead.reset();
@@ -2391,13 +2395,16 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
                 const auto* enabled = std::getenv("N42_PREPACK");
                 const bool pack = local.chain_id == 1220 && enabled && std::string_view(enabled) == "1";
                 fed->next = std::async(std::launch::async, [door = feed, most = feed_limit, chain = local.chain_id, forks = forks,
-                        pack, offset, tail = 1 + payments.size(), frame_threads = frame_threads,
+                        pack, offset, tail = 1 + payments.size(), frame_threads = frame_threads, old = std::move(old),
                         threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
                     Feed::Batch retired;
                     next.batch = door->take(most, (64 << 20) - 16384, true, &retired);
                     if (next.batch.raw.empty()) return std::move(next);
                     auto root = std::async(std::launch::async, [&] {
                         retired = {}; // Release the previous frames alongside execution.
+                        const auto start = round_timing() ? round_ns() : 0;
+                        old = {};
+                        if (start) node_log() << "RoundTiming release layers_us=" << (round_ns() - start) / 1000 << '\n';
                         if (frame_threads && !next.batch.parts.empty()) {
                             // Guess only the prefix length. The actual header is written after execution.
                             if (pack) {

@@ -61,7 +61,10 @@ public:
     // As for the accounts.
     void commit_to(StateTree& target, unsigned threads = 1, bool beside = false);
     bool covers(const StateTree& older) const { return older.active.empty() && Layer<Slots>::covers(below.get(), older.below.get()); }
-    void cut() { if (auto last = std::exchange(taken_over, {})) last->commit(); }
+    std::shared_ptr<const void> cut() {
+        auto last = std::exchange(taken_over, {});
+        return last ? last->commit() : nullptr;
+    }
     codec::Data snapshot();
     // A copy whose snapshot() may run on another thread. shorten() then takes over the list that it left.
     StateTree lend();

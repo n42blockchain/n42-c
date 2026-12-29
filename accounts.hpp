@@ -176,8 +176,11 @@ public:
     // they end the target must not be cut().
     void commit_to(Accounts& target, unsigned threads = 1, bool beside = false);
     bool covers(const Accounts& older) const { return older.entries.empty() && Layer::covers(below.get(), older.below.get()); }
-    // Frees the layers that the base has too. Nothing may read a fork meanwhile.
-    void cut() { if (auto last = std::exchange(taken, {})) last->commit(); }
+    // Gives up the layers that the base has too. Nothing may read a fork meanwhile.
+    std::shared_ptr<const void> cut() {
+        auto last = std::exchange(taken, {});
+        return last ? last->commit() : nullptr;
+    }
     auto find(const Address& key) { return lookup(key); }
     Map::const_iterator find(const Address& key) const { return lookup(key); }
     bool contains(const Address& key) const { return lookup(key) != entries.end(); }

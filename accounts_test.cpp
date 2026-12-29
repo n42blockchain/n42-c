@@ -171,9 +171,15 @@ int main(int argc, char** argv) {
                     for (auto& block : blocks) block.commit_to(accounts, 2, true);
                 }
             }
-            accounts.cut();
-            slots.cut();
-            if (after_tree.root() != alone_tree.root() || !changes(after, alone).empty()) return 1;
+            auto old = std::pair(accounts.cut(), slots.cut());
+            if (!old.first || !old.second) return 1;
+            // They have no other owner, and they can go while others read what is left.
+            const std::weak_ptr accounts_gone = old.first, slots_gone = old.second;
+            if (accounts_gone.use_count() != 1 || slots_gone.use_count() != 1 || accounts.cut() || slots.cut()) return 1;
+            std::thread freeing([&] { old = {}; });
+            const bool same = after_tree.root() == alone_tree.root() && changes(after, alone).empty();
+            freeing.join();
+            if (!same || !accounts_gone.expired() || !slots_gone.expired()) return 1;
             after.freeze();
             after_tree.freeze();
             after.commit_to(accounts, 4);
