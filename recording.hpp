@@ -36,6 +36,9 @@ struct SharedWork {
 bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const codec::Data> blocks,
                         const codec::Hash& head, const BlockVisitor& visit, const codec::Hash* saved = nullptr,
                         const OlderAncestor& older = {}, SharedWork* shared = nullptr, unsigned frame_threads = 0);
+bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const codec::Bytes> blocks,
+                        const codec::Hash& head, const BlockVisitor& visit, const codec::Hash* saved = nullptr,
+                        const OlderAncestor& older = {}, SharedWork* shared = nullptr, unsigned frame_threads = 0);
 
 class PeerSocket;
 // Stage visitor effects privately until the complete range matches a trusted head.

@@ -253,6 +253,19 @@ int main(int, char** argv) {
     CHECK(lost && lost == plain.build_block(view, proof, now, only, sign));
     CHECK(shared.reserve(*lost, view, view, proof, proposal(*lost, view), now) ==
           plain.reserve(*lost, view, view, proof, proposal(*lost, view), now));
+    CHECK(shared.execution_count().borrowed > 0);
+    // Neither a short span nor another complete transaction list can borrow the checked execution.
+    const auto proof_lost = certificate(VotePhase::prepare, block_header(*lost)->hash, view);
+    CHECK(!shared.reserve_commit(view, proof_lost, Bytes(*lost).first(lost->size() - 1)));
+    auto encoded = Bytes(*lost);
+    auto fields = take(encoded, true).value();
+    auto other_body = n42::codec::list(take(fields, true).value());
+    CHECK(take(fields, true));
+    append(other_body, n42::codec::list(rlp(transaction(1, 2, Address{71}, 300'000))));
+    append(other_body, fields);
+    other_body = n42::codec::list(other_body);
+    CHECK(block_header(other_body)->hash == block_header(*lost)->hash);
+    CHECK(!shared.reserve_commit(view, proof_lost, other_body));
     // The same header with another body, after the true one ran.
     auto forged = *lost;
     forged[forged.size() - 60] ^= 1;

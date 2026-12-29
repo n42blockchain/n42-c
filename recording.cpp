@@ -117,7 +117,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 std::istream* history, uint64_t* failed_row,
                                                 std::optional<uint64_t>* unexpected_height,
                                                 std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
-                                                std::vector<Data>* headers = nullptr, std::span<const Data> local = {},
+                                                std::vector<Data>* headers = nullptr, std::span<const Bytes> local = {},
                                                 uint64_t anchor = 0, const Hash* saved = nullptr, const Header* trusted_zero = nullptr,
                                                 const OlderAncestor& older = {}, SharedWork* shared = nullptr, unsigned frame_threads = 0) try {
     if (unexpected_height) unexpected_height->reset();
@@ -356,6 +356,14 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
 }
 
 bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const Data> blocks,
+                        const Hash& head, const BlockVisitor& visit, const Hash* saved, const OlderAncestor& older,
+                        SharedWork* shared, unsigned frame_threads) {
+    std::vector<Bytes> views;
+    for (const auto& block : blocks) views.emplace_back(block);
+    return verify_local_chain(genesis, zero, views, head, visit, saved, older, shared, frame_threads);
+}
+
+bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const Bytes> blocks,
                         const Hash& head, const BlockVisitor& visit, const Hash* saved, const OlderAncestor& older,
                         SharedWork* shared, unsigned frame_threads) {
     return visit && verify_blocks(genesis, nullptr, head, visit, 0, nullptr, nullptr, nullptr,

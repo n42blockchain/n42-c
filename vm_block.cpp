@@ -205,11 +205,12 @@ struct ProfileVoter::Confirmed {
 struct ProfileVoter::Executions {
     struct One {
         Header header; // Its state_root is the root before this block.
-        Data bytes;
+        std::shared_ptr<const Data> bytes;
         Accounts accounts;
         StateTree state;
         std::vector<Receipt> receipts{};
         Header next{}; // Only the fields that the next header repeats.
+        size_t fingerprint{};
     };
     static constexpr size_t most = 8;
     unsigned threads;
@@ -222,16 +223,30 @@ struct ProfileVoter::Executions {
         base = id;
     }
 
+    static size_t fingerprint(Bytes block) {
+        return std::hash<std::string_view>{}({reinterpret_cast<const char*>(block.data()), block.size()});
+    }
+
     std::shared_ptr<const One> find(Bytes block) const {
-        auto it = std::ranges::find_if(kept, [&](const auto& one) { return std::ranges::equal(one->bytes, block); });
-        return it == kept.end() ? nullptr : *it;
+        bool possible = false;
+        for (const auto& one : kept) {
+            if (one->bytes->size() != block.size()) continue;
+            if (one->bytes->data() == block.data()) return one;
+            possible = true;
+        }
+        if (!possible) return {};
+        // A hash only selects a candidate. Compare all bytes before trusting an external span.
+        const auto hash = fingerprint(block);
+        for (const auto& one : kept)
+            if (one->fingerprint == hash && std::ranges::equal(*one->bytes, block)) return one;
+        return {};
     }
 
     // Empty raw data stands for a checked block.
-    std::shared_ptr<const One> run(const Header& h, Bytes bytes, const Accounts& accounts, const StateTree& state,
+    std::shared_ptr<const One> run(const Header& h, const std::shared_ptr<const Data>& bytes, const Accounts& accounts, const StateTree& state,
         uint64_t chain, const ForkTimes& forks, std::span<const Data> raw, std::span<const Reward> paid, std::span<const Signed> senders) {
         if (h.state_root != state.root(threads)) return {};
-        if (auto one = find(bytes)) {
+        if (auto one = find(*bytes)) {
             ++count.reused;
             return one;
         }
@@ -239,7 +254,7 @@ struct ProfileVoter::Executions {
         auto result = execute_block(one->accounts, one->state, h, chain, forks, raw, paid, nullptr, nullptr, nullptr, senders,
                                     &one->next, threads);
         if (!result) return {};
-        one->bytes.assign(bytes.begin(), bytes.end());
+        one->bytes = bytes;
         one->receipts = std::move(result->receipts);
         keep(one);
         return one;
@@ -247,6 +262,7 @@ struct ProfileVoter::Executions {
 
     void keep(const std::shared_ptr<One>& one, bool executed = true) {
         count.blocks += executed;
+        one->fingerprint = fingerprint(*one->bytes);
         one->accounts.freeze();
         if (kept.size() == most) kept.erase(kept.begin());
         kept.push_back(one);
@@ -585,12 +601,29 @@ struct ProfileVoter::BuildContext {
     }
 };
 
-std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, std::vector<Data>& blocks,
+std::shared_ptr<const Data> ProfileVoter::replay_body(Bytes block) const {
+    if (executions) {
+        if (auto one = executions->find(block)) {
+            ++executions->count.borrowed;
+            return one->bytes;
+        }
+    }
+    return std::make_shared<const Data>(block.begin(), block.end());
+}
+
+std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, ReplayBlocks& blocks,
     std::optional<Hash>& anchor, Data* proof, uint64_t* persisted_view, Data* high) const {
     voter.import_block = [&](Bytes raw) -> std::optional<Hash> {
         auto h = block_header(raw);
         if (!h) return {};
-        blocks.emplace_back(raw.begin(), raw.end());
+        auto body = replay_body(raw);
+        // Once compared, let later journal reads share the same immutable allocation.
+        if (voter.bodies && body->data() != raw.data()) {
+            std::lock_guard guard(voter.bodies->mutex);
+            for (auto& entry : voter.bodies->synced)
+                if (entry.second->data() == raw.data() && entry.second->size() == raw.size()) entry.second = body;
+        }
+        blocks.push_back(std::move(body));
         return h->hash;
     };
     // The checkpoint stores state before its header. Only a certified decision can anchor it.
@@ -604,7 +637,7 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
     if (cached) {
         auto tip = voter.recover(keys, proof, persisted_view, cached->height, high);
         if (tip && !blocks.empty()) {
-            auto h = block_header(blocks.front());
+            auto h = block_header(*blocks.front());
             if (h && h->number == cached->height &&
                 (unexecuted ? h->hash == cached->block : h->state_root == cached->tree.root())) {
                 vm.accounts = cached->accounts.fork();
@@ -645,22 +678,24 @@ bool ProfileVoter::names_older(const Certificate& qc, const Header& anchor) cons
 
 std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate,
     Confirmed* confirmed, uint64_t* persisted_view, BuildContext* build, Certificate* lock) const {
+    const auto start = round_timing() ? round_ns() : 0;
     missing = false;
     if (candidate.size() > 64 << 20 || (unexecuted && build)) return {};
-    std::vector<Data> blocks;
+    ReplayBlocks blocks;
     ReplayVM vm(local.chain_id, forks);
     std::optional<Hash> anchor;
     Data high;
     auto tip = history(voter, vm, blocks, anchor, build ? &build->commit : nullptr, persisted_view, &high);
     if (!tip) return {};
+    const auto recovered = start ? round_ns() : 0;
     // Recovery verified both certificates. Only the published tip is final.
     auto highest = high.empty() ? *tip : decode_qc(high).value();
     if (lock) *lock = highest;
     if (build) build->high = high.empty() ? build->commit : std::move(high);
     Hash head = highest.block;
-    Data prior;
+    std::shared_ptr<const Data> prior;
     const auto saved = blocks.size();
-    if (!candidate.empty() && !(saved && std::ranges::equal(blocks.back(), candidate))) {
+    if (!candidate.empty() && !(saved && std::ranges::equal(*blocks.back(), candidate))) {
         auto h = block_header(candidate);
         if (!h) return {};
         // Truncate only the replay copy. The durable branch changes after QC verification.
@@ -670,14 +705,15 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
                 missing = height && h->number > *height + 1;
                 return {};
             }
-            head = block_header(blocks.back())->parent;
-            if (prior.empty()) prior = std::move(blocks.back());
+            head = block_header(*blocks.back())->parent;
+            if (!prior) prior = std::move(blocks.back());
             blocks.pop_back();
         }
-        blocks.emplace_back(candidate.begin(), candidate.end());
+        blocks.push_back(replay_body(candidate));
         head = h->hash;
     }
     if (blocks.empty()) return tip;
+    const auto ready = start ? round_ns() : 0;
     // Recovery may also replay an uncommitted lock above the published tip.
     const auto target = persisted_view ? tip->block : head;
     SharedWork work{};
@@ -690,12 +726,14 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
         work.header_vote = header_vote;
         work.checked = [&](Bytes block) { return executions->find(block) != nullptr; };
     }
-    if (!verify_local_chain(genesis, genesis_header, blocks, head, [&](const Header& h, const Header* child,
+    std::vector<Bytes> views;
+    for (const auto& block : blocks) views.emplace_back(*block);
+    if (!verify_local_chain(genesis, genesis_header, views, head, [&](const Header& h, const Header* child,
                 std::span<const Data> raw, std::span<const Reward> paid) {
             if (unexecuted) {
                 // Both test modes check the header, seal, certificate and ancestry.
                 const auto& block = blocks[visited++];
-                if (!executions->find(block))
+                if (!executions->find(*block))
                     executions->keep(std::make_shared<Executions::One>(Executions::One{h, block, {}, {}}), false);
                 if (confirmed && h.hash == target) {
                     confirmed->height = h.number;
@@ -765,7 +803,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             if (child && child->hash == head && !candidate.empty()) refused_child = true;
             return false;
         }, anchor ? &*anchor : nullptr,
-            [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); },
+            [&](const Certificate& qc) { return names_older(qc, *block_header(*blocks.front())); },
             executions ? &work : nullptr, frame_threads)) return {};
     if (build) {
         build->vm.emplace(std::move(vm));
@@ -775,10 +813,16 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     if (saved && saved < blocks.size()) prior = std::move(blocks[saved - 1]);
     voter.import_block = [prior = std::move(prior), last = std::move(blocks.back()), head,
                           parent = highest.block](Bytes raw) -> std::optional<Hash> {
-        if (std::ranges::equal(raw, last)) return head;
-        if (!prior.empty() && std::ranges::equal(raw, prior)) return parent;
+        if (std::ranges::equal(raw, *last)) return head;
+        if (prior && std::ranges::equal(raw, *prior)) return parent;
         return {};
     };
+    if (start) {
+        const auto end = round_ns();
+        node_log() << "RoundTiming replay view=" << highest.view << " bytes=" << candidate.size()
+                   << " history_us=" << (recovered - start) / 1000 << " candidate_us=" << (ready - recovered) / 1000
+                   << " verify_us=" << (end - ready) / 1000 << " total_us=" << (end - start) / 1000 << '\n';
+    }
     return tip;
 }
 
@@ -2217,7 +2261,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         // The seal is no input of the execution.
         executions->borrow(cached ? cached->id : 0);
         auto sealed = block_header(block).value();
-        executions->keep(std::make_shared<Executions::One>(Executions::One{std::move(sealed), block,
+        executions->keep(std::make_shared<Executions::One>(Executions::One{std::move(sealed), std::make_shared<const Data>(block),
             std::move(build.vm->accounts), std::move(build.vm->state), std::move(done->receipts), std::move(after)}));
     }
     if (from_feed) {
@@ -2688,10 +2732,11 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     auto voter = local;
     ReplayVM vm(local.chain_id, forks);
     std::optional<Hash> anchor;
-    auto tip = history(voter, vm, blocks, anchor, nullptr, nullptr);
+    ReplayBlocks recovered;
+    auto tip = history(voter, vm, recovered, anchor, nullptr, nullptr);
     if (!tip) return false;
-    while (!blocks.empty() && block_header(blocks.back())->hash != tip->block) blocks.pop_back();
-    const auto prefix = blocks.size();
+    while (!recovered.empty() && block_header(*recovered.back())->hash != tip->block) recovered.pop_back();
+
     for (uint64_t i = 0; i < count; ++i) {
         auto block = range.read_body(local.genesis);
         auto h = block_header(block);
@@ -2716,7 +2761,10 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     fault = true;
     SharedWork work{};
     work.header_vote = work.unexecuted = header_vote;
-    if (!verify_local_chain(genesis, genesis_header, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
+    std::vector<Bytes> views;
+    for (const auto& body : recovered) views.emplace_back(*body);
+    for (const auto& body : blocks) views.emplace_back(body);
+    if (!verify_local_chain(genesis, genesis_header, views, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
             if (unexecuted) return true;
             // The checkpoint precedes the tip. Execute the tip on a disposable fork before publishing.
             if (child) return vm.apply(h, child, raw, paid);
@@ -2729,13 +2777,13 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
             }
             return true;
         }, anchor ? &*anchor : nullptr,
-            [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); }, header_vote ? &work : nullptr, frame_threads)) return false;
+            [&](const Certificate& qc) { return names_older(qc, *block_header(views.front())); }, header_vote ? &work : nullptr, frame_threads)) return false;
     fault = false;
     confirmed.height = last->number;
     confirmed.block = last->hash;
     confirmed.accounts = std::move(vm.accounts);
     confirmed.tree = std::move(vm.state);
-    return local.publish_range(*height, std::span(blocks).subspan(prefix), *cert, proof) &&
+    return local.publish_range(*height, blocks, *cert, proof) &&
            remember(std::move(confirmed)) && last->number == head;
 }
 

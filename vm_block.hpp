@@ -89,7 +89,9 @@ class ProfileVoter {
     void settle() const; // Before anything changes `cached`: the next batch may be reading it.
     std::shared_ptr<History> account_history;
     struct BuildContext;
-    std::optional<Certificate> history(RoundOne& voter, ReplayVM& vm, std::vector<codec::Data>& blocks,
+    using ReplayBlocks = std::vector<std::shared_ptr<const codec::Data>>;
+    std::shared_ptr<const codec::Data> replay_body(codec::Bytes block) const;
+    std::optional<Certificate> history(RoundOne& voter, ReplayVM& vm, ReplayBlocks& blocks,
         std::optional<codec::Hash>& anchor, codec::Data* proof, uint64_t* persisted_view, codec::Data* high = nullptr) const;
     bool names_older(const Certificate& qc, const Header& anchor) const;
     std::optional<Certificate> replay(RoundOne& voter, codec::Bytes candidate = {},
@@ -112,7 +114,7 @@ public:
     void load_from(std::shared_ptr<Feed> source, size_t limit);
     // After share_executions: each decided block adds what its accounts were before it.
     void keep_history(std::shared_ptr<History> history);
-    struct ExecutionCount { size_t blocks, reused, ahead; };
+    struct ExecutionCount { size_t blocks, reused, ahead, borrowed; };
     ExecutionCount execution_count() const;
     void serve(PeerSocket& peer) const;
     std::optional<uint64_t> recover_view(std::span<const std::reference_wrapper<PeerSocket>> peers,
