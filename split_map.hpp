@@ -20,13 +20,8 @@ public:
 private:
     using Parts = std::array<Part, 256>;
     Parts parts;
-    struct Gate {
-        std::shared_mutex mutex;
-        Gate() = default;
-        Gate(const Gate&) {} // It belongs to the place, not to the value.
-        Gate& operator=(const Gate&) { return *this; }
-    };
-    mutable std::array<Gate, 256> gates;
+    // Shared by all maps of this type, as one in each would make forks too large for the stack of a thread.
+    inline static std::array<std::shared_mutex, 256> gates;
 
     template<bool constant>
     class Iterator {
@@ -82,7 +77,7 @@ public:
     Part& part(size_t index) { return parts[index]; }
     const Part& part(size_t index) const { return parts[index]; }
     // For a base that takes over a layer while a fork above that layer is read.
-    std::shared_mutex& gate(size_t index) const { return gates[index].mutex; }
+    static std::shared_mutex& gate(size_t index) { return gates[index]; }
     iterator begin() { return {&parts, 0, parts.front().begin()}; }
     iterator end() { return {}; }
     const_iterator begin() const { return {&parts, 0, parts.front().begin()}; }
