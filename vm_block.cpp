@@ -489,7 +489,17 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
 struct ProfileVoter::BuildContext {
     Header parent, child;
     std::optional<ReplayVM> vm;
-    Data commit, high;
+    std::shared_ptr<const Executions::One> last{}; // When set, the state after the parent is here, not in vm.
+    Data commit{}, high{};
+
+    // A block that ran ahead brings its own state and needs no copy of the parent's.
+    void load(const boost::json::object& genesis) {
+        if (!vm) vm.emplace(genesis);
+        if (!last) return;
+        vm->accounts = last->accounts;
+        vm->state = last->state;
+        last.reset();
+    }
 };
 
 std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, std::vector<Data>& blocks,
@@ -652,11 +662,10 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             if (child && child->hash == head && !candidate.empty()) refused_child = true;
             return false;
         }, anchor ? &*anchor : nullptr, executions ? &work : nullptr)) return {};
-    if (build && last_run) {
-        vm.accounts = last_run->accounts;
-        vm.state = last_run->state;
+    if (build) {
+        build->vm.emplace(std::move(vm));
+        build->last = std::move(last_run);
     }
-    if (build) build->vm.emplace(std::move(vm));
     // Under the write lock accept only the revalidated lock or the exact new body.
     if (saved && saved < blocks.size()) prior = std::move(blocks[saved - 1]);
     voter.import_block = [prior = std::move(prior), last = std::move(blocks.back()), head,
@@ -1817,7 +1826,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
     if (void_views && current <= void_views->through) return {};
     const auto& zero = genesis_header;
-    BuildContext build{zero, zero, {}, {}, {}}; // Block 1 carries genesis results.
+    BuildContext build{zero, zero, {}}; // Block 1 carries genesis results.
     auto voter = local;
     Certificate highest{};
     auto tip = replay(voter, {}, nullptr, nullptr, &build, &highest);
@@ -1895,7 +1904,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         transactions = picked;
         batch = Batch::exact; // The execution checks each transaction.
     } else if (pending_pool && batch == Batch::contract_pool && transactions.empty()) {
-        if (!build.vm) build.vm.emplace(genesis);
+        build.load(genesis);
         auto state = [&](const Address& address) { return sender_state(build.vm->accounts, address); };
         std::unique_lock<StateLock> guard;
         if (queries) guard = std::unique_lock(queries->lock);
@@ -1905,7 +1914,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         transactions = picked;
     }
     if (batch != Batch::exact) {
-        if (!build.vm) build.vm.emplace(genesis);
+        build.load(genesis);
         const auto& accounts = build.vm->accounts;
         InclusionState inclusion;
         uint64_t remaining = h.limit;
@@ -1980,7 +1989,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         ++executions->count.ahead;
         after = std::move(ahead->after);
     } else if (!transactions.empty()) {
-        if (!build.vm) build.vm.emplace(genesis);
+        build.load(genesis);
         std::vector<size_t> refused;
         if (executions && senders.empty()) {
             for (auto& one : recover_all(transactions, local.chain_id, h.limit, executions->threads)) {
@@ -2118,9 +2127,9 @@ std::optional<uint64_t> ProfileVoter::run_views(
         if (pending_pool) peers.front().get().background = [&] {
             if (!parent || base.lock() != cached || (cached && cached->height != base_height)) {
                 auto voter = local;
-                parent = BuildContext{genesis_header, genesis_header, {}, {}, {}};
+                parent = BuildContext{genesis_header, genesis_header, {}};
                 if (!replay(voter, {}, nullptr, nullptr, &*parent)) return false;
-                if (!parent->vm) parent->vm.emplace(genesis);
+                parent->load(genesis);
                 base = cached;
                 base_height = cached ? cached->height : 0;
             }
