@@ -748,21 +748,29 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* t
     Certificate tip{0, genesis, 0};
     Hash parent = genesis;
     if (void_views && !void_views->certified && start > void_views->number) {
-        // A range import may store the anchor's commit only in its child.
+        Data own; // The anchor's commit. A range import may store it only in the child.
         auto header_at = [&](uint64_t n) -> std::optional<Header> {
             auto bytes = read_checked(decision_path(*this, n));
             if (!bytes) return {};
             Bytes raw = *bytes;
-            if (!take(raw) || !take(raw) || raw.size() > max_block) return {};
+            auto prepare = take(raw);
+            auto commit = take(raw);
+            if (!prepare || !commit || raw.size() > max_block) return {};
+            if (n == void_views->number) own.assign(commit->begin(), commit->end());
             return block_header(raw);
         };
         const auto n = void_views->number;
         auto anchor = header_at(n);
         auto child = header_at(n + 1);
+        // The leader of the child need not know that commit, so its header may hold none.
+        auto certified = [&] {
+            if (own.empty()) return child->qc && child->qc->block == anchor->hash && verify_commit_qc(*child, keys, chain_id, genesis);
+            const auto cert = verify_qc(own, keys, chain_id, genesis, VotePhase::commit);
+            return cert && cert->block == anchor->hash;
+        };
         if (!anchor || anchor->number != n || anchor->hash != void_views->hash ||
             !child || child->number != n + 1 || child->parent != anchor->hash ||
-            child->view <= void_views->through || !child->qc || child->qc->block != anchor->hash ||
-            !verify_commit_qc(*child, keys, chain_id, genesis) || !void_views->certified) return {};
+            child->view <= void_views->through || !certified() || !void_views->certified) return {};
     }
     for (uint64_t n = start; n <= record->height; ++n) {
         auto bytes = read_checked(decision_path(*this, n));

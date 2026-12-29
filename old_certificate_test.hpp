@@ -133,6 +133,40 @@
     auto unsigned_one = commits[30];
     std::ranges::copy(commits[29].begin() + 48, commits[29].begin() + 144, unsigned_one.begin() + 48);
     CHECK(takes(unsigned_one, 100) == false);
+    // The block after the void views may name no certificate at all. A member whose saved state lies above it still starts.
+    {
+        auto one = seat;
+        one.directory = dir / "bare-child";
+        fs::copy(seat.directory, one.directory);
+        const auto child = with({});
+        const auto h = block_header(child);
+        CHECK(h && !h->qc && h->number == length + 1);
+        CHECK(ProfileVoter(one, chain).enter_commit(h->view - 1, certify(h->view, h->hash), child));
+        CHECK(fs::remove(one.directory / "confirmed.chk") && ProfileVoter(one, chain).recover());
+        CHECK(read_validator_state(one.directory / "confirmed.chk", start, compact) && start == length + 1);
+        CHECK(fs::remove(one.directory / "decision-1")); // It started from a later state and has no way around.
+        const auto starts = [&](uint64_t after) {
+            void_views = VoidViews{length, hashes[length], after, h->view - 1};
+            const auto tip = ProfileVoter(one, chain).recover();
+            const bool ok = tip && tip->block == h->hash && void_views->certified;
+            void_views.reset();
+            return ok;
+        };
+        CHECK(starts(view_of(length)) && !starts(view_of(length) - 1));
+        const auto anchor = one.directory / ("decision-" + std::to_string(length));
+        // The anchor's own certificate is damaged, or missing as well.
+        const auto stands = [&](const Data& own) {
+            auto content = rlp({});
+            append(content, rlp(own));
+            append(content, blocks[length]);
+            append(content, keccak(content));
+            std::ofstream(anchor, std::ios::binary).write(reinterpret_cast<const char*>(content.data()), content.size());
+            return starts(view_of(length));
+        };
+        auto damaged = commits[length];
+        std::ranges::copy(commits[length - 1].begin() + 48, commits[length - 1].begin() + 144, damaged.begin() + 48);
+        CHECK(stands(commits[length]) && !stands(damaged) && !stands({}));
+    }
 #include "state_save_test.hpp"
     secret = secrets[2];
 }
