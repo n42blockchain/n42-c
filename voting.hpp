@@ -46,6 +46,9 @@ struct RoundOne {
 
     // Provision once for a new signer. Never initialize during recovery.
     bool initialize(VoteWatermarks marks) const;
+    // Instead of initialize(), for a node without a key: starts from a certified block whose ancestors it doesn't have.
+    // The state before that block must be on the disk already. The record is written last, so before it nothing starts.
+    bool start_from(codec::Bytes block, codec::Bytes commit_qc, std::span<const codec::Data> keys) const;
     // Only at a start: removes the temporary files of state saves that a kill cut short.
     void remove_cut_saves() const;
 

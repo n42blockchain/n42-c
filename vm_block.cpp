@@ -229,6 +229,17 @@ struct ProfileVoter::Queries {
                     if (height == limit) break;
                 }
             }
+            // A node that started from a bundle has no first block. Its index begins at its confirmed state.
+            if (!height && target && local.decision_block(1).empty()) {
+                uint64_t start{};
+                bool compact{};
+                auto state = read_validator_state(local.directory / "confirmed.chk", start, compact);
+                const auto next = state && compact ? block_header(local.decision_block(start)) : std::nullopt;
+                if (!next || next->number != start || next->state_root != state->tree.root()) throw std::runtime_error("No state to index from");
+                height = start - 1;
+                vm.accounts = std::move(state->accounts);
+                vm.state = std::move(state->tree);
+            }
             if (!height && !rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
             while (!cancel.stop_requested()) {
                 advance(local, tip, nullptr, cancel);

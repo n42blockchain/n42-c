@@ -8,6 +8,7 @@
 #include <unistd.h>
 #ifdef N42_WITH_VM
 #include "vm_block.hpp"
+#include "bundle.hpp"
 #include "pool.hpp"
 #include "rpc.hpp"
 #include "http.hpp"
@@ -532,7 +533,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
 
 static int run(int argc, char** argv) try {
     const std::string_view command = argc > 1 ? argv[1] : "";
-    bool sync = false, voting = false;
+    bool sync = false, voting = false, importing = false;
     bool recording = argc == 5 && command == "verify-recording";
     bool from_stdin = false;
 #ifdef N42_WITH_VM
@@ -545,6 +546,7 @@ static int run(int argc, char** argv) try {
         argc -= 2;
         --i;
     }
+    importing = argc == 5 && command == "import-bundle";
     voting = argc >= 7 && (command == "peer-vote" || command == "run");
     sync = argc >= 5 && command == "peer-sync";
     std::filesystem::path store;
@@ -573,10 +575,11 @@ static int run(int argc, char** argv) try {
     from_stdin = (resume || incremental) && std::string_view(argv[3]) == "-";
     recording |= execute || resume || incremental;
 #endif
-    if (!voting && !sync && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
+    if (!voting && !sync && !importing && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
-        std::cerr << "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:[IPv4:]PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
+        std::cerr << "       n42-c import-bundle GENESIS BUNDLE_DIRECTORY NEW_DIRECTORY\n"
+                     "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:[IPv4:]PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c run GENESIS DIRECTORY --follow forever [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c run GENESIS DIRECTORY BLS_KEY_FILE (STOP_VIEW | forever) [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) [--noise-key FILE] (yamux:FD | tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
@@ -598,6 +601,17 @@ static int run(int argc, char** argv) try {
     }
     const std::string text(std::istreambuf_iterator<char>{file}, {});
     auto genesis = n42::parse_genesis_json(text);
+#ifdef N42_WITH_VM
+    if (importing) try {
+        if (!genesis) return 1;
+        n42::import_bundle(argv[3], *genesis, argv[4]);
+        std::cout << "Imported. Start it with run --follow\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "Bundle refused: " << e.what() << '\n';
+        return 1;
+    }
+#endif
     if (recording) {
         std::ifstream recording_file;
         if (!from_stdin) recording_file.open(argv[3]);

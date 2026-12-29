@@ -17,4 +17,7 @@ struct Bundle {
 // Reads an n42-cp1-bundle/2 against this node's own genesis. Writes nothing. Throws std::runtime_error with the reason
 // for a refusal.
 Bundle read_bundle(const std::filesystem::path& directory, const boost::json::object& genesis);
+// Checks the bundle and makes `target`, which must not exist or be empty, a directory that `run --follow` starts from.
+// Its confirmed tip is the certified block. After a crash or an error on the way nothing starts there.
+void import_bundle(const std::filesystem::path& directory, const boost::json::object& genesis, const std::filesystem::path& target);
 }

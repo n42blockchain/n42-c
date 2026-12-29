@@ -347,6 +347,21 @@ bool RoundOne::initialize(VoteWatermarks marks) const {
            std::filesystem::is_empty(directory) && save(*this, Record{marks});
 }
 
+bool RoundOne::start_from(Bytes block, Bytes commit_qc, std::span<const Data> keys) const {
+    DirectoryLock guard(directory);
+    const auto h = block_header(block);
+    const auto cert = verify_qc(commit_qc, keys, chain_id, genesis, VotePhase::commit);
+    if (!voter_key.empty() || !guard.acquire() || !h || !h->number || !cert || cert->block != h->hash ||
+        std::filesystem::exists(journal(*this, 0)) || !write_decision(*this, h->number, block, {}, commit_qc)) return false;
+    Record record{};
+    record.marks.floor = cert->view;
+    record.set_lock(*cert, commit_qc, block, VotePhase::commit);
+    record.height = record.lock_height = h->number;
+    record.tip = h->hash;
+    record.lock_parent = h->parent;
+    return save(*this, record);
+}
+
 std::optional<Data> RoundOne::reserve(const Header& h, uint64_t current, uint64_t view,
     const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
     std::span<const Address> validators, uint64_t tenure, Bytes leader_key,

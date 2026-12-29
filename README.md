@@ -365,6 +365,15 @@ To follow without a committee key, use a separate empty directory. Keep the Nois
 ./build/vm/n42-c run GENESIS DIRECTORY --follow forever --noise-key NOISE_PEM tcp:PORT noise:PUBLIC_KEY --new
 ```
 
+A follower can also start from a state bundle in the format `n42-cp1-bundle/2` instead of from genesis:
+
+```sh
+./build/vm/n42-c import-bundle GENESIS BUNDLE_DIRECTORY NEW_DIRECTORY
+./build/vm/n42-c run GENESIS NEW_DIRECTORY --follow forever --noise-key NOISE_PEM tcp:PORT noise:PUBLIC_KEY
+```
+
+The import checks everything before it writes: the checksums, the genesis hash that this node computes itself, the CommitQC with the validator keys of the genesis file, the headers below the certified block, the account rows and codes against the state tree, and the tree's root against the certified header. It then executes the certified block on a copy and compares the resulting root with the one in the manifest. It refuses a bundle with empty accounts, because this client doesn't keep them. The directory then holds the state, the certified block and, written last, the start record. Without that record nothing starts there, so after a crash delete the directory and import again. The directory belongs to a follower without a key: a voter refuses it, and `--new` too. Blocks below the certified one are not available over RPC or to peers.
+
 Omit `--new` to resume. The follower polls committed heights, verifies certificates and executes blocks before publishing them. It serves other peers on the same connections. Add `listen:PORT noise:PUBLIC_KEY` for an inbound peer. Follower and voter journals use different identities.
 
 For a trusted external signer, use `peer-vote`. Create a dedicated empty directory for a new voter. For example, run these two sessions with the signer attached to standard input and output and a fresh connection each time.

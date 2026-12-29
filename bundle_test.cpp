@@ -1,7 +1,10 @@
 #include "bundle.hpp"
 #include "allocation.hpp"
 #include "json_input.hpp"
+#include "peer.hpp"
+#include "peer_test_chunk.hpp"
 #include "rpc.hpp"
+#include "seal.hpp"
 #include "vm_block.hpp"
 #include "voting.hpp"
 #include <blake3.h>
@@ -13,6 +16,8 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace n42;
@@ -267,4 +272,82 @@ int main(int argc, char** argv) {
     auto other = genesis;
     other["timestamp"] = "0x6b062501";
     CHECK(outcome(dir, good, other).starts_with("genesis_hash is"));
+
+    // A follower starts from the bundle, gets the later blocks from a peer and starts again.
+    CHECK(outcome(dir, make(genesis, chain, 5), genesis).empty());
+    const auto node = fs::path(name) / "node";
+    import_bundle(dir, genesis, node);
+    const auto block = [&](uint64_t n) { return unhex(chain.at(n - 1).at("rlp").as_string()); };
+    const RoundOne follower{node, genesis.at("config").at("chainId").to_number<uint64_t>(), block_header(block(1)).value().parent, {}};
+    const auto start = ProfileVoter(follower, genesis).recover();
+    CHECK(start && start->block == block_header(block(6)).value().hash && follower.height() == 6);
+    // It never signs, and a voter's key can't take the directory over.
+    auto voter = follower;
+    voter.voter_key = unhex(genesis.at("config").at("hotstuff").at("validators").at(0).at("blsKey").as_string());
+    CHECK(!voter.height() && !ProfileVoter(voter, genesis).recover() && !voter.initialize({}) && !follower.initialize({}));
+    {
+        int link[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+        PeerSocket peer(link[0], follower.genesis), remote(link[1]);
+        auto line = [](std::string_view protocol) {
+            Data out{static_cast<unsigned char>(protocol.size() + 1)};
+            out.insert(out.end(), protocol.begin(), protocol.end());
+            out.push_back(10);
+            return out;
+        };
+        auto reply = [&](unsigned char id, std::string_view method, Bytes data) {
+            auto send = [&](unsigned char flags, Bytes body) {
+                Data out{0, 0, 0, flags, 0, 0, 0, id, 0, 0, static_cast<unsigned char>(body.size() >> 8), static_cast<unsigned char>(body.size())};
+                append(out, body);
+                return remote.send_all(out);
+            };
+            if (!send(2, line("/multistream/1.0.0")) || !send(0, line(method))) return false;
+            for (; data.size() > 60000; data = data.subspan(60000)) if (!send(0, data.first(60000))) return false;
+            return send(4, data);
+        };
+        Data bodies, answer{0}, message(37);
+        for (uint64_t n = 7; n <= 11; ++n) {
+            bodies.push_back(0);
+            append(bodies, Bytes(follower.genesis).first(4));
+            chunk(bodies, block(n));
+        }
+        // The next block holds the certificate of the last one.
+        const auto extra = block_header(block(12)).value().extra;
+        const auto proof = Bytes(extra).subspan(12, extra.size() - 108);
+        message[0] = 2;
+        message[33] = proof.size();
+        append(message, proof);
+        chunk(answer, message);
+        uint32_t id = 5;
+        bool sent = false, caught = false;
+        std::jthread serving([&] { sent = reply(7, "/rpc/bodies_by_range/1/ssz_snappy", bodies) && reply(9, "/rpc/view_cert/1/ssz_snappy", answer); });
+        caught = ProfileVoter(follower, genesis).catch_up(peer, id, 11);
+        if (!caught) shutdown(link[0], SHUT_RDWR);
+        serving.join();
+        for (int fd : link) close(fd);
+        CHECK(caught && sent);
+    }
+    for (int again = 0; again < 2; ++again) {
+        const auto tip = ProfileVoter(follower, genesis).recover();
+        CHECK(tip && tip->block == block_header(block(11)).value().hash && follower.height() == 11);
+    }
+    // Never into a directory in use. Without its state it doesn't start.
+    auto refused = [&](const fs::path& target) {
+        try { import_bundle(dir, genesis, target); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    CHECK(refused(node));
+    fs::remove(node / "confirmed.chk");
+    CHECK(!ProfileVoter(follower, genesis).recover());
+    // A crash before the record, the last file: no start, and no new import over the rest.
+    const auto cut = fs::path(name) / "cut";
+    import_bundle(dir, genesis, cut);
+    CHECK(fs::remove(cut / "round1"));
+    auto crashed = follower;
+    crashed.directory = cut;
+    CHECK(!crashed.height() && !ProfileVoter(crashed, genesis).recover() && !crashed.initialize({}) && refused(cut));
+    // A refused bundle makes no directory.
+    auto spoiled = good;
+    spoiled.files["codes.bin"].pop_back();
+    CHECK(!outcome(dir, std::move(spoiled), genesis).empty() && refused(fs::path(name) / "none") && !fs::exists(fs::path(name) / "none"));
 }

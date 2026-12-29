@@ -1,6 +1,7 @@
 #include "bundle.hpp"
 #include "allocation.hpp"
 #include "block_zero.hpp"
+#include "checkpoint.hpp"
 #include "genesis.hpp"
 #include "json_input.hpp"
 #include "recording.hpp"
@@ -269,5 +270,25 @@ Bundle read_bundle(const std::filesystem::path& directory, const json::object& g
     throw;
 } catch (const std::exception& e) { // A field of another type.
     throw std::runtime_error(std::string("not a valid bundle: ") + e.what());
+}
+
+void import_bundle(const std::filesystem::path& directory, const json::object& genesis, const std::filesystem::path& target) {
+    std::error_code error;
+    require(!std::filesystem::exists(target) || std::filesystem::is_empty(target, error), "the target directory isn't empty");
+    auto bundle = read_bundle(directory, genesis);
+    std::filesystem::create_directory(target);
+    // The state belongs before the certified block, as with every confirmed state.
+    const auto path = target / "confirmed.chk";
+    const auto root = bundle.tree.root();
+    const auto slots = bundle.tree.slots();
+    require(save_validator_state(path, bundle.height + 1, bundle.accounts, bundle.tree), "cannot write the state");
+    uint64_t height{};
+    bool compact{};
+    const auto saved = read_validator_state(path, height, compact);
+    require(saved && compact && height == bundle.height + 1 && saved->tree.root() == root && saved->tree.slots() == slots, "the state on the disk differs");
+    std::vector<Data> keys;
+    for (const auto& v : genesis.at("config").at("hotstuff").at("validators").as_array()) keys.push_back(unhex(v.at("blsKey").as_string()));
+    const RoundOne local{target, genesis.at("config").at("chainId").to_number<uint64_t>(), decode_header(block_zero(genesis).value()).value().hash, {}};
+    require(local.start_from(bundle.next, bundle.certificate, keys), "cannot write the start record");
 }
 }
