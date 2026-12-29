@@ -2135,6 +2135,12 @@ int main(int argc, char** argv) {
                     CHECK(!fs::exists(node.directory / "round1"));
                     fs::permissions(key_path, fs::perms::owner_read | fs::perms::owner_write);
                 }
+                if (internal && view == 2) {
+                    // The same key as text.
+                    Hash bytes;
+                    blst_bendian_from_scalar(bytes.data(), &secrets[1]);
+                    CHECK(std::ofstream(key_path) << hex(bytes) << '\n');
+                }
                 int route[2], signer[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, route));
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, signer));

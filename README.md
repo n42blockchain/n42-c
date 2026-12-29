@@ -349,7 +349,7 @@ For the E17 topic only, call `handle_gossip(packet, lookup, current, now, {}, Pr
 
 ### Run a local voting session with the VM
 
-To sign inside the node, use a disposable committee and an empty voter directory. Supply a regular file owned by the current user with mode `0600` containing exactly 32 raw bytes of the big-endian BLS secret scalar. The derived public key must be in the genesis committee. Keep the key outside the data directory.
+To sign inside the node, use a disposable committee and an empty voter directory. Supply a regular file owned by the current user with mode `0600` containing the big-endian BLS secret scalar as 32 raw bytes or 64 hex digits. The derived public key must be in the genesis committee. Keep the key outside the data directory.
 
 ```sh
 ./build/vm/n42-c run GENESIS DIRECTORY BLS_KEY_FILE forever --noise-key NOISE_PEM listen:PORT noise:PUBLIC_KEY --new

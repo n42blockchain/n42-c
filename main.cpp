@@ -119,10 +119,21 @@ struct SigningKey {
         if (fd < 0) return {};
         struct stat st{};
         unsigned char bytes[32];
+        char text[68]{}; // Raw bytes, or hex with or without 0x and a newline.
         bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-                     (st.st_mode & 07777) == 0600 && st.st_size == sizeof(bytes) &&
-                     read(fd, bytes, sizeof(bytes)) == sizeof(bytes);
+                     (st.st_mode & 07777) == 0600 && st.st_size < ssize_t(sizeof(text)) && read(fd, text, sizeof(text)) == st.st_size;
         close(fd);
+        if (valid && st.st_size == sizeof(bytes)) std::copy_n(text, sizeof(bytes), bytes);
+        else if (valid) {
+            const char* digits = text + (text[0] == '0' && text[1] == 'x' ? 2 : 0);
+            const auto end = text + st.st_size - (st.st_size && text[st.st_size - 1] == '\n');
+            valid = end - digits == 2 * sizeof(bytes);
+            for (size_t i = 0; valid && i < sizeof(bytes); ++i) {
+                const auto [p, error] = std::from_chars(digits + 2 * i, digits + 2 * i + 2, bytes[i], 16);
+                valid = error == std::errc{} && p == digits + 2 * i + 2;
+            }
+        }
+        OPENSSL_cleanse(text, sizeof(text));
         if (valid) blst_scalar_from_bendian(&secret, bytes);
         OPENSSL_cleanse(bytes, sizeof(bytes));
         if (!valid || !blst_sk_check(&secret)) return {};
@@ -163,7 +174,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     SigningKey key;
     auto pub = follow ? codec::Data{} : internal ? key.load(argv[4]) : codec::unhex(argv[4]);
     if (internal && !follow && pub.empty()) {
-        node_log() << "Expected an owned mode 0600 file with a 32-byte BLS signing key\n";
+        node_log() << "Expected an owned mode 0600 file with a BLS signing key, 32 bytes or 64 hex digits\n";
         return 1;
     }
     RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, std::move(pub)};
