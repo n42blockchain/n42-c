@@ -63,6 +63,7 @@ std::array<unsigned char, 256> logs_bloom(std::span<const Receipt> receipts) {
         for (const auto& log : receipt.logs) {
             add(log.address);
             for (const auto& topic : log.topics) add(topic);
+            if (std::ranges::all_of(bloom, [](auto byte) { return byte == 0xff; })) return bloom;
         }
     }
     return bloom;

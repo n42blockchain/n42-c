@@ -99,6 +99,25 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < combined.size(); ++i) combined[i] |= expected[i];
     }
     if (transfers.size() != 2 || logs_bloom(transfers) != combined) return 1;
+    std::vector<Receipt> block(16000);
+    std::array<unsigned char, 256> expected{}, full;
+    full.fill(0xff);
+    if (logs_bloom(block) != expected) return 1;
+    // A single log cannot saturate a bloom. Combine these independently of the block scan.
+    size_t saturated = 0;
+    for (size_t i = 0; i < block.size(); ++i) {
+        Address from{static_cast<unsigned char>(i), static_cast<unsigned char>(i >> 8)};
+        block[i].logs.push_back(transfer_log(from, {}, 1));
+        auto one = logs_bloom({&block[i], 1});
+        auto before = expected;
+        for (size_t j = 0; j < expected.size(); ++j) expected[j] |= one[j];
+        if (expected == full && !saturated) {
+            saturated = i + 1;
+            if (logs_bloom(std::span(block).first(i)) != before) return 1;
+        }
+    }
+    if (!saturated || saturated >= block.size() || logs_bloom(std::span(block).first(saturated + 1)) != full ||
+        logs_bloom(block) != full) return 1;
     std::cout << roots << " V2 roots and 2 transfer blooms\n";
     return roots != 10 || !checked_body;
 }
