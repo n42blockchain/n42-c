@@ -99,7 +99,7 @@ bool execute_transfers(Accounts& accounts, TransferGas& gas, const Header& h, st
     std::array<Shard, 256> shards;
     for (size_t i = 0; i < txs.size(); ++i) {
         const auto& [tx, from] = txs[i];
-        if (tx.type != 2 || tx.gas != paid || !tx.to || !tx.value || from == h.maker ||
+        if (tx.type > 2 || tx.gas != paid || !tx.to || !tx.value || from == h.maker ||
             !places[2 * i] || !places[2 * i + 1]) return false;
         shards[from.front()].sends.push_back(i);
         shards[tx.to->front()].receives.push_back(i);

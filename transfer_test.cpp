@@ -23,11 +23,11 @@ static bool compare_transfers(size_t n, bool osaka) {
         const auto i = rng() % nonces.size();
         sender = Address{static_cast<unsigned char>(i + 1)};
         tx.to = Address{static_cast<unsigned char>(100 + rng() % 50)};
-        tx.type = 2;
+        tx.type = i % 3;
         tx.value = 1 + rng() % 100;
         tx.gas = 21'000;
-        tx.tip = rng() % 6;
         tx.fee = 9;
+        tx.tip = tx.type == 2 ? rng() % 6 : tx.fee;
         tx.nonce = nonces[i]++;
         initial[sender].balance = 1'000'000'000;
         initial[*tx.to].balance = 1;
