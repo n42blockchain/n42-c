@@ -84,7 +84,8 @@ class ProfileVoter {
     bool unexecuted{}, header_vote{};
     unsigned frame_threads{};
     std::shared_ptr<Feed> feed;
-    mutable std::weak_ptr<RoundOne::ReplayCheck> round_check;
+    struct RoundCheck;
+    mutable std::weak_ptr<RoundCheck> round_check;
     size_t feed_limit{}; // Transactions in a block.
     struct Fed;
     mutable std::shared_ptr<Fed> fed; // The last batch and the block that got it.
@@ -220,7 +221,7 @@ public:
     std::optional<uint64_t> enter_timeout(uint64_t current, codec::Bytes tc, codec::Bytes block = {}) const;
     bool adopt_prepare(uint64_t current, codec::Bytes prepare, codec::Bytes block) const;
     std::optional<TimeoutVote> reserve_timeout(uint64_t current) const;
-    bool decide(codec::Bytes commit) const;
+    bool decide(codec::Bytes commit, RoundCheck* check = nullptr) const;
     struct Source { PeerSocket* peer; uint64_t height; };
     bool catch_up(std::span<Source> sources, uint32_t& stream) const;
     bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed = nullptr) const;
@@ -232,7 +233,7 @@ private:
         uint64_t finalized;
     };
     std::optional<RoundResult> collect_phase(std::span<const std::reference_wrapper<PeerSocket>> peers,
-        codec::Bytes local_vote, codec::Bytes block, uint64_t finalized) const;
+        codec::Bytes local_vote, codec::Bytes block, uint64_t finalized, RoundCheck* check = nullptr) const;
     std::optional<RoundResult> drive_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, std::optional<uint64_t> now, std::span<const codec::Data> pending,
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const;

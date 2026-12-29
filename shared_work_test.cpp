@@ -51,6 +51,7 @@ int main(int, char** argv) {
     std::array<blst_scalar, 4> signers;
     boost::json::array members;
     Data own;
+    std::vector<Data> keys;
     for (unsigned char i = 0; i < 4; ++i) {
         Hash seed{77, i};
         blst_p1 point;
@@ -59,6 +60,7 @@ int main(int, char** argv) {
         blst_sk_to_pk_in_g1(&point, &signers[i]);
         blst_p1_compress(key.data(), &point);
         members.push_back(boost::json::object{{"address", hex(Address{42, i})}, {"blsKey", hex(key)}});
+        keys.push_back(key);
         if (!i) own = key;
     }
     auto sign_by = [&](Bytes message, int count) {
@@ -222,6 +224,18 @@ int main(int, char** argv) {
         if (checked.current()) return false; // New lock.
         checked.pin(shared_seat);
         if (!checked.current()) return false;
+        checked.view = view;
+        checked.hash = hash;
+        checked.body = std::make_shared<const Data>(*a);
+        checked.prepare = prepare;
+        auto seat = shared_seat;
+        seat.import_block = [&](Bytes raw) { return block_header(raw)->hash; };
+        checked.prepare.back() ^= 1;
+        if (seat.decide(commit, keys, &checked) || !checked.prepare.empty()) return false;
+        checked.prepare = prepare;
+        auto invalid = commit;
+        invalid.back() ^= 1;
+        if (seat.decide(invalid, keys, &checked) || checked.prepare.empty()) return false;
         if (headers.reserve_commit(view, prepare, packet) != x ||
             headers.enter_commit(view, commit, packet) != view + 1) return false;
         if (trusting.enter_commit(view, commit, *a) != view + 1) return false;
@@ -280,6 +294,10 @@ int main(int, char** argv) {
     {
         RoundOne::ReplayCheck checked;
         checked.pin(shared_seat);
+        const auto child = fork();
+        if (!child) _exit(checked.current() ? 1 : 0);
+        int status{};
+        CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
         checked.view = view;
         checked.body = std::make_shared<const Data>(*lost);
         checked.hash = block_header(*lost)->hash;

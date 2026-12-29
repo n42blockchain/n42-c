@@ -34,6 +34,7 @@ struct RoundOne {
         uint64_t view{};
         codec::Hash hash{};
         std::shared_ptr<const codec::Data> body;
+        codec::Data prepare;
         decltype(import_block) import;
         std::function<bool()> current;
         void pin(const RoundOne& voter);
@@ -65,7 +66,7 @@ struct RoundOne {
     bool verify_decide(codec::Bytes commit_qc, std::span<const codec::Data> keys) const;
 
     // Publish the certified branch above the committed tip. Replay before voting on restart.
-    bool decide(codec::Bytes commit_qc, std::span<const codec::Data> keys) const;
+    bool decide(codec::Bytes commit_qc, std::span<const codec::Data> keys, ReplayCheck* check = nullptr) const;
     // Returns the order certificate (view zero for genesis). Stage importer effects until success.
     std::optional<Certificate> recover(std::span<const codec::Data> keys) const;
 

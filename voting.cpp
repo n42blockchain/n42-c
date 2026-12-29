@@ -708,11 +708,15 @@ std::optional<Data> RoundOne::process_prepare(uint64_t current, Bytes prepare_qc
             !save(*this, *record)) return {};
         return Data{};
     }
-    if (!record->matches_unpublished(*cert, block) &&
-        !raise_lock(*this, *record, *cert, prepare_qc, block)) return {};
+    const bool raised = !record->matches_unpublished(*cert, block);
+    if (raised && !raise_lock(*this, *record, *cert, prepare_qc, block)) return {};
     record->marks.committed = current;
     if (!save(*this, *record)) return {};
 
+    if (check && raised) {
+        check->pin(*this);
+        check->prepare = record->lock_qc;
+    }
     return vote_message(VotePhase::commit, chain_id, genesis, current, cert->block);
 }
 
@@ -830,10 +834,15 @@ bool RoundOne::verify_decide(Bytes commit_qc, std::span<const Data> keys) const 
     return record && record->lock && paired(*this, record->lock_qc, commit_qc, keys);
 }
 
-bool RoundOne::decide(Bytes commit_qc, std::span<const Data> keys) const {
+bool RoundOne::decide(Bytes commit_qc, std::span<const Data> keys, ReplayCheck* check) const {
     DirectoryLock guard(directory);
     if (!guard.acquire()) return false;
     auto record = load(*this);
+    if (check && (!check->current() || !record || !record->lock || record->phase != VotePhase::prepare ||
+        record->lock_qc != check->prepare || !check->matches(record->lock->view, record->lock->block, record->block))) {
+        check->prepare.clear(); // The caller must replay the current lock.
+        return false;
+    }
     if (!record || !record->lock || !paired(*this, record->lock_qc, commit_qc, keys)) return false;
     auto h = block_header(record->block);
     if (!h || h->hash != record->lock->block || !h->number) return false;
