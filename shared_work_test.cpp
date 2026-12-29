@@ -438,15 +438,18 @@ int main(int, char** argv) {
                 bytes == std::array<unsigned char, 8>{uint8_t(taken), uint8_t(taken >> 8), 0, 0, refused};
         };
         {
+            // Two existing recipients, disjoint from all payers, exercise both transfer passes.
+            constexpr auto payers = senders - 2;
+            const auto first = account(payers), second = account(payers + 1);
             std::vector<Data> full;
             for (size_t i = 0; i < 500; ++i)
-                full.push_back(transaction(i % senders, i / senders, Address{65}, 21'000));
+                full.push_back(transaction(i % payers, i / payers, first, 21'000));
             CHECK(give(full) && answers(500, 0));
             auto batch = door->take(500, 1 << 20);
             CHECK(batch.raw == full && batch.parts.size() == 1 && keccak(batch.hashes) == frame_root(full, 1));
             std::vector<Data> more;
             for (size_t i = 500; i < 1000; ++i)
-                more.push_back(transaction(i % senders, i / senders, Address{66}, 21'000));
+                more.push_back(transaction(i % payers, i / payers, second, 21'000));
             CHECK(give(more) && answers(500, 0));
             full.insert(full.end(), more.begin(), more.end());
             door->give_back(std::move(batch));
@@ -455,9 +458,26 @@ int main(int, char** argv) {
             CHECK(seat.initialize({}));
             ProfileVoter leader(seat, genesis);
             leader.share_executions(2, true);
-            auto expected = leader.build_block(1, {}, zero.time + 8, full, sign);
+            RoundOne other{root / "serial", chain, zero.hash, own};
+            fs::create_directory(other.directory);
+            CHECK(other.initialize({}));
+            ProfileVoter serial(other, genesis);
+            serial.share_executions(1, true);
+            auto expected = serial.build_block(1, {}, zero.time + 8, full, sign);
             leader.load_from(door, 1000);
             CHECK(expected && expected == leader.build_block(1, {}, zero.time + 8, {}, sign, ProfileVoter::Batch::contract_pool));
+            // The child carries the roots, gas and bloom of the payment block.
+            const auto id = block_header(*expected)->hash;
+            const auto prepare = certificate(VotePhase::prepare, id, 1);
+            const auto commit = certificate(VotePhase::commit, id, 1);
+            for (auto* node : {&serial, &leader}) {
+                CHECK(node->reserve(*expected, 1, 1, {}, proposal(*expected, 1), zero.time + 8));
+                CHECK(node->reserve_commit(1, prepare, *expected));
+                CHECK(node->enter_commit(1, commit, *expected) == 2);
+            }
+            auto child = serial.build_block(2, commit, zero.time + 16, {}, sign);
+            CHECK(child && block_header(*child)->used == 21'000 * full.size());
+            CHECK(child == leader.build_block(2, commit, zero.time + 16, {}, sign));
         }
         auto list = transfers(3, 64);
         list[0] = transaction(0, 4, Address{64}, 300'000);
