@@ -14,6 +14,67 @@ namespace n42 {
 using boost::endian::load_little_u16, boost::endian::load_little_u32, boost::endian::store_little_u32;
 static constexpr size_t head = 36, tail = 65, longest = 1 << 20;
 
+bool FrameInbox::accept(size_t source, codec::Bytes part) {
+    if (source >= routes.size() || part.size() > longest + 5 * frame_size) return false;
+    auto rest = part;
+    for (size_t i = 0; i < frame_size; ++i) {
+        auto tx = codec::take(rest);
+        if (!tx || tx->empty()) return false;
+    }
+    if (!rest.empty()) return false;
+    const auto hash = codec::keccak(part);
+    auto& [held, frames, order] = routes[source];
+    if (frames.contains(hash)) return true;
+    while (order.size() >= 1024 || part.size() > (64 << 20) - held) {
+        held -= frames.extract(order.front()).mapped().size();
+        order.pop_front();
+    }
+    order.push_back(hash);
+    frames.try_emplace(hash, part.begin(), part.end());
+    held += part.size();
+    return true;
+}
+
+codec::Data FrameInbox::assemble(const codec::Hash& id, codec::Bytes header, codec::Bytes hashes,
+                                 codec::Bytes rewards, std::vector<codec::Hash>& missing) const {
+    using namespace codec;
+    missing.clear();
+    constexpr size_t limit = 64 << 20;
+    if (hashes.empty() || hashes.size() % 32 || hashes.size() / 32 > limit / frame_size ||
+        header.size() > limit || rewards.size() > limit - header.size()) return {};
+    auto h = decode_header(header);
+    if (!h || h->hash != id || h->tx_root != keccak(hashes) || h->rewards_root != keccak(rewards)) return {};
+    size_t bytes = 0;
+    std::vector<Bytes> parts;
+    while (!hashes.empty()) {
+        Hash hash;
+        std::ranges::copy(hashes.first(32), hash.begin());
+        hashes = hashes.subspan(32);
+        auto route = std::ranges::find_if(routes, [&](const Route& r) { return r.frames.contains(hash); });
+        if (route == routes.end()) {
+            missing.push_back(hash);
+            continue;
+        }
+        const auto& part = route->frames.at(hash);
+        if (part.size() > limit - bytes) return {};
+        bytes += part.size();
+        parts.emplace_back(part);
+    }
+    if (!missing.empty()) return {};
+    auto prefix = list_prefix(bytes);
+    auto paid = list(rewards);
+    const auto size = header.size() + prefix.size() + bytes + 1 + paid.size();
+    auto block = list_prefix(size);
+    if (block.size() + size > limit) return {};
+    block.reserve(block.size() + size);
+    append(block, header);
+    append(block, prefix);
+    for (auto part : parts) append(block, part);
+    block.push_back(0xc0);
+    append(block, paid);
+    return block;
+}
+
 static bool receive_all(int fd, std::span<unsigned char> bytes) {
     while (!bytes.empty()) {
         const auto n = recv(fd, bytes.data(), bytes.size(), 0);

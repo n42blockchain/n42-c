@@ -4,11 +4,28 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
 
 namespace n42 {
+// The route only selects a quota. Only the proposed header commits to the ordered hashes.
+// A reconstructed block still goes through normal verification and durable vote reservation.
+class FrameInbox {
+    struct Route {
+        size_t held{};
+        std::map<codec::Hash, codec::Data> frames;
+        std::deque<codec::Hash> order;
+    };
+    std::vector<Route> routes;
+public:
+    explicit FrameInbox(size_t count) : routes(count) {}
+    bool accept(size_t source, codec::Bytes part);
+    codec::Data assemble(const codec::Hash& id, codec::Bytes header, codec::Bytes hashes,
+                         codec::Bytes rewards, std::vector<codec::Hash>& missing) const;
+};
+
 // Takes transactions in bulk from one local program, for load tests. They keep the order in which they came and never
 // enter the pool. A frame is its length and its number of transactions (u32 each), a head of 36 bytes that isn't used,
 // the transactions, each after its length (u16), and 65 bytes that aren't used either. Each frame is answered in its

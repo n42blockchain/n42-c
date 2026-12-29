@@ -454,6 +454,11 @@ int main(int, char** argv) {
             CHECK(give(more) && answers(500, 0));
             full.insert(full.end(), more.begin(), more.end());
             door->give_back(std::move(batch));
+            auto recovered = door->take(1000, 1 << 20);
+            CHECK(recovered.parts.size() == 2 && recovered.hashes.size() == 64);
+            const auto parts = recovered.parts;
+            auto hashes = recovered.hashes;
+            door->give_back(std::move(recovered));
             RoundOne seat{root / "prepared", chain, zero.hash, own};
             fs::create_directory(seat.directory);
             CHECK(seat.initialize({}));
@@ -475,13 +480,63 @@ int main(int, char** argv) {
                     nullptr, {}, &work, 2);
             };
             CHECK(check(*expected));
+            // A missing or corrupt frame cannot change the proposed block.
+            auto fields = Bytes(*expected);
+            fields = take(fields, true).value();
+            const auto header = n42::codec::list(take(fields, true).value());
+            auto raw = take(fields, true).value();
+            CHECK(take(fields, true)->empty());
+            const auto paid = take(fields, true).value();
+            const auto id = block_header(*expected)->hash;
+            const auto& first_part = parts[0];
+            const auto& second_part = parts[1];
+            FrameInbox inbox{2};
+            std::vector<Hash> missing;
+            auto assemble = [&] { return inbox.assemble(id, header, hashes, paid, missing); };
+            CHECK(!inbox.accept(2, first_part) && !inbox.accept(0, raw));
+            CHECK(inbox.accept(0, first_part) && inbox.accept(0, first_part));
+            CHECK(assemble().empty() && missing == std::vector<Hash>{keccak(second_part)});
+            auto wrong = second_part;
+            wrong.back() ^= 1;
+            CHECK(inbox.accept(1, wrong));
+            CHECK(assemble().empty() && missing == std::vector<Hash>{keccak(second_part)});
+            CHECK(!inbox.accept(1, Bytes(second_part).first(second_part.size() - 1)));
+            // The leader changes while a frame from the old route is still in flight.
+            CHECK(inbox.accept(1, second_part));
+            auto rebuilt = assemble();
+            CHECK(missing.empty() && rebuilt == *expected && check(rebuilt));
+            std::rotate(hashes.begin(), hashes.begin() + 32, hashes.end());
+            CHECK(assemble().empty() && missing.empty());
+            std::rotate(hashes.begin(), hashes.begin() + 32, hashes.end());
+            CHECK(inbox.assemble(Hash{}, header, hashes, paid, missing).empty());
+            CHECK(inbox.assemble(id, header, hashes, {}, missing).empty());
+            // Eviction is FIFO within one route. A late retransmission restores the block.
+            Data filler(frame_size, 1);
+            for (size_t i = 0; i < 1024; ++i) {
+                filler[0] = i % 64 + 1;
+                filler[1] = i / 64 + 1;
+                CHECK(inbox.accept(0, filler));
+                if (i == 1022) CHECK(assemble() == *expected);
+            }
+            CHECK(assemble().empty() && missing == std::vector<Hash>{keccak(first_part)});
+            CHECK(inbox.accept(0, first_part) && assemble() == *expected);
+            // The byte quota can evict before the count quota does.
+            Data large;
+            const auto item = rlp(Data(2094, 1));
+            for (size_t i = 0; i < frame_size; ++i) append(large, item);
+            for (size_t i = 0; i < 64; ++i) {
+                large.back() = i;
+                CHECK(inbox.accept(0, large));
+            }
+            CHECK(assemble().empty() && missing == std::vector<Hash>{keccak(first_part)});
+            CHECK(inbox.accept(1, first_part) && assemble() == *expected);
+
             auto changed = *expected;
             auto match = std::ranges::search(changed, full.back());
             CHECK(!match.empty());
             match.back() ^= 1;
             CHECK(!check(changed));
             // The child carries the roots, gas and bloom of the payment block.
-            const auto id = block_header(*expected)->hash;
             const auto prepare = certificate(VotePhase::prepare, id, 1);
             const auto commit = certificate(VotePhase::commit, id, 1);
             for (auto* node : {&serial, &leader}) {
