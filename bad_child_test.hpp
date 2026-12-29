@@ -52,8 +52,9 @@
         RoundOne seat{dir / ("child-" + std::to_string(field) + (crash ? "-kill" : claimed ? "-qc" :
                       count > 1 ? "-three" : "")), 7742, zero.hash, a.voter_key};
         CHECK(fs::create_directory(seat.directory) && seat.initialize({}));
+        // Finish the first save so it cannot defer the second one until recovery.
+        CHECK(ProfileVoter(seat, chain).enter_commit(1, commits[1], bodies[1]));
         ProfileVoter member(seat, chain);
-        CHECK(member.enter_commit(1, commits[1], bodies[1]));
         auto tip = block_header(bodies[2]).value();
         CHECK(member.reserve(bodies[2], 2, 2, commits[1], proposal_for(tip), tip.time));
         CHECK(member.reserve_commit(2, proof(VotePhase::prepare, tip), bodies[2]));

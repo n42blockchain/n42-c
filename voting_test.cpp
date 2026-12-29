@@ -1994,13 +1994,15 @@ int main(int argc, char** argv) {
                         fs::rename(backup, first);
                         std::ofstream(a.directory / "rpc-1.chk") << "invalid";
                     }
-                    ProfileVoter restart(a, g);
-                    auto& restored = restart.enable_rpc({2, 1}, [] {});
-                    CHECK(ready(restored));
-                    CHECK(query(restored, "eth_blockNumber", "[]") == "0x5");
-                    CHECK(balance(restored, "latest") == balance(rpc, "latest"));
-                    auto pruned = restored.answer(R"({"id":1,"method":"eth_getBlockByNumber","params":["0x3",false]})");
-                    CHECK(boost::json::parse(pruned).at("error").at("code") == 4444);
+                    {
+                        ProfileVoter restart(a, g);
+                        auto& restored = restart.enable_rpc({2, 1}, [] {});
+                        CHECK(ready(restored));
+                        CHECK(query(restored, "eth_blockNumber", "[]") == "0x5");
+                        CHECK(balance(restored, "latest") == balance(rpc, "latest"));
+                        auto pruned = restored.answer(R"({"id":1,"method":"eth_getBlockByNumber","params":["0x3",false]})");
+                        CHECK(boost::json::parse(pruned).at("error").at("code") == 4444);
+                    } // RPC readiness precedes the last asynchronous save. Destruction waits for it.
                     CHECK(fs::exists(a.directory / "rpc-0.chk") && fs::exists(a.directory / "rpc-1.chk"));
                 }
             }
