@@ -64,7 +64,7 @@ static void log_failure(const Header& h, std::string_view transaction, std::stri
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, const ForkTimes& forks, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child, codec::Data* journal, std::vector<size_t>* refused, const SignedView& senders,
-    Header* next, unsigned threads, std::future<void>* cleanup) {
+    Header* next, unsigned threads) {
     if (!senders.empty() && senders.size() != raw.size()) throw std::logic_error("senders of another block");
     BlockResult result;
     auto fail = [&](const Header& offending, std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
@@ -140,13 +140,7 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     } else if (threads > 1) {
         auto leaves = ordered_changes(accounts, staged, threads);
         state.apply_ordered(leaves, threads);
-        auto release = [threads](StateTree::Leaves& batch) {
-            in_parallel(batch.size(), 1, threads, [&](size_t i, size_t) { StateTree::Leaves::value_type().swap(batch[i]); });
-        };
-        const auto* enabled = cleanup && chain == 1220 ? std::getenv("N42_FREE_LEAVES") : nullptr;
-        if (enabled && std::string_view(enabled) == "1")
-            *cleanup = std::async(std::launch::async, [release, batch = std::move(leaves)]() mutable { release(batch); });
-        else release(leaves);
+        in_parallel(leaves.size(), 1, threads, [&](size_t i, size_t) { StateTree::Leaves::value_type().swap(leaves[i]); });
     } else state.apply(changes(accounts, staged));
     if (next) {
         next->state_root = state.root(threads);
@@ -349,7 +343,6 @@ struct ProfileVoter::Fed {
         std::vector<size_t> refused{};
         std::optional<BlockResult> done{};
         Header after{};
-        std::future<void> cleanup{};
     };
     std::shared_ptr<const Executions::One> parent{}; // Of the next batch.
     std::future<Next> next{};
@@ -2419,7 +2412,7 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
                         return frame_threads ? frame_root(next.batch.raw, frame_threads) : transaction_root(next.batch.raw);
                     });
                     next.done = execute_block(next.accounts, next.state, next.header, chain, forks, next.batch.raw, rewards, nullptr, nullptr,
-                                              &next.refused, next.batch.senders, &next.after, threads, &next.cleanup);
+                                              &next.refused, next.batch.senders, &next.after, threads);
                     next.root = root.get();
                     return std::move(next);
                 });

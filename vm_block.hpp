@@ -259,6 +259,5 @@ struct BlockResult {
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, const ForkTimes& forks, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child = nullptr, codec::Data* journal = nullptr, std::vector<size_t>* refused = nullptr,
-    const SignedView& senders = {}, Header* next = nullptr, unsigned threads = 1,
-    std::future<void>* cleanup = nullptr);
+    const SignedView& senders = {}, Header* next = nullptr, unsigned threads = 1);
 }
