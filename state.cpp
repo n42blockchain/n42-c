@@ -52,7 +52,17 @@ StateTree::Undo StateTree::apply_reversible(const Batch& batch) {
     return undo;
 }
 
+void StateTree::invalidate(size_t index) {
+    auto clear = [](Cached& node) { return std::atomic_ref(node.valid).exchange(false, std::memory_order_relaxed); };
+    if (!clear(twigs[index].leaf)) return;
+    for (size_t width = 2; width <= twigs.size(); width *= 2) {
+        const auto start = index & ~(width - 1);
+        if (start + width > twigs.size() || !clear(twigs[start + width / 2].interval)) break;
+    }
+}
+
 void StateTree::clear_bit(size_t slot) {
+    invalidate(slot / capacity);
     const size_t i = slot % capacity;
     // Keys of several threads can share a byte.
     std::atomic_ref(twigs[slot / capacity].bitmap[1 + i / 8]).fetch_and(static_cast<unsigned char>(~(1 << (i % 8))));
@@ -136,6 +146,7 @@ void StateTree::push_live(std::span<const Hash> leaves, unsigned threads) {
         twigs.back().bitmap[1 + i / 8] |= 1 << (i % 8);
         leaves = leaves.subspan(1);
     };
+    if (!leaves.empty() && next % capacity) invalidate(next / capacity);
     while (!leaves.empty() && next % capacity) one();
     const auto whole = leaves.size() / capacity, first = twigs.size();
     twigs.resize(first + whole);
@@ -218,6 +229,7 @@ bool StateTree::rollback(Undo&& undo) {
             continue;
         }
         active.emplace(key, slot);
+        invalidate(slot / capacity);
         const size_t i = slot % capacity;
         twigs[slot / capacity].bitmap[1 + i / 8] |= 1 << (i % 8);
     }
@@ -309,27 +321,53 @@ std::optional<StateTree> StateTree::restore(Bytes bytes, const Batch& live) {
 Hash StateTree::root(unsigned threads) const {
     if (twigs.empty()) return {};
     if (const auto known = kept.get()) return *known;
-    std::vector<Hash> roots(std::bit_ceil(twigs.size()));
-    in_parallel(twigs.size(), 256, threads, [&](size_t from, size_t to) { for (size_t i = from; i < to; ++i) {
+    std::lock_guard lock(twigs.mutex);
+    static const auto padding = [] {
+        std::array<Hash, sizeof(size_t) * 8> hashes{};
+        for (size_t i = 1; i < hashes.size(); ++i) hashes[i] = pair_hash(hashes[i - 1], hashes[i - 1]);
+        return hashes;
+    }();
+    auto leaf = [&](size_t i) {
         auto leaves = twigs[i].leaves_root;
         if (i + 1 == twigs.size() && next % capacity) {
             // Only the rightmost unpaired node needs an empty sibling at each height.
-            static const auto empty = [] {
-                Frontier hashes{};
-                for (size_t j = 1; j < hashes.size(); ++j)
-                    hashes[j] = pair_hash(hashes[j - 1], hashes[j - 1]);
-                return hashes;
-            }();
             const auto count = next % capacity;
             leaves = {};
             for (size_t j = 0; j < frontier.size(); ++j)
-                leaves = (count >> j) & 1 ? pair_hash(frontier[j], leaves) : pair_hash(leaves, empty[j]);
+                leaves = (count >> j) & 1 ? pair_hash(frontier[j], leaves) : pair_hash(leaves, padding[j]);
         }
-        roots[i] = pair_hash(leaves, digest(twigs[i].bitmap));
-    }});
-    for (size_t n = roots.size(); n > 1; n /= 2)
-        for (size_t i = 0; i < n; i += 2) roots[i / 2] = pair_hash(roots[i], roots[i + 1]);
-    kept.set(roots.front());
-    return roots.front();
+        return pair_hash(leaves, digest(twigs[i].bitmap));
+    };
+    // Only complete intervals are cached. The padded right edge changes as the tree grows.
+    constexpr size_t chunk = 256;
+    std::vector<size_t> jobs;
+    auto reduce = [&](auto& self, size_t i, size_t width, bool collect) -> Hash {
+        if (i >= twigs.size()) return padding[std::countr_zero(width)];
+        auto* node = width == 1 ? &twigs[i].leaf :
+            i + width <= twigs.size() ? &twigs[i + width / 2].interval : nullptr;
+        if (node && node->valid) return node->hash;
+        if (collect && width == chunk) {
+            if (node) jobs.push_back(i);
+            return {};
+        }
+        Hash hash;
+        if (width == 1) hash = leaf(i);
+        else {
+            auto left = self(self, i, width / 2, collect);
+            auto right = self(self, i + width / 2, width / 2, collect);
+            if (collect) return {};
+            hash = pair_hash(left, right);
+        }
+        if (node) *node = {hash, true};
+        return hash;
+    };
+    const auto width = std::bit_ceil(twigs.size());
+    if (threads > 1 && width > chunk) {
+        reduce(reduce, 0, width, true);
+        in_parallel(jobs.size(), 1, threads, [&](size_t i, size_t) { reduce(reduce, jobs[i], chunk, false); });
+    }
+    auto hash = reduce(reduce, 0, width, false);
+    kept.set(hash);
+    return hash;
 }
 }

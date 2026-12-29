@@ -13,11 +13,23 @@
 namespace n42 {
 class StateTree {
     static constexpr size_t capacity = 2048;
+    struct Cached {
+        codec::Hash hash{};
+        bool valid{};
+    };
     struct Twig {
+        // A complete interval of 2^k twigs (k > 0) owns its unique midpoint.
+        mutable Cached leaf, interval;
         codec::Hash leaves_root{};
         std::array<unsigned char, 1 + capacity / 8> bitmap{3};
     };
-    std::vector<Twig> twigs;
+    struct Twigs : std::vector<Twig> {
+        mutable std::mutex mutex; // Copying a fork can coincide with filling its hashes.
+        Twigs() = default;
+        Twigs(const Twigs& other) { std::lock_guard lock(other.mutex); vector::operator=(other); }
+        Twigs(Twigs&& other) noexcept : vector(std::move(other)) {}
+        Twigs& operator=(Twigs other) { swap(other); return *this; }
+    } twigs;
     // Each set bit in next % capacity names one completed subtree of the open twig.
     using Frontier = std::array<codec::Hash, std::countr_zero(capacity)>;
     Frontier frontier{};
@@ -95,6 +107,7 @@ private:
     void drop_committed(const StateTree& target);
     void push_live(std::span<const codec::Hash> leaves, unsigned threads);
     void push(Node node);
+    void invalidate(size_t index);
     void clear_bit(size_t slot);
 };
 }

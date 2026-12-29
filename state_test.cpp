@@ -169,6 +169,34 @@ static bool threads() {
 }
 
 // Each root is asked for before and after each change, and compared with a tree that took the same batches and never gave one.
+// Compare with a tree that has never computed a root, including the 512 to 513 twig step.
+static bool changed_twigs() {
+    std::mt19937 random(81);
+    Data prefix(504 * 33); // Inactive twigs in a compact snapshot.
+    for (size_t i = 0; i < prefix.size(); i += 33) prefix[i] = 11;
+    auto tree = StateTree::restore(prefix, {}).value();
+    StateTree::Batch live;
+    for (unsigned round = 0; round < 12; ++round) {
+        StateTree::Batch changes;
+        for (unsigned i = 0; i < (round ? 800 : 16384); ++i) {
+            auto k = key(round ? random() % 20000 : i);
+            if (round && random() % 3 == 0) {
+                changes[k] = std::nullopt;
+                live.erase(k);
+            } else live[k] = changes[k] = little(random());
+        }
+        auto fork = tree.fork();
+        fork.apply(changes, 4);
+        auto reader = std::async(std::launch::async, [&] { return fork.root(4); });
+        auto copy = fork;
+        if (copy.root() != reader.get()) return false;
+        fork.commit_to(tree);
+        auto full = StateTree::restore(tree.snapshot(), live);
+        if (!full || full->root() != tree.root()) return false;
+    }
+    return true;
+}
+
 static bool kept_roots() {
     std::vector<StateTree::Batch> taken;
     auto fresh = [&] {
@@ -355,7 +383,7 @@ static bool written_beside() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 || !pieces() || !written_beside() || !reversible_batches() || !threads() || !long_branch(false) || !long_branch(true) || !snapshots() || !lending() || !kept_roots()) return 1;
+    if (argc != 2 || !pieces() || !written_beside() || !reversible_batches() || !threads() || !long_branch(false) || !long_branch(true) || !snapshots() || !lending() || !changed_twigs() || !kept_roots()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;

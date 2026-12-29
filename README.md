@@ -406,6 +406,7 @@ The local four-seat `profile_voting` test launches two CLI processes on fresh sc
 - For large batches of transfer receipts the voter writes the RLP in parallel at offsets in block order, then hashes the same bytes as serial execution.
 - The transaction root is computed beside that recovery, and the receipts root and the bloom beside the state changes, on one more thread each.
 - The logs bloom, and the leaf hashes, whole 2,048-slot twigs and account encodings of the state, are computed on up to `THREADS` threads. The map updates stay on one. The result does not depend on the number.
+- Each twig stores its hash and at most one complete subtree hash. A change invalidates only its path. The padded right edge is rebuilt when needed.
 - A decision merges the state tree on a second thread beside the accounts, and waits for both. Both the state index and frozen account layers use the previous update to locate the next key in a sorted batch.
 
 For U1-H speed tests on chain 1220 only, use `--vote-header` on the voting seats. It is off by default. With the frame-root workload use `--share-executions 4 --vote-header --frame-root` on each voter and keep the executing leader unchanged. Use fresh directories for the header voters. Do not combine this mode with `--vote-unexecuted`, `--frame-relay`, `--feed`, `--history` or `--rpc-port`.
