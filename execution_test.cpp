@@ -103,6 +103,14 @@ int main(int argc, char** argv) {
     many[0] = transfers[0];
     many[999] = transfers[1];
     if (logs_bloom(many, 4) != combined) return 1;
+    if (receipts_root(many, 4) != receipts_root(many)) return 1;
+    many.assign(4097, transfers.back());
+    for (size_t i = 0; i < many.size(); ++i) {
+        many[i].success = i % 2;
+        many[i].cumulative_gas = (uint64_t{1} << (i % 64)) - 1;
+        many[i].logs[0].data.back() = i;
+    }
+    if (receipts_root(many, 4) != receipts_root(many)) return 1;
     std::cout << roots << " V2 roots and 2 transfer blooms\n";
     return roots != 10 || !checked_body;
 }

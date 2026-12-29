@@ -1,6 +1,8 @@
 #include "execution.hpp"
 #include "parallel.hpp"
 #include <algorithm>
+#include <bit>
+#include <memory>
 #include <mutex>
 
 namespace n42 {
@@ -32,7 +34,41 @@ bool check_rewards(const Header& h, std::span<const Reward> paid, std::span<cons
     return std::ranges::equal(paid, body) && rewards_root(paid) == h.rewards_root;
 }
 
-Hash receipts_root(std::span<const Receipt> receipts) {
+Hash receipts_root(std::span<const Receipt> receipts, unsigned threads) {
+    // One transfer log: 21 bytes for the address, 101 for three topics and 33 for data.
+    // The log and its enclosing list each have a two-byte RLP prefix.
+    if (threads > 1 && receipts.size() >= 512 && std::ranges::all_of(receipts, [](const Receipt& r) {
+            return r.logs.size() == 1 && r.logs[0].topics.size() == 3 && r.logs[0].data.size() == 32;
+        })) {
+        std::vector<size_t> offsets(receipts.size() + 1);
+        for (size_t i = 0; i < receipts.size(); ++i) {
+            const auto gas = receipts[i].cumulative_gas;
+            offsets[i + 1] = offsets[i] + 163 + (gas < 128 ? 0 : (std::bit_width(gas) + 7) / 8);
+        }
+        auto bytes = std::make_unique_for_overwrite<unsigned char[]>(offsets.back());
+        in_parallel(receipts.size(), 512, threads, [&](size_t from, size_t to) {
+            for (size_t i = from; i < to; ++i) {
+                const auto& r = receipts[i];
+                const auto& log = r.logs[0];
+                auto out = bytes.get() + offsets[i];
+                *out++ = 0xf8;
+                *out++ = offsets[i + 1] - offsets[i] - 2;
+                *out++ = r.success ? 1 : 0x80;
+                out = std::ranges::copy(rlp(r.cumulative_gas), out).out;
+                out = std::ranges::copy(std::array<unsigned char, 5>{0xf8, 157, 0xf8, 155, 0x94}, out).out;
+                out = std::ranges::copy(log.address, out).out;
+                *out++ = 0xf8;
+                *out++ = 99;
+                for (const auto& topic : log.topics) {
+                    *out++ = 0xa0;
+                    out = std::ranges::copy(topic, out).out;
+                }
+                *out++ = 0xa0;
+                std::ranges::copy(log.data, out);
+            }
+        });
+        return keccak({bytes.get(), offsets.back()});
+    }
     Data encoded;
     for (const auto& receipt : receipts) {
         Data logs;

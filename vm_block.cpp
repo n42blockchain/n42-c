@@ -112,7 +112,7 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     std::future<Hash> receipts;
     std::future<decltype(Header::bloom)> bloom;
     if (next) {
-        receipts = std::async(std::launch::async, [&] { return receipts_root(result.receipts); });
+        receipts = std::async(std::launch::async, [&] { return receipts_root(result.receipts, threads); });
         bloom = std::async(std::launch::async, [&] { return logs_bloom(result.receipts, threads); });
     }
     auto writes = changes(accounts, staged, threads);

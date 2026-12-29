@@ -398,6 +398,7 @@ The local four-seat `profile_voting` test launches two CLI processes on fresh sc
 
 - The proposal, both votes and the decision use one execution of a block. A kept result belongs to the exact block bytes, which include the parent hash, and to the state root before them. It is dropped when its branch loses.
 - Senders of a new block are recovered on up to `THREADS` threads, once per transaction in the voter. The pool still recovers its own on admission.
+- For large batches of transfer receipts the voter writes the RLP in parallel at offsets in block order, then hashes the same bytes as serial execution.
 - The transaction root is computed beside that recovery, and the receipts root and the bloom beside the state changes, on one more thread each.
 - The logs bloom, and the leaf hashes, whole 2,048-slot twigs and account encodings of the state, are computed on up to `THREADS` threads. The map updates stay on one. The result does not depend on the number.
 - A decision merges the state tree on a second thread beside the accounts, and waits for both.
