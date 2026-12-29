@@ -1,4 +1,5 @@
 #include "header.hpp"
+#include "codec.hpp"
 #include <algorithm>
 #include <boost/algorithm/hex.hpp>
 #include <filesystem>
@@ -7,6 +8,28 @@
 #include <vector>
 
 using namespace n42;
+// Use genesis so a malformed field cannot be rejected just because it changes the seal.
+static bool rejects_bad_fields(codec::Bytes encoded) {
+    auto payload = codec::take(encoded, true).value();
+    std::array<codec::Bytes, 24> fields;
+    for (auto& field : fields) field = codec::take(payload).value();
+    auto rejected = [&](size_t index, codec::Bytes replacement) {
+        codec::Data body;
+        for (size_t j = 0; j < fields.size(); ++j)
+            codec::append(body, codec::rlp(index == j ? replacement : fields[j]));
+        return !decode_header(codec::list(body));
+    };
+    for (size_t i = 0; i < fields.size(); ++i) {
+        codec::Data bad(fields[i].begin(), fields[i].end());
+        if (i == 12) bad.resize(4097);
+        else if ((i >= 8 && i <= 11) || i == 15 || i == 22) bad.insert(bad.begin(), 0);
+        else if (bad.empty()) bad.push_back(1);
+        else bad.pop_back();
+        if (!rejected(i, bad)) return std::cerr << "Accepted header field " << i << '\n', false;
+    }
+    return rejected(22, codec::Data{1}); // Canonical integer, different from the block number.
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) return 1;
     CommitteePool standard{{}, 200000, 512, 1000000};
@@ -83,6 +106,7 @@ int main(int argc, char** argv) {
         auto h = decode_header(bytes);
         if (rule == "valid") {
             if (!h || h->number != chain.size()) return 1;
+            if (!h->number && !rejects_bad_fields(bytes)) return 1;
             std::string actual;
             boost::algorithm::hex_lower(h->hash, std::back_inserter(actual));
             if (actual != hash) return 1;
@@ -93,6 +117,9 @@ int main(int argc, char** argv) {
                 if (!other || other->mobile_registry_root.back() != 1 ||
                     other->hash == h->hash || other->seal_hash == h->seal_hash) return 1;
                 auto wrong = *h;
+                ++wrong.number;
+                if (links(wrong, chain.front(), chain.front().time, 8000)) return 1;
+                wrong = *h;
                 wrong.parent[0] ^= 1;
                 if (links(wrong, chain.front(), chain.front().time, 8000)) return 1;
                 wrong = *h;

@@ -14,14 +14,16 @@
     const auto empty = ProfileVoter(seat, chain).build_empty_block(1, {}, zero.time + 8, sign).value();
     std::vector<Data> batch(375, falcon_transaction(0));
     batch[17] = falcon_transaction(1);
-    auto accepts = [&] {
+    enum class Fault { none, root, verifiers, trailing };
+    auto accepts = [&](Fault fault = Fault::none) {
         Bytes bytes = empty;
         auto body = take(bytes, true).value();
         auto header = take(body, true).value();
         if (!take(body, true)) return false;
         std::array<Bytes, 24> fields;
         for (auto& f : fields) f = take(header).value();
-        const auto root = transaction_root(batch);
+        auto root = transaction_root(batch);
+        if (fault == Fault::root) root[0] ^= 1;
         fields[4] = root;
         Data extra(fields[12].begin(), fields[12].end());
         std::ranges::copy(sign(seal_hash(fields)), extra.end() - 96);
@@ -31,12 +33,20 @@
         for (auto& tx : batch) append(txs, rlp(tx));
         auto out = list(encoded);
         append(out, list(txs));
+        if (fault == Fault::verifiers) {
+            if (!take(body, true)) return false;
+            append(out, list(rlp(1)));
+        }
         append(out, body);
+        if (fault == Fault::trailing) out.push_back(0xc0);
         std::array blocks{list(out)};
         return verify_local_chain(chain, zero, blocks, block_header(blocks[0])->hash,
             [&](const Header&, const Header*, std::span<const Data> raw, auto) { return std::ranges::equal(raw, batch); });
     };
     CHECK(accepts());
+    CHECK(!accepts(Fault::root));
+    CHECK(!accepts(Fault::verifiers));
+    CHECK(!accepts(Fault::trailing));
     for (auto i : {0, 1, 2, 3, 4, 5, 6, 7, 187, 374}) {
         batch[i].back() ^= 1;
         CHECK(!accepts());
