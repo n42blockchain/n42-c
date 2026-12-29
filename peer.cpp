@@ -11,8 +11,11 @@
 #include <string>
 #include <cerrno>
 #include <climits>
+#include <mutex>
 #include <poll.h>
+#include <semaphore>
 #include <sstream>
+#include <thread>
 #include <sys/socket.h>
 
 namespace n42 {
@@ -65,6 +68,8 @@ void BodyWrite::report(int fd) const {
          << " compare_us=" << compare / 1000 << " cache_copy_us=" << cache_copy / 1000
          << " first_us=" << first / 1000 << " last_us=" << last / 1000 << " send_us=" << send / 1000
          << " copy_us=" << copy / 1000 << " encrypt_us=" << encrypt / 1000 << " blocked_us=" << blocked / 1000;
+    static std::mutex output;
+    std::lock_guard lock(output);
     node_log() << line.str() + "\n";
 }
 
@@ -168,7 +173,7 @@ void PeerSocket::next_body(Inbound& slot) {
 }
 
 // Return to the shared reader at zero credit. Keep only one encoded body per request.
-bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
+bool PeerSocket::flush_blocks(Inbound& slot, bool shared, size_t fragment) {
     const bool gossip = slot.id == gossip_out;
     while (slot.credit) {
         if (!gossip && slot.outgoing && !slot.sent && !send_header(*this, update, syn, slot.id, 0)) return false;
@@ -177,7 +182,7 @@ bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
             next_body(slot);
         }
         Bytes payload = slot.outgoing ? *slot.outgoing : slot.request;
-        auto n = std::min<size_t>({slot.credit, payload.size() - slot.sent, shared ? 16384u : 262144u});
+        auto n = std::min<size_t>({slot.credit, payload.size() - slot.sent, shared ? fragment : 262144u});
         bool last = !slot.left && slot.sent + n == payload.size();
         writing = slot.timing;
         const bool sent = send_header(*this, data, last && !gossip ? fin : 0, slot.id, n) &&
@@ -1267,10 +1272,12 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
     std::span<const std::reference_wrapper<PeerSocket>> peers, const Hash& genesis,
     const std::function<bool(const Publication&)>& accept) {
     if (peers.empty()) return {};
+    bool parallel = peers.front().get().parallel_bodies && peers.size() > 1;
     std::vector<pollfd> sockets;
     int timeout = -1;
     for (PeerSocket& peer : peers) {
         if (!peer.gossip_out || peer.gossip_genesis != genesis) return {};
+        if (parallel && std::ranges::find(sockets, peer.fd, &pollfd::fd) != sockets.end()) parallel = false;
         sockets.push_back({peer.fd, POLLIN, 0});
         // poll does not honor SO_RCVTIMEO. Use the shortest configured idle timeout.
         timeval limit{};
@@ -1299,6 +1306,26 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         peer.drop(reason);
         return std::nullopt;
     };
+    // A worker borrows one socket until the next poll. Only already encoded replies
+    // may leave the reader thread. In particular, range lookups stay serialized.
+    struct Sender {
+        std::binary_semaphore start{0}, done{0};
+        PeerSocket* peer{};
+        Inbound* slot{};
+        std::exception_ptr error;
+        std::jthread thread{[this] {
+            for (;;) {
+                start.acquire();
+                if (!peer) return;
+                try {
+                    if (!peer->flush_blocks(*slot, true, 128 << 10)) peer->drop("body-write");
+                } catch (...) { error = std::current_exception(); }
+                done.release();
+            }
+        }};
+        ~Sender() { peer = nullptr; start.release(); }
+    };
+    std::array<std::unique_ptr<Sender>, 6> senders;
     auto ready_slot = [](const Inbound& slot) { return slot.progress != Clock::time_point{} && slot.credit && !slot.waiting; };
     auto idle = Clock::now();
     auto relay_at = idle + std::chrono::milliseconds(100);
@@ -1436,30 +1463,43 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             if (wake == limit && timer.deadline == Clock::time_point::max()) return {};
             continue;
         }
-        // Read one frame, then write one fragment. Neither side can wait for the other to run dry.
+        // A feed leader can return one half-window per ready voter between reads.
+        const auto first_read = timer.next_read;
         for (size_t i = 0; i < peers.size(); ++i) {
-            auto index = (timer.next_read + i) % peers.size();
+            auto index = (first_read + i) % peers.size();
             PeerSocket& peer = peers[index];
             if (peer.disconnected || (!(sockets[index].revents & ~POLLOUT) && peer.offset == peer.pending.size())) continue;
             if (!PeerStream(peer).next_frame()) return fail(peer, "yamux");
             idle = Clock::now();
             timer.next_read = index + 1;
-            break;
+            if (!parallel) break;
         }
+        size_t count = 0;
+        const auto first_write = timer.next_write;
         for (size_t i = 0; i < peers.size(); ++i) {
-            auto index = (timer.next_write + i) % peers.size();
+            auto index = (first_write + i) % peers.size();
             PeerSocket& peer = peers[index];
             if (peer.disconnected || !(sockets[index].revents & POLLOUT)) continue;
-            if (!peer.unsent.empty()) {
+            auto slot = std::ranges::find_if(peer.inbound, ready_slot);
+            if (parallel && peer.unsent.empty() && slot != std::end(peer.inbound) && slot->by_hash && !slot->left) {
+                auto& sender = senders[count];
+                if (!sender) sender = std::make_unique<Sender>();
+                sender->peer = &peer;
+                sender->slot = slot;
+                ++count;
+            } else if (!peer.unsent.empty()) {
                 peer.drain(); // It drops a route that fails.
-            } else if (auto slot = std::ranges::find_if(peer.inbound, ready_slot);
-                       slot != std::end(peer.inbound) && !peer.flush_blocks(*slot, true)) {
+            } else if (slot != std::end(peer.inbound) && !peer.flush_blocks(*slot, true)) {
                 peer.drop("body-write");
             }
             idle = Clock::now();
             timer.next_write = index + 1;
-            break;
+            if (!parallel || count == senders.size()) break;
         }
+        for (size_t i = 0; i < count; ++i) senders[i]->start.release();
+        for (size_t i = 0; i < count; ++i) senders[i]->done.acquire();
+        for (size_t i = 0; i < count; ++i)
+            if (senders[i]->error) std::rethrow_exception(senders[i]->error);
     }
 }
 

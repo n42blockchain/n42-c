@@ -2356,6 +2356,11 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<con
     const std::function<Data(Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const {
     auto proposal = lead_peers(peers, current, now, pending, sign, push_stream);
     if (!proposal) return {};
+    struct Reset {
+        bool& enabled;
+        ~Reset() { enabled = false; }
+    } reset{peers.front().get().parallel_bodies};
+    reset.enabled = bool(feed);
     auto result = collect_phase(peers, proposal->round.vote, proposal->block, finalized);
     // Only a same-view Prepared leaves the leader in this view.
     if (!result || result->view != current) return result;

@@ -136,7 +136,7 @@ class PeerSocket {
     unsigned requests{};
     bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes, uint32_t increase, bool shared);
     void next_body(Inbound& slot);
-    bool flush_blocks(Inbound& slot, bool shared);
+    bool flush_blocks(Inbound& slot, bool shared, size_t fragment = 16384);
     bool reserve(Inbound& slot, bool shared);
     static bool schedule(std::span<const std::reference_wrapper<PeerSocket>> peers,
                          Clock::time_point now, Clock::time_point& wake);
@@ -145,7 +145,7 @@ class PeerSocket {
 public:
     // The first socket owns the absolute deadline for a serialized group read.
     Clock::time_point deadline = Clock::time_point::max();
-    bool expired{}, disconnected{};
+    bool expired{}, disconnected{}, parallel_bodies{};
     uint64_t deferred_evictions{};
     size_t next_read{}, next_write{}; // On the first socket: whose turn it is, kept across group reads.
     int descriptor() const { return fd; }

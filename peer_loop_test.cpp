@@ -562,6 +562,52 @@ static int turns() {
 
 namespace n42 {
 struct TransferTest {
+    static int parallel_replies() {
+        Link links[6];
+        std::vector<std::reference_wrapper<PeerSocket>> peers;
+        std::vector<std::future<bool>> readers;
+        constexpr size_t size = (1 << 20) + 7;
+        for (auto& link : links) {
+            auto& node = *link.node;
+            peers.push_back(node);
+            node.encrypted = link.remote->encrypted = true;
+            auto& slot = node.inbound[1];
+            slot.id = 4;
+            slot.by_hash = true;
+            slot.progress = steady_clock::now();
+            slot.request.assign(size, peers.size());
+            if (round_timing()) {
+                slot.timing = std::make_shared<BodyWrite>(BodyWrite{4, round_ns(), round_ns()});
+                slot.timing->bytes = size;
+            }
+            readers.push_back(std::async(std::launch::async, [&link, value = peers.size()] {
+                size_t total = 0, credit = 0;
+                while (auto part = link.next()) {
+                    if (part->stream != 4 || !std::ranges::all_of(part->body, [=](auto b) { return b == value; })) break;
+                    if (!total && part->body.size() != 128 << 10) break;
+                    total += part->body.size();
+                    if (part->flags == 4)
+                        return total == size && link.remote->send_all(frame(2, 0, publication(votes, Data(100, 1))));
+                    credit += part->body.size();
+                    if (credit >= 128 << 10) {
+                        if (!link.remote->send_all(frame(4, 0, {}, 1, credit))) break;
+                        credit = 0;
+                    }
+                }
+                return false;
+            }));
+        }
+        auto start = steady_clock::now();
+        peers.front().get().parallel_bodies = true;
+        peers.front().get().deadline = start + 5s;
+        size_t received = 0;
+        while (received < peers.size() && PeerSocket::next_from(peers, genesis, {})) ++received;
+        for (auto& link : links) link.hang_up();
+        for (auto& reader : readers) CHECK(reader.get());
+        CHECK(received == peers.size());
+        return 0;
+    }
+
     static int timed_reply() {
         Link link;
         auto& node = *link.node;
@@ -709,6 +755,7 @@ static int transfer_budget() {
 
 int main() {
     CHECK(!stream_credit());
+    CHECK(!TransferTest::parallel_replies());
     CHECK(!TransferTest::timed_reply());
     CHECK(!TransferTest::lookup_during_push());
     CHECK(!TransferTest::ranges());
