@@ -1831,6 +1831,7 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes, siz
         if (checked) ++*checked;
     }
     blst_p2_compress(qc.data() + 48, &aggregate);
+    // A valid aggregate proves no individual share, so never use these shares as evidence about a member.
     if (!verify_qc(qc, keys, local.chain_id, local.genesis, phase)) return {};
 
     Data result(first.begin(), first.begin() + 49);

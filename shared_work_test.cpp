@@ -169,16 +169,16 @@ int main(int, char** argv) {
 
     // Bad shares cost the sending route. Later good shares still form the same certificate.
     {
-        auto vote = [&](unsigned char i, Hash hash) {
+        auto vote = [&](unsigned char i, Hash hash, VotePhase phase = VotePhase::prepare) {
             Data bare(157);
-            bare[0] = 2;
+            bare[0] = phase == VotePhase::prepare ? 2 : 3;
             bare[1] = 152;
             bare[5] = 1;
             bare[13] = 32;
             std::ranges::copy(hash, bare.begin() + 17);
             bare[49] = i;
             bare[53] = 96;
-            auto sig = sign_by(vote_message(VotePhase::prepare, chain, zero.hash, 1, hash), 1, i);
+            auto sig = sign_by(vote_message(phase, chain, zero.hash, 1, hash), 1, i);
             std::ranges::copy(sig, bare.begin() + 57);
             return encode_consensus_gossip(bare);
         };
@@ -186,7 +186,7 @@ int main(int, char** argv) {
         CHECK(!unsetenv("N42_FAST_QC"));
         auto expected = plain.collect_gossip(good);
         CHECK(expected && !setenv("N42_FAST_QC", "1", 1));
-        for (unsigned bad = 0; bad <= 2; ++bad) {
+        for (unsigned bad = 0; bad <= 3; ++bad) { // Last case sends both bad shares on x.
             int a[2], b[2];
             CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, a) && !socketpair(AF_UNIX, SOCK_STREAM, 0, b));
             PeerSocket x(a[0], zero.hash), y(a[1], zero.hash), u(b[0], zero.hash), v(b[1], zero.hash);
@@ -197,19 +197,35 @@ int main(int, char** argv) {
                 CHECK(routes[i + 1].get().noise(receiver.public_key(), caller) && routes[i + 1].get().subscribe(1) && sub.get());
             }
             x.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            for (unsigned i = 0; i < bad; ++i) {
+            for (unsigned i = 0; i < std::min(bad, 2u); ++i) {
                 auto wrong = decode_consensus_gossip(good[0]);
                 wrong[49] = bad == 1 ? 3 : i + 1;
-                PeerSocket::Publication{encode_consensus_gossip(wrong), false, routes[i]}.retain();
+                PeerSocket::Publication{encode_consensus_gossip(wrong), false, routes[bad == 3 ? 0 : i]}.retain();
             }
+            if (bad == 1) PeerSocket::Publication{good[1], false, u}.retain(); // Repeat after removing signer 3.
             PeerSocket::Publication{good[1], false, u}.retain();
             PeerSocket::Publication{vote(3, Hash{1}), false, u}.retain();
             PeerSocket::Publication{good[2], false, v}.retain();
             CHECK(plain.collect_peers(routes, good[0]) == expected);
-            CHECK(x.disconnected == (bad > 0) && y.disconnected == (bad > 1) && !u.disconnected && !v.disconnected);
+            CHECK(x.disconnected == (bad > 0) && y.disconnected == (bad == 2) && !u.disconnected && !v.disconnected);
             for (int fd : {a[0], a[1], b[0], b[1]}) close(fd);
         }
         CHECK(!unsetenv("N42_FAST_QC"));
+        for (auto phase : {VotePhase::prepare, VotePhase::commit}) {
+            for (unsigned char i = 0; i < 3; ++i) good[i] = vote(i, zero.hash, phase);
+            auto honest = plain.collect_gossip(good);
+            CHECK(honest);
+            // Exchange the signer labels. Neither share matches its label, but the sum is unchanged.
+            for (int i : {1, 2}) {
+                auto bare = decode_consensus_gossip(good[i]);
+                bare[49] = 3 - i;
+                good[i] = encode_consensus_gossip(bare);
+            }
+            CHECK(!plain.collect_gossip(good));
+            CHECK(!setenv("N42_FAST_QC", "1", 1));
+            CHECK(plain.collect_gossip(good) == honest);
+            CHECK(!unsetenv("N42_FAST_QC"));
+        }
     }
     auto certificate = [&](VotePhase phase, const Hash& block, uint64_t view) {
         Data qc(151);
