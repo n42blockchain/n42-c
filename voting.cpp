@@ -20,7 +20,7 @@ namespace n42 {
 using namespace codec;
 using namespace boost::endian;
 
-std::ostream& node_log() {
+node_log::node_log() {
     using namespace std::chrono;
     auto now = system_clock::now();
     auto second = floor<seconds>(now);
@@ -28,8 +28,13 @@ std::ostream& node_log() {
     std::tm utc{};
     gmtime_r(&t, &utc);
     auto us = duration_cast<microseconds>(now - second).count();
-    return std::cerr << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S.") << std::setfill('0')
-                     << std::setw(6) << us << std::setfill(' ') << "Z ";
+    *this << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S.") << std::setfill('0')
+          << std::setw(6) << us << std::setfill(' ') << "Z ";
+}
+
+node_log::~node_log() {
+    const auto line = view();
+    std::cerr.write(line.data(), line.size());
 }
 
 namespace {

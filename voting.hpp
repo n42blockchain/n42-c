@@ -3,12 +3,15 @@
 #include "codec.hpp"
 #include <filesystem>
 #include <functional>
-#include <iosfwd>
+#include <sstream>
 #include <memory>
 #include <mutex>
 
 namespace n42 {
-std::ostream& node_log();
+struct node_log final : std::ostringstream {
+    node_log();
+    ~node_log();
+};
 enum class VotePhase;
 std::optional<Header> block_header(codec::Bytes raw);
 
