@@ -298,8 +298,12 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead, Batch* retired) {
     Batch result;
     const auto limit = count;
     std::vector<std::shared_ptr<Frame>> taken; // Its memory is freed without the lock.
+    size_t had, queue, working;
     {
         std::unique_lock lock(mutex);
+        had = available;
+        queue = frames.size() - begun;
+        working = begun - answered;
         if (ahead) changed.wait_until(lock, next, [&] { return closing || hurried || available >= count; });
         while (answered) {
             auto& frame = *frames.front();
@@ -315,7 +319,8 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead, Batch* retired) {
         }
     }
     changed.notify_all();
-    if (start) node_log() << "RoundTiming take ahead=" << ahead << " count=" << limit - count
+    if (start) node_log() << "RoundTiming take ahead=" << ahead << " had=" << had << " unrecovered_frames=" << queue << " open_frames=" << working
+                          << " count=" << limit - count
                           << " wait_us=" << (round_ns() - start) / 1000 << '\n';
     if (taken.size() == 1) return std::move(taken.front()->batch);
     {
