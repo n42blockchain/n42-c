@@ -163,8 +163,11 @@ public:
     void commit_to(Accounts& target) {
         std::vector<const Layer*> line;
         for (auto* layer = below.get(); layer && !layer->committed; layer = layer->below.get()) line.push_back(layer);
-        for (const auto* layer : line | std::views::reverse)
-            for (const auto& [key, value] : layer->entries) target.entries.insert_or_assign(key, value);
+        for (const auto* layer : line | std::views::reverse) {
+            auto hint = target.entries.begin();
+            for (const auto& [key, value] : layer->entries)
+                hint = std::next(target.entries.insert_or_assign(hint, key, value));
+        }
         for (auto& [key, value] : entries) target.entries.insert_or_assign(key, std::move(value));
         if (base != &target.entries || line.empty()) return;
         line.front()->committed = true;

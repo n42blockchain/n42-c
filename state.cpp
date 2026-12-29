@@ -96,9 +96,10 @@ void StateTree::commit_to(StateTree& target) {
     target.frontier = frontier;
     target.next = next;
     target.version.reset();
+    auto hint = target.active.begin();
     for (const auto& [key, slot] : active) {
-        if (slot == SIZE_MAX) target.active.erase(key);
-        else target.active.insert_or_assign(key, slot);
+        if (slot != SIZE_MAX) hint = std::next(target.active.insert_or_assign(hint, key, slot));
+        else if (auto old = target.active.find(key); old != target.active.end()) hint = target.active.erase(old);
     }
     if (proof) target.proof->insert(target.proof->end(), proof->begin(), proof->end());
 }
