@@ -198,15 +198,24 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             checked = true;
             return true;
         }
+        std::vector<Bytes> parts;
+        auto part = txs;
         while (!txs.empty()) {
             auto tx = take(txs).value();
             if (raw.size() >= chain.back().limit / minimum_tx_gas) return false;
-            if (shared) raw.emplace_back(tx.begin(), tx.end());
-            else if (!accept_tx(Data(tx.begin(), tx.end()))) return false;
+            if (shared) {
+                raw.emplace_back(tx.begin(), tx.end());
+                if (frame_threads && (raw.size() % frame_size == 0 || txs.empty())) {
+                    parts.push_back(part.first(part.size() - txs.size()));
+                    part = txs;
+                }
+            } else if (!accept_tx(Data(tx.begin(), tx.end()))) return false;
         }
         if (shared) {
             shared->senders.clear();
-            auto root = std::async(std::launch::async, root_of_body);
+            auto root = std::async(std::launch::async, [&] {
+                return frame_threads ? encoded_frame_root(parts, frame_threads) : transaction_root(raw);
+            });
             if (!shared->unexecuted) for (auto& known : recover_all(raw, chain_id, chain.back().limit, shared->threads)) {
                 if (!known || !check_gas(known->tx, known->sender, chain.back().fee)) return false;
                 shared->senders.push_back(std::move(*known));

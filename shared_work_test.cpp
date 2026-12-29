@@ -155,13 +155,22 @@ int main(int, char** argv) {
         for (unsigned i = 0; i < 1001; ++i) txs.push_back(rlp(i));
         for (size_t n : {0, 127, 128, 129, 255, 256, 257, 499, 500, 501, 1000, 1001}) {
             Data hashes;
+            std::vector<Data> parts;
             for (size_t i = 0; i < n;) {
                 Data part;
                 const auto end = std::min(i + 500, n);
                 while (i < end) append(part, rlp(txs[i++]));
                 append(hashes, keccak(part));
+                parts.push_back(std::move(part));
             }
-            CHECK(frame_root(std::span(txs).first(n), 4) == (n ? keccak(hashes) : transaction_root({})));
+            std::vector<Bytes> spans(parts.begin(), parts.end());
+            const auto expected = n ? keccak(hashes) : transaction_root({});
+            CHECK(frame_root(std::span(txs).first(n), 4) == expected);
+            CHECK(encoded_frame_root(spans, 4) == expected);
+            if (spans.size() > 1) {
+                std::swap(spans[0], spans[1]);
+                CHECK(encoded_frame_root(spans, 4) != expected);
+            }
         }
         RoundOne seat{root / "frames", chain, zero.hash, own};
         fs::create_directory(seat.directory);
