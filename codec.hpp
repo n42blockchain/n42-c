@@ -17,5 +17,6 @@ Data unhex(std::string_view text);
 void append(Data& out, std::span<const unsigned char> bytes);
 Data rlp(std::span<const unsigned char> bytes);
 Data rlp(uint64_t value);
+Data list_prefix(size_t size);
 Data list(std::span<const unsigned char> payload);
 }

@@ -389,7 +389,7 @@ int main(int, char** argv) {
         try { voter.load_from(std::make_shared<Feed>(0, chain, zero.limit, 1, 1), 1); } catch (const std::invalid_argument&) { refused = true; }
         CHECK(refused);
         voter.share_executions(2);
-        auto door = std::make_shared<Feed>(0, chain, zero.limit, 2, 41);
+        auto door = std::make_shared<Feed>(0, chain, zero.limit, 2, 41, true);
         voter.load_from(door, 41);
         voter.keep_history(std::make_shared<History>(root / "history"));
         {
@@ -420,13 +420,36 @@ int main(int, char** argv) {
             const auto length = frame.size() - 8;
             for (int i = 0; i < 4; ++i) frame[i] = length >> (8 * i);
             frame[4] = list.size();
+            frame[5] = list.size() >> 8;
             return write(fd, frame.data(), frame.size()) == ssize_t(frame.size());
         };
-        auto answers = [&](unsigned char taken, unsigned char refused) {
+        auto answers = [&](uint16_t taken, unsigned char refused) {
             std::array<unsigned char, 8> bytes;
             return recv(fd, bytes.data(), bytes.size(), MSG_WAITALL) == 8 &&
-                bytes == std::array<unsigned char, 8>{taken, 0, 0, 0, refused};
+                bytes == std::array<unsigned char, 8>{uint8_t(taken), uint8_t(taken >> 8), 0, 0, refused};
         };
+        {
+            std::vector<Data> full;
+            for (size_t i = 0; i < 500; ++i)
+                full.push_back(transaction(i % senders, i / senders, Address{65}, 21'000));
+            CHECK(give(full) && answers(500, 0));
+            auto batch = door->take(500, 1 << 20);
+            CHECK(batch.raw == full && batch.parts.size() == 1 && keccak(batch.hashes) == frame_root(full, 1));
+            std::vector<Data> more;
+            for (size_t i = 500; i < 1000; ++i)
+                more.push_back(transaction(i % senders, i / senders, Address{66}, 21'000));
+            CHECK(give(more) && answers(500, 0));
+            full.insert(full.end(), more.begin(), more.end());
+            door->give_back(std::move(batch));
+            RoundOne seat{root / "prepared", chain, zero.hash, own};
+            fs::create_directory(seat.directory);
+            CHECK(seat.initialize({}));
+            ProfileVoter leader(seat, genesis);
+            leader.share_executions(2, true);
+            auto expected = leader.build_block(1, {}, zero.time + 8, full, sign);
+            leader.load_from(door, 1000);
+            CHECK(expected && expected == leader.build_block(1, {}, zero.time + 8, {}, sign, ProfileVoter::Batch::contract_pool));
+        }
         auto list = transfers(3, 64);
         list[0] = transaction(0, 4, Address{64}, 300'000);
         auto with_junk = list;

@@ -1,4 +1,5 @@
 #include "feed.hpp"
+#include "trie.hpp"
 #include "voting.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -23,8 +24,8 @@ static bool receive_all(int fd, std::span<unsigned char> bytes) {
     return true;
 }
 
-Feed::Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned count, size_t room)
-    : chain(chain), gas_limit(gas_limit), room(room) {
+Feed::Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned count, size_t room, bool prepare)
+    : chain(chain), gas_limit(gas_limit), room(room), prepare(prepare) {
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -117,7 +118,14 @@ bool Feed::decode(Frame& frame) const {
         frame.batch.raw.emplace_back(raw.begin(), raw.end());
         frame.batch.senders.push_back({std::move(*tx), *sender});
     }
-    return left.empty();
+    if (!left.empty()) return false;
+    if (prepare && frame.batch.raw.size() == frame_size) {
+        auto& part = frame.batch.parts.emplace_back();
+        part.reserve(frame.size);
+        for (const auto& raw : frame.batch.raw) codec::append(part, codec::rlp(raw));
+        codec::append(frame.batch.hashes, codec::keccak(part));
+    }
+    return true;
 }
 
 void Feed::recover() {
@@ -152,6 +160,7 @@ Feed::Batch Feed::take(size_t count, size_t bytes) {
     std::this_thread::sleep_until(next);
     next = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
     Batch result;
+    const auto limit = count;
     std::vector<std::shared_ptr<Frame>> taken; // Its memory is freed without the lock.
     {
         std::lock_guard lock(mutex);
@@ -168,7 +177,17 @@ Feed::Batch Feed::take(size_t count, size_t bytes) {
         }
     }
     changed.notify_all();
+    if (taken.size() == 1) return std::move(taken.front()->batch);
+    result.raw.reserve(limit - count);
+    result.senders.reserve(limit - count);
+    const bool ready = prepare && std::ranges::all_of(taken, [](const auto& frame) {
+        return frame->batch.raw.empty() || !frame->batch.parts.empty();
+    });
     for (auto& frame : taken) {
+        if (ready) {
+            std::ranges::move(frame->batch.parts, std::back_inserter(result.parts));
+            codec::append(result.hashes, frame->batch.hashes);
+        }
         std::ranges::move(frame->batch.raw, std::back_inserter(result.raw));
         std::ranges::move(frame->batch.senders, std::back_inserter(result.senders));
     }
