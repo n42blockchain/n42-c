@@ -49,6 +49,12 @@ struct RoundOne {
     // Instead of initialize(), for a node without a key: starts from a certified block whose ancestors it doesn't have.
     // The state before that block must be on the disk already. The record is written last, so before it nothing starts.
     bool start_from(codec::Bytes block, codec::Bytes commit_qc, std::span<const codec::Data> keys) const;
+    // Makes a directory without a key the one of this voter, once. The committee starts together on the block here, with
+    // void views after its certificate, or this voter's own record is lost and it waited for a commit above silent_until().
+    bool join(std::span<const codec::Data> keys) const;
+    // For a key whose record is lost: it signs nothing before others commit above that view.
+    bool stay_silent(uint64_t through) const;
+    std::optional<uint64_t> silent_until() const; // Only as long as the directory has no key.
     // Only at a start: removes the temporary files of state saves that a kill cut short.
     void remove_cut_saves() const;
 

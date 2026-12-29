@@ -6,6 +6,7 @@
 #include "rpc.hpp"
 #include "seal.hpp"
 #include "vm_block.hpp"
+#include "void_views.hpp"
 #include "voting.hpp"
 #include <blake3.h>
 #include <boost/endian/conversion.hpp>
@@ -368,6 +369,44 @@ int main(int argc, char** argv) {
         };
         CHECK(ask(4, 5) == 3 && ask(6, 1) == 3 && ask(8, 6) == 0);
         for (int fd : link) close(fd);
+    }
+    // The committee starts on a bundle together: each key takes its own import over once, with void views from the
+    // bundle's certificate on. They are on the disk first and come back without the flag.
+    {
+        const auto seat = fs::path(name) / "seat";
+        import_bundle(dir, genesis, seat);
+        auto member = voter;
+        member.directory = seat;
+        const auto view = start->view, through = view + 20;
+        const auto head = hex(start->block);
+        const auto joins = [&](const std::string& value) {
+            void_views = VoidViews::parse(value);
+            return ProfileVoter(member, genesis).join();
+        };
+        const auto range = ":" + std::to_string(view) + ":" + std::to_string(through);
+        void_views.reset();
+        CHECK(!ProfileVoter(member, genesis).join());
+        CHECK(!joins("7:" + head + range) && !joins("6:" + hex(follower.genesis) + range));
+        CHECK(!joins("6:" + head + ":" + std::to_string(view + 1) + ":" + std::to_string(through)) && !fs::exists(seat / "void-views"));
+        CHECK(joins("6:" + head + range) && member.height() == 6 && !joins("6:" + head + range));
+        CHECK(load_void_views(seat, {}) && void_views && void_views->through == through);
+        const ProfileVoter signer(member, genesis);
+        CHECK(signer.recover()->block == start->block && signer.reserve_timeout(view + 1));
+        void_views.reset();
+        // A key whose record is lost waits as a follower, without void views, for a commit above the view.
+        const auto lost = fs::path(name) / "lost";
+        import_bundle(dir, genesis, lost);
+        member.directory = lost;
+        CHECK(!member.stay_silent(view) && member.stay_silent(view + 1) && !member.stay_silent(view + 2));
+        CHECK(member.silent_until() == view + 1 && !member.height() && !ProfileVoter(member, genesis).join());
+        const auto later = ProfileVoter(follower, genesis).recover()->view;
+        for (auto [through, may] : {std::pair{later, false}, {later - 1, true}}) {
+            fs::remove_all(lost);
+            fs::copy(node, lost, fs::copy_options::recursive);
+            std::ofstream(lost / "silent-until") << through << '\n';
+            CHECK(ProfileVoter(member, genesis).join() == may && member.silent_until().has_value() != may);
+        }
+        CHECK(member.height() == 11 && !ProfileVoter(member, genesis).reserve_timeout(later - 1) && ProfileVoter(member, genesis).reserve_timeout(later + 1));
     }
     // Never into a directory in use. Without its state it doesn't start.
     auto refused = [&](const fs::path& target) {

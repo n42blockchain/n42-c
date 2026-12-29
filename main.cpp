@@ -147,7 +147,7 @@ struct SigningKey {
 static std::atomic_bool stopping{};
 static_assert(std::atomic_bool::is_always_lock_free);
 
-static int vote(int argc, char** argv, const boost::json::object& genesis, const n42::Header& zero) {
+static int vote(int argc, char** argv, const boost::json::object& genesis, const n42::Header& zero, uint64_t until = 0) {
     using namespace n42;
     const auto& hash = zero.hash;
     uint64_t stop{};
@@ -167,6 +167,17 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         return 1;
     }
     RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, std::move(pub)};
+    if (const auto silent = internal && !follow ? local.silent_until() : std::nullopt) {
+        // Until then it is a follower, which has no key to sign with.
+        node_log() << "Signs nothing before a commit above view " << *silent << '\n';
+        std::vector<char*> args(argv, argv + argc);
+        std::string mode = "--follow";
+        args[4] = mode.data();
+        const int code = vote(argc, args.data(), genesis, zero, *silent);
+        if (code || stopping) return code;
+        if (!ProfileVoter(local, genesis).join()) return 1;
+        node_log() << "Signs from now on\n";
+    }
     Pool pool(local.chain_id, PoolLimits{.gas = zero.limit, .amsterdam_from = fork_times(genesis.at("config").as_object()).amsterdam, .falcon_from = falcon_from(genesis.at("config").as_object())});
     ProfileVoter voter(local, genesis, follow ? nullptr : &pool);
     const bool fresh = std::string_view(argv[argc - 1]) == "--new";
@@ -186,7 +197,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     if (argc <= first) return 1;
     NoiseIdentity sender = named ? NoiseIdentity(argv[options + 1]) : NoiseIdentity();
     if (named) node_log() << "Peer ID " << sender.peer_id() << '\n';
-    if (fresh && !local.initialize({})) return 1;
+    if (fresh && !local.initialize({}) && !voter.join()) return 1;
     local.remove_cut_saves();
     if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
     auto sign = [&](codec::Bytes message) {
@@ -507,6 +518,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             // Drain gossip and serve inbound RPCs between polls.
             voter.catch_up(sources, stream);
             if (void_views && void_views->wrong) return 1;
+            if (const auto tip = until ? voter.recover() : std::nullopt; tip && tip->view > until) return 0;
             auto& timer = peers.front().get();
             timer.deadline = steady_clock::now() + seconds(2);
             while (PeerSocket::next_from(peers, hash, {})) {}
@@ -549,11 +561,13 @@ static int run(int argc, char** argv) try {
     bool recording = argc == 5 && command == "verify-recording";
     bool from_stdin = false;
 #ifdef N42_WITH_VM
-    std::optional<std::string_view> range;
+    std::optional<std::string_view> range, silent;
     for (int i = 2; i < argc; ++i) {
-        if (std::string_view(argv[i]) != "--consensus.void-views") continue;
-        if (range || i + 1 == argc) return 1;
-        range = argv[i + 1];
+        const bool lost = std::string_view(argv[i]) == "--silent-until";
+        if (!lost && std::string_view(argv[i]) != "--consensus.void-views") continue;
+        auto& value = lost ? silent : range;
+        if (value || i + 1 == argc) return 1;
+        value = argv[i + 1];
         std::move(argv + i + 2, argv + argc, argv + i);
         argc -= 2;
         --i;
@@ -567,7 +581,7 @@ static int run(int argc, char** argv) try {
         if (!std::filesystem::is_directory(store)) return 1;
         argc -= 2;
     }
-    if (range && !sync && !voting) return 1;
+    if ((range && !sync && !voting) || (silent && (command != "run" || !voting))) return 1;
     if (sync || voting) {
         if (!n42::load_void_views(voting ? std::filesystem::path(argv[3]) : store, range)) {
             std::cerr << "Invalid or conflicting void views\n";
@@ -593,7 +607,7 @@ static int run(int argc, char** argv) try {
         std::cerr << "       n42-c import-bundle GENESIS BUNDLE_DIRECTORY NEW_DIRECTORY\n"
                      "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:[IPv4:]PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c run GENESIS DIRECTORY --follow forever [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
-                     "       n42-c run GENESIS DIRECTORY BLS_KEY_FILE (STOP_VIEW | forever) [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
+                     "       n42-c run GENESIS DIRECTORY BLS_KEY_FILE (STOP_VIEW | forever) [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F | --silent-until VIEW]\n"
                      "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) [--noise-key FILE] (yamux:FD | tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
                      "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
@@ -617,7 +631,7 @@ static int run(int argc, char** argv) try {
     if (importing) try {
         if (!genesis) return 1;
         n42::import_bundle(argv[3], *genesis, argv[4]);
-        std::cout << "Imported. Start it with run --follow\n";
+        std::cout << "Imported\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Bundle refused: " << e.what() << '\n';
@@ -855,6 +869,14 @@ static int run(int argc, char** argv) try {
         return 1;
     }
 #ifdef N42_WITH_VM
+    if (silent) {
+        uint64_t through;
+        const n42::RoundOne own{argv[3], genesis->at("config").at("chainId").to_number<uint64_t>(), header->hash, {}};
+        if (std::string_view(argv[4]) == "--follow" || !number(*silent, through) || !own.stay_silent(through)) {
+            std::cerr << "--silent-until needs a new import and a view above its certificate\n";
+            return 1;
+        }
+    }
     if (voting) return vote(argc, argv, *genesis, *header);
     std::vector<n42::codec::Data> headers;
     auto history = store / "peer.headers";

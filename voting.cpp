@@ -362,6 +362,41 @@ bool RoundOne::start_from(Bytes block, Bytes commit_qc, std::span<const Data> ke
     return save(*this, record);
 }
 
+bool RoundOne::join(std::span<const Data> keys) const {
+    auto before = *this;
+    before.voter_key.clear();
+    const auto silent = before.silent_until();
+    DirectoryLock guard(directory);
+    if (std::ranges::find(keys, voter_key) == keys.end() || !guard.acquire()) return false;
+    const auto record = load(before, true);
+    if (!record || !record->height || record->lock->block != record->tip) return false;
+    if (silent) {
+        if (void_views || record->lock->view <= *silent) return false;
+    } else if (!void_views || void_views->number != record->height || void_views->hash != record->tip ||
+               void_views->after != record->lock->view) return false;
+    // The void views are on the disk before the record, so no start can miss them.
+    return verify_qc(record->lock_qc, keys, chain_id, genesis, record->phase) && save_void_views(directory) && save(*this, *record);
+}
+
+bool RoundOne::stay_silent(uint64_t through) const {
+    auto before = *this;
+    before.voter_key.clear();
+    DirectoryLock guard(directory);
+    const auto record = guard.acquire() ? load(before, true) : std::nullopt;
+    const auto path = directory / "silent-until";
+    return record && record->lock && record->lock->view < through && through != UINT64_MAX && !void_views &&
+           !std::filesystem::exists(path) && save_headers(path, std::to_string(through) + '\n') == PublishResult::synced;
+}
+
+std::optional<uint64_t> RoundOne::silent_until() const {
+    auto before = *this;
+    before.voter_key.clear();
+    uint64_t through{};
+    std::ifstream file(directory / "silent-until");
+    if (!(file >> through) || !through || !before.height()) return {};
+    return through;
+}
+
 std::optional<Data> RoundOne::reserve(const Header& h, uint64_t current, uint64_t view,
     const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
     std::span<const Address> validators, uint64_t tenure, Bytes leader_key,

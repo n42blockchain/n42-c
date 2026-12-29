@@ -372,7 +372,17 @@ A follower can also start from a state bundle in the format `n42-cp1-bundle/2` i
 ./build/vm/n42-c run GENESIS NEW_DIRECTORY --follow forever --noise-key NOISE_PEM tcp:PORT noise:PUBLIC_KEY
 ```
 
-The import checks everything before it writes: the checksums, the genesis hash that this node computes itself, the CommitQC with the validator keys of the genesis file, the headers below the certified block, the account rows and codes against the state tree, and the tree's root against the certified header. It then executes the certified block on a copy and compares the resulting root with the one in the manifest. It refuses a bundle with empty accounts, because this client doesn't keep them. The directory then holds the state, the certified block and, written last, the start record. Without that record nothing starts there, so after a crash delete the directory and import again. The directory belongs to a follower without a key: a voter refuses it, and `--new` too. Blocks below the certified one are not available over RPC or to peers.
+The import checks everything before it writes: the checksums, the genesis hash that this node computes itself, the CommitQC with the validator keys of the genesis file, the headers below the certified block, the account rows and codes against the state tree, and the tree's root against the certified header. It then executes the certified block on a copy and compares the resulting root with the one in the manifest. It refuses a bundle with empty accounts, because this client doesn't keep them. The directory then holds the state, the certified block and, written last, the start record. Without that record nothing starts there, so after a crash delete the directory and import again. The directory belongs to a follower without a key. A plain start with a key refuses it, and so does `--new` without void views. Blocks below the certified one are not available over RPC or to peers.
+
+A committee starts together on a bundle. Each member imports it, then takes the directory over with its key once:
+
+```sh
+./build/vm/n42-c run GENESIS NEW_DIRECTORY BLS_KEY_FILE forever --noise-key NOISE_PEM tcp:PORT noise:PUBLIC_KEY --new --consensus.void-views NUMBER:0xHASH:L:F
+```
+
+NUMBER and HASH name the certified block and L is the view of its certificate. F is at least the highest view that any of these keys signed before. The member signs timeouts from view L+1 on, and proposals and votes only above F. Later starts take neither option.
+
+A member that has lost its directory never does that. It imports the bundle again and starts once with `--silent-until VIEW` instead, without `--new`, where VIEW is at least the highest view that its key signed. It runs as a follower, which signs nothing, until others commit a block above VIEW. Then it takes the directory over and signs. This wait survives restarts.
 
 Omit `--new` to resume. The follower polls committed heights, verifies certificates and executes blocks before publishing them. It serves other peers on the same connections. Add `listen:PORT noise:PUBLIC_KEY` for an inbound peer. Follower and voter journals use different identities.
 
