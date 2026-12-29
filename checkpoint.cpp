@@ -142,7 +142,10 @@ bool StateSaver::begin(const fs::path& path, uint64_t height, const Accounts& ac
         if (!goes_on) whole = std::async(std::launch::async, [&] { return Accounts(accounts); });
         auto lent = tree.lend(goes_on ? &last.tree : nullptr);
         auto entries = goes_on ? std::move(**changed) : whole.get();
-        if (keep) changed->emplace();
+        if (keep) {
+            changed->emplace();
+            node_log() << "Saving the state of height " << height << ", accounts " << (goes_on ? "changed=" : "whole=") << entries.size() << '\n';
+        }
         running = std::async(std::launch::async, [=, last = std::move(last), entries = std::move(entries),
                                                   lent = std::move(lent)]() mutable {
             Kept now{std::move(lent), {}, false};
