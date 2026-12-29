@@ -6,6 +6,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <unistd.h>
 
 namespace n42 {
@@ -28,7 +29,12 @@ static bool write_all(int fd, Bytes bytes) {
     return true;
 }
 
-static PublishResult publish(const fs::path& path, std::string_view text, Bytes journal) {
+static bool write_all(int fd, std::string_view text) {
+    return write_all(fd, Bytes{reinterpret_cast<const unsigned char*>(text.data()), text.size()});
+}
+
+static PublishResult publish(const fs::path& path, const std::function<bool(int)>& text,
+                             const std::function<bool(int)>& journal) {
     auto temp = path.string() + ".XXXXXX";
     int dir = open(path.has_parent_path() ? path.parent_path().c_str() : ".", O_RDONLY | O_DIRECTORY);
     if (dir < 0) return PublishResult::failed;
@@ -42,12 +48,12 @@ static PublishResult publish(const fs::path& path, std::string_view text, Bytes 
             !--journal_write) fault = journal_fault;
         if (fault == JournalFault::file_sync) sync_file = -1;
 #endif
-        bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()});
+        bool ok = text(fd);
 #ifdef N42_TEST_FAIL_DIR_SYNC
         if (auto name = std::getenv("N42_TEST_HOLD_WRITE"); name && path.filename() == name)
             while (fs::exists(path.string() + ".hold")) usleep(1000);
 #endif
-        ok = ok && write_all(fd, journal) && fsync(sync_file) == 0;
+        ok = ok && journal(fd) && fsync(sync_file) == 0;
         if (close(fd) != 0) ok = false;
         if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
         if (!ok) unlink(temp.c_str());
@@ -69,25 +75,40 @@ static PublishResult publish(const fs::path& path, std::string_view text, Bytes 
     return result;
 }
 
+// One JSON line, written in parts: the text of a whole state takes several times the memory of the state.
+static bool write_accounts(int fd, const Accounts& accounts) {
+    std::string part = "{";
+    for (const auto& entry : accounts) {
+        const auto one = boost::json::serialize(write_accounts(Accounts{entry}));
+        if (one.size() == 2) continue; // An empty account
+        part.append(one, 1, one.size() - 2) += ',';
+        if (part.size() < 1 << 20) continue;
+        // The last comma waits, because no account may follow.
+        if (!write_all(fd, std::string_view(part).substr(0, part.size() - 1))) return false;
+        part = ",";
+    }
+    if (part.size() > 1 || part == ",") part.pop_back();
+    return write_all(fd, part + "}\n");
+}
+
 PublishResult save_headers(const fs::path& path, std::string_view headers) {
-    return publish(path, headers, {});
+    return publish(path, [&](int fd) { return write_all(fd, headers); }, [](int) { return true; });
 }
 
 PublishResult publish_checkpoint(const fs::path& path, Bytes journal, std::span<const Hash> roots,
                                  const Accounts& accounts) {
     if (roots.empty() || !restore_tree(journal, roots, &accounts)) return PublishResult::failed;
     // One compact JSON line, then the binary journal. Publish both with a single rename.
-    auto json = boost::json::serialize(write_accounts(accounts)) + '\n';
-    return publish(path, json, journal);
+    return publish(path, [&](int fd) { return write_accounts(fd, accounts); },
+                   [&](int fd) { return write_all(fd, journal); });
 }
 
 bool save_validator_state(const fs::path& path, uint64_t height, const Accounts& accounts, StateTree& state) {
-    auto text = boost::json::serialize(write_accounts(accounts)) + '\n';
     // A zero byte distinguishes the snapshot from the old RLP batch journal.
-    auto offset = text.size();
-    text.resize(offset + 9);
-    boost::endian::store_little_u64(reinterpret_cast<unsigned char*>(text.data()) + offset + 1, height);
-    return publish(path, text, state.snapshot()) == PublishResult::synced;
+    unsigned char header[9]{};
+    boost::endian::store_little_u64(header + 1, height);
+    return publish(path, [&](int fd) { return write_accounts(fd, accounts) && write_all(fd, Bytes(header)); },
+                   [&](int fd) { return write_all(fd, state.snapshot()); }) == PublishResult::synced;
 }
 
 static std::optional<Accounts> snapshot(std::istream& file) {
