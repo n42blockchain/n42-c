@@ -517,16 +517,17 @@ int main(int, char** argv) {
         unsigned bodies_requested = 0;
         source.lookup = [&](uint64_t, const Hash*) { ++bodies_requested; return Data{}; };
         auto serving = std::async(std::launch::async, [&] {
-            if (!source.noise(caller.public_key(), receiver, true) || !source.subscribe(1)) return false;
+            if (!source.noise(caller.public_key(), receiver, true) || !source.subscribe(1, false, chain)) return false;
             if (!source.next_publication(zero.hash)) return false;
-            for (Bytes block : {Bytes{}, Bytes(*lost), Bytes(changed), Bytes(last)})
+            const Data unreadable{0xc1, 0xc0};
+            for (Bytes block : {Bytes{}, Bytes(*lost), Bytes(changed), Bytes(last), Bytes(unreadable)})
                 if (!source.publish_vote(Data{1}, false, block)) return false;
             return source.next_publication(zero.hash).has_value();
         });
-        CHECK(target.noise(receiver.public_key(), caller) && target.subscribe(1));
+        CHECK(target.noise(receiver.public_key(), caller) && target.subscribe(1, false, chain));
         CHECK(target.publish_vote(Data{1}));
-        // Missing, stale and changed headers require lookup. Only the exact header skips it.
-        for (unsigned i = 0; i < 4; ++i) {
+        // Missing, stale and changed headers require lookup. An unreadable push leaves the exact header in place.
+        for (unsigned i = 0; i < 5; ++i) {
             CHECK(target.next_publication(zero.hash));
             CHECK(target.proposal_block(3 + 2 * i, block_header(last)->hash) == only_header(last));
         }

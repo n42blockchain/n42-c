@@ -254,7 +254,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         auto& peer = connection.peer;
         peer.header_vote = header_vote;
         auto height = peer_status(peer, hash, committed, true);
-        if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5, !follow)) return false;
+        if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5, !follow, local.chain_id)) return false;
         connection.height = *height;
         return true;
     };

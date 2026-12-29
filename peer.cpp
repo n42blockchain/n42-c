@@ -1159,7 +1159,7 @@ bool PeerSocket::send_gossip(Bytes rpc) {
     return PeerStream(*this, gossip_out).write(frame);
 }
 
-bool PeerSocket::subscribe(uint32_t stream, bool enable_transactions) {
+bool PeerSocket::subscribe(uint32_t stream, bool enable_transactions, uint64_t chain) {
     if (!gossip_genesis || gossip_out || !(stream & 1)) return false;
     PeerStream opened(*this, stream);
     if (!opened.negotiate("/meshsub/1.2.0")) return false;
@@ -1167,7 +1167,7 @@ bool PeerSocket::subscribe(uint32_t stream, bool enable_transactions) {
     timeval limit{0, 20000};
     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit)) return false;
     const auto* enabled = std::getenv("N42_PUSH_HEADER");
-    push_headers = enabled && std::string_view(enabled) == "1";
+    push_headers = chain == 1220 && enabled && std::string_view(enabled) == "1";
     transactions = enable_transactions;
     gossip_out = stream;
     gossip_writer().credit = opened.credit; // With what the peer granted when it took the stream.
@@ -1606,7 +1606,9 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
         }
         if (header_vote && push_headers && std::ranges::equal(topic, header_topic)) {
             if (!packet.empty() && packet.size() <= 8192) {
-                pushed_hash = keccak(packet);
+                auto header = decode_header(packet);
+                if (!header) continue;
+                pushed_hash = header->hash;
                 pushed = list(packet);
             }
             continue;
