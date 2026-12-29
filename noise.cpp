@@ -280,9 +280,13 @@ bool PeerSocket::receive(std::span<unsigned char> bytes) {
             auto packet = read_packet();
             if (packet.empty()) return false;
             const auto start = reading ? round_ns() : 0;
-            pending = crypt(false, receiving, received++, {}, packet);
+            try {
+                pending = crypt(false, receiving, received++, {}, packet);
+            } catch (const std::runtime_error&) {
+                pending.clear();
+            }
             if (reading) reading->decrypt += round_ns() - start;
-            if (pending.empty()) return false;
+            if (pending.empty()) return drop("record");
             offset = 0;
         }
         auto n = std::min(bytes.size(), pending.size() - offset);

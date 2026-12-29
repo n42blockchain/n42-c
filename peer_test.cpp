@@ -95,6 +95,45 @@ static bool inbound(bool wrong_pin, bool shared) {
     return remote && ok != wrong_pin;
 }
 
+// A record that fails its check ends only its own connection.
+static bool bad_record() {
+    int fd[2][2];
+    n42::NoiseIdentity caller, receiver;
+    Hash genesis{42};
+    std::unique_ptr<n42::PeerSocket> ends[2][2];
+    for (int link : {0, 1}) {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd[link])) return false;
+        auto connect = [&](int side) {
+            timeval timeout{2, 0};
+            setsockopt(fd[link][side], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+            auto& peer = ends[link][side] = std::make_unique<n42::PeerSocket>(fd[link][side], genesis);
+            return peer->noise(side ? caller.public_key() : receiver.public_key(), side ? receiver : caller, side) &&
+                   n42::peer_status(*peer, genesis, 1, true) == 1u && peer->subscribe(5);
+        };
+        auto accepted = std::async(std::launch::async, connect, 1);
+        const bool ok = connect(0);
+        if (!accepted.get() || !ok) return false;
+    }
+    const std::reference_wrapper<n42::PeerSocket> peers[]{*ends[0][0], *ends[1][0]};
+    auto turn = [&] {
+        peers[0].get().deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        return n42::PeerSocket::next_from(peers, genesis, {});
+    };
+    while (turn()) {}
+    Data wrong(22, 7), cut{0, 3, 1, 2, 3}; // Their lengths are 20 and 3 bytes.
+    wrong[0] = 0;
+    wrong[1] = 20;
+    bool ok = !peers[0].get().disconnected && !peers[1].get().disconnected &&
+              send(fd[0][1], wrong.data(), wrong.size(), 0) == ssize_t(wrong.size());
+    turn();
+    ok = ok && peers[0].get().disconnected && !peers[1].get().disconnected;
+    ok = ok && send(fd[1][1], cut.data(), cut.size(), 0) == ssize_t(cut.size());
+    turn();
+    ok = ok && peers[1].get().disconnected;
+    for (auto& link : fd) for (int end : link) close(end);
+    return ok;
+}
+
 static bool transactions() {
     using namespace n42;
     std::vector<Data> batch{{2, 0xc0}, {0xc1, 1}};
@@ -119,7 +158,7 @@ int main(int argc, char** argv) {
     if (n42::decode_consensus_gossip(n42::encode_consensus_gossip(message)) != message) return 1;
     message.push_back(1);
     if (!n42::encode_consensus_gossip(message).empty()) return 1;
-    if (!transactions() || !early_reply()) return 1;
+    if (!transactions() || !early_reply() || !bad_record()) return 1;
     for (bool shared : {false, true}) if (!inbound(false, shared) || !inbound(true, shared)) return 1;
     if (argc != 2) return 1;
     std::ifstream input(argv[1]);
