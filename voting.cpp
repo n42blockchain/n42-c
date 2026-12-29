@@ -455,6 +455,25 @@ void RoundOne::ReplayCheck::pin(const RoundOne& voter) {
     };
 }
 
+// Feed leaders store compact references in both files. Pin them under the publication lock.
+void RoundOne::ReplayCheck::pin_tip(const RoundOne& voter, uint64_t height) {
+    pin(voter);
+    auto read = [](const auto& path) {
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        const auto n = static_cast<size_t>(file.tellg());
+        if (!n || n > 4096) return Data{};
+        Data bytes(n);
+        file.seekg(0);
+        if (!file.read(reinterpret_cast<char*>(bytes.data()), n) || file.peek() != EOF || file.bad()) return Data{};
+        return bytes;
+    };
+    auto record = journal(voter, 0), decision = decision_path(voter, height);
+    current = [=, same = std::move(current), a = read(record), b = read(decision)] {
+        DirectoryLock guard(record.parent_path());
+        return !a.empty() && !b.empty() && guard.acquire() && same() && read(record) == a && read(decision) == b;
+    };
+}
+
 bool RoundOne::ReplayCheck::matches(uint64_t round, const Hash& requested, Bytes candidate) const {
     return view == round && requested == hash && body && std::ranges::equal(*body, candidate);
 }
@@ -846,7 +865,13 @@ bool RoundOne::decide(Bytes commit_qc, std::span<const Data> keys, ReplayCheck* 
     if (!record || !record->lock || !paired(*this, record->lock_qc, commit_qc, keys)) return false;
     auto h = block_header(record->block);
     if (!h || h->hash != record->lock->block || !h->number) return false;
-    return publish(*this, *record, *h, commit_qc, keys);
+    if (!publish(*this, *record, *h, commit_qc, keys)) return false;
+    if (check && bodies) {
+        check->pin_tip(*this, h->number);
+        check->commit.assign(commit_qc.begin(), commit_qc.end());
+        check->import = {};
+    }
+    return true;
 }
 
 std::optional<Certificate> RoundOne::recover(std::span<const Data> keys) const {

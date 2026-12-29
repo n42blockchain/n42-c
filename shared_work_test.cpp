@@ -241,6 +241,14 @@ int main(int, char** argv) {
         if (trusting.enter_commit(view, commit, *a) != view + 1) return false;
         if (plain.enter_commit(view, commit, *a) != view + 1 || shared.enter_commit(view, commit, *a) != view + 1) return false;
         if (checked.current()) return false; // New tip.
+        const auto height = block_header(*a)->number;
+        checked.pin_tip(shared_seat, height);
+        if (!checked.current()) return false;
+        const auto decision = shared_seat.directory / ("decision-" + std::to_string(height));
+        auto size = fs::file_size(decision);
+        std::ofstream(decision, std::ios::app).put('x');
+        if (checked.current()) return false;
+        fs::resize_file(decision, size);
         proof = commit;
         last = *a;
         ++view;

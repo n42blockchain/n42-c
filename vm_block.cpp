@@ -634,6 +634,17 @@ std::shared_ptr<const Data> ProfileVoter::replay_body(Bytes block) const {
 
 std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, ReplayBlocks& blocks,
     std::optional<Hash>& anchor, Data* proof, uint64_t* persisted_view, Data* high) const {
+    if (tip_check && !persisted_view && !round_check.expired() && cached && cached->block == tip_check->hash &&
+        tip_check->current()) {
+        vm.accounts = cached->accounts.fork();
+        vm.state = cached->tree.fork();
+        anchor = cached->block;
+        blocks.push_back(tip_check->body);
+        if (proof) *proof = tip_check->commit;
+        if (high) high->clear();
+        if (round_timing()) node_log() << "RoundTiming history reused view=" << tip_check->view << '\n';
+        return decode_qc(tip_check->commit);
+    }
     voter.import_block = [&](Bytes raw) -> std::optional<Hash> {
         auto h = block_header(raw);
         if (!h) return {};
@@ -2495,8 +2506,10 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<con
         const auto* enabled = std::getenv("N42_REUSE_REPLAY");
         if (enabled && std::string_view(enabled) == "1") check = std::make_shared<RoundCheck>();
     }
+    if (tip_check && (!check || tip_check->view + 1 != current)) tip_check.reset();
     if (check) round_check = check;
     auto proposal = lead_peers(peers, current, now, pending, sign, push_stream);
+    tip_check.reset();
     if (check) round_check.reset();
     if (!proposal) return {};
     struct Reset {
@@ -2516,7 +2529,9 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<con
     auto commit = commit_peers(peers, result->packet, proposal->block, current, sign);
     if (check) round_check.reset();
     if (!commit) return {};
-    return collect_phase(peers, commit->vote, proposal->block, finalized, check.get());
+    auto decision = collect_phase(peers, commit->vote, proposal->block, finalized, check.get());
+    if (decision && check && !check->commit.empty()) tip_check.emplace(std::move(*check));
+    return decision;
 }
 
 std::optional<uint64_t> ProfileVoter::adopt_timeout(uint64_t current, Bytes tc,

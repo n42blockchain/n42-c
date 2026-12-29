@@ -34,10 +34,11 @@ struct RoundOne {
         uint64_t view{};
         codec::Hash hash{};
         std::shared_ptr<const codec::Data> body;
-        codec::Data prepare;
+        codec::Data prepare, commit;
         decltype(import_block) import;
         std::function<bool()> current;
         void pin(const RoundOne& voter);
+        void pin_tip(const RoundOne& voter, uint64_t height);
         bool matches(uint64_t round, const codec::Hash& requested, codec::Bytes candidate) const;
     };
 
