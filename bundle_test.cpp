@@ -286,7 +286,8 @@ int main(int argc, char** argv) {
     auto voter = follower;
     voter.voter_key = unhex(genesis.at("config").at("hotstuff").at("validators").at(0).at("blsKey").as_string());
     CHECK(!voter.height() && !ProfileVoter(voter, genesis).recover() && !voter.initialize({}) && !follower.initialize({}));
-    {
+    // The first answer is cut after two blocks, the least that brings one forward. The next question gets the rest.
+    for (uint64_t start : {7, 8}) {
         int link[2];
         CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
         PeerSocket peer(link[0], follower.genesis), remote(link[1]);
@@ -307,7 +308,7 @@ int main(int argc, char** argv) {
             return send(4, data);
         };
         Data bodies, answer{0}, message(37);
-        for (uint64_t n = 7; n <= 11; ++n) {
+        for (uint64_t n = start; n <= 11; ++n) {
             bodies.push_back(0);
             append(bodies, Bytes(follower.genesis).first(4));
             chunk(bodies, block(n));
@@ -322,11 +323,15 @@ int main(int argc, char** argv) {
         uint32_t id = 5;
         bool sent = false, caught = false;
         std::jthread serving([&] { sent = reply(7, "/rpc/bodies_by_range/1/ssz_snappy", bodies) && reply(9, "/rpc/view_cert/1/ssz_snappy", answer); });
-        caught = ProfileVoter(follower, genesis).catch_up(peer, id, 11);
+        ProfileVoter reader(follower, genesis);
+        if (start == 7) reader.range_limit = 1;
+        bool failed = false;
+        caught = reader.catch_up(peer, id, 11, &failed);
         if (!caught) shutdown(link[0], SHUT_RDWR);
         serving.join();
         for (int fd : link) close(fd);
-        CHECK(caught && sent);
+        if (start == 7) CHECK(!caught && !failed && !peer.disconnected && follower.height() == 7);
+        else CHECK(caught && sent);
     }
     for (int again = 0; again < 2; ++again) {
         const auto tip = ProfileVoter(follower, genesis).recover();

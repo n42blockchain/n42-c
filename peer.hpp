@@ -246,7 +246,9 @@ public:
     bool identify();
     bool push_block(const codec::Hash& genesis, codec::Bytes block);
     codec::Data block_by_hash(const codec::Hash& genesis, const codec::Hash& hash);
-    bool request_range(uint64_t start, uint64_t count);
+    // After `until` no frame is awaited. The stream is reset, and the connection stays.
+    bool request_range(uint64_t start, uint64_t count, std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
+    void abandon();
     codec::Data read_body(const codec::Hash& genesis);
 };
 }

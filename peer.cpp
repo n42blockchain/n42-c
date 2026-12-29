@@ -497,7 +497,7 @@ bool PeerStream::next_frame(bool await_credit) {
                 ready = !left ? 0 : buffered ? 1 : poll(&input, 1, left);
             } while (ready < 0 && errno == EINTR);
             if (ready <= 0) {
-                silent = refused = send_header(socket, update, reset, id, 0);
+                abandon();
                 return false;
             }
         }
@@ -1679,7 +1679,12 @@ Data PeerStream::block_by_hash(const Hash& genesis, const Hash& hash) {
     return block;
 }
 
-bool PeerStream::request_range(uint64_t start, uint64_t count) {
+void PeerStream::abandon() {
+    silent = refused = send_header(socket, update, reset, id, 0);
+}
+
+bool PeerStream::request_range(uint64_t start, uint64_t count, PeerSocket::Clock::time_point until) {
+    deadline = until;
     if (!start || !count || count > 1024 || !negotiate("/rpc/bodies_by_range/1/ssz_snappy")) return false;
     codec::Data request(52);
     request[0] = 20;
