@@ -49,8 +49,8 @@
     bool compact{};
     CHECK(read_validator_state(seat.directory / "confirmed.chk", start, compact) && start == saved);
     // The same block with another certificate in its header.
-    auto with = [&](const Data& cert) {
-        Bytes bytes = candidate;
+    auto with = [&](const Data& cert, const Data* other = nullptr) {
+        Bytes bytes = other ? *other : candidate;
         auto body = take(bytes, true).value();
         auto header = take(body, true).value();
         std::array<Bytes, 24> fields;
@@ -166,6 +166,38 @@
         auto damaged = commits[length];
         std::ranges::copy(commits[length - 1].begin() + 48, commits[length - 1].begin() + 144, damaged.begin() + 48);
         CHECK(stands(commits[length]) && !stands(damaged) && !stands({}));
+    }
+    // The last blocks of a range may name an older ancestor or none. The last parent that is certified ends the step.
+    {
+        auto damaged = commits[1];
+        std::ranges::copy(commits[2].begin() + 48, commits[2].begin() + 144, damaged.begin() + 48);
+        struct Case { Data second, third; uint64_t height; };
+        const Case cases[]{{commits[1], commits[2], 2}, {commits[1], commits[1], 1}, {commits[1], {}, 1},
+                           {{}, {}, 0}, {damaged, {}, 0}, {commits[1], damaged, 1}};
+        for (const auto& [second, third, height] : cases) {
+            auto one = seat;
+            one.directory = dir / "range-end";
+            fs::remove_all(one.directory);
+            CHECK(fs::create_directory(one.directory) && one.initialize({}));
+            int link[2];
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+            PeerSocket peer(link[0], zero.hash), remote(link[1]);
+            Data bodies, answer{0}, message(37);
+            for (const auto& block : {blocks[1], with(second, &blocks[2]), with(third, &blocks[3])}) {
+                bodies.push_back(0);
+                append(bodies, Bytes(zero.hash).first(4));
+                chunk(bodies, block);
+            }
+            message[0] = 2; // The peer is at another block by now.
+            message[33] = commits[4].size();
+            append(message, commits[4]);
+            chunk(answer, message);
+            for (const auto& [id, method, data] : {std::tuple{7, "/rpc/bodies_by_range/1/ssz_snappy", bodies}, {9, "/rpc/view_cert/1/ssz_snappy", answer}})
+                CHECK(remote.send_all(frame(id, 2, hello)) && remote.send_all(frame(id, 0, line(method))) && remote.send_all(frame(id, 4, data)));
+            uint32_t id = 5;
+            CHECK(!ProfileVoter(one, chain).catch_up(peer, id, 3) && !peer.disconnected);
+            if (one.height() != height) return std::cerr << "a range ends at " << *one.height() << ", not " << height << '\n', 1;
+        }
     }
 #include "state_save_test.hpp"
     secret = secrets[2];

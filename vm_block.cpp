@@ -2281,12 +2281,17 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     auto cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
     auto last = block_header(blocks.back());
     if (!last || !cert || cert->block != last->hash) {
-        // The peer may have moved on during the download. Use its last embedded parent proof.
-        if (!last || count < 2 || !last->qc || last->qc->block != last->parent || last->extra.size() < 108) return false;
-        proof.assign(last->extra.begin() + 12, last->extra.end() - 96);
-        cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
-        blocks.pop_back();
-        last = block_header(blocks.back());
+        // The peer may have moved on during the download. Use the last embedded parent proof. A header may lawfully
+        // name an older ancestor or none, and then the one before it decides.
+        for (cert.reset(); !cert && last && blocks.size() > prefix + 1;) {
+            const auto child = std::move(*last);
+            blocks.pop_back();
+            last = block_header(blocks.back());
+            if (!child.qc || child.qc->block != child.parent || child.extra.size() < 108) continue;
+            proof.assign(child.extra.begin() + 12, child.extra.end() - 96);
+            cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
+            if (!cert) return false;
+        }
     }
     if (!cert || !last || cert->block != last->hash || cert->view < last->view) return false;
     Confirmed confirmed;
