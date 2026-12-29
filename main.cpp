@@ -196,7 +196,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         node_log() << "This seat votes WITHOUT executing blocks. It trusts the results of the leader.\n";
     } else if (local.bodies) voter.share_executions(threads, frames);
     // Both need shared executions, which only test chains allow.
-    if (local.bodies && options < argc && std::string_view(argv[options]) == "--feed") {
+    const bool feeding = local.bodies && options < argc && std::string_view(argv[options]) == "--feed";
+    if (feeding) {
         uint16_t door{};
         size_t limit{};
         if (options + 2 >= argc || !number(argv[options + 1], door) || !number(argv[options + 2], limit) || !limit) return 1;
@@ -420,9 +421,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         }
         return added;
     };
-    // A fresh voter can spend the entire first view on its first ready link.
+    // A fresh voter or restarted feed leader can spend the first view on too few links.
     // Allow one dial retry before starting with a partial set of peers.
-    if (retry && fresh) {
+    if (retry && (fresh || (feeding && local.chain_id == 1220))) {
         auto until = steady_clock::now() + seconds(4);
         while (!stopping && steady_clock::now() < until) {
             refresh();
