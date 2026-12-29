@@ -117,7 +117,8 @@ bool send_header(PeerSocket& socket, unsigned char kind, unsigned char flags, ui
 }
 
 bool PeerStream::write(Bytes bytes, bool finish) {
-    if (!id) return socket.send_all(bytes) && (!finish || !shutdown(socket.fd, SHUT_WR));
+    // A fast peer may have closed after queuing its reply. Still read and verify it.
+    if (!id) return socket.send_all(bytes) && (!finish || !shutdown(socket.fd, SHUT_WR) || errno == ENOTCONN);
     do {
         if (!credit && !bytes.empty() && !next_frame(true)) return false;
         auto part = bytes.first(std::min<size_t>({credit, bytes.size(), 256 << 10}));
