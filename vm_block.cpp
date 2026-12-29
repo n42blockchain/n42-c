@@ -269,6 +269,7 @@ struct ProfileVoter::Executions {
         count.blocks += executed;
         one->fingerprint = fingerprint(*one->bytes);
         one->accounts.freeze();
+        one->state.freeze();
         if (kept.size() == most) kept.erase(kept.begin());
         kept.push_back(one);
     }

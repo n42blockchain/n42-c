@@ -19,7 +19,9 @@ class StateTree {
     // Each set bit in next % capacity names one completed subtree of the open twig.
     using Frontier = std::array<codec::Hash, std::countr_zero(capacity)>;
     Frontier frontier{};
-    SplitMap<codec::Hash, size_t> active;
+    using Slots = SplitMap<codec::Hash, size_t>;
+    Slots active;
+    std::shared_ptr<const Layer<Slots>> below; // Of a fork.
     const StateTree* base{};
     size_t next = 0, proven = 0; // The nodes of a fork begin at this slot, those before are in its base.
     // Validators retain the hashes needed to prove live slots in a compact snapshot.
@@ -38,6 +40,8 @@ public:
     StateTree() = default;
     explicit StateTree(bool track) { if (track) proof.emplace(); }
     StateTree fork() const &;
+    // Ends the block of a fork. Copies then share its slots and hold only what they change themselves.
+    void freeze();
     void commit_to(StateTree& target, unsigned threads = 1);
     codec::Data snapshot();
     // A copy whose snapshot() may run on another thread. shorten() then takes over the list that it left.

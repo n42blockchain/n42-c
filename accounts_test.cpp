@@ -96,11 +96,13 @@ int main(int argc, char** argv) {
         auto tree = saved.fork();
         tree.apply_ordered(ordered_changes(base, first, 4), 4);
         first.freeze();
+        tree.freeze();
         auto second = first;
         auto next = tree;
         for (size_t i = 0; i < 300; ++i) second[address(i * 11)] = {};
         next.apply_ordered(ordered_changes(first, second, 4), 4);
         second.freeze();
+        next.freeze();
         Accounts merged[2]{base, base};
         StateTree trees[2]{saved, saved};
         for (unsigned i = 0; i < 2; ++i) {

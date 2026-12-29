@@ -2,8 +2,10 @@
 #include <array>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace n42 {
 // A std::map in 256 parts by the first byte of the key, so iteration keeps the order of the keys.
@@ -109,5 +111,32 @@ public:
     }
     size_t erase(const Key& key) { return parts[key.front()].erase(key); }
     void erase_if(const auto& gone) { for (auto& part : parts) std::erase_if(part, gone); }
+};
+
+// What one undecided block changed. The forks after it read through it and never change it.
+template<class Map>
+struct Layer {
+    Map entries;
+    mutable std::shared_ptr<const Layer> below;
+    mutable bool committed = false; // The base has it too.
+
+    // Null when no layer has the key.
+    static const typename Map::Part::value_type* find(const Layer* layer, const auto& key) {
+        for (; layer; layer = layer->below.get()) {
+            const auto& part = layer->entries.part(key.front());
+            if (const auto it = part.find(key); it != part.end()) return &*it;
+        }
+        return nullptr;
+    }
+    // Those that the base lacks, the oldest first.
+    static std::vector<const Layer*> line(const Layer* layer) {
+        std::vector<const Layer*> all;
+        for (; layer && !layer->committed; layer = layer->below.get()) all.insert(all.begin(), layer);
+        return all;
+    }
+    void commit() const {
+        committed = true;
+        below.reset();
+    }
 };
 }

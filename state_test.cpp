@@ -110,13 +110,18 @@ static bool snapshots() {
 }
 
 // A branch that goes on while its older batches are committed adds each leaf once.
-static bool long_branch() {
+static bool long_branch(bool frozen) {
     StateTree straight(true), saved(true);
     StateTree::Batch live;
     auto tip = saved.fork();
     for (uint64_t round = 0; round < 12; ++round) {
         StateTree::Batch batch;
         for (uint64_t i = 0; i < 500; ++i) live[key(i * (round + 1))] = batch[key(i * (round + 1))] = little(round);
+        for (uint64_t i = round; i < 200; i += 7) {
+            batch[key(i)] = std::nullopt;
+            live.erase(key(i));
+        }
+        if (frozen) tip.freeze();
         auto next = tip;
         if (round) tip.commit_to(saved); // While the batch after it runs.
         next.apply(batch);
@@ -219,7 +224,7 @@ static bool lending() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 || !reversible_batches() || !threads() || !long_branch() || !snapshots() || !lending()) return 1;
+    if (argc != 2 || !reversible_batches() || !threads() || !long_branch(false) || !long_branch(true) || !snapshots() || !lending()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;

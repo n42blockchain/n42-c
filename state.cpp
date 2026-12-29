@@ -84,6 +84,12 @@ StateTree StateTree::fork() const & {
     return result;
 }
 
+void StateTree::freeze() {
+    version.reset();
+    if (base && !active.empty())
+        below = std::make_shared<const Layer<Slots>>(Layer<Slots>{std::exchange(active, {}), std::move(below)});
+}
+
 // A branch goes on from states that are committed one after another. A fork adds only leaves, one for each slot.
 void StateTree::drop_committed(const StateTree& target) {
     if (!proof || target.next <= proven) return;
@@ -97,15 +103,21 @@ void StateTree::commit_to(StateTree& target, unsigned threads) {
     target.frontier = frontier;
     target.next = next;
     target.version.reset();
+    const auto line = Layer<Slots>::line(below.get());
     in_parallel(256, 1, threads, [&](size_t i, size_t) {
         auto& to = target.active.part(i);
-        auto hint = to.begin();
-        for (const auto& [key, slot] : active.part(i)) {
-            if (hint != to.end() && hint->first == key && slot != SIZE_MAX) (hint++)->second = slot;
-            else if (slot != SIZE_MAX) hint = std::next(to.insert_or_assign(hint, key, slot));
-            else if (auto old = to.find(key); old != to.end()) hint = to.erase(old);
-        }
+        auto merge = [&](const Slots& from) {
+            auto hint = to.begin();
+            for (const auto& [key, slot] : from.part(i)) {
+                if (hint != to.end() && hint->first == key && slot != SIZE_MAX) (hint++)->second = slot;
+                else if (slot != SIZE_MAX) hint = std::next(to.insert_or_assign(hint, key, slot));
+                else if (auto old = to.find(key); old != to.end()) hint = to.erase(old);
+            }
+        };
+        for (const auto* layer : line) merge(layer->entries);
+        merge(active);
     });
+    if (base == &target && !line.empty()) line.back()->commit();
     if (proof) target.proof->insert(target.proof->end(), proof->begin(), proof->end());
 }
 
@@ -156,6 +168,7 @@ void StateTree::write(const auto& batch, Undo* undo, unsigned threads) {
         const auto& known = active.part(i);
         for (auto& [key, value, slot, leaf] : parts[i]) {
             if (auto old = known.find(*key); old != known.end()) slot = old->second;
+            else if (const auto* found = Layer<Slots>::find(below.get(), *key)) slot = found->second;
             else if (base)
                 if (auto saved = base->active.find(*key); saved != base->active.end()) slot = saved->second;
             if (!*value) continue;

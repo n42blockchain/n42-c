@@ -81,11 +81,10 @@ std::vector<Account*> Accounts::load(const std::vector<Address>& keys, unsigned 
 }
 
 void Accounts::commit_to(Accounts& target, unsigned threads) {
-    std::vector<const Layer*> line;
-    for (auto* layer = below.get(); layer && !layer->committed; layer = layer->below.get()) line.push_back(layer);
+    const auto line = Layer::line(below.get());
     in_parallel(256, 1, threads, [&](size_t i, size_t) {
         auto& to = target.entries.part(i);
-        for (const auto* layer : line | std::views::reverse) {
+        for (const auto* layer : line) {
             auto hint = to.begin();
             for (const auto& [key, value] : layer->entries.part(i)) {
                 if (hint != to.end() && hint->first == key) (hint++)->second = value;
@@ -94,9 +93,7 @@ void Accounts::commit_to(Accounts& target, unsigned threads) {
         }
         for (auto& [key, value] : entries.part(i)) to.insert_or_assign(key, std::move(value));
     });
-    if (base != &target.entries || line.empty()) return;
-    line.front()->committed = true;
-    line.front()->below.reset();
+    if (base == &target.entries && !line.empty()) line.back()->commit();
 }
 
 StateTree::Leaves ordered_changes(const Accounts& before, const Accounts& after, unsigned threads) {

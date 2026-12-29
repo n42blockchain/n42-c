@@ -68,12 +68,7 @@ class Accounts {
 public:
     using Map = SplitMap<Address, Account>;
 private:
-    // What one undecided block loaded or changed. The forks after it read through it and never change it.
-    struct Layer {
-        Map entries;
-        mutable std::shared_ptr<const Layer> below;
-        mutable bool committed = false; // The base has it too.
-    };
+    using Layer = n42::Layer<Map>; // Also what the block only loaded.
     mutable Map entries;
     std::shared_ptr<const Layer> below;
     const Map* base{};
@@ -81,8 +76,7 @@ private:
     std::vector<const Undo*> undone;
 
     const Account* saved(const Address& key) const {
-        for (auto* layer = below.get(); layer; layer = layer->below.get())
-            if (const auto it = layer->entries.find(key); it != layer->entries.end()) return &it->second;
+        if (const auto* found = Layer::find(below.get(), key)) return &found->second;
         const auto it = base->find(key);
         return it == base->end() ? nullptr : &it->second;
     }
