@@ -49,6 +49,20 @@ static bool exchange(const Hash& genesis, uint64_t height, const Data& request,
     return ok && result == expected;
 }
 
+static bool early_reply() {
+    int fd[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return false;
+    n42::PeerSocket socket(fd[0]);
+    n42::PeerStream stream(socket);
+    unsigned char byte;
+    bool ok = stream.write(Data{1}) && recv(fd[1], &byte, 1, 0) == 1 && byte == 1 &&
+              send(fd[1], "x", 1, MSG_NOSIGNAL) == 1;
+    close(fd[1]); // The reply is queued before the client finishes its write.
+    ok = ok && stream.write({}, true) && stream.read({&byte, 1}) && byte == 'x' && stream.finished();
+    close(fd[0]);
+    return ok;
+}
+
 static bool inbound(bool wrong_pin, bool shared) {
     int fd[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return false;
@@ -105,7 +119,7 @@ int main(int argc, char** argv) {
     if (n42::decode_consensus_gossip(n42::encode_consensus_gossip(message)) != message) return 1;
     message.push_back(1);
     if (!n42::encode_consensus_gossip(message).empty()) return 1;
-    if (!transactions()) return 1;
+    if (!transactions() || !early_reply()) return 1;
     for (bool shared : {false, true}) if (!inbound(false, shared) || !inbound(true, shared)) return 1;
     if (argc != 2) return 1;
     std::ifstream input(argv[1]);

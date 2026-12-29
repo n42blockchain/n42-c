@@ -43,6 +43,11 @@ static Data body(const Header& h, std::span<const Data> raw, std::span<const Rew
     return list(block);
 }
 
+static bool finish_reply(int fd) {
+    // After reading the full reply the peer can close before our half-close on macOS.
+    return !shutdown(fd, SHUT_WR) || errno == ENOTCONN;
+}
+
 static bool serve(int fd, std::string_view protocol, Bytes reply, bool resumed = false) {
     for (auto line : {std::string_view("/multistream/1.0.0\n"), protocol}) {
         Data expected{static_cast<unsigned char>(line.size())};
@@ -62,7 +67,7 @@ static bool serve(int fd, std::string_view protocol, Bytes reply, bool resumed =
     // n42-ra's masked CRC for (start, count) = (1, 7) or (7, 1), step 1.
     if (protocol.starts_with("/rpc/bodies") && (request[0] != 52 ||
         Data(request.begin() + 15, request.begin() + 19) != unhex(resumed ? "0x9b3c46f3" : "0xbd9137df"))) return false;
-    return send(fd, reply.data(), reply.size(), MSG_NOSIGNAL) == ssize_t(reply.size()) && !shutdown(fd, SHUT_WR);
+    return send(fd, reply.data(), reply.size(), MSG_NOSIGNAL) == ssize_t(reply.size()) && finish_reply(fd);
 }
 
 static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset, bool noise,
@@ -114,7 +119,7 @@ static bool multiplex(int fd, Bytes status, Bytes first, Bytes last, bool reset,
         Hash ephemeral;
         // A bogus responder message must stop the handshake before yamux.
         return recv(fd, ephemeral.data(), 32, MSG_WAITALL) == 32 && ephemeral != Hash{} &&
-               send_bytes(Data{0, 128}) && send_bytes(Data(128)) && !shutdown(fd, SHUT_WR) &&
+               send_bytes(Data{0, 128}) && send_bytes(Data(128)) && finish_reply(fd) &&
                recv(fd, ephemeral.data(), 1, 0) == 0;
     }
     if (!select(0, "/yamux/1.0.0\n")) return false;
