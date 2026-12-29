@@ -850,6 +850,23 @@ int main(int, char** argv) {
             door->pace();
             CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(135));
             CHECK(recovered.parts.size() == 2 && recovered.hashes.size() == 64);
+            // Osaka can open a recipient with 21,000 gas. The next two frames must run in parallel.
+            auto osaka = genesis;
+            osaka.at("config").as_object()["amsterdamTime"] = 4102444800ULL;
+            CHECK(osaka.at("alloc").as_object().erase(hex(first)));
+            ReplayVM vm(osaka);
+            auto h = zero;
+            ++h.number;
+            h.time += 8;
+            const auto open = transaction(payers + 1, 0, first, 21'000);
+            auto warm = execute_block(vm.accounts, vm.state, h, chain, vm.forks, std::span(&open, 1), {});
+            CHECK(warm && warm->receipts.size() == 1 && warm->receipts.front().success);
+            ++h.number;
+            h.time += 8;
+            auto accounts = vm.accounts.fork();
+            auto payments = execute_block(accounts, vm.state, h, chain, vm.forks, recovered.raw, {}, nullptr, nullptr, nullptr, indexed, nullptr, 2);
+            CHECK(payments && payments->receipts.size() == full.size() && std::ranges::all_of(payments->receipts, &Receipt::success));
+            CHECK(payments->parallel_transfers);
             const auto parts = recovered.parts;
             auto hashes = recovered.hashes;
             door->give_back(std::move(recovered));

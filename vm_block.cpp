@@ -88,9 +88,9 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     }
     result.receipts.reserve(raw.size());
     TransferGas gas;
-    const bool parallel = !places.empty() && raw.size() >= 512 &&
+    result.parallel_transfers = !places.empty() && raw.size() >= 512 &&
         execute_transfers(staged, gas, h, senders, places, threads, result.receipts, rules.osaka);
-    if (!parallel) for (const auto& bytes : raw) {
+    if (!result.parallel_transfers) for (const auto& bytes : raw) {
         const auto* known = senders.empty() ? nullptr : &senders[&bytes - raw.data()];
         auto* const* place = places.empty() ? nullptr : &places[2 * (&bytes - raw.data())];
         auto receipt = known ? execute_transfer(staged, gas, h, *known, place ? place[0] : nullptr, place ? place[1] : nullptr, rules.osaka)

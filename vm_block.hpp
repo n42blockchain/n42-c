@@ -248,6 +248,7 @@ struct BlockResult {
     std::vector<Receipt> receipts;
     uint64_t used{};
     codec::Hash requests{};
+    bool parallel_transfers{};
 };
 
 // In offline replay, the next header commits this block's execution results. With `refused` the transactions that
