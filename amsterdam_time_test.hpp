@@ -147,6 +147,9 @@
             CHECK(log.str().find(text) != std::string::npos);
     }
 
+    // Its gas does not pay for the new account, so no code and no value moves.
+    const auto unpaid = transfer(fresh, 2, 21'000, 0, 1);
+
     // A node from the last slot before that time to the one after it.
     std::array<RoundOne, 2> seats;
     for (unsigned i = 0; i < seats.size(); ++i) {
@@ -191,7 +194,7 @@
                 CHECK(!other.reserve(lead.build_block(i, high, at, std::span(sent).first(2), sign, Batch::exact).value_or(Data{}), i, i, high, {}, time));
             }
             const auto rest = std::span(sent).subspan(i == 1 ? 0 : 1);
-            const auto chosen = i == 3 ? std::span<const Data>{} : rest.first(1);
+            const auto chosen = i == 3 ? std::span(&unpaid, 1) : rest.first(1);
             // At that time the builder leaves it out and drops it.
             const auto body = i == 2 ? lead.build_block(i, high, time, {}, sign, Batch::contract_pool) : lead.build_block(i, high, time, chosen, sign, Batch::exact);
             CHECK(body && *body == lead.build_block(i, high, time, chosen, sign, Batch::exact) && pending.size() == (i == 1 ? 3 : i == 2 ? 1 : 0));
@@ -277,6 +280,13 @@
         CHECK(second.at("logs").as_array().size() == 1);
         for (const auto& one : {first, second})
             CHECK(ask("debug_traceTransaction", "[" + boost::json::serialize(one.at("transactionHash")) + ",{\"tracer\":\"callTracer\"}]").at("result").at("gasUsed") == one.at("gasUsed"));
+        {
+            const auto told = receipt(unpaid);
+            CHECK(told.at("status") == "0x0" && told.at("logs").as_array().empty());
+            CHECK(ask("debug_traceTransaction", "[" + boost::json::serialize(told.at("transactionHash")) + ",{\"tracer\":\"callTracer\"}]").at("result") ==
+                  boost::json::value({{"type", "CALL"}, {"from", hex(sender)}, {"to", hex(fresh)}, {"value", "0x1"}, {"gas", "0x5208"},
+                                      {"gasUsed", "0x5208"}, {"input", "0x"}, {"error", "execution failed"}}));
+        }
         const auto payment = "{\"from\":\"" + hex(sender) + "\",\"to\":\"" + hex(fresh) + "\",\"value\":\"0x1\"}", call = "{\"to\":\"" + hex(telling) + "\"}";
         const auto burn = "{\"from\":\"" + hex(sender) + "\",\"to\":\"" + hex(burner) + "\"}";
         for (unsigned i = 1; i <= 3; ++i) {
