@@ -3,6 +3,7 @@
 #include "transfer.hpp"
 #include "voting.hpp"
 #include <chrono>
+#include <future>
 
 namespace n42 {
 class Feed;
@@ -140,6 +141,7 @@ public:
     struct LeaderProposal {
         codec::Data block;
         ConsensusResult round;
+        std::future<bool> syncing{};
     };
     struct Tick {
         std::optional<uint64_t> now; // With nullopt, wait for a leader slot or sample time at receipt.
@@ -235,7 +237,8 @@ private:
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const;
     std::optional<codec::Data> build_block(uint64_t current, codec::Bytes commit_qc, std::optional<uint64_t> slot_time,
         std::span<const codec::Data> transactions, const std::function<codec::Data(codec::Bytes)>& sign,
-        Batch batch, codec::Data* tip_qc, std::span<const std::reference_wrapper<PeerSocket>> peers = {}) const;
+        Batch batch, codec::Data* tip_qc, std::span<const std::reference_wrapper<PeerSocket>> peers = {},
+        std::future<bool>* syncing = nullptr) const;
 };
 
 struct BlockResult {

@@ -728,7 +728,10 @@ int main(int, char** argv) {
         CHECK(give(with_junk) && answers(40, 1) && give(next) && answers(2, 0));
         CHECK(give({transaction(3, 4, Address{66}, 300'000)}));
         auto feed_block = [&] { return voter.build_block(view, proof, now, {}, sign, ProfileVoter::Batch::contract_pool); };
+        // An invalid push stream stops the round before proposal. The sealed body is already durable on return.
+        CHECK(!voter.lead_peers({}, view, now, {}, sign, 2));
         const auto lost = feed_block();
+        CHECK(lost && fs::exists(root / "fed" / ("body-" + hex(keccak(*lost)).substr(2))));
         CHECK(lost && lost == plain.build_block(view, proof, now, list, sign, ProfileVoter::Batch::exact));
         CHECK(answers(1, 0));
         // That block found no votes, so the next one on its parent has the same transactions.

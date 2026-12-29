@@ -2008,7 +2008,7 @@ static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, 
 
 std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc, std::optional<uint64_t> slot_time,
     std::span<const Data> transactions, const std::function<Data(Bytes)>& sign, Batch batch, Data* tip_qc,
-    std::span<const std::reference_wrapper<PeerSocket>> peers) const {
+    std::span<const std::reference_wrapper<PeerSocket>> peers, std::future<bool>* syncing) const {
     auto index = leader(keys.size(), tenure, current);
     if (!sign || !current || current == UINT64_MAX || !index || keys[*index] != local.voter_key) return {};
     if (void_views && current <= void_views->through) return {};
@@ -2243,7 +2243,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             fed.reset();
             node_log() << "Pool block failed execution, proposing " << rest.size() << " of " << transactions.size()
                        << " transactions view=" << current << '\n';
-            return build_block(current, commit_qc, h.time, rest, sign, Batch::exact, tip_qc, peers);
+            return build_block(current, commit_qc, h.time, rest, sign, Batch::exact, tip_qc, peers, syncing);
         }
     }
     const auto sealing = encoding ? round_ns() : 0;
@@ -2257,11 +2257,16 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         node_log() << "RoundTiming proposal view=" << current << " bytes=" << block.size()
                    << " encode_seal_us=" << (end - encoding) / 1000 << " seal_us=" << (sealed_at - sealing) / 1000 << '\n';
     }
+    // The worker owns the sealed bytes even if the proposal fails or times out.
+    std::shared_ptr<const Data> sealed_bytes;
+    if (syncing || (executions && done)) sealed_bytes = std::make_shared<const Data>(block);
+    if (syncing)
+        *syncing = std::async(std::launch::async, [voter = local, sealed_bytes] { return voter.sync_body(*sealed_bytes); });
     if (executions && done) {
         // The seal is no input of the execution.
         executions->borrow(cached ? cached->id : 0);
         auto sealed = block_header(block).value();
-        executions->keep(std::make_shared<Executions::One>(Executions::One{std::move(sealed), std::make_shared<const Data>(block),
+        executions->keep(std::make_shared<Executions::One>(Executions::One{std::move(sealed), sealed_bytes,
             std::move(build.vm->accounts), std::move(build.vm->state), std::move(done->receipts), std::move(after)}));
     }
     if (from_feed) {
@@ -2425,7 +2430,9 @@ std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint64_t current, std::optional<uint64_t> now,
     std::span<const Data> pending, const std::function<Data(Bytes)>& sign, uint32_t push_stream) const {
     Data justify;
-    auto block = build_block(current, {}, now, pending, sign, Batch::contract_pool, &justify, peers);
+    std::future<bool> syncing;
+    auto block = build_block(current, {}, now, pending, sign, Batch::contract_pool, &justify, peers,
+                             feed && local.chain_id == 1220 ? &syncing : nullptr);
     if (!block) return {};
     const auto at = now ? *now : wall_seconds();
     if (push_stream && !(push_stream & 1)) return {};
@@ -2433,7 +2440,7 @@ std::optional<ProfileVoter::LeaderProposal> ProfileVoter::lead_peers(
     if (!vote) return {};
     // Feed voters can still request the full block by hash.
     if (!now && !feed) PeerSocket::queue_push(peers, push_stream, local.genesis, *block);
-    return LeaderProposal{std::move(*block), std::move(*vote)};
+    return LeaderProposal{std::move(*block), std::move(*vote), std::move(syncing)};
 }
 
 std::optional<Data> ProfileVoter::lead_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
@@ -2454,18 +2461,12 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<con
         ~Reset() { enabled = false; }
     } reset{peers.front().get().parallel_bodies};
     reset.enabled = bool(feed);
-    // The proposal owns these bytes until the worker joins, including on timeout.
-    std::future<bool> syncing;
-    if (feed && local.chain_id == 1220)
-        syncing = std::async(std::launch::async, [this, block = Bytes(proposal->block)] {
-            return local.sync_body(block);
-        });
     auto result = collect_phase(peers, proposal->round.vote, proposal->block, finalized);
     // Only a same-view Prepared leaves the leader in this view.
     if (!result || result->view != current) return result;
-    if (syncing.valid()) {
+    if (proposal->syncing.valid()) {
         const auto start = round_timing() ? round_ns() : 0;
-        if (!syncing.get()) return {};
+        if (!proposal->syncing.get()) return {};
         if (start) node_log() << "RoundTiming body view=" << current << " wait_us=" << (round_ns() - start) / 1000 << '\n';
     }
     auto commit = commit_peers(peers, result->packet, proposal->block, current, sign);
