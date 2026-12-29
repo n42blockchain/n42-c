@@ -865,7 +865,20 @@ int main(int, char** argv) {
         // Another leader extends the decided third block. Only the fourth batch is still pending.
         auto other = plain.build_block(view, proof, now, {}, sign, ProfileVoter::Batch::exact);
         CHECK(other && decide(*other));
-        CHECK(same(feed_block(), fourth));
+        std::vector<Data> fifth;
+        for (unsigned char i = 10; i < senders; ++i) fifth.push_back(transaction(i, 8, Address{69}, 300'000));
+        CHECK(give(fifth) && answers(all, 0) && same(feed_block(), fourth));
+        // The batch after it runs, but another block and the child of that one are decided. Both batches come again.
+        for (unsigned i = 0; i < 2; ++i) {
+            now += 8 * !i;
+            view += !i;
+            other = plain.build_block(view, proof, now, {}, sign, ProfileVoter::Batch::exact);
+            CHECK(other && decide(*other));
+        }
+        for (const auto* list : {&fourth, &fifth}) {
+            const auto block = feed_block();
+            CHECK(same(block, *list) && decide(*block));
+        }
         close(fd);
         door.reset();
         voter.keep_history({}); // Writes what is left.
