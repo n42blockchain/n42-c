@@ -111,6 +111,13 @@ int main(int argc, char** argv) {
         many[i].logs[0].data.back() = i;
     }
     if (receipts_root(many, 4) != receipts_root(many)) return 1;
+    for (auto& receipt : many) receipt.logs.clear();
+    many[0].cumulative_gas = 128;
+    many[1].cumulative_gas = UINT64_MAX;
+    for (size_t count : {511, 512, 513, 4097}) {
+        auto block = std::span(many).first(count);
+        if (receipts_root(block, 4) != receipts_root(block)) return 1;
+    }
     std::cout << roots << " V2 roots and 2 transfer blooms\n";
     return roots != 10 || !checked_body;
 }
