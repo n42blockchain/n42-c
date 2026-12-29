@@ -132,8 +132,11 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
             return fail(*child, "state root mismatch");
         }
         if (journal) codec::append(*journal, encode_batch(writes));
-    } else if (threads > 1) state.apply_ordered(ordered_changes(accounts, staged, threads), threads);
-    else state.apply(changes(accounts, staged));
+    } else if (threads > 1) {
+        auto leaves = ordered_changes(accounts, staged, threads);
+        state.apply_ordered(leaves, threads);
+        in_parallel(leaves.size(), 1, threads, [&](size_t i, size_t) { StateTree::Leaves::value_type().swap(leaves[i]); });
+    } else state.apply(changes(accounts, staged));
     if (next) {
         next->state_root = state.root(threads);
         next->used = result.used;
