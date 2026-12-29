@@ -324,6 +324,23 @@ std::optional<Header> block_header(Bytes raw) {
     return decode_header(list(*header));
 }
 
+void RoundOne::remove_cut_saves() const {
+    DirectoryLock guard(directory);
+    if (!guard.acquire()) return;
+    std::error_code error;
+    std::vector<std::filesystem::path> cut;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+        const auto name = entry.path().filename().string();
+        const auto dot = name.rfind('.'); // mkstemp() put six letters or digits after it.
+        const auto of = name.substr(0, dot);
+        if ((of == "confirmed.chk" || of == "rpc-0.chk" || of == "rpc-1.chk") && name.size() == dot + 7 &&
+            std::all_of(name.begin() + dot + 1, name.end(), [](unsigned char c) { return std::isalnum(c); }) &&
+            entry.symlink_status(error).type() == std::filesystem::file_type::regular) cut.push_back(entry.path());
+    }
+    for (const auto& path : cut)
+        if (std::filesystem::remove(path, error)) node_log() << "Removed " << path.filename().string() << ", a state save that was cut short\n";
+}
+
 bool RoundOne::initialize(VoteWatermarks marks) const {
     DirectoryLock guard(directory);
     return !marks.committed && (voter_key.empty() || valid_bls_key(voter_key)) && guard.acquire() &&

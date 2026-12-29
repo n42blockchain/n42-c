@@ -49,6 +49,20 @@
         CHECK(!unsetenv("N42_TEST_HOLD_WRITE"));
         // A clean end waited for the whole file. After a kill the older one stands. Both lead to the same tip.
         CHECK(saved_in(file) == (killed ? 1 : 2) && parts(one) == killed);
+        if (killed) {
+            // A start removes that part and those of the RPC saves, and nothing else.
+            const std::vector<std::string> cut{"rpc-0.chk.aB3xYz", "rpc-1.chk.000000"}, kept{
+                "round1.aB3xYz", "decision-1.aB3xYz", "prepare-1.aB3xYz", "body-1.aB3xYz", "peer.chk.aB3xYz",
+                "confirmed.chk.aB3xY", "confirmed.chk.aB3xYz1", "confirmed.chk.aB3-Yz", "rpc-0.chk", "rpc-2.chk.aB3xYz"};
+            for (const auto& names : {cut, kept}) for (const auto& name : names) std::ofstream(one.directory / name).put('1');
+            fs::create_directory(one.directory / "confirmed.chk.folder");
+            const auto files = std::distance(fs::directory_iterator(one.directory), fs::directory_iterator());
+            one.remove_cut_saves();
+            CHECK(std::distance(fs::directory_iterator(one.directory), fs::directory_iterator()) == files - 3);
+            for (const auto& name : cut) CHECK(!fs::exists(one.directory / name));
+            for (const auto& name : kept) CHECK(fs::remove(one.directory / name));
+            CHECK(fs::remove(one.directory / "confirmed.chk.folder") && !parts(one) && saved_in(file) == 1);
+        }
         CHECK(fresh(one, 41, 41));
         CHECK(saved_in(file) == 41 && ProfileVoter(one, chain).recover()->block == hashes[41]);
     }

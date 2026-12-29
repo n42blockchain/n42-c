@@ -186,6 +186,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     NoiseIdentity sender = named ? NoiseIdentity(argv[options + 1]) : NoiseIdentity();
     if (named) node_log() << "Peer ID " << sender.peer_id() << '\n';
     if (fresh && !local.initialize({})) return 1;
+    local.remove_cut_saves();
     if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
     auto sign = [&](codec::Bytes message) {
         if (internal) {
