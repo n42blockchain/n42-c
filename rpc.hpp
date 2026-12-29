@@ -94,6 +94,7 @@ public:
     // it, several threads may call `answer`. Hold it to change the accounts or the pool and to call `add`.
     StateLock* lock{};
     std::atomic<bool> ready{true};
+    std::atomic<uint64_t> newest{}; // The height of the last block added, to read without the lock.
     uint64_t falcon_from = UINT64_MAX; // The first block that may have Falcon transactions.
     uint64_t amsterdam_from = 0; // The time of the first Amsterdam block of Profile 1. The slots tell which rules the next one has.
     uint64_t genesis_time = 0, interval = 0;

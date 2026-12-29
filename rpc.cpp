@@ -599,6 +599,7 @@ bool Rpc::add(RpcBlock block) {
     for (size_t i = 0; i < block.transactions.size(); ++i) places[keccak(block.transactions[i])] = {height, i};
     memory += footprint(block);
     blocks.push_back(std::move(block));
+    newest = height;
     if (blocks.size() > limits.states) {
         auto& old = blocks[blocks.size() - 1 - limits.states].undo;
         memory -= footprint(old);

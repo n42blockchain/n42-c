@@ -303,6 +303,21 @@ int main() {
     }
     // What a web page could send here without asking is refused, and nothing allows it to ask or to read.
     CHECK(status(post("", closing, "localhost", "GET")) == 405 && status(post("", closing, "localhost", "OPTIONS")) == 405);
+    {
+        limits.metrics = [] { return std::string("n42_view 7\n"); };
+        HttpServer measured([](std::string_view) { return std::string("[]"); }, 0, "127.0.0.1", limits);
+        auto get = [&](std::string_view target, std::string_view host = "localhost", std::string_view method = "GET") {
+            Client client(measured.port());
+            client.write(std::string(method) + ' ' + std::string(target) + " HTTP/1.1\r\nHost: " + std::string(host) + "\r\nConnection: close\r\n\r\n");
+            return client.read();
+        };
+        const auto text = get("/metrics");
+        CHECK(text.starts_with("HTTP/1.1 200 ") && text.ends_with("\r\n\r\nn42_view 7\n"));
+        CHECK(text.find("Content-Type: text/plain; version=0.0.4\r\n") != text.npos && text.find("Access-Control") == text.npos);
+        CHECK(get("/metrics", "example.org").starts_with("HTTP/1.1 403 ") && get("/").starts_with("HTTP/1.1 405 "));
+        CHECK(get("/metrics/").starts_with("HTTP/1.1 405 ") && get("/metrics", "localhost", "HEAD").starts_with("HTTP/1.1 405 "));
+        CHECK(ask("GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 405 ")); // Not given.
+    }
     CHECK(status(post("{}", "")) == 415 && status(post("{}", "Content-Type: text/plain\r\n")) == 415);
     CHECK(status(post("{}", "Content-Type: application/jsonx\r\n")) == 415);
     CHECK(status(post("{}", "Content-Type: Application/JSON; charset=utf-8\r\nConnection: close\r\n")) == 200);

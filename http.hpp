@@ -21,6 +21,8 @@ struct HttpLimits {
     std::vector<std::string> hosts{"localhost"};
     // With it, each request needs a token of the Engine API: JWT, HS256, issued within a minute of now.
     std::optional<std::array<unsigned char, 32>> secret;
+    // With it, GET /metrics gets this text. It is called on the thread of all connections, so it must not wait.
+    std::function<std::string()> metrics;
 };
 
 // One WebSocket connection. Its functions are not called at once, but from several threads.

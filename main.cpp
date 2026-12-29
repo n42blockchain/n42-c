@@ -270,6 +270,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     StateLock* relay_lock = nullptr;
     std::deque<codec::Hash> submitted;
     std::deque<std::pair<codec::Hash, uint64_t>> retries;
+    std::atomic<uint64_t> shown_view = 0, shown_peers = 0; // For the metrics.
     std::optional<HttpServer> server;
     if (port) {
         auto& rpc = voter.enable_rpc(limits, [&] { server.reset(); relay_lock = nullptr; });
@@ -282,7 +283,16 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             }
             submitted.push_back(codec::keccak(raw));
         };
-        server.emplace([&rpc](std::string_view text) { return rpc.answer(text); }, port, "127.0.0.1", HttpLimits{}, [&rpc] {
+        HttpLimits http;
+        http.metrics = [&] {
+            std::string out;
+            auto gauge = [&](std::string name, uint64_t value) { out += "# TYPE " + name + " gauge\n" + name + ' ' + std::to_string(value) + '\n'; };
+            if (rpc.ready) gauge("n42_final_block", rpc.newest);
+            if (shown_view) gauge("n42_view", shown_view); // A follower has none.
+            gauge("n42_peers", shown_peers);
+            return out;
+        };
+        server.emplace([&rpc](std::string_view text) { return rpc.answer(text); }, port, "127.0.0.1", http, [&rpc] {
             auto session = std::make_shared<RpcSession>(rpc);
             return HttpSession{[session](std::string_view text) { return session->answer(text); },
                                [session] { return session->news(); }};
@@ -445,6 +455,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (!height && (!question.was_refused() || link->silent == 3)) link->peer.drop("status");
         }
         for (auto& route : routes) if (route.link) sources.push_back({&route.link->peer, route.link->height});
+        shown_peers = peers.size();
         if (peers.empty()) {
             std::this_thread::sleep_for(milliseconds(10));
             continue;
@@ -480,6 +491,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         auto next = [&](uint64_t view, bool) -> std::optional<ProfileVoter::Tick> {
             check_clock();
             if (retry && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
+            shown_view = view;
             if (stopping || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
             if (relay_view != view) {
                 relay_view = view;

@@ -45,6 +45,9 @@ struct HttpServer::State {
     asio::awaitable<void> serve(tcp::socket socket);
     asio::awaitable<void> talk(beast::tcp_stream stream, http::request<http::string_body> request);
     http::status judge(const http::request<http::string_body>& request) const;
+    bool wants_metrics(const http::request<http::string_body>& request) const {
+        return limits.metrics && request.method() == http::verb::get && request.target() == "/metrics" && !beast::websocket::is_upgrade(request);
+    }
 };
 
 namespace {
@@ -95,8 +98,8 @@ bool authorized(std::string_view field, const std::array<unsigned char, 32>& sec
 
 // Everything that the header alone tells.
 http::status HttpServer::State::judge(const http::request<http::string_body>& request) const {
-    const bool upgrade = session && beast::websocket::is_upgrade(request);
-    if (!upgrade && request.method() != http::verb::post) return http::status::method_not_allowed;
+    const bool upgrade = session && beast::websocket::is_upgrade(request), measured = wants_metrics(request);
+    if (!upgrade && !measured && request.method() != http::verb::post) return http::status::method_not_allowed;
     if (request.count(http::field::host)) {
         const auto name = host_name(request[http::field::host]);
         boost::system::error_code failure;
@@ -108,6 +111,7 @@ http::status HttpServer::State::judge(const http::request<http::string_body>& re
         return http::status::unauthorized;
     // Browsers let any page open a WebSocket, but name the page's origin.
     if (upgrade) return request.count(http::field::origin) ? http::status::forbidden : http::status::ok;
+    if (measured) return http::status::ok;
     // Browsers send this type to another origin only after a check that is never answered here.
     const std::string_view type = request[http::field::content_type];
     if (!same(beast::string_view(type.substr(0, type.find_first_of("; \t"))), "application/json"))
@@ -235,11 +239,13 @@ asio::awaitable<void> HttpServer::State::serve(tcp::socket socket) {
         else if (failure == http::error::header_limit) status = http::status::request_header_fields_too_large;
         else if (failure) co_return;
 
-        if (status == http::status::ok && parser.get().method() != http::verb::post)
+        const bool measured = wants_metrics(parser.get());
+        if (status == http::status::ok && !measured && parser.get().method() != http::verb::post)
             co_return co_await talk(std::move(stream), parser.release());
 
         http::response<http::string_body> response(status, parser.get().version());
-        if (status == http::status::ok) {
+        if (status == http::status::ok && measured) response.body() = limits.metrics();
+        else if (status == http::status::ok) {
             // The answer may take long, so the other connections go on meanwhile.
             co_await asio::co_spawn(workers, [&]() -> asio::awaitable<void> {
                 try {
@@ -252,7 +258,7 @@ asio::awaitable<void> HttpServer::State::serve(tcp::socket socket) {
             }, asio::use_awaitable);
         }
         more = status == http::status::ok && parser.keep_alive();
-        if (response.result() == http::status::ok) response.set(http::field::content_type, "application/json");
+        if (response.result() == http::status::ok) response.set(http::field::content_type, measured ? "text/plain; version=0.0.4" : "application/json");
         if (status == http::status::method_not_allowed) response.set(http::field::allow, "POST");
         response.keep_alive(more);
         response.prepare_payload();
