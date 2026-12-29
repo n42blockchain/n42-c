@@ -174,8 +174,12 @@ public:
         for (auto* layer = below.get(); layer && !layer->committed; layer = layer->below.get()) line.push_back(layer);
         for (const auto* layer : line | std::views::reverse) {
             auto hint = target.entries.begin();
-            for (const auto& [key, value] : layer->entries)
-                hint = std::next(target.entries.insert_or_assign(hint, key, value));
+            for (const auto& [key, value] : layer->entries) {
+                if (hint != target.entries.end() && hint->first == key) {
+                    hint->second = value;
+                    ++hint;
+                } else hint = std::next(target.entries.insert_or_assign(hint, key, value));
+            }
         }
         for (auto& [key, value] : entries) target.entries.insert_or_assign(key, std::move(value));
         if (base != &target.entries || line.empty()) return;
