@@ -27,7 +27,7 @@ void credit(Account& account, Fee amount) {
 }
 
 std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, const Header& h,
-                                        uint64_t chain, codec::Bytes raw) {
+                                        uint64_t chain, codec::Bytes raw, bool osaka) {
     auto tx = decode_transaction(raw, chain, h.limit);
     if (!tx || tx->type == 4 || !tx->to || precompile(*tx->to)) return {};
     const auto& to = *tx->to;
@@ -35,11 +35,11 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     if (target != accounts.end() && !target->second.code.empty()) return {};
     auto from = recover_sender(*tx);
     if (!from) return {};
-    return execute_transfer(accounts, gas, h, {std::move(*tx), *from});
+    return execute_transfer(accounts, gas, h, {std::move(*tx), *from}, nullptr, nullptr, osaka);
 }
 
 std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, const Header& h, const Signed& known,
-                                        Account* source, Account* target) {
+                                        Account* source, Account* target, bool osaka) {
     const auto* tx = &known.tx;
     const auto* from = &known.sender;
     if (tx->type == 4 || !tx->to || precompile(*tx->to)) return {};
@@ -51,7 +51,7 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     };
     place(target, to);
     if (target && !target->code.empty()) return {};
-    auto cost = check_gas(*tx, *from, h.fee);
+    auto cost = check_gas(*tx, *from, h.fee, osaka);
     const auto regular = std::min<uint64_t>(tx->gas, 1 << 24);
     if (!cost || gas.regular > h.limit - regular ||
         gas.state > h.limit - tx->gas) return {};
@@ -64,7 +64,7 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     // EIP-8037 charges new accounts separately. Exhaustion returns the unused reservoir.
     const bool move = tx->value && to != *from;
     const bool fresh = move && (!target || target->empty());
-    const uint64_t state = fresh ? 120 * 1530 : 0;
+    const uint64_t state = fresh && !osaka ? 120 * 1530 : 0;
     const bool success = cost->intrinsic + state <= tx->gas;
     const auto paid = success ? std::max(cost->floor, cost->intrinsic + state) : regular;
     if (gas.paid > UINT64_MAX - paid) return {};
@@ -78,7 +78,7 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     if (success && move) {
         sender.balance -= tx->value;
         credit(target ? *target : accounts[to], tx->value);
-        receipt.logs.push_back(transfer_log(*from, to, tx->value));
+        if (!osaka) receipt.logs.push_back(transfer_log(*from, to, tx->value));
     }
     if (cost->tip) credit(accounts[h.maker], cost->tip * paid);
     return receipt;

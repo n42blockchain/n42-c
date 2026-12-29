@@ -89,9 +89,8 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     for (const auto& bytes : raw) {
         const auto* known = senders.empty() ? nullptr : &senders[&bytes - raw.data()];
         auto* const* place = places.empty() ? nullptr : &places[2 * (&bytes - raw.data())];
-        auto receipt = rules.osaka ? std::nullopt // It has Amsterdam's costs.
-                             : known ? execute_transfer(staged, gas, h, *known, place ? place[0] : nullptr, place ? place[1] : nullptr)
-                             : execute_transfer(staged, gas, h, chain, bytes);
+        auto receipt = known ? execute_transfer(staged, gas, h, *known, place ? place[0] : nullptr, place ? place[1] : nullptr, rules.osaka)
+                             : execute_transfer(staged, gas, h, chain, bytes, rules.osaka);
         if (!receipt) {
             places.clear(); // A contract may remove accounts.
             std::string reason;

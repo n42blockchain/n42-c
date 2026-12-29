@@ -72,6 +72,29 @@
         for (auto address : {sender, to, header.maker})
             CHECK(fast[address].balance == reference[address].balance && fast[address].nonce == reference[address].nonce);
     }
+    // The same before Amsterdam, with calldata, near the least gas and the most.
+    unsigned taken = 0, refused = 0;
+    for (int i = 0; i <= 512; ++i) {
+        const Data input(rng() % 3 ? 0 : rng() % 400, rng() % 2);
+        const uint64_t slots = rng() % 4, tokens = input.size() * (input.empty() || !input[0] ? 1 : 4);
+        const auto least = 21'000 + (slots ? 2'400 + 1'900 * slots : 0) + 4 * tokens;
+        const uint64_t limit = i % 8 ? std::max(least, 21'000 + 10 * tokens) + rng() % 3 - 1 + (rng() % 2) * 50'000 : 16'777'215 + rng() % 3;
+        const bool self = rng() % 8 == 0;
+        auto raw = transfer(self ? sender : to, 0, limit, slots, rng() % 3, input);
+        Accounts fast;
+        fast[sender].balance = 1'000'000'000'000'000'000;
+        if (rng() % 2) fast[to].balance = 1;
+        auto reference = fast;
+        TransferGas x, y;
+        if (i % 16 == 1) x.regular = y.regular = header.limit - limit + rng() % 3 - 1;
+        auto a = execute_transfer(fast, x, header, 7742, raw, true);
+        auto b = execute_contract(reference, y, header, 7742, raw, nullptr, nullptr, {.osaka = true});
+        CHECK(a.has_value() == b.has_value() && x.paid == y.paid && x.regular == y.regular && x.state == y.state);
+        CHECK(!a || (receipts_root(std::span(&*a, 1)) == receipts_root(std::span(&*b, 1)) && a->logs.empty()));
+        CHECK(changes({}, fast) == changes({}, reference));
+        ++(a ? taken : refused);
+    }
+    CHECK(taken > 100 && refused > 50);
 
     auto chain = g;
     auto& cfg = chain.at("config").as_object();
