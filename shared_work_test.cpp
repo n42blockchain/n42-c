@@ -530,7 +530,11 @@ int main(int, char** argv) {
             CHECK(give(more) && answers(500, 0));
             full.insert(full.end(), more.begin(), more.end());
             door->give_back(std::move(batch));
-            auto recovered = door->take(1000, 1 << 20);
+            const auto start = std::chrono::steady_clock::now();
+            door->pace();
+            auto recovered = door->take(1000, 1 << 20, true);
+            door->pace();
+            CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(135));
             CHECK(recovered.parts.size() == 2 && recovered.hashes.size() == 64);
             const auto parts = recovered.parts;
             auto hashes = recovered.hashes;

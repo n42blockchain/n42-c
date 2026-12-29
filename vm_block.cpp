@@ -2020,6 +2020,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             if (!fed->decided) feed->give_back(std::move(fed->batch));
         }
         if (ahead && ahead->batch.raw.empty()) ahead.reset();
+        if (ahead) feed->pace();
         fed = std::make_shared<Fed>(Fed{{}, ahead ? std::move(ahead->batch) : feed->take(feed_limit, (64 << 20) - 16384)});
         if (ahead) {
             // The parent gives all other fields that the execution reads.
@@ -2227,7 +2228,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
                 child.time = *due / 1000;
                 fed->next = std::async(std::launch::async, [door = feed, most = feed_limit, chain = local.chain_id, forks = forks,
                         frame_threads = frame_threads, threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
-                    next.batch = door->take(most, (64 << 20) - 16384);
+                    next.batch = door->take(most, (64 << 20) - 16384, true);
                     if (next.batch.raw.empty()) return std::move(next);
                     auto root = std::async(std::launch::async, [&] {
                         if (frame_threads && !next.batch.parts.empty()) return keccak(next.batch.hashes);

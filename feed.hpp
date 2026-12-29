@@ -47,8 +47,9 @@ public:
     ~Feed();
     uint16_t port() const { return bound; }
     // Whole frames, the oldest first, up to that many transactions and encoded bytes.
-    // Returns at least 150 ms after the last call did, since peers may ask for 8 bodies a second.
-    Batch take(size_t count, size_t bytes);
+    // A speculative batch can start early. Call pace() before using it for a proposal.
+    Batch take(size_t count, size_t bytes, bool ahead = false);
+    void pace();
     // The block that got a batch did not become the parent of the next one.
     void give_back(Batch&& batch);
 
@@ -70,10 +71,11 @@ private:
     uint64_t oldest{};
     size_t queued{};
     std::deque<std::pair<codec::Hash, std::shared_ptr<const codec::Data>>> ready;
-    std::chrono::steady_clock::time_point next{}; // Of take.
+    std::chrono::steady_clock::time_point next{}; // Earliest next proposal.
     int listener{-1}, peer{-1};
     uint16_t bound{};
     bool closing{};
+    size_t available{}; // Transactions in answered frames.
     size_t held{}, begun{}, answered{}; // The last two are places in `frames`.
     std::mutex mutex;
     std::condition_variable changed;

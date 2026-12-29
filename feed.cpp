@@ -1,4 +1,5 @@
 #include "feed.hpp"
+#include "peer.hpp"
 #include "trie.hpp"
 #include "voting.hpp"
 #include <algorithm>
@@ -237,6 +238,7 @@ void Feed::recover() {
         for (; answered < frames.size() && frames[answered]->ready; ++answered) {
             std::array<unsigned char, 8> answer;
             const auto taken = static_cast<uint32_t>(frames[answered]->batch.raw.size());
+            available += taken;
             store_little_u32(answer.data(), taken);
             store_little_u32(answer.data() + 4, frames[answered]->count - taken);
             if (peer >= 0 && send(peer, answer.data(), answer.size(), MSG_NOSIGNAL) != ssize_t(answer.size()))
@@ -246,20 +248,30 @@ void Feed::recover() {
     }
 }
 
-Feed::Batch Feed::take(size_t count, size_t bytes) {
+void Feed::pace() {
+    const auto start = round_timing() ? round_ns() : 0;
     std::this_thread::sleep_until(next);
-    next = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    // Allow some jitter within the eight requests per second on a connection.
+    next = std::chrono::steady_clock::now() + std::chrono::milliseconds(prepare ? 135 : 150);
+    if (start) node_log() << "RoundTiming pace wait_us=" << (round_ns() - start) / 1000 << '\n';
+}
+
+Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead) {
+    if (!ahead) pace();
+    const auto start = round_timing() ? round_ns() : 0;
     Batch result;
     const auto limit = count;
     std::vector<std::shared_ptr<Frame>> taken; // Its memory is freed without the lock.
     {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
+        if (ahead) changed.wait_until(lock, next, [&] { return closing || available >= count; });
         while (answered) {
             auto& frame = *frames.front();
             if (frame.batch.raw.size() > count || frame.size > bytes) break;
             count -= frame.batch.raw.size();
             bytes -= frame.size;
             held -= frame.batch.raw.size();
+            available -= frame.batch.raw.size();
             taken.push_back(std::move(frames.front()));
             frames.pop_front();
             --begun;
@@ -267,6 +279,8 @@ Feed::Batch Feed::take(size_t count, size_t bytes) {
         }
     }
     changed.notify_all();
+    if (start) node_log() << "RoundTiming take ahead=" << ahead << " count=" << limit - count
+                          << " wait_us=" << (round_ns() - start) / 1000 << '\n';
     if (taken.size() == 1) return std::move(taken.front()->batch);
     result.raw.reserve(limit - count);
     result.senders.reserve(limit - count);
@@ -292,6 +306,7 @@ void Feed::give_back(Batch&& batch) {
     frame->ready = true;
     std::lock_guard lock(mutex);
     held += frame->count;
+    available += frame->count;
     frames.push_front(std::move(frame));
     ++begun;
     ++answered;
