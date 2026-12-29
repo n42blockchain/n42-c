@@ -255,6 +255,8 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         for (size_t i = 0; i < headers_only; ++i)
             if (!accept_header(decode_header((*headers)[i]).value())) return {};
     }
+    if (anchor && anchor >= count) return {};
+    const auto target = count - 1;
     // Status used stream 1. Check identify before opening any range stream.
     if (yamux && !PeerStream(*yamux, 3).identify()) return {};
     for (uint64_t id = 5; stats.blocks < count; id += 2) {
@@ -279,6 +281,23 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             if (!accept_body(block)) return {};
         }
         if (!stream.finished()) return {};
+        if (anchor && stats.blocks == count) {
+            // A commit on any linked descendant proves the requested prefix too.
+            auto proves = [&](const Certificate& qc) {
+                return std::any_of(chain.begin() + target, chain.end(), [&](const Header& h) {
+                    return qc.block == h.hash && qc.view >= h.view;
+                });
+            };
+            if (chain.back().qc && proves(*chain.back().qc)) break;
+            if (count < available) {
+                ++count;
+                continue;
+            }
+            if (!yamux || id > UINT32_MAX - 2) return {};
+            auto proof = PeerStream(*yamux, id + 2).commit_proof();
+            auto qc = verify_qc(proof, keys, chain_id, chain.front().hash, VotePhase::commit);
+            if (!qc || !proves(*qc)) return {};
+        }
     }
     if (!input && stats.blocks != count) return {};
     for (std::string line; input && std::getline(history && stats.blocks < headers_only ? *history : *input, line);) {
@@ -300,12 +319,6 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         if (failed_row) *failed_row = 0;
     }
     if ((input && (input->bad() || !input->eof())) || !stats.blocks) return {};
-    if (anchor) {
-        if (anchor >= stats.blocks) return {};
-        const auto& qc = chain.back().qc;
-        const auto& parent = chain[stats.blocks - 1];
-        if (!qc || qc->block != parent.hash || qc->view < parent.view) return {};
-    }
     if (!std::ranges::equal(chain[anchor ? anchor : stats.blocks].hash, expected_head) || !body_ok(nullptr)) return {};
     return stats;
 } catch (const std::exception&) {

@@ -29,7 +29,7 @@ bool verify_local_chain(const boost::json::object& genesis, const Header& zero, 
 
 class PeerSocket;
 // Stage visitor effects privately until the complete range matches a trusted head.
-// With an anchor height, require that hash there and a verified commit QC on the penultimate block.
+// With an anchor, require its hash and a verified commit on block count - 1 or a linked descendant.
 // Optional RLP headers include the prior trusted tip. Discard changes on failure.
 std::optional<RecordingStats> verify_range(const boost::json::object& genesis, std::span<const int> ranges, uint64_t count,
                                            codec::Bytes expected_head, const BlockVisitor& visit, PeerSocket* yamux = nullptr,

@@ -940,8 +940,6 @@ static int run(int argc, char** argv) try {
                     !n42::verify_commit_qc(*h, keys, config.at("chainId").to_number<uint64_t>(), header->hash)) return 1;
             }
             if (!input.eof() || input.bad() || headers.empty()) return 1;
-            if (n42::void_views && headers.size() >= n42::void_views->number && !n42::void_views->certified &&
-                !std::filesystem::exists(store / "void-views")) return 1;
         }
     }
     using Clock = std::chrono::steady_clock;
@@ -970,7 +968,9 @@ static int run(int argc, char** argv) try {
             if (!saved || !std::ranges::equal(saved->hash, pin)) return 1;
         }
     }
-    if (sync && !n42::save_void_views(store)) return 1;
+    // An old history can end before the header carrying the configured commit.
+    bool pending = n42::void_views && headers.size() >= n42::void_views->number && !n42::void_views->certified;
+    if (sync && !n42::save_void_views(pending ? std::filesystem::path{} : store)) return 1;
 
 #endif
     while (sync || command == "peer-status") {
@@ -1040,8 +1040,8 @@ static int run(int argc, char** argv) try {
             auto checkpoint = [&](size_t height) { return store / ("peer-" + std::to_string(height) + ".chk"); };
             n42::ReplayVM vm(*genesis, !store.empty());
             auto apply = [&](const auto& h, const auto* child, auto raw, auto paid) {
-                // The witness certifies its parent. Only the parent and earlier headers persist.
-                if (extending && h.number == count) return true;
+                // Later witnesses prove the prefix but do not enter this checkpoint.
+                if (extending && h.number >= count) return true;
                 if (vm.journal) {
                     roots.push_back(h.state_root);
                     if (extending && h.number == count - 1) return true;
@@ -1059,7 +1059,8 @@ static int run(int argc, char** argv) try {
             auto previous = headers.size();
             auto refused = n42::void_views ? n42::void_views->refused : 0;
             if (!n42::verify_range(*genesis, ranges, count, target, apply, yamux ? &socket : nullptr, *head,
-                                   store.empty() ? nullptr : &headers, extending ? anchor : 0)) {
+                                   store.empty() ? nullptr : &headers, extending ? anchor : 0) ||
+                (pending && !n42::void_views->certified)) {
                 if (!anchor || (n42::void_views && n42::void_views->wrong)) return 1;
                 headers.resize(previous);
                 if (n42::void_views && n42::void_views->refused != refused)
@@ -1067,10 +1068,11 @@ static int run(int argc, char** argv) try {
                 std::cerr << "Peer range not verified\n";
                 continue;
             }
-            if (extending) {
-                headers.pop_back();
-                --count;
+            if (pending) {
+                if (!n42::save_void_views(store)) return 1;
+                pending = false;
             }
+            if (extending) headers.resize(--count);
             if (vm.journal && vm.checked_blocks) {
                 // Publish the history last so a failed update leaves the old checkpoint usable.
                 if (!n42::save_checkpoint(checkpoint(count - 1), *vm.journal, roots, vm.accounts)) return 1;

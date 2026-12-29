@@ -395,6 +395,14 @@ int main(int argc, char** argv) {
         range = nullptr;
         if (!std::filesystem::exists(std::filesystem::path(store) / "void-views")) return false;
         stored_reply = Bytes(answer).subspan(sixth);
+        // The old history ends at 6. Fetch the witness, but never persist a void view from it.
+        auto settings = std::filesystem::path(store) / "void-views";
+        std::filesystem::rename(settings, settings.string() + ".saved");
+        range = "6:0x1bc690862bb9e7ef6662157371ecb02e951ce443301f9835a6849795f8e3924b:6:7";
+        head = trusted;
+        if (!run(1, 0, true) || std::filesystem::exists(settings)) return false;
+        std::filesystem::rename(settings.string() + ".saved", settings);
+        range = nullptr;
         head = "0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a97";
         if (!run(1, 0, true)) return false;
         head = trusted;
