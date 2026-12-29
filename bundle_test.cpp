@@ -331,6 +331,44 @@ int main(int argc, char** argv) {
         const auto tip = ProfileVoter(follower, genesis).recover();
         CHECK(tip && tip->block == block_header(block(11)).value().hash && follower.height() == 11);
     }
+    // A peer that asks for a block from before the start gets "miss" and keeps the connection.
+    {
+        int link[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+        PeerSocket peer(link[0], follower.genesis);
+        const ProfileVoter service(follower, genesis);
+        service.serve(peer);
+        auto send = [&](unsigned char id, unsigned char flags, Bytes body) {
+            Data out{0, 0, 0, flags, 0, 0, 0, id, 0, 0, 0, static_cast<unsigned char>(body.size())};
+            append(out, body);
+            return ::send(link[1], out.data(), out.size(), 0) == ssize_t(out.size());
+        };
+        auto ask = [&](unsigned char id, uint64_t number) {
+            Data lines, range(52), query;
+            for (std::string_view protocol : {"/multistream/1.0.0", "/rpc/bodies_by_range/1/ssz_snappy"}) {
+                lines.push_back(protocol.size() + 1);
+                lines.insert(lines.end(), protocol.begin(), protocol.end());
+                lines.push_back(10);
+            }
+            range[0] = 20;
+            range[4] = range[12] = 1;
+            range[44] = number;
+            chunk(query, range);
+            // The reader serves the request, then it returns with the byte on its own stream.
+            unsigned char marker;
+            if (!send(id, 1, lines) || !send(id, 4, query) || !send(17, 0, Data{1}) || !PeerStream(peer, 17).read({&marker, 1})) return -1;
+            // The answer's first frame with data after the echo of both lines begins with the code.
+            Data got(1 << 20);
+            const auto n = recv(link[1], got.data(), got.size(), MSG_DONTWAIT);
+            if (n < 0) return -1;
+            got.resize(n);
+            const auto echo = std::ranges::search(got, Bytes(lines).last(35));
+            const auto at = echo.empty() ? got.size() : size_t(echo.end() - got.begin()) + 12;
+            return at < got.size() ? int(got[at]) : -1;
+        };
+        CHECK(ask(4, 5) == 3 && ask(6, 1) == 3 && ask(8, 6) == 0);
+        for (int fd : link) close(fd);
+    }
     // Never into a directory in use. Without its state it doesn't start.
     auto refused = [&](const fs::path& target) {
         try { import_bundle(dir, genesis, target); } catch (const std::runtime_error&) { return true; }
