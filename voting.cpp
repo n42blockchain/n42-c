@@ -125,17 +125,19 @@ auto body_path(const std::filesystem::path& directory, const Hash& hash) {
 
 // The block must be durable before anything names it.
 std::optional<Hash> save_body(const RoundOne& voter, Bytes block) {
-    // Readers of earlier decisions need not wait for this file's hash or sync.
-    std::lock_guard writer(voter.bodies->writer);
     auto& synced = voter.bodies->synced;
-    {
+    auto lookup = [&]() -> std::optional<Hash> {
         std::lock_guard guard(voter.bodies->mutex);
         // The decision and tip usually refer to the same immutable body read from the lock.
         for (const auto& [hash, bytes] : synced)
             if (bytes->data() == block.data() && bytes->size() == block.size()) return hash;
         for (const auto& [hash, bytes] : synced)
             if (std::ranges::equal(*bytes, block)) return hash;
-    }
+        return {};
+    };
+    if (auto hash = lookup()) return hash;
+    std::lock_guard writer(voter.bodies->writer);
+    if (auto hash = lookup()) return hash; // Another writer may have synced it while we waited.
     const auto hash = keccak(block);
     if (!persist(body_path(voter.directory, hash), block)) return {};
     auto copy = std::make_shared<const Data>(block.begin(), block.end());

@@ -438,7 +438,28 @@ int main(int, char** argv) {
         setenv("N42_TEST_FAIL_DIR_SYNC", partial.c_str(), 1);
         CHECK(seat.sync_body(cached) && !seat.sync_body(prefix)); // Same pointer, different length.
         setenv("N42_TEST_FAIL_DIR_SYNC", body.c_str(), 1);
-        CHECK(voter.reserve_commit(view, prepare, block)); // Uses the already synced bytes.
+        // Saving a vote for a synced body must not wait for another body's file sync.
+        const auto other = "body-" + hex(keccak(*lost)).substr(2);
+        const auto hold = dir / (other + ".hold");
+        std::ofstream(hold).close();
+        CHECK(!setenv("N42_TEST_HOLD_WRITE", other.c_str(), 1));
+        auto write = [&] { return seat.sync_body(*lost); };
+        auto first = std::async(std::launch::async, write);
+        auto writing = [&] {
+            return std::ranges::any_of(fs::directory_iterator(dir), [&](const auto& entry) {
+                return entry.path() != hold && entry.path().filename().string().starts_with(other + ".");
+            });
+        };
+        for (int i = 0; i < 2000 && !writing(); ++i) usleep(1000);
+        const bool held = writing();
+        auto second = std::async(std::launch::async, write);
+        auto vote = std::async(std::launch::async, [&] { return voter.reserve_commit(view, prepare, block); });
+        const auto ready = vote.wait_for(std::chrono::seconds(2));
+        fs::remove(hold);
+        CHECK(first.get() && second.get() && vote.get());
+        unsetenv("N42_TEST_HOLD_WRITE");
+        CHECK(held && ready == std::future_status::ready);
+        CHECK(std::ranges::count(seat.bodies->synced, keccak(*lost), &std::pair<Hash, std::shared_ptr<const Data>>::first) == 1);
         unsetenv("N42_TEST_FAIL_DIR_SYNC");
         CHECK(ProfileVoter(seat, genesis).recover());
     }
