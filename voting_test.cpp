@@ -21,7 +21,6 @@
 #include "falcon_data_test.hpp"
 #include "rpc.hpp"
 #include "peer_test_chunk.hpp"
-#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -35,9 +34,11 @@
 #include <blst.h>
 #include <algorithm>
 #include <csignal>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -2578,6 +2579,10 @@ int main(int argc, char** argv) {
                     CHECK(ProfileVoter(changing, g).run_views(active, 0, tick, sign, true, &clock) == (round + 1) * 10);
                     CHECK(clock.timeouts == round + 1);
                 }
+                // A timeout newer than the last certificate must survive restart.
+                CHECK(ProfileVoter(changing, g).reserve_timeout(51));
+                CHECK(ProfileVoter(changing, g).run_views(links, 0,
+                    [](uint64_t, bool) { return std::optional<ProfileVoter::Tick>{}; }, sign) == 51);
                 RoundOne behind = late;
                 behind.directory = dir / "late-timeout";
                 CHECK(fs::create_directory(behind.directory) && behind.initialize({}));
@@ -3815,6 +3820,16 @@ int main(int argc, char** argv) {
     };
     CHECK(!vote(1, first));
     CHECK(voter.initialize({.floor = 1}));
+    CHECK(voter.height() == 0);
+    auto changed = voter;
+    changed.chain_id++;
+    CHECK(!changed.height());
+    changed = voter;
+    changed.genesis[0] ^= 1;
+    CHECK(!changed.height());
+    changed = voter;
+    changed.voter_key.back() ^= 1;
+    CHECK(!changed.height());
     CHECK(!vote(1, first));
     CHECK(!vote(2, first, true));
     lock = {1, Hash{8}, 1};
@@ -3822,6 +3837,16 @@ int main(int argc, char** argv) {
     lock = {3, first.hash, 1};
     CHECK(!vote(2, first));
     lock = justify;
+    // Another process owns the journal until it releases the directory lock.
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0);
+    auto contender = fork();
+    CHECK(contender >= 0);
+    if (!contender) _exit(vote(2, first) ? 1 : 0);
+    int status;
+    CHECK(waitpid(contender, &status, 0) == contender && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(close(fd) == 0);
+    CHECK(fs::copy_file(dir / "round1", dir / "round1.tmp001")); // Stale after the child votes.
     auto child = fork();
     CHECK(child >= 0);
     if (!child) {
@@ -3836,7 +3861,6 @@ int main(int argc, char** argv) {
         if (!msg || *msg != expected || !verify_bls_signature(key, expected, sign(*msg))) _exit(1);
         _exit(0);
     }
-    int status;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(!voter.initialize({}));
     CHECK(!vote(2, first) && !vote(2, conflict));
