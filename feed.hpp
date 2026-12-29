@@ -72,6 +72,7 @@ private:
     uint64_t chain, gas_limit;
     size_t room;
     bool prepare, relay;
+    std::chrono::milliseconds spacing; // Between two proposals.
     uint64_t oldest{};
     size_t queued{};
     Batch spare;

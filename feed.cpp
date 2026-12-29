@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <boost/endian/conversion.hpp>
+#include <charconv>
+#include <cstdlib>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdexcept>
@@ -87,8 +89,23 @@ static bool receive_all(int fd, std::span<unsigned char> bytes) {
     return true;
 }
 
+static std::chrono::milliseconds chosen_pace(uint64_t chain, bool prepare) {
+    const auto* text = std::getenv("N42_FEED_PACE_MS");
+    // Allow some jitter within the eight requests per second on a connection.
+    if (!text) return std::chrono::milliseconds(prepare ? 135 : 150);
+    const std::string_view digits(text);
+    unsigned value{};
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    const auto* pushed = std::getenv("N42_PUSH_HEADER");
+    // Below 125 ms the voters' requests for one header a block would be refused, unless the header comes with the proposal.
+    if (chain != 1220 || error != std::errc{} || end != digits.data() + digits.size() || !value || value > 1000 ||
+        (value < 125 && !(pushed && std::string_view(pushed) == "1")))
+        throw std::invalid_argument("N42_FEED_PACE_MS needs chain 1220 and 125 to 1000, or 1 to 1000 with N42_PUSH_HEADER=1");
+    return std::chrono::milliseconds(value);
+}
+
 Feed::Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned count, size_t room, bool prepare, bool relay)
-    : chain(chain), gas_limit(gas_limit), room(room), prepare(prepare), relay(relay) {
+    : chain(chain), gas_limit(gas_limit), room(room), prepare(prepare), relay(relay), spacing(chosen_pace(chain, prepare)) {
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -263,8 +280,7 @@ void Feed::recover() {
 void Feed::pace() {
     const auto start = round_timing() ? round_ns() : 0;
     std::this_thread::sleep_until(next);
-    // Allow some jitter within the eight requests per second on a connection.
-    next = std::chrono::steady_clock::now() + std::chrono::milliseconds(prepare ? 135 : 150);
+    next = std::chrono::steady_clock::now() + spacing;
     if (start) node_log() << "RoundTiming pace wait_us=" << (round_ns() - start) / 1000 << '\n';
 }
 

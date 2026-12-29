@@ -770,6 +770,23 @@ int main(int, char** argv) {
         try { voter.load_from(std::make_shared<Feed>(0, chain, zero.limit, 1, 1), 1); } catch (const std::invalid_argument&) { refused = true; }
         CHECK(refused);
         voter.share_executions(2);
+        // Header voters ask for one header a block, and a connection takes eight requests a second.
+        auto paced = [&](const char* pace, uint64_t on, bool pushed = false) -> bool {
+            CHECK(!setenv("N42_FEED_PACE_MS", pace, 1) && (!pushed || !setenv("N42_PUSH_HEADER", "1", 1)));
+            bool taken = false;
+            try {
+                Feed feed(0, on, zero.limit, 1, 1, true);
+                feed.pace();
+                const auto start = std::chrono::steady_clock::now();
+                feed.pace();
+                taken = std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(std::stoi(pace) - 1);
+            } catch (const std::invalid_argument&) {}
+            CHECK(!unsetenv("N42_FEED_PACE_MS") && !unsetenv("N42_PUSH_HEADER"));
+            return taken;
+        };
+        CHECK(paced("125", chain) && paced("250", chain) && paced("110", chain, true));
+        CHECK(!paced("124", chain) && !paced("125", chain + 1) && !paced("0", chain, true) && !paced("12x", chain, true) &&
+              !paced("", chain) && !paced("-1", chain, true) && !paced("5000", chain));
         auto door = std::make_shared<Feed>(0, chain, zero.limit, 2, 41, true, true);
         voter.load_from(door, 41);
         voter.keep_history(std::make_shared<History>(root / "history"));
