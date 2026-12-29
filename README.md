@@ -422,6 +422,7 @@ Set `N42_ROUND_TIMING=1` on the leader and voters to log `RoundTiming` events fo
 
 - `send` gives the request, reply built, first send call and last successful send return times per stream. Reply construction includes lookup, cache comparison and cache copy. Separate durations cover Noise encryption, copying into Noise frames and time in send calls. `blocked_us` estimates time from observed socket backpressure (would-block or no write readiness) until the next writable poll. It can include scheduling time.
 - `fetch` gives the start and end of reading the response and the first and last successful socket reads during it. `wait_us` includes polling and receiving. Decryption and unpacking (including checksum and assembly) are timed separately. Other frames on that connection can interleave with the response.
+- `body` reports how long the chain 1220 feed leader still waited for its body write after collecting prepare votes. It starts hashing and syncing the proposed block while the votes arrive. It waits for success before reserving its commit vote. An abandoned proposal can leave an unreferenced body file.
 - `vote` records when the collector gets each remote vote. `verify` times the individual signature check at quorum, including the local share. Match by view, phase and signer.
 
 For load tests two more options can follow it, in this order. Both need `--share-executions`.

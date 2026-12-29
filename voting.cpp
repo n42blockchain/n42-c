@@ -125,14 +125,20 @@ auto body_path(const std::filesystem::path& directory, const Hash& hash) {
 
 // The block must be durable before anything names it.
 std::optional<Hash> save_body(const RoundOne& voter, Bytes block) {
-    std::lock_guard guard(voter.bodies->mutex);
+    // Readers of earlier decisions need not wait for this file's hash or sync.
+    std::lock_guard writer(voter.bodies->writer);
     auto& synced = voter.bodies->synced;
-    for (const auto& [hash, bytes] : synced)
-        if (std::ranges::equal(*bytes, block)) return hash;
+    {
+        std::lock_guard guard(voter.bodies->mutex);
+        for (const auto& [hash, bytes] : synced)
+            if (std::ranges::equal(*bytes, block)) return hash;
+    }
     const auto hash = keccak(block);
     if (!persist(body_path(voter.directory, hash), block)) return {};
+    auto copy = std::make_shared<const Data>(block.begin(), block.end());
+    std::lock_guard guard(voter.bodies->mutex);
     if (synced.size() == 4) synced.erase(synced.begin());
-    synced.emplace_back(hash, std::make_shared<const Data>(block.begin(), block.end()));
+    synced.emplace_back(hash, std::move(copy));
     return hash;
 }
 
@@ -401,6 +407,10 @@ bool publish(const RoundOne& voter, Record& record, const Header& h, Bytes commi
                         record.phase == VotePhase::prepare ? Bytes(record.lock_qc) : Bytes{}, commit_qc)) return false;
     return save_tip(voter, record, h.number, h.hash);
 }
+}
+
+bool RoundOne::sync_body(Bytes block) const {
+    return bodies && !block.empty() && block.size() <= max_block && save_body(*this, block).has_value();
 }
 
 std::optional<Header> block_header(Bytes raw) {

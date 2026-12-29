@@ -30,10 +30,11 @@ struct RoundOne {
     // With this, records name a block by the Keccak hash of its bytes, which stand once in their own file.
     // Without it they hold the bytes. Both forms are always read.
     struct Bodies {
-        std::mutex mutex;
+        std::mutex writer, mutex;
         std::vector<std::pair<codec::Hash, std::shared_ptr<const codec::Data>>> synced; // The last ones.
     };
     std::shared_ptr<Bodies> bodies{};
+    bool sync_body(codec::Bytes block) const;
 
     std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare_qc,
         codec::Bytes block, std::span<const codec::Data> keys) const;

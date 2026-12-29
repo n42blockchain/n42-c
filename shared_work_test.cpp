@@ -406,6 +406,23 @@ int main(int, char** argv) {
     const auto prepare = certificate(VotePhase::prepare, hash, view);
     const auto body = "body-" + hex(keccak(block)).substr(2);
     CHECK(!fs::exists(shared_seat.directory / body));
+    // A failed early sync cannot populate the cache or authorize a commit vote.
+    {
+        const auto dir = root / "early";
+        fs::copy(shared_seat.directory, dir);
+        RoundOne seat{dir, chain, zero.hash, own};
+        seat.bodies = std::make_shared<RoundOne::Bodies>();
+        ProfileVoter voter(seat, genesis);
+        voter.share_executions(1);
+        setenv("N42_TEST_FAIL_DIR_SYNC", body.c_str(), 1);
+        CHECK(!seat.sync_body(block) && !voter.reserve_commit(view, prepare, block));
+        unsetenv("N42_TEST_FAIL_DIR_SYNC");
+        CHECK(seat.sync_body(block) && fs::file_size(dir / body) == block.size());
+        setenv("N42_TEST_FAIL_DIR_SYNC", body.c_str(), 1);
+        CHECK(voter.reserve_commit(view, prepare, block)); // Uses the already synced bytes.
+        unsetenv("N42_TEST_FAIL_DIR_SYNC");
+        CHECK(ProfileVoter(seat, genesis).recover());
+    }
     for (bool after_body : {false, true}) {
         const auto dir = root / (after_body ? "between" : "before");
         fs::copy(shared_seat.directory, dir);

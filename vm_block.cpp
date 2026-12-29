@@ -2370,9 +2370,20 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<con
         ~Reset() { enabled = false; }
     } reset{peers.front().get().parallel_bodies};
     reset.enabled = bool(feed);
+    // The proposal owns these bytes until the worker joins, including on timeout.
+    std::future<bool> syncing;
+    if (feed && local.chain_id == 1220)
+        syncing = std::async(std::launch::async, [this, block = Bytes(proposal->block)] {
+            return local.sync_body(block);
+        });
     auto result = collect_phase(peers, proposal->round.vote, proposal->block, finalized);
     // Only a same-view Prepared leaves the leader in this view.
     if (!result || result->view != current) return result;
+    if (syncing.valid()) {
+        const auto start = round_timing() ? round_ns() : 0;
+        if (!syncing.get()) return {};
+        if (start) node_log() << "RoundTiming body view=" << current << " wait_us=" << (round_ns() - start) / 1000 << '\n';
+    }
     auto commit = commit_peers(peers, result->packet, proposal->block, current, sign);
     if (!commit) return {};
     return collect_phase(peers, commit->vote, proposal->block, finalized);
