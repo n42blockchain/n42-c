@@ -20,6 +20,7 @@
 #include <csignal>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <secp256k1_recovery.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -118,6 +119,32 @@ int main(int, char** argv) {
         genesis.at("alloc").as_object()[hex(recover_sender(*tx).value())] = {{"balance", "0xde0b6b3a7640000"}};
     }
     const auto zero = decode_header(block_zero(genesis).value()).value();
+
+    // Only the speculative worker can hand off leaf cleanup.
+    {
+        std::mt19937 rng(1220);
+        ReplayVM serial(genesis), parallel(genesis);
+        auto h = zero;
+        std::array<uint64_t, senders> nonce{};
+        for (bool overlap : {false, true, true}) {
+            CHECK(!setenv("N42_FREE_LEAVES", overlap ? "1" : "0", 1));
+            ++h.number;
+            h.time += 8;
+            std::vector<Data> raw(512 + rng() % 256);
+            for (auto& tx : raw) {
+                auto i = rng() % senders;
+                tx = transaction(i, nonce[i]++, Address{64, static_cast<unsigned char>(rng())}, 21'000);
+            }
+            Header a, b;
+            std::future<void> cleanup;
+            CHECK(execute_block(serial.accounts, serial.state, h, chain, serial.forks, raw, {}, nullptr, nullptr, nullptr, {}, &a));
+            CHECK(execute_block(parallel.accounts, parallel.state, h, chain, parallel.forks, raw, {}, nullptr, nullptr, nullptr, {}, &b, 4, &cleanup));
+            CHECK(cleanup.valid() == overlap);
+            CHECK(a.state_root == b.state_root && a.receipts_root == b.receipts_root && a.bloom == b.bloom && a.used == b.used);
+            if (overlap) cleanup.get();
+        }
+        CHECK(!unsetenv("N42_FREE_LEAVES"));
+    }
 
     char name[] = "/tmp/n42-shared-XXXXXX";
     const fs::path root = mkdtemp(name);
