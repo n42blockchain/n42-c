@@ -743,8 +743,12 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* t
     uint64_t* persisted_view, uint64_t start, Data* high_qc) const {
     DirectoryLock guard(directory);
     if (!guard.acquire() || (!voter_key.empty() && std::ranges::find(keys, voter_key) == keys.end())) return {};
+    auto refused = [](const std::string& what) -> std::optional<Certificate> {
+        node_log() << "Can't recover from " << what << '\n';
+        return {};
+    };
     auto record = load(*this, true);
-    if (!record || (record->lock && !import_block)) return {};
+    if (!record || (record->lock && !import_block)) return refused("the vote record");
     Certificate tip{0, genesis, 0};
     Hash parent = genesis;
     if (void_views && !void_views->certified && start > void_views->number) {
@@ -770,37 +774,39 @@ std::optional<Certificate> RoundOne::recover(std::span<const Data> keys, Data* t
         };
         if (!anchor || anchor->number != n || anchor->hash != void_views->hash ||
             !child || child->number != n + 1 || child->parent != anchor->hash ||
-            child->view <= void_views->through || !certified() || !void_views->certified) return {};
+            child->view <= void_views->through || !certified() || !void_views->certified)
+            return refused("block " + std::to_string(n) + ", where the void views begin, or the one after it");
     }
     for (uint64_t n = start; n <= record->height; ++n) {
+        const auto here = "block " + std::to_string(n);
         auto bytes = read_checked(decision_path(*this, n));
-        if (!bytes) return {};
+        if (!bytes) return refused(here);
         Bytes raw = *bytes;
         auto prepare = take(raw);
         auto commit = take(raw);
-        if (!prepare || !commit || raw.size() > max_block) return {};
+        if (!prepare || !commit || raw.size() > max_block) return refused(here);
         auto h = block_header(raw);
-        if (!h || h->number != n || ((n > start || start == 1) && h->parent != parent)) return {};
+        if (!h || h->number != n || ((n > start || start == 1) && h->parent != parent)) return refused(here);
         parent = h->hash;
         if (commit->empty()) {
-            if (n == start && start > 1) return {};
-            if (!prepare->empty() || n == record->height || import_block(raw) != h->hash) return {};
+            if (n == start && start > 1) return refused(here);
+            if (!prepare->empty() || n == record->height || import_block(raw) != h->hash) return refused(here);
             continue;
         }
         auto cert = prepare->empty() ? verify_qc(*commit, keys, chain_id, genesis, VotePhase::commit)
                                      : paired(*this, *prepare, *commit, keys);
         if (!cert || h->hash != cert->block ||
             h->view > cert->view || cert->view <= tip.view || cert->view > record->lock->view ||
-            import_block(raw) != cert->block) return {};
+            import_block(raw) != cert->block) return refused(here);
         if (tip_qc && n == record->height) tip_qc->assign(commit->begin(), commit->end());
         tip = *cert;
     }
-    if (record->height && tip.block != record->tip) return {};
-    if (record->lock && !verify_qc(record->lock_qc, keys, chain_id, genesis, record->phase)) return {};
+    if (record->height && tip.block != record->tip) return refused("the tip or the lock of the vote record");
+    if (record->lock && !verify_qc(record->lock_qc, keys, chain_id, genesis, record->phase)) return refused("the tip or the lock of the vote record");
     if (high_qc) high_qc->clear();
     if (record->lock_height > record->height) {
         if (!prepared_branch(*this, *record, keys, tip.view, false) ||
-            import_block(record->block) != record->lock->block) return {};
+            import_block(record->block) != record->lock->block) return refused("the blocks above the tip");
         if (high_qc) *high_qc = record->lock_qc;
     }
     if (persisted_view) {

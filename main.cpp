@@ -169,8 +169,12 @@ static_assert(std::atomic_bool::is_always_lock_free);
 static int vote(int argc, char** argv, const boost::json::object& genesis, const n42::Header& zero, uint64_t until = 0) {
     using namespace n42;
     const auto& hash = zero.hash;
+    auto refuse = [](std::string_view why) {
+        node_log() << "Ends: " << why << '\n';
+        return 1;
+    };
     uint64_t stop{};
-    if (std::string_view(argv[5]) != "forever" && !number(argv[5], stop)) return 1;
+    if (std::string_view(argv[5]) != "forever" && !number(argv[5], stop)) return refuse("expected a stop view or forever");
     bool internal = std::string_view(argv[1]) == "run";
     if (internal) {
         auto stop_node = [](int) { stopping = true; };
@@ -178,7 +182,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         std::signal(SIGTERM, stop_node);
     }
     bool follow = internal && std::string_view(argv[4]) == "--follow";
-    if (follow && stop) return 1;
+    if (follow && stop) return refuse("--follow runs forever");
     SigningKey key;
     auto pub = follow ? codec::Data{} : internal ? key.load(argv[4]) : codec::unhex(argv[4]);
     if (internal && !follow && pub.empty()) {
@@ -194,7 +198,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         args[4] = mode.data();
         const int code = vote(argc, args.data(), genesis, zero, *silent);
         if (code || stopping) return code;
-        if (!ProfileVoter(local, genesis).join()) return 1;
+        if (!ProfileVoter(local, genesis).join()) return refuse("this key can't take the directory over");
         node_log() << "Signs from now on\n";
     }
     Pool pool(local.chain_id, PoolLimits{.gas = zero.limit, .amsterdam_from = fork_times(genesis.at("config").as_object()).amsterdam, .falcon_from = falcon_from(genesis.at("config").as_object())});
@@ -205,18 +209,18 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     RpcLimits limits;
     int options = 6;
     if (internal && options < argc && std::string_view(argv[options]) == "--rpc-port") {
-        if (++options == argc || !number(argv[options++], port)) return 1;
+        if (++options == argc || !number(argv[options++], port)) return refuse("wrong --rpc-port");
         if (options < argc && std::string_view(argv[options]) == "--rpc-states") {
-            if (++options == argc || !number(argv[options++], limits.states) || limits.states > limits.blocks) return 1;
+            if (++options == argc || !number(argv[options++], limits.states) || limits.states > limits.blocks) return refuse("wrong --rpc-states");
         }
     }
-    if (options >= argc) return 1;
+    if (options >= argc) return refuse("no peer is given");
     const bool named = std::string_view(argv[options]) == "--noise-key";
     int first = options + (named ? 2 : 0);
-    if (argc <= first) return 1;
+    if (argc <= first) return refuse("no peer is given");
     NoiseIdentity sender = named ? NoiseIdentity(argv[options + 1]) : NoiseIdentity();
     if (named) node_log() << "Peer ID " << sender.peer_id() << '\n';
-    if (fresh && !local.initialize({}) && !voter.join()) return 1;
+    if (fresh && !local.initialize({}) && !voter.join()) return refuse("the directory isn't new, and this key can't take it over");
     struct Running {
         int fd;
         ~Running() { if (fd >= 0) close(fd); }
@@ -226,7 +230,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         return 1;
     }
     local.remove_cut_saves();
-    if (void_views && (!voter.recover() || !save_void_views(local.directory))) return 1;
+    if (void_views && !voter.recover()) return refuse("the journal can't be recovered with these void views");
+    if (void_views && !save_void_views(local.directory)) return refuse("the void views can't be saved");
     auto sign = [&](codec::Bytes message) {
         if (internal) {
             node_log() << "own signature " << describe_signature(message) << '\n';
@@ -300,11 +305,11 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (route.address.starts_with("yamux:")) { retry = false; continue; }
         sockaddr_in address{};
         if (!endpoint(route.address, address) || ++i >= argc ||
-            !std::string_view(argv[i]).starts_with("noise:")) return 1;
+            !std::string_view(argv[i]).starts_with("noise:")) return refuse("expected ADDRESS noise:PUBLIC_KEY for each peer");
         route.pin = codec::unhex(std::string_view(argv[i]).substr(6));
-        if (route.pin.size() != 32 && route.pin.size() != 33) return 1;
+        if (route.pin.size() != 32 && route.pin.size() != 33) return refuse("a peer's public key has a wrong length");
     }
-    if (follow && !retry) return 1;
+    if (follow && !retry) return refuse("--follow takes no yamux route");
     StateLock* relay_lock = nullptr;
     std::deque<codec::Hash> submitted;
     std::deque<std::pair<codec::Hash, uint64_t>> retries;
@@ -347,9 +352,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         auto& listener = listeners[route.address];
         if (listener.fd < 0) {
             listener.fd = open_tcp(route.address);
-            if (listener.fd < 0 || fcntl(listener.fd, F_SETFL, O_NONBLOCK) < 0) return 1;
+            if (listener.fd < 0 || fcntl(listener.fd, F_SETFL, O_NONBLOCK) < 0) return refuse("can't listen on " + std::string(route.address));
         }
-        if (std::ranges::any_of(listener.pins, [&](auto p) { return std::ranges::equal(p, route.pin); })) return 1;
+        if (std::ranges::any_of(listener.pins, [&](auto p) { return std::ranges::equal(p, route.pin); })) return refuse("a peer is given twice");
         listener.pins.push_back(route.pin);
     }
     // Accept while the voting thread waits for a block. Only that thread reads the vote record.
@@ -553,7 +558,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (follow) {
             // Drain gossip and serve inbound RPCs between polls.
             voter.catch_up(sources, stream);
-            if (void_views && void_views->wrong) return 1;
+            if (void_views && void_views->wrong) return refuse("the void views don't fit the chain");
             if (const auto tip = until ? voter.recover() : std::nullopt; tip && tip->view > until) return 0;
             auto& timer = peers.front().get();
             timer.deadline = steady_clock::now() + seconds(2);
@@ -570,7 +575,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (stopped && stream != UINT32_MAX &&
                 std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
         } else refresh_heads = true;
-        if ((void_views && void_views->wrong) || !voter.recover()) return 1;
+        if (void_views && void_views->wrong) return refuse("the void views don't fit the chain");
+        if (!voter.recover()) return refuse("the journal can't be recovered");
         bool dropped = false;
         for (auto& route : routes) {
             if (route.link && route.link->peer.disconnected) {
@@ -1085,8 +1091,8 @@ static int run(int argc, char** argv) try {
               << "\",\"stateRoot\":\"" << hex(header->state_root)
               << "\",\"configDigest\":\"" << hex(header->extra) << "\"}\n";
     return std::cout ? 0 : 1;
-} catch (const std::exception&) {
-    std::cerr << "Cannot process input\n";
+} catch (const std::exception& e) {
+    std::cerr << "Cannot process input: " << e.what() << '\n';
     return 1;
 }
 

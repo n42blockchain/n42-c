@@ -165,7 +165,11 @@
         };
         auto damaged = commits[length];
         std::ranges::copy(commits[length - 1].begin() + 48, commits[length - 1].begin() + 144, damaged.begin() + 48);
-        CHECK(stands(commits[length]) && !stands(damaged) && !stands({}));
+        std::ostringstream said;
+        const auto screen = std::cerr.rdbuf(said.rdbuf());
+        const bool ok = stands(commits[length]) && !stands(damaged) && !stands({});
+        std::cerr.rdbuf(screen);
+        CHECK(ok && said.str().find("Can't recover from block " + std::to_string(length)) != std::string::npos);
     }
     // The last blocks of a range may name an older ancestor or none. The last parent that is certified ends the step.
     {
