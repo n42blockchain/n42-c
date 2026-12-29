@@ -166,6 +166,7 @@ public:
     Clock::time_point deadline = Clock::time_point::max();
     bool expired{}, disconnected{}, parallel_bodies{};
     uint64_t deferred_evictions{};
+    Clock::time_point answers_until = Clock::time_point::max(); // The end of the view, for answers without an earlier one.
     size_t next_read{}, next_write{}; // On the first socket: whose turn it is, kept across group reads.
     int descriptor() const { return fd; }
     bool drop(std::string reason);
@@ -272,24 +273,26 @@ class PeerStream {
     uint32_t id;
     uint32_t remaining{}, consumed{}, credit{256 << 10};
     bool ended{}, failed{}, refused{}, silent{};
-    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+    // Each stream has one end for its whole answer. No frame is awaited past `deadline`, and the connection stays.
+    std::chrono::steady_clock::time_point deadline;
     friend class PeerSocket;
-    // For one whole answer. No frame is awaited past `until`, and one that has begun must end by `last`.
-    struct Until {
-        PeerSocket& socket;
-        Until(PeerStream& stream, std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point last)
-            : socket(stream.socket) {
-            stream.deadline = until;
-            socket.read_until = std::max(until, last);
-        }
-        ~Until() { socket.read_until = std::chrono::steady_clock::time_point::max(); }
-    };
+    std::chrono::steady_clock::time_point last; // A frame that has begun ends by the later one of both.
+    bool bounded{}; // By the caller, which may also wait longer than usual for the next frame.
+    void limit(std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point grace) {
+        if (until == std::chrono::steady_clock::time_point::max()) return;
+        deadline = until;
+        last = grace;
+        bounded = true;
+    }
+    bool receive(std::span<unsigned char> bytes);
     bool next_frame(bool await_credit = false);
     bool ask(std::string_view protocol, codec::Bytes request);
     bool echoed(std::string_view protocol);
     std::optional<uint64_t> read_status();
 public:
-    PeerStream(PeerSocket& connection, uint32_t stream = 0) : socket(connection), id(stream) {}
+    PeerStream(PeerSocket& connection, uint32_t stream = 0)
+        : socket(connection), id(stream), deadline(connection.answers_until),
+          last(std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(30))) {}
     // The peer answered with a code or reset the stream, or the deadline passed. The connection can go on.
     bool was_refused() const { return refused; }
     bool was_silent() const { return silent; } // Only the deadline.

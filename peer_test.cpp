@@ -1,10 +1,12 @@
 #include "peer.hpp"
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <future>
 #include <poll.h>
 #include <iostream>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace n42::codec;
@@ -134,6 +136,52 @@ static bool bad_record() {
     return ok;
 }
 
+// An answer cut into records of one byte ends in time. Each record alone would come early enough.
+static bool slow_records() {
+    using namespace std::chrono;
+    std::vector<std::future<bool>> all;
+    for (int kind : {0, 1, 2}) all.push_back(std::async(std::launch::async, [kind] {
+        int fd[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return false;
+        n42::NoiseIdentity caller, receiver;
+        Hash genesis{42};
+        n42::PeerSocket peer(fd[0], genesis), other(fd[1], genesis);
+        auto connect = [&](n42::PeerSocket& end, bool side) {
+            return end.noise(side ? caller.public_key() : receiver.public_key(), side ? receiver : caller, side) &&
+                   n42::peer_status(end, genesis, 1, true) == 1u && end.subscribe(5);
+        };
+        auto accepted = std::async(std::launch::async, [&] { return connect(other, true); });
+        if (!connect(peer, false) || !accepted.get()) return false;
+        std::atomic_bool stop{};
+        auto writing = std::async(std::launch::async, [&] {
+            const Data header{0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 200};
+            Data body(200);
+            std::ranges::copy(std::string_view("\x13/multistream/1.0.0\n"), body.begin());
+            other.send_all(header);
+            for (size_t i = 0; i < body.size() && !stop; ++i) {
+                if (!other.send_all(Bytes(body).subspan(i, 1))) break;
+                std::this_thread::sleep_for(milliseconds(300));
+            }
+        });
+        const auto begin = steady_clock::now();
+        bool nothing;
+        if (kind == 0) nothing = !n42::PeerStream(peer, 7).request_range(1, 2, begin + seconds(2));
+        else if (kind == 1) nothing = n42::PeerStream(peer, 7).commit_proof().empty();
+        else {
+            peer.answers_until = begin + seconds(2); // The view ends then.
+            nothing = peer.proposal_block(7, Hash{}).empty();
+        }
+        const auto took = steady_clock::now() - begin;
+        stop = true;
+        writing.wait();
+        for (int end : fd) close(end);
+        return nothing && peer.disconnected && took < (kind == 1 ? seconds(6) : seconds(3));
+    }));
+    bool ok = true;
+    for (auto& one : all) ok &= one.get();
+    return ok;
+}
+
 static bool transactions() {
     using namespace n42;
     std::vector<Data> batch{{2, 0xc0}, {0xc1, 1}};
@@ -158,7 +206,7 @@ int main(int argc, char** argv) {
     if (n42::decode_consensus_gossip(n42::encode_consensus_gossip(message)) != message) return 1;
     message.push_back(1);
     if (!n42::encode_consensus_gossip(message).empty()) return 1;
-    if (!transactions() || !early_reply() || !bad_record()) return 1;
+    if (!transactions() || !early_reply() || !bad_record() || !slow_records()) return 1;
     for (bool shared : {false, true}) if (!inbound(false, shared) || !inbound(true, shared)) return 1;
     if (argc != 2) return 1;
     std::ifstream input(argv[1]);
