@@ -252,6 +252,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     using Link = std::unique_ptr<Connection>;
     auto negotiate = [&](Connection& connection, uint64_t committed) {
         auto& peer = connection.peer;
+        peer.header_vote = header_vote;
         auto height = peer_status(peer, hash, committed, true);
         if (!height || !PeerStream(peer, 3).identify() || !peer.subscribe(5, !follow)) return false;
         connection.height = *height;

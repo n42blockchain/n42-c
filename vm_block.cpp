@@ -1032,11 +1032,11 @@ static bool publishing(PeerSocket& peer) {
 }
 
 static bool publish_to_peers(std::span<const std::reference_wrapper<PeerSocket>> peers, Bytes packet,
-                             bool decision = false) {
+                             bool decision = false, Bytes proposal = {}) {
     bool sent = false;
     for (PeerSocket& peer : peers) {
         if (peer.disconnected || !peer.can_publish(decision)) continue;
-        if (peer.publish_vote(packet, decision)) sent = true;
+        if (peer.publish_vote(packet, decision, proposal)) sent = true;
         else peer.drop("publish");
     }
     return sent;
@@ -2717,7 +2717,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::propose_peers(
     if (fed && fed->block == h->hash && !fed->batch.hashes.empty())
         for (PeerSocket& peer : peers)
             if (publishing(peer)) peer.publish_manifest(block, fed->batch.hashes);
-    if (!publish_to_peers(peers, packet) || !publish_to_peers(peers, reply)) return {};
+    if (!publish_to_peers(peers, packet, false, block) || !publish_to_peers(peers, reply)) return {};
     return ConsensusResult{current, std::move(reply)};
 }
 

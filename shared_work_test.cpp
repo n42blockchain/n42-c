@@ -461,18 +461,38 @@ int main(int, char** argv) {
         PeerSocket source(fd[0], zero.hash), target(fd[1], zero.hash);
         plain.serve(source);
         late.serve(target);
+        CHECK(!setenv("N42_PUSH_HEADER", "1", 1));
+        auto lookup = source.lookup_header;
+        unsigned requests = 0;
+        source.lookup_header = [&](uint64_t n, const Hash* hash) {
+            if (hash) ++requests;
+            return lookup(n, hash);
+        };
+        auto changed = only_header(last);
+        changed.back() ^= 1;
         unsigned bodies_requested = 0;
         source.lookup = [&](uint64_t, const Hash*) { ++bodies_requested; return Data{}; };
         auto serving = std::async(std::launch::async, [&] {
             if (!source.noise(caller.public_key(), receiver, true) || !source.subscribe(1)) return false;
+            if (!source.next_publication(zero.hash)) return false;
+            for (Bytes block : {Bytes{}, Bytes(*lost), Bytes(changed), Bytes(last)})
+                if (!source.publish_vote(Data{1}, false, block)) return false;
             return source.next_publication(zero.hash).has_value();
         });
         CHECK(target.noise(receiver.public_key(), caller) && target.subscribe(1));
-        CHECK(target.proposal_block(3, block_header(last)->hash) == only_header(last));
-        uint32_t stream = 3;
+        CHECK(target.publish_vote(Data{1}));
+        // Missing, stale and changed headers require lookup. Only the exact header skips it.
+        for (unsigned i = 0; i < 4; ++i) {
+            CHECK(target.next_publication(zero.hash));
+            CHECK(target.proposal_block(3 + 2 * i, block_header(last)->hash) == only_header(last));
+        }
+        uint32_t stream = 11;
         CHECK(late.catch_up(target, stream, block_header(last)->number));
-        CHECK(target.publish_vote(Data{1}) && serving.get() && !bodies_requested);
-        CHECK(!bodies(seat.directory) && late.recover()->block == block_header(last)->hash);
+        CHECK(target.publish_vote(Data{1}) && serving.get() && !bodies_requested && requests == 3);
+        CHECK(!unsetenv("N42_PUSH_HEADER"));
+        ProfileVoter restarted(seat, genesis);
+        restarted.vote_header(1);
+        CHECK(!bodies(seat.directory) && restarted.recover()->block == block_header(last)->hash);
         for (int s : fd) close(s);
     }
     CHECK(bodies(shared_seat.directory) == 5 && !bodies(plain_seat.directory));

@@ -102,7 +102,7 @@ class PeerSocket {
     Clock::time_point frame_reset{};
     unsigned controls{}, pushes{}, fields{};
     uint32_t gossip_in{}, gossip_out{};
-    bool wants_blocks{}, transactions{};
+    bool wants_blocks{}, transactions{}, push_headers{}, wants_headers{};
     std::deque<codec::Data> tx_in, tx_left; // Packets, and the transactions of the first one.
     codec::Data tx_out;
     void queue_transactions(codec::Bytes frame);
@@ -218,7 +218,7 @@ public:
     bool can_publish(bool decision = false) const {
         return !disconnected && gossip_out && retry[decision] == Clock::time_point{};
     }
-    bool publish_vote(codec::Bytes packet, bool decision = false);
+    bool publish_vote(codec::Bytes packet, bool decision = false, codec::Bytes proposal = {});
     static void queue_push(std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t stream,
                            const codec::Hash& genesis, codec::Bytes block);
     PeerSocket(const PeerSocket&) = delete;

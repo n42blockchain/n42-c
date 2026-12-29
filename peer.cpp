@@ -999,6 +999,7 @@ Data decode_consensus_gossip(Bytes packet) {
 }
 
 namespace {
+const std::string_view header_topic = "/n42/test_headers/1";
 const std::string_view decisions = "/n42/h2/4/ssz_snappy";
 
 void put_length(Data& out, size_t n) {
@@ -1102,6 +1103,7 @@ bool PeerSocket::scan_controls() {
                     } else if (!take_field(sub, tag, topic) || tag != 18) break;
                 }
                 if (std::ranges::equal(topic, block_topic)) wants_blocks = joined;
+                if (push_headers && std::ranges::equal(topic, header_topic)) wants_headers = joined;
                 continue;
             }
             if (tag != 26) continue;
@@ -1164,6 +1166,8 @@ bool PeerSocket::subscribe(uint32_t stream, bool enable_transactions) {
     // On macOS MSG_DONTWAIT alone can still wait for SO_SNDTIMEO on a short write.
     timeval limit{0, 20000};
     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit)) return false;
+    const auto* enabled = std::getenv("N42_PUSH_HEADER");
+    push_headers = enabled && std::string_view(enabled) == "1";
     transactions = enable_transactions;
     gossip_out = stream;
     gossip_writer().credit = opened.credit; // With what the peer granted when it took the stream.
@@ -1172,6 +1176,11 @@ bool PeerSocket::subscribe(uint32_t stream, bool enable_transactions) {
 
 bool PeerSocket::graft(bool subscribe, Clock::time_point now) {
     Data rpc, control;
+    if (subscribe && header_vote && push_headers) {
+        Data sub{8, 1};
+        put_field(sub, 18, Data(header_topic.begin(), header_topic.end()));
+        put_field(rpc, 10, sub);
+    }
     for (unsigned index = 0; index < (transactions ? 3u : 2u); ++index) {
         if (!subscribe && retry[index] == Clock::time_point{}) continue;
         auto topic = index == 1 ? Data(decisions.begin(), decisions.end()) : index == 2 ? tx_topic : consensus_topic;
@@ -1269,9 +1278,19 @@ void PeerSocket::publish_transactions(std::span<const std::reference_wrapper<Pee
     for (PeerSocket& peer : peers) peer.queue_transactions(frame);
 }
 
-bool PeerSocket::publish_vote(Bytes packet, bool decision) {
+bool PeerSocket::publish_vote(Bytes packet, bool decision, Bytes proposal) {
     if (!can_publish(decision) || packet.empty() || packet.size() > 65536) return false;
     Data message, rpc;
+    if (wants_headers && lookup_header && !proposal.empty()) {
+        auto fields = take(proposal, true);
+        auto header = fields ? take(*fields, true) : std::nullopt;
+        if (header && header->size() <= 8192) {
+            put_field(message, 18, list(*header));
+            put_field(message, 34, Data(header_topic.begin(), header_topic.end()));
+            put_field(rpc, 18, message);
+            message.clear();
+        }
+    }
     put_field(message, 18, packet);
     if (decision) put_field(message, 34, Data(decisions.begin(), decisions.end()));
     else put_field(message, 34, consensus_topic);
@@ -1584,6 +1603,13 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
             if (tag == 18 && packet.empty()) packet = value;
             else if (tag == 34 && topic.empty()) topic = value;
             else return {}; // No author, sequence number, signature or key.
+        }
+        if (header_vote && push_headers && std::ranges::equal(topic, header_topic)) {
+            if (!packet.empty() && packet.size() <= 8192) {
+                pushed_hash = keccak(packet);
+                pushed = list(packet);
+            }
+            continue;
         }
         if (frame_inbox && !packet.empty() && std::ranges::equal(topic, frame_topic)) {
             fields = 0;
