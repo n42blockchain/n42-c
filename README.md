@@ -707,6 +707,8 @@ Run `ctest --test-dir build -R '^pool$' -V` for the fixed cases and 6,000 seeded
 
 ### Falcon-512 transactions
 
+The `amsterdamTime` of a Profile 1 genesis is the time of the first Amsterdam block, in whole seconds from 0 to 2^53-1. A block follows Amsterdam when its own header time isn't before that time, and Osaka otherwise. Nothing else changes there: the header fields, the seals, the base fee and the system calls stay as they are. The pool judges a transaction by the time of the next slot, and an RPC call follows the block that it names. A leader drops a transaction from its pool when its own block follows Amsterdam and can't hold it any more. `shanghaiTime`, `cancunTime`, `pragueTime` and `osakaTime` must be equal and not after `amsterdamTime`. This client has no rules for a Profile 1 block before them: it logs the reason and neither executes, builds nor votes for one. The configuration digest has always held these times, so zeros keep the digest and the genesis hash. `amsterdam_time_test.hpp` covers the last slot before each time and the time itself.
+
 A Profile 1 genesis can switch on transaction type `0x05`, signed with padded Falcon-512 instead of secp256k1. Set `pqTxBlock` in its `config` to the first block that may have such transactions, a whole number from 0 to 2^53-1. The configuration digest then has version byte 2 and ends with that number as eight bytes, big-endian. Without the key the type is refused everywhere and the digest does not change.
 
 ```

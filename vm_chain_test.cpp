@@ -66,11 +66,11 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
             invalid.emplace_back();
             auto old = accounts;
             auto hash = state.root();
-            if (execute_block(accounts, state, h, chain, invalid, rewards) || hash != state.root() ||
+            if (execute_block(accounts, state, h, chain, {}, invalid, rewards) || hash != state.root() ||
                 !changes(old, accounts).empty()) return false;
         }
         auto previous = accounts;
-        auto result = execute_block(accounts, state, h, chain, raw, rewards);
+        auto result = execute_block(accounts, state, h, chain, {}, raw, rewards);
         if (!result || result->receipts.size() != raw.size()) {
             std::cerr << "Cannot execute " << name << '\n';
             return false;

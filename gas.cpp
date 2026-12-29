@@ -2,9 +2,21 @@
 #include <algorithm>
 
 namespace n42 {
-std::optional<Gas> check_gas(const Transaction& tx, const Address& sender, Fee base_fee) {
+std::optional<Gas> check_gas(const Transaction& tx, const Address& sender, Fee base_fee, bool osaka) {
     if (tx.fee < base_fee || tx.tip > tx.fee) return {};
     const Fee tip = std::min(tx.tip, Fee(tx.fee - base_fee));
+
+    if (osaka) {
+        if (tx.gas > 1 << 24 || (!tx.to && tx.data.size() > 49'152)) return {};
+        uint64_t tokens = 0, slots = 0;
+        for (auto byte : tx.data) tokens += byte ? 4 : 1;
+        for (const auto& entry : tx.access) slots += entry.second.size();
+        uint64_t intrinsic = 21'000 + 4 * tokens + 2'400 * tx.access.size() + 1'900 * slots + 25'000 * tx.authorizations.size();
+        if (!tx.to) intrinsic += 32'000 + 2 * ((tx.data.size() + 31) / 32);
+        const uint64_t floor = 21'000 + 10 * tokens;
+        if (std::max(intrinsic, floor) > tx.gas) return {};
+        return Gas{intrinsic, floor, base_fee + tip, tip};
+    }
 
     // Amsterdam charges account access and value only when sending to another account.
     uint64_t base = minimum_tx_gas;

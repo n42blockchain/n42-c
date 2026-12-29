@@ -40,12 +40,17 @@ std::optional<codec::Hash> config_digest(const object& c) try {
     integer(1, 1);
     for (auto key : {"homesteadBlock", "eip150Block", "eip155Block", "eip158Block",
                      "byzantiumBlock", "constantinopleBlock", "petersburgBlock", "istanbulBlock",
-                     "berlinBlock", "londonBlock", "mergeNetsplitBlock", "terminalTotalDifficulty",
-                     "shanghaiTime", "cancunTime", "pragueTime", "osakaTime", "amsterdamTime"})
+                     "berlinBlock", "londonBlock", "mergeNetsplitBlock", "terminalTotalDifficulty"})
         if (number(c, key)) return {};
     data.insert(data.end(), 11 * 8 + 32, 0);
     integer(1, 1);
-    data.insert(data.end(), 5 * 8, 0);
+    const auto forks = fork_times(c);
+    if (forks.osaka > forks.amsterdam) return {};
+    for (auto key : {"shanghaiTime", "cancunTime", "pragueTime", "osakaTime"}) {
+        if (number(c, key) != forks.osaka) return {};
+        integer(forks.osaka);
+    }
+    integer(forks.amsterdam);
 
     const auto& schedule = c.at("blobSchedule").as_object();
     if (schedule.size() != 3) return {};
@@ -105,6 +110,10 @@ std::optional<codec::Hash> config_digest(const object& c) try {
     return {};
 } catch (const std::out_of_range&) {
     return {};
+}
+
+ForkTimes fork_times(const object& c) {
+    return {number(c, "osakaTime"), number(c, "amsterdamTime")};
 }
 
 uint64_t falcon_from(const object& c) {

@@ -49,6 +49,10 @@ struct WorldView : evmone::state::StateView, evmone::state::BlockHashes {
     }
 };
 
+inline evmc_revision revision_of(const BlockRules& rules) {
+    return rules.revision ? static_cast<evmc_revision>(*rules.revision) : rules.osaka ? EVMC_OSAKA : EVMC_AMSTERDAM;
+}
+
 inline evmone::state::BlockInfo block_info(const Header& h, uint64_t chain, const BlockRules& rules = {}) {
     evmone::state::BlockInfo block{};
     block.number = h.number;

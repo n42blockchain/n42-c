@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <chrono>
 #include <ctime>
+#include "gas.hpp"
 #include "genesis.hpp"
 #include "block_zero.hpp"
 #include <boost/algorithm/hex.hpp>
@@ -3712,7 +3713,7 @@ int main(int argc, char** argv) {
                 fs::rename(dir / "archived", dir / "decision-1");
                 void_views.reset();
             }
-            auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, txs, rewards);
+            auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, {}, txs, rewards);
             CHECK(result);
             if (view <= 2) {
                 Address to{};
@@ -3920,11 +3921,11 @@ int main(int argc, char** argv) {
         }
         StateTree state;
         state.apply(changes({}, accounts));
-        auto result = execute_block(accounts, state, first, voter.chain_id, {}, {}, next ? &second : nullptr);
+        auto result = execute_block(accounts, state, first, voter.chain_id, {}, {}, {}, next ? &second : nullptr);
         if (!result) return {};
         state_root = state.root();
         requests = result->requests;
-        if (next && !execute_block(accounts, state, second, voter.chain_id, {}, {})) return {};
+        if (next && !execute_block(accounts, state, second, voter.chain_id, {}, {}, {})) return {};
 #endif
         ++imports;
         history.push_back(next ? second.hash : first.hash);

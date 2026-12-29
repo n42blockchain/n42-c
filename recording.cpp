@@ -1,3 +1,4 @@
+#include "voting.hpp"
 #include "gas.hpp"
 #include "genesis.hpp"
 #include "allocation.hpp"
@@ -150,6 +151,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     }
     const auto chain_id = config.at("chainId").to_number<uint64_t>();
     const auto falcon = falcon_from(config.as_object());
+    const auto forks = fork_times(config.as_object());
     std::vector<Reward> paid;
     std::vector<Data> raw;
     uint64_t falcons = 0; // In raw.
@@ -169,6 +171,10 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             ? parent.tx_root == transaction_root({}) : raw.empty());
         if (unexpected_height && history && stats.blocks < headers_only && h.number != stats.blocks + 1)
             *unexpected_height = h.number;
+        if (h.time < forks.osaka) {
+            node_log() << "Refused block at height " << h.number << ", its time is before osakaTime " << forks.osaka << '\n';
+            return false;
+        }
         if (saved && !stats.blocks) {
             if (h.hash != *saved) return false;
         } else if ((!trusted_zero && empty && h.receipts_root != receipts_root({})) ||
@@ -194,7 +200,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         auto tx = decode_transaction(bytes, chain_id, chain.back().limit, false, nullptr,
                                      {.newest = chain.back().number >= falcon ? 5 : 4});
         auto sender = tx ? recover_sender(*tx) : std::nullopt;
-        return sender && check_gas(*tx, *sender, chain.back().fee);
+        return sender && check_gas(*tx, *sender, chain.back().fee, chain.back().time < forks.amsterdam);
     };
     auto accept_tx = [&](Data bytes, std::vector<Bytes>* batch = nullptr) {
         raw.push_back(std::move(bytes));

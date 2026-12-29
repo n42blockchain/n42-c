@@ -24,6 +24,7 @@ struct BlockRules {
     std::vector<codec::Data>* requests{}; // Takes the EIP-7685 requests of the block, without the empty ones.
     BlockAccess* access{}; // Records every state change where the network commits to an access list.
     std::optional<int> revision;  // Of the EVM, as evmc_revision. Amsterdam unless given.
+    bool osaka{};                 // Before the Amsterdam time of Profile 1. It has no revision.
     bool empty_accounts{};        // They exist, as before EIP-161, where the map has them. Otherwise none does.
     int64_t difficulty{};         // Before proof of stake.
     std::optional<Address> deposits{}; // The contract whose events are deposit requests, where it is not Ethereum's own.

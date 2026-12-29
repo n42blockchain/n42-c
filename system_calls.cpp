@@ -20,7 +20,7 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
     evmc::VM vm{evmc_create_evmone()};
     if (!vm || !vm.is_abi_compatible()) return false;
     const auto block = block_info(h, chain, rules);
-    const auto revision = static_cast<evmc_revision>(rules.revision.value_or(EVMC_AMSTERDAM));
+    const auto revision = revision_of(rules);
     const WorldView world{accounts, h, rules.empty_accounts};
     evmone::state::Transaction tx{};
     tx.sender = SYSTEM_ADDRESS;

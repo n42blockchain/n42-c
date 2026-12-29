@@ -32,6 +32,7 @@ using namespace codec;
 
 ReplayVM::ReplayVM(const boost::json::object& genesis, bool record, bool snapshots)
   : chain_id(genesis.at("config").at("chainId").to_number<uint64_t>()),
+    forks(fork_times(genesis.at("config").as_object())),
     accounts(read_accounts(genesis.at("alloc").as_object()).value()), state(snapshots) {
     auto initial = changes({}, accounts);
     state.apply(initial);
@@ -40,7 +41,7 @@ ReplayVM::ReplayVM(const boost::json::object& genesis, bool record, bool snapsho
 
 bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec::Data> raw,
                      std::span<const Reward> paid) {
-    auto result = execute_block(accounts, state, h, chain_id, raw, paid, child, journal ? &*journal : nullptr);
+    auto result = execute_block(accounts, state, h, chain_id, forks, raw, paid, child, journal ? &*journal : nullptr);
     if (!result || result->receipts.size() != raw.size()) return false;
     if (child) {
         ++checked_blocks;
@@ -50,7 +51,7 @@ bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec
 }
 
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
-    uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
+    uint64_t chain, const ForkTimes& forks, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child, codec::Data* journal, std::vector<size_t>* refused) {
     BlockResult result;
     auto fail = [&](const Header& offending, std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
@@ -61,15 +62,17 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
                   << " reason=" << reason << '\n';
         return {};
     };
+    const BlockRules rules{.osaka = h.time < forks.amsterdam, .falcon = true};
+    if (h.time < forks.osaka) return fail(h, "its time is before osakaTime");
     auto staged = accounts;
-    if (!run_system_calls(staged, h, chain)) return fail(h, "pre-transaction system call");
+    if (!run_system_calls(staged, h, chain, nullptr, {}, rules)) return fail(h, "pre-transaction system call");
     result.receipts.reserve(raw.size());
     TransferGas gas;
     for (const auto& bytes : raw) {
-        auto receipt = execute_transfer(staged, gas, h, chain, bytes);
+        auto receipt = rules.osaka ? std::nullopt : execute_transfer(staged, gas, h, chain, bytes); // It has Amsterdam's costs.
         if (!receipt) {
             std::string reason;
-            receipt = execute_contract(staged, gas, h, chain, bytes, &reason, nullptr, {.falcon = true});
+            receipt = execute_contract(staged, gas, h, chain, bytes, &reason, nullptr, rules);
             if (!receipt && refused) {
                 refused->push_back(&bytes - raw.data());
                 continue;
@@ -78,7 +81,7 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
         }
         result.receipts.push_back(std::move(*receipt));
     }
-    if (!run_system_calls(staged, h, chain, &result.requests, result.receipts)) return fail(h, "post-transaction system call or deposit event");
+    if (!run_system_calls(staged, h, chain, &result.requests, result.receipts, rules)) return fail(h, "post-transaction system call or deposit event");
     for (const auto& reward : rewards) credit(staged[reward.address], reward.wei);
     result.used = std::max(gas.regular, gas.state);
     if (child) {
@@ -114,6 +117,7 @@ ProfileVoter::ProfileVoter(RoundOne voter, const boost::json::object& config, Po
               decode_header(*zero).value().time};
     tenure = hs.at("leaderTenure").to_number<uint64_t>();
     epoch_length = hs.at("epochLength").to_number<uint64_t>();
+    forks = fork_times(genesis.at("config").as_object());
     for (const auto& v : hs.at("validators").as_array()) {
         Address address;
         std::ranges::copy(unhex(v.at("address").as_string()), address.begin());
@@ -194,6 +198,7 @@ struct ProfileVoter::Queries {
 
     Queries(const boost::json::object& genesis, Pool* pool, const RpcLimits& limits)
         : vm(genesis, false, true), rpc(vm.chain_id, vm.accounts, pool, limits), window(limits.blocks) {
+        rpc.amsterdam_from = vm.forks.amsterdam;
         rpc.falcon_from = falcon_from(genesis.at("config").as_object());
         rpc.lock = &lock;
     }
@@ -253,7 +258,7 @@ struct ProfileVoter::Queries {
                 tip.applied.reset();
             } else {
                 // Startup and range imports must also fill the history before the tip.
-                auto result = execute_block(after, vm.state, block->header, vm.chain_id,
+                auto result = execute_block(after, vm.state, block->header, vm.chain_id, vm.forks,
                                             block->transactions, block->rewards);
                 if (!result) throw std::runtime_error("Cannot execute final RPC block");
                 block->receipts = std::move(result->receipts);
@@ -296,6 +301,8 @@ Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> sto
     if (!recover()) throw std::runtime_error("Cannot recover RPC state");
     queries = std::make_shared<Queries>(genesis, pending_pool, limits);
     queries->stop = std::move(stop);
+    queries->rpc.genesis_time = timing.genesis;
+    queries->rpc.interval = timing.interval;
     RpcBlock zero{genesis_header, block_zero(genesis)->size(), {}, {}, {}};
     if (cached && cached->height) {
         queries->rpc.ready = false;
@@ -406,7 +413,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     missing = false;
     if (candidate.size() > 64 << 20) return {};
     std::vector<Data> blocks;
-    ReplayVM vm(local.chain_id);
+    ReplayVM vm(local.chain_id, forks);
     std::optional<Hash> anchor;
     Data high;
     auto tip = history(voter, vm, blocks, anchor, build ? &build->commit : nullptr, persisted_view, &high);
@@ -443,7 +450,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             // Each header certifies the state before its own execution.
             if (confirmed && h.hash == target) *confirmed = {h.number, 0, vm.accounts, vm.state};
             if (build && !child) {
-                auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, raw, paid);
+                auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, vm.forks, raw, paid);
                 if (!result) return false;
                 build->parent = h;
                 auto& next = build->child;
@@ -457,7 +464,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             // Keep the validated working fork until the journal publishes this decision.
             if (queries && queries->rpc.ready && confirmed && h.hash == target && !child && vm.accounts.is_fork() &&
                 h.number == queries->height + 1) {
-                auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, raw, paid);
+                auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, vm.forks, raw, paid);
                 if (!result) return false;
                 confirmed->applied.emplace(std::move(vm.accounts), std::move(result->receipts));
                 return true;
@@ -1646,22 +1653,13 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     return build_block(current, commit_qc, slot_time, transactions, sign, batch, nullptr);
 }
 
-// A17: pick the first genesis boundary at or after entry and beyond the parent.
 static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, uint64_t interval,
     std::span<const std::reference_wrapper<PeerSocket>> peers, const Hash& hash) {
     using namespace std::chrono;
-    const uint64_t limit = floor<milliseconds>(system_clock::time_point::max()).time_since_epoch().count();
-    if (!interval || parent < genesis || parent > limit / 1000) return {};
-    const auto entry = ceil<milliseconds>(system_clock::now().time_since_epoch()).count();
-    if (entry < 0) return {};
-    const auto start = genesis * 1000;
-    auto slots = [interval](uint64_t ms) { return ms / interval + (ms % interval != 0); };
-    const auto elapsed = std::max<uint64_t>(entry, start) - start;
-    const auto slot = std::max(slots(parent * 1000 - start) + 1, slots(elapsed));
-    if (slot > (limit - start) / interval) return {};
-    const auto due = start + slot * interval;
-    if (!wait_until_slot(sys_time<milliseconds>{milliseconds(due)}, peers, hash)) return {};
-    return due / 1000;
+    const auto due = next_slot(genesis, parent, interval);
+    if (!due) return {};
+    if (!wait_until_slot(sys_time<milliseconds>{milliseconds(*due)}, peers, hash)) return {};
+    return *due / 1000;
 }
 
 std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc, std::optional<uint64_t> slot_time,
@@ -1706,6 +1704,10 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     h.time = *slot_time;
     h.view = current;
     if (!links(h, parent, zero.time, interval)) return {};
+    if (h.time < forks.osaka) {
+        node_log() << "Refused to build a block at height " << h.number << ", its time is before osakaTime " << forks.osaka << '\n';
+        return {};
+    }
 
     const auto& params = hs.at("committeePool");
     CommitteePool pool{{}, params.at("poolSize").to_number<uint64_t>(),
@@ -1726,7 +1728,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         std::unique_lock<StateLock> guard;
         if (queries) guard = std::unique_lock(queries->lock);
         for (int step = 0; step < 4; ++step)
-            PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, h.fee, h.number); });
+            PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, h.fee, h.number, h.time); });
         picked = pending_pool->pick(state, h.number, h.fee, h.limit, (64 << 20) - 16384);
         transactions = picked;
     }
@@ -1748,7 +1750,15 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
                 if (batch != Batch::contract_pool) continue;
             }
             auto sender = recover_sender(*tx);
-            if (!sender || !check_gas(*tx, *sender, h.fee)) continue;
+            if (!sender || !check_gas(*tx, *sender, h.fee, h.time < forks.amsterdam)) {
+                if (!picked.empty() && h.time >= forks.amsterdam && (!sender || !check_gas(*tx, *sender, 0))) {
+                    // It came before the Amsterdam time and can't run any more.
+                    std::unique_lock<StateLock> guard;
+                    if (queries) guard = std::unique_lock(queries->lock);
+                    pending_pool->erase(keccak(raw));
+                }
+                continue;
+            }
             auto payer = accounts.find(*sender);
             if (payer == accounts.end()) continue;
             const auto& account = payer->second;
@@ -1794,7 +1804,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     if (!transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
         std::vector<size_t> refused;
-        const bool valid = bool(execute_block(build.vm->accounts, build.vm->state, *header, local.chain_id, transactions,
+        const bool valid = bool(execute_block(build.vm->accounts, build.vm->state, *header, local.chain_id, forks, transactions,
                                               rewards, nullptr, nullptr, &refused));
         if (!valid || !refused.empty()) {
             if (picked.empty()) return {};
@@ -1891,7 +1901,7 @@ std::optional<uint64_t> ProfileVoter::run_views(
             auto state = [&](const Address& address) { return sender_state(parent->vm->accounts, address); };
             std::unique_lock<StateLock> guard;
             if (queries) guard = std::unique_lock(queries->lock);
-            PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, *fee, parent->parent.number + 1); });
+            PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, *fee, parent->parent.number + 1, next_slot(genesis_header.time, parent->parent.time, timing.interval).value_or(UINT64_MAX) / 1000); });
             return true;
         };
         struct Reset {
@@ -2215,7 +2225,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     if (!range.request_range(*height + 1, count)) return stopped();
     std::vector<Data> blocks;
     auto voter = local;
-    ReplayVM vm(local.chain_id);
+    ReplayVM vm(local.chain_id, forks);
     std::optional<Hash> anchor;
     auto tip = history(voter, vm, blocks, anchor, nullptr, nullptr);
     if (!tip) return false;

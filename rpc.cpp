@@ -385,10 +385,10 @@ struct OutputVM : evmc_vm {
 }
 
 // Why the pool calls a transaction invalid.
-std::string_view fault(Bytes raw, uint64_t chain) {
+std::string_view fault(Bytes raw, uint64_t chain, bool osaka) {
     if (const auto tx = decode_transaction(raw, chain, UINT32_MAX, false, nullptr, {.newest = 5})) {
         const auto sender = recover_sender(*tx);
-        return !check_gas(*tx, sender.value_or(Address{}), 0) ? "intrinsic gas too low" : sender ? "invalid transaction" : "invalid signature";
+        return !check_gas(*tx, sender.value_or(Address{}), 0, osaka) ? "intrinsic gas too low" : sender ? "invalid transaction" : "invalid signature";
     }
     // Typed transactions begin with the chain id. Others have it in v, after six fields.
     const bool typed = !raw.empty() && raw.front() < 0xc0;
@@ -590,6 +590,7 @@ size_t footprint(const RpcBlock& block) {
 }
 
 bool Rpc::add(RpcBlock block) {
+    if (block.header.time < amsterdam_from) block.rules.osaka = true;
     if (block.receipts.size() != block.transactions.size() ||
         (!blocks.empty() && (block.header.number != blocks.back().header.number + 1 ||
                              block.header.parent != blocks.back().header.hash))) return false;
@@ -751,7 +752,7 @@ evmc_uint256be big(const Fee& value) { return intx::be::store<evmc::bytes32>(wor
 
 json::value Rpc::trace(uint64_t height, std::optional<size_t> only, const json::value* given, Budget& left) {
     const auto rules = blocks[height - blocks.front().header.number].rules;
-    const auto revision = static_cast<evmc_revision>(rules.revision.value_or(EVMC_AMSTERDAM));
+    const auto revision = revision_of(rules);
     const auto options = trace_options(given, rules.revision.has_value());
     if (!height) failed("genesis is not traceable");
 
@@ -791,7 +792,7 @@ json::value Rpc::trace(uint64_t height, std::optional<size_t> only, const json::
         const bool wanted = !only || i == *only;
         Tracer calls(room, options, logs);
         calls.moved(revision, std::bit_cast<evmc::address>(sender), std::bit_cast<evmc::address>(tx.to ? *tx.to : created(sender, tx.nonce)), big(tx.value));
-        auto receipt = wanted || rules.revision ? std::nullopt : execute_transfer(past, gas, h, chain, raw);
+        auto receipt = wanted || rules.revision || rules.osaka ? std::nullopt : execute_transfer(past, gas, h, chain, raw);
         if (!receipt) receipt = execute_contract(past, gas, h, chain, raw, nullptr, wanted ? &calls : nullptr, during);
         view.check();
         if (!receipt || std::pair(receipt->success, receipt->cumulative_gas) != known[i])
@@ -972,11 +973,12 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         const auto raw = bytes(param(params, 0));
         const auto fee = next_fee(head.fee, head.used, head.limit);
         if (!fee) failed("base fee overflow");
+        const auto time = amsterdam_from ? next_slot(genesis_time, head.time, interval).value_or(UINT64_MAX) / 1000 : UINT64_MAX;
         const auto result = pool->add(raw, [&](const Address& address) {
             const auto it = accounts.find(address);
             return it == accounts.end() ? SenderState{} : SenderState{it->second.nonce, it->second.balance, !it->second.code.empty()};
-        }, *fee, head.number + 1);
-        if (result == PoolResult::invalid) failed(std::string(fault(raw, chain)));
+        }, *fee, head.number + 1, time);
+        if (result == PoolResult::invalid) failed(std::string(fault(raw, chain, time < amsterdam_from)));
         if (result != PoolResult::added) failed(pool_reasons[static_cast<size_t>(result)]);
         if (publish) publish(raw);
         return hex(keccak(raw));
@@ -1204,7 +1206,7 @@ CallOutcome run_call(const json::object& call, const Header& head, const BlockRu
     auto* const tracer = terms.tracer;
     auto gas = terms.gas;
     const bool ethereum = rules.revision.has_value();
-    const auto revision = static_cast<evmc_revision>(rules.revision.value_or(EVMC_AMSTERDAM));
+    const auto revision = revision_of(rules);
     const auto *authorizations = optional(call, "authorizationList"), *blobs = optional(call, "blobVersionedHashes");
     if (!ethereum && (authorizations || blobs)) bad(std::string(authorizations ? "authorizationList" : "blobVersionedHashes") + " is not supported");
     auto amount = [&](std::string_view name) {
@@ -1486,7 +1488,7 @@ uint64_t Rpc::estimate(const json::object& call, const json::value* block, Budge
     const auto* asked = find(block);
     const auto revision = asked ? asked->rules.revision : std::nullopt;
     auto most = std::min(limits.gas, (revision ? *asked : blocks.back()).header.limit);
-    if (revision == EVMC_OSAKA) most = std::min<uint64_t>(most, vmstate::MAX_TX_GAS_LIMIT);
+    if (asked && revision_of(asked->rules) == EVMC_OSAKA) most = std::min<uint64_t>(most, vmstate::MAX_TX_GAS_LIMIT);
     if (const auto* gas = optional(call, "gas")) most = std::min(most, quantity64(*gas));
     const auto result = execute(call, block, most, left);
     if (result.no_gas) failed("intrinsic gas too low");

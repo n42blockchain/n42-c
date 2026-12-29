@@ -1,4 +1,5 @@
 #pragma once
+#include "genesis.hpp"
 #include "transfer.hpp"
 #include "voting.hpp"
 #include <chrono>
@@ -16,12 +17,13 @@ inline uint64_t wall_seconds() {
 }
 
 struct ReplayVM {
-    explicit ReplayVM(uint64_t chain) : chain_id(chain) {}
+    ReplayVM(uint64_t chain, const ForkTimes& forks) : chain_id(chain), forks(forks) {}
     explicit ReplayVM(const boost::json::object& genesis, bool record = false, bool snapshots = false);
     bool apply(const Header& h, const Header* child, std::span<const codec::Data> raw,
                std::span<const Reward> paid);
 
     uint64_t chain_id;
+    ForkTimes forks;
     Accounts accounts;
     StateTree state;
     std::optional<codec::Data> journal;
@@ -39,6 +41,7 @@ class ProfileVoter {
     std::vector<Address> members;
     std::vector<codec::Data> keys;
     uint64_t tenure, epoch_length;
+    ForkTimes forks;
     ViewTiming timing;
 
     std::optional<codec::Data> encode_certificate(codec::Bytes certificate, codec::Data* decisions) const;
@@ -217,6 +220,6 @@ struct BlockResult {
 // In offline replay, the next header commits this block's execution results. With `refused` the transactions that
 // cannot be in the block are left out and named there, instead of failing it.
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
-    uint64_t chain, std::span<const codec::Data> raw, std::span<const Reward> rewards,
+    uint64_t chain, const ForkTimes& forks, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child = nullptr, codec::Data* journal = nullptr, std::vector<size_t>* refused = nullptr);
 }

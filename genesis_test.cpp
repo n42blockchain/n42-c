@@ -48,6 +48,45 @@ int main(int argc, char** argv) {
         }
         ++count;
     }
+    // The time of Amsterdam is a part of the digest. n42-26's reference script gave these values.
+    auto timed = read(dir / "genesis-mxa1.json").at("config").as_object();
+    for (auto [literal, expected] : {
+            std::pair{"0", "062330ca91e77245f8d629c1ceb3c7309bf2c765efe59a2a064aaf8156fca358"},
+            {"1", "4e439edc43d6188bd62b8770628998ef910d6c76b3bf570125d70779eb107585"},
+            {"1700000000", "d2eaa612b7521b264affd22ee2f51be912ac8b5be72801bc82dd15acd3854f2d"},
+            {"9007199254740991", "4d54acb6c7e90039b8851287b304fbf0f05a5f9fe6e10011f056646e45e9e98c"}}) {
+        timed["amsterdamTime"] = boost::json::parse(literal);
+        std::string actual;
+        if (const auto digest = n42::config_digest(timed)) boost::algorithm::hex_lower(*digest, std::back_inserter(actual));
+        if (actual != expected || n42::fork_times(timed).amsterdam != std::stoull(literal)) return std::cerr << "amsterdamTime " << literal << '\n', 1;
+    }
+    for (auto literal : {"-1", "1.5", "1e3", "9007199254740992", "null", "\"1700000000\"", "\"0x1\"", "true"}) {
+        timed["amsterdamTime"] = boost::json::parse(literal);
+        if (n42::config_digest(timed)) return std::cerr << "amsterdamTime " << literal << '\n', 1;
+    }
+    // Osaka and the forks before it can begin at one time, which isn't after Amsterdam's.
+    auto dated = timed;
+    dated["amsterdamTime"] = 1700000000;
+    auto begin = [&](uint64_t time) { for (auto key : {"shanghaiTime", "cancunTime", "pragueTime", "osakaTime"}) dated[key] = time; };
+    for (auto [time, expected] : {std::pair{1600000000u, "ddb2192f60b019f25fe7ca8ab0f029f5b0c7d7e586f81a63588b0b5739048467"}, {1700000000u, "3c82c6aa750fdb157ae65d5d21a2430efef0f7cfcdd14d6a2e3b0a6f4cede548"}}) {
+        begin(time);
+        std::string actual;
+        if (const auto digest = n42::config_digest(dated)) boost::algorithm::hex_lower(*digest, std::back_inserter(actual));
+        if (actual != expected || n42::fork_times(dated).osaka != time) return std::cerr << "osakaTime " << time << '\n', 1;
+    }
+    begin(1700000001);
+    if (n42::config_digest(dated)) return 1;
+    for (auto key : {"shanghaiTime", "cancunTime", "pragueTime", "osakaTime"})
+        for (uint64_t other : {0, 1599999999, 1600000001}) {
+            begin(1600000000);
+            dated[key] = other;
+            if (n42::config_digest(dated)) return std::cerr << key << ' ' << other << '\n', 1;
+        }
+    timed["amsterdamTime"] = 1700000000;
+    timed["glamsterdamTime"] = 1700000000;
+    if (n42::config_digest(timed)) return 1;
+    timed.erase("amsterdamTime");
+    if (n42::config_digest(timed)) return 1;
     // Falcon transactions change the version and add their first block at the end.
     auto shared = read(argv[2]);
     auto& config = shared.at("config").as_object();

@@ -95,6 +95,8 @@ public:
     StateLock* lock{};
     std::atomic<bool> ready{true};
     uint64_t falcon_from = UINT64_MAX; // The first block that may have Falcon transactions.
+    uint64_t amsterdam_from = 0; // The time of the first Amsterdam block of Profile 1. The slots tell which rules the next one has.
+    uint64_t genesis_time = 0, interval = 0;
     // Heights of these names, or none yet. Without them every block is final.
     struct Named { std::optional<uint64_t> safe, finalized; };
     std::optional<Named> named;

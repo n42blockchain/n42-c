@@ -10,6 +10,7 @@ struct Gas {
     Fee price, tip;
 };
 
-// For a decoded transaction and its recovered sender, before state-dependent charging.
-std::optional<Gas> check_gas(const Transaction& tx, const Address& sender, Fee base_fee);
+// For a decoded transaction and its recovered sender, before state-dependent charging. Osaka's rules hold in blocks
+// before Amsterdam.
+std::optional<Gas> check_gas(const Transaction& tx, const Address& sender, Fee base_fee, bool osaka = false);
 }

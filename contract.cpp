@@ -55,8 +55,8 @@ bool fits_fork(const Transaction& tx, const Address& sender, int revision) {
 std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
                                         std::string* reason, evmc_vm* tracer, const BlockRules& rules) {
     std::string_view refusal;
-    const auto revision = static_cast<evmc_revision>(rules.revision.value_or(EVMC_AMSTERDAM));
-    auto kinds = transaction_rules(revision);
+    const auto revision = revision_of(rules);
+    auto kinds = rules.revision ? transaction_rules(revision) : TransactionRules{};
     if (rules.falcon) kinds.newest = 5;
     auto tx = decode_transaction(raw, chain, h.limit, rules.blob_limit || rules.revision, &refusal, kinds);
     if (!tx && reason) *reason = refusal;

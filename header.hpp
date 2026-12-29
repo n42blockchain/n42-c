@@ -50,4 +50,6 @@ bool proposal_header_ok(const Header& h, uint64_t proposal_view, const Certifica
 bool deferred_lock_ok(const Header& h, const Certificate& justify, const Certificate& lock,
                       std::span<const Header> ancestors);
 bool links(const Header& child, const Header& parent, uint64_t genesis_time, uint64_t interval_ms);
+// A17: milliseconds of the first genesis boundary that is not past and beyond the parent.
+std::optional<uint64_t> next_slot(uint64_t genesis, uint64_t parent, uint64_t interval);
 }
