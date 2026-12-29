@@ -185,11 +185,13 @@ bool Feed::decode(Frame& frame) const {
     }
     if (!left.empty()) return false;
     const auto senders = recover_senders(decoded);
+    auto& group = frame.batch.senders.emplace_back();
+    group.reserve(decoded.size());
     for (size_t i = 0; i < decoded.size(); ++i) {
         if (!senders[i]) continue;
         frame.size += kept[i].size() + 5; // With the longest prefix it can get in the block.
         frame.batch.raw.emplace_back(kept[i].begin(), kept[i].end());
-        frame.batch.senders.push_back({std::move(decoded[i]), *senders[i]});
+        group.push_back({std::move(decoded[i]), *senders[i]});
     }
     if (prepare && frame.batch.raw.size() == frame_size) {
         auto& part = frame.batch.parts.emplace_back();
@@ -274,7 +276,7 @@ void Feed::hurry(bool on) {
     changed.notify_all();
 }
 
-Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead) {
+Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead, Batch* retired) {
     if (!ahead) pace();
     const auto start = round_timing() ? round_ns() : 0;
     Batch result;
@@ -302,12 +304,12 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead) {
     if (taken.size() == 1) return std::move(taken.front()->batch);
     {
         std::lock_guard lock(mutex);
-        result = std::exchange(spare, {});
+        (retired ? *retired : result) = std::exchange(spare, {});
     }
     result.parts.clear();
     result.hashes.clear();
     result.raw.resize(limit - count);
-    result.senders.resize(limit - count);
+    result.senders.clear();
     const bool ready = prepare && std::ranges::all_of(taken, [](const auto& frame) {
         return frame->batch.raw.empty() || !frame->batch.parts.empty();
     });
@@ -316,6 +318,7 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead) {
     for (auto& frame : taken) {
         starts.push_back(start_at);
         start_at += frame->batch.raw.size();
+        std::ranges::move(frame->batch.senders, std::back_inserter(result.senders));
         if (!ready) continue;
         std::ranges::move(frame->batch.parts, std::back_inserter(result.parts));
         codec::append(result.hashes, frame->batch.hashes);
@@ -323,7 +326,6 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead) {
     in_parallel(taken.size(), 8, threads.size(), [&](size_t from, size_t to) {
         for (size_t i = from; i < to; ++i) {
             std::ranges::move(taken[i]->batch.raw, result.raw.begin() + starts[i]);
-            std::ranges::move(taken[i]->batch.senders, result.senders.begin() + starts[i]);
             taken[i].reset();
         }
     });

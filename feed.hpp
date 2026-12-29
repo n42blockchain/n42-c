@@ -35,7 +35,7 @@ class Feed {
 public:
     struct Batch {
         std::vector<codec::Data> raw;
-        std::vector<Signed> senders;
+        std::vector<std::vector<Signed>> senders;
         // Available only for complete groups of 500. Rebuild from raw after any refusal.
         std::vector<codec::Data> parts;
         codec::Data hashes;
@@ -48,7 +48,7 @@ public:
     uint16_t port() const { return bound; }
     // Whole frames, the oldest first, up to that many transactions and encoded bytes.
     // A speculative batch can start early. Call pace() before using it for a proposal.
-    Batch take(size_t count, size_t bytes, bool ahead = false);
+    Batch take(size_t count, size_t bytes, bool ahead = false, Batch* retired = nullptr);
     void pace();
     // While on, a speculative batch takes what there is. A decision must not wait for more transactions to come.
     void hurry(bool on);

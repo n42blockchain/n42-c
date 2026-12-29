@@ -806,6 +806,30 @@ int main(int, char** argv) {
             std::vector<Data> full;
             for (size_t i = 0; i < 500; ++i)
                 full.push_back(transaction(i % payers, i / payers, first, 21'000));
+            std::mt19937 rng(652);
+            for (size_t count : {0, 1, 40}) {
+                for (size_t i = 0; i < count;) {
+                    const size_t n = std::min<size_t>(1 + rng() % 9, count - i);
+                    CHECK(give({full.begin() + i, full.begin() + i + n}) && answers(n, 0));
+                    i += n;
+                }
+                CHECK(give({}) && answers(0, 0));
+                auto group = door->take(40, 1 << 20);
+                auto raw = std::span(full).first(count);
+                CHECK(std::ranges::equal(raw, group.raw) && frame_root(raw, 1) == frame_root(group.raw, 2));
+                ReplayVM a(genesis), b(genesis);
+                auto h = zero;
+                ++h.number;
+                h.time += 8;
+                auto flat = execute_block(a.accounts, a.state, h, chain, a.forks, raw, {});
+                auto framed = execute_block(b.accounts, b.state, h, chain, b.forks, group.raw, {}, nullptr, nullptr, nullptr, group.senders, nullptr, 2);
+                CHECK(flat && framed && std::ranges::equal(flat->receipts, framed->receipts, [](const Receipt& x, const Receipt& y) {
+                    return x.success == y.success && x.cumulative_gas == y.cumulative_gas &&
+                        std::ranges::equal(x.logs, y.logs, [](const Log& a, const Log& b) {
+                            return a.address == b.address && a.topics == b.topics && a.data == b.data;
+                        });
+                }));
+            }
             CHECK(give(full) && answers(500, 0));
             auto batch = door->take(500, 1 << 20);
             CHECK(batch.raw == full && batch.parts.size() == 1 && keccak(batch.hashes) == frame_root(full, 1));
@@ -817,11 +841,12 @@ int main(int, char** argv) {
             door->give_back(std::move(batch));
             const auto start = std::chrono::steady_clock::now();
             door->pace();
-            Feed::Batch old{std::vector<Data>(1500, Data(200, 7)), std::vector<Signed>(1500), {Data(9)}, Data(5)};
+            Feed::Batch old{std::vector<Data>(1500, Data(200, 7)), {std::vector<Signed>(1500)}, {Data(9)}, Data(5)};
             door->reuse(std::move(old)); // Nothing of a former batch may show in the next one.
             auto recovered = door->take(1000, 1 << 20, true);
-            CHECK(recovered.raw == full && recovered.senders.size() == 1000);
-            for (size_t i = 0; i < 1000; ++i) CHECK(recovered.senders[i].tx.nonce == i / payers && recovered.senders[i].sender == account(i % payers));
+            const SignedView indexed(recovered.senders);
+            CHECK(recovered.raw == full && indexed.size() == 1000);
+            for (size_t i = 0; i < 1000; ++i) CHECK(indexed[i].tx.nonce == i / payers && indexed[i].sender == account(i % payers));
             door->pace();
             CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(135));
             CHECK(recovered.parts.size() == 2 && recovered.hashes.size() == 64);

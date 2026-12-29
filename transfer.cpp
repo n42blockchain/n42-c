@@ -86,7 +86,7 @@ std::optional<Receipt> execute_transfer(Accounts& accounts, TransferGas& gas, co
     return receipt;
 }
 
-bool execute_transfers(Accounts& accounts, TransferGas& gas, const Header& h, std::span<const Signed> txs,
+bool execute_transfers(Accounts& accounts, TransferGas& gas, const Header& h, const SignedView& txs,
                        std::span<Account* const> places, unsigned threads, std::vector<Receipt>& receipts, bool osaka) {
     constexpr uint64_t paid = 21'000;
     if (txs.empty() || places.size() != 2 * txs.size() || txs.size() > h.limit / paid) return false;

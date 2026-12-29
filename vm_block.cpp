@@ -63,7 +63,7 @@ static void log_failure(const Header& h, std::string_view transaction, std::stri
 
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, const ForkTimes& forks, std::span<const codec::Data> raw, std::span<const Reward> rewards,
-    const Header* child, codec::Data* journal, std::vector<size_t>* refused, std::span<const Signed> senders,
+    const Header* child, codec::Data* journal, std::vector<size_t>* refused, const SignedView& senders,
     Header* next, unsigned threads, std::future<void>* cleanup) {
     if (!senders.empty() && senders.size() != raw.size()) throw std::logic_error("senders of another block");
     BlockResult result;
@@ -2176,7 +2176,6 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
                 ahead.reset();
         }
         picked = std::move(fed->batch.raw);
-        senders = std::move(fed->batch.senders);
         transactions = picked;
         batch = Batch::exact; // The execution checks each transaction.
     } else if (pending_pool && batch == Batch::contract_pool && transactions.empty()) {
@@ -2304,14 +2303,14 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
     } else if (!transactions.empty()) {
         build.load(genesis);
         std::vector<size_t> refused;
-        if (executions && senders.empty()) {
+        if (!from_feed && executions && senders.empty()) {
             for (auto& one : recover_all(transactions, local.chain_id, h.limit, executions->threads, kinds)) {
                 if (!one) return {};
                 senders.push_back(std::move(*one));
             }
         }
         done = execute_block(build.vm->accounts, build.vm->state, *header, local.chain_id, forks, transactions,
-                             rewards, nullptr, nullptr, &refused, senders,
+                             rewards, nullptr, nullptr, &refused, from_feed ? SignedView(fed->batch.senders) : SignedView(senders),
                              executions ? &after : nullptr, executions ? executions->threads : 1);
         const bool valid = done.has_value();
         if (!valid || !refused.empty()) {
@@ -2365,7 +2364,6 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
     if (from_feed) {
         fed->block = block_header(block).value().hash;
         fed->batch.raw = std::move(picked);
-        fed->batch.senders = std::move(senders);
         node_log() << "Fed block view=" << current << " height=" << h.number << " transactions=" << fed->batch.raw.size()
                    << " bytes=" << block.size() << " build_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - began).count() << (ahead ? " ahead" : "") << '\n';
@@ -2390,9 +2388,11 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
                 fed->next = std::async(std::launch::async, [door = feed, most = feed_limit, chain = local.chain_id, forks = forks,
                         pack, offset, tail = 1 + payments.size(), frame_threads = frame_threads,
                         threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
-                    next.batch = door->take(most, (64 << 20) - 16384, true);
+                    Feed::Batch retired;
+                    next.batch = door->take(most, (64 << 20) - 16384, true, &retired);
                     if (next.batch.raw.empty()) return std::move(next);
                     auto root = std::async(std::launch::async, [&] {
+                        retired = {}; // Release the previous frames alongside execution.
                         if (frame_threads && !next.batch.parts.empty()) {
                             // Guess only the prefix length. The actual header is written after execution.
                             if (pack) {
