@@ -96,7 +96,7 @@ void StateTree::drop_committed(const StateTree& target) {
     // Apple libc++ cannot load through atomic_ref<const size_t>.
     const auto count = std::atomic_ref(const_cast<size_t&>(target.next)).load(); // The target may be taking over an older fork.
     if (!proof || count <= proven) return;
-    proof->erase(proof->begin(), proof->begin() + std::min(count - proven, proof->size()));
+    proof->drop_front(count - proven);
     proven = count;
 }
 
@@ -123,7 +123,7 @@ void StateTree::commit_to(StateTree& target, unsigned threads, bool beside) {
     });
     if (base == &target && !line.empty()) target.taken_over = std::move(below);
     if (!beside) target.cut();
-    if (proof) target.proof->insert(target.proof->end(), proof->begin(), proof->end());
+    if (proof) target.proof->append(*proof);
 }
 
 // Whole twigs do not depend on each other. Only the open one goes through the frontier.
@@ -217,7 +217,7 @@ bool StateTree::rollback(Undo&& undo) {
         const size_t i = slot % capacity;
         twigs[slot / capacity].bitmap[1 + i / 8] |= 1 << (i % 8);
     }
-    if (proof) proof->resize(proof->size() - (next - undo.slots));
+    if (proof) proof->drop_back(next - undo.slots);
     lent.reset();
     next = undo.slots;
     twigs.resize((next + capacity - 1) / capacity);
@@ -239,8 +239,9 @@ StateTree StateTree::lend() {
 bool StateTree::shorten(StateTree&& copy) {
     if (!lent || lent != copy.taken) return false;
     // What came meanwhile stays behind it. A slot that was dead then stays dead.
-    copy.proof->insert(copy.proof->end(), proof->begin() + *lent, proof->end());
-    proof = std::move(copy.proof);
+    proof->drop_front(*lent);
+    copy.proof->append(*proof);
+    std::swap(proof, copy.proof);
     lent.reset();
     version.reset(); // An undo from before counts its slots on the longer list.
     return true;
@@ -249,31 +250,32 @@ bool StateTree::shorten(StateTree&& copy) {
 Data StateTree::snapshot() {
     version.reset();
     lent.reset();
-    auto& nodes = proof.value();
+    std::vector<Node> nodes;
     std::map<size_t, Hash> keys;
     for (const auto& [key, slot] : active) keys.emplace(slot, key);
     Data out;
-    size_t slot = 0, kept = 0, barrier = 0;
-    for (Node node : nodes) {
+    size_t slot = 0, barrier = 0;
+    proof.value().each([&](Node node) {
         slot += size_t{1} << node.level;
         auto key = keys.find(slot - 1);
         if (key != keys.end()) {
-            barrier = kept + 1;
+            barrier = nodes.size() + 1;
             out.push_back(255);
             append(out, key->second);
         } else {
-            while (kept > barrier && node.level < frontier.size() &&
-                   nodes[kept - 1].level == node.level && slot % (size_t{2} << node.level) == 0) {
-                node.hash = pair_hash(nodes[--kept].hash, node.hash);
+            while (nodes.size() > barrier && node.level < frontier.size() &&
+                   nodes.back().level == node.level && slot % (size_t{2} << node.level) == 0) {
+                node.hash = pair_hash(nodes.back().hash, node.hash);
+                nodes.pop_back();
                 ++node.level;
                 out.resize(out.size() - 33);
             }
             out.push_back(node.level);
             append(out, node.hash);
         }
-        nodes[kept++] = node;
-    }
-    nodes.resize(kept);
+        nodes.push_back(node);
+    });
+    proof = PieceList(std::move(nodes));
     return out;
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "codec.hpp"
+#include "piece_list.hpp"
 #include "split_map.hpp"
 #include <bit>
 #include <map>
@@ -27,7 +28,7 @@ class StateTree {
     size_t next = 0, proven = 0; // The nodes of a fork begin at this slot, those before are in its base.
     // Validators retain the hashes needed to prove live slots in a compact snapshot.
     struct Node { unsigned char level; codec::Hash hash; };
-    std::optional<std::vector<Node>> proof;
+    std::optional<PieceList<Node>> proof;
     struct Version {};
     std::shared_ptr<Version> version;
     // How many of the first nodes a copy took to shorten them. The copy holds the same object in `taken`.
