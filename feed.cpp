@@ -1,4 +1,5 @@
 #include "feed.hpp"
+#include "parallel.hpp"
 #include "peer.hpp"
 #include "trie.hpp"
 #include "voting.hpp"
@@ -290,20 +291,39 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead) {
     if (start) node_log() << "RoundTiming take ahead=" << ahead << " count=" << limit - count
                           << " wait_us=" << (round_ns() - start) / 1000 << '\n';
     if (taken.size() == 1) return std::move(taken.front()->batch);
-    result.raw.reserve(limit - count);
-    result.senders.reserve(limit - count);
+    {
+        std::lock_guard lock(mutex);
+        result = std::exchange(spare, {});
+    }
+    result.parts.clear();
+    result.hashes.clear();
+    result.raw.resize(limit - count);
+    result.senders.resize(limit - count);
     const bool ready = prepare && std::ranges::all_of(taken, [](const auto& frame) {
         return frame->batch.raw.empty() || !frame->batch.parts.empty();
     });
+    std::vector<size_t> starts;
+    size_t start_at = 0;
     for (auto& frame : taken) {
-        if (ready) {
-            std::ranges::move(frame->batch.parts, std::back_inserter(result.parts));
-            codec::append(result.hashes, frame->batch.hashes);
-        }
-        std::ranges::move(frame->batch.raw, std::back_inserter(result.raw));
-        std::ranges::move(frame->batch.senders, std::back_inserter(result.senders));
+        starts.push_back(start_at);
+        start_at += frame->batch.raw.size();
+        if (!ready) continue;
+        std::ranges::move(frame->batch.parts, std::back_inserter(result.parts));
+        codec::append(result.hashes, frame->batch.hashes);
     }
+    in_parallel(taken.size(), 8, threads.size(), [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i) {
+            std::ranges::move(taken[i]->batch.raw, result.raw.begin() + starts[i]);
+            std::ranges::move(taken[i]->batch.senders, result.senders.begin() + starts[i]);
+            taken[i].reset();
+        }
+    });
     return result;
+}
+
+void Feed::reuse(Batch&& batch) {
+    std::lock_guard lock(mutex);
+    std::swap(spare, batch);
 }
 
 void Feed::give_back(Batch&& batch) {

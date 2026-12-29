@@ -54,6 +54,8 @@ public:
     void hurry(bool on);
     // The block that got a batch did not become the parent of the next one.
     void give_back(Batch&& batch);
+    // Nobody needs this one any more. The next batch takes over its memory.
+    void reuse(Batch&& batch);
 
 private:
     struct Frame {
@@ -72,6 +74,7 @@ private:
     bool prepare, relay;
     uint64_t oldest{};
     size_t queued{};
+    Batch spare;
     std::deque<std::pair<codec::Hash, std::shared_ptr<const codec::Data>>> ready;
     std::chrono::steady_clock::time_point next{}; // Earliest next proposal.
     int listener{-1}, peer{-1};

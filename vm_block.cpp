@@ -2083,6 +2083,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         }
         if (ahead && ahead->batch.raw.empty()) ahead.reset();
         if (ahead) feed->pace();
+        if (fed) feed->reuse(std::move(fed->batch));
         fed = std::make_shared<Fed>(Fed{{}, ahead ? std::move(ahead->batch) : feed->take(feed_limit, (64 << 20) - 16384)});
         if (ahead) {
             // The parent gives all other fields that the execution reads.

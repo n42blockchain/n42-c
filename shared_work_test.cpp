@@ -655,7 +655,11 @@ int main(int, char** argv) {
             door->give_back(std::move(batch));
             const auto start = std::chrono::steady_clock::now();
             door->pace();
+            Feed::Batch old{std::vector<Data>(1500, Data(200, 7)), std::vector<Signed>(1500), {Data(9)}, Data(5)};
+            door->reuse(std::move(old)); // Nothing of a former batch may show in the next one.
             auto recovered = door->take(1000, 1 << 20, true);
+            CHECK(recovered.raw == full && recovered.senders.size() == 1000);
+            for (size_t i = 0; i < 1000; ++i) CHECK(recovered.senders[i].tx.nonce == i / payers && recovered.senders[i].sender == account(i % payers));
             door->pace();
             CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(135));
             CHECK(recovered.parts.size() == 2 && recovered.hashes.size() == 64);
