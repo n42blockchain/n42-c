@@ -325,7 +325,9 @@ struct ProfileVoter::Fed {
 };
 
 void ProfileVoter::settle() const {
-    if (fed && fed->next.valid()) fed->next.wait();
+    if (!fed || !fed->next.valid()) return;
+    feed->hurry(true);
+    fed->next.wait();
 }
 
 void ProfileVoter::load_from(std::shared_ptr<Feed> source, size_t limit) {
@@ -2290,6 +2292,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
                 child.fee = *next;
                 child.evidence_root = *root;
                 child.time = *due / 1000;
+                feed->hurry(false);
                 fed->next = std::async(std::launch::async, [door = feed, most = feed_limit, chain = local.chain_id, forks = forks,
                         frame_threads = frame_threads, threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
                     next.batch = door->take(most, (64 << 20) - 16384, true);

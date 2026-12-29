@@ -50,6 +50,8 @@ public:
     // A speculative batch can start early. Call pace() before using it for a proposal.
     Batch take(size_t count, size_t bytes, bool ahead = false);
     void pace();
+    // While on, a speculative batch takes what there is. A decision must not wait for more transactions to come.
+    void hurry(bool on);
     // The block that got a batch did not become the parent of the next one.
     void give_back(Batch&& batch);
 
@@ -74,7 +76,7 @@ private:
     std::chrono::steady_clock::time_point next{}; // Earliest next proposal.
     int listener{-1}, peer{-1};
     uint16_t bound{};
-    bool closing{};
+    bool closing{}, hurried{};
     size_t available{}; // Transactions in answered frames.
     size_t held{}, begun{}, answered{}; // The last two are places in `frames`.
     std::mutex mutex;

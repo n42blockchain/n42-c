@@ -256,6 +256,14 @@ void Feed::pace() {
     if (start) node_log() << "RoundTiming pace wait_us=" << (round_ns() - start) / 1000 << '\n';
 }
 
+void Feed::hurry(bool on) {
+    {
+        std::lock_guard lock(mutex);
+        hurried = on;
+    }
+    changed.notify_all();
+}
+
 Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead) {
     if (!ahead) pace();
     const auto start = round_timing() ? round_ns() : 0;
@@ -264,7 +272,7 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead) {
     std::vector<std::shared_ptr<Frame>> taken; // Its memory is freed without the lock.
     {
         std::unique_lock lock(mutex);
-        if (ahead) changed.wait_until(lock, next, [&] { return closing || available >= count; });
+        if (ahead) changed.wait_until(lock, next, [&] { return closing || hurried || available >= count; });
         while (answered) {
             auto& frame = *frames.front();
             if (frame.batch.raw.size() > count || frame.size > bytes) break;

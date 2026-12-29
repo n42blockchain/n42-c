@@ -529,6 +529,22 @@ int main(int, char** argv) {
             for (int i = 0; i < 3; ++i) CHECK(pace.take(1, 1000).raw.empty());
             const auto spent = std::chrono::steady_clock::now() - start;
             CHECK(spent >= std::chrono::milliseconds(300) && spent < std::chrono::seconds(2));
+            // An early batch waits for more until the next proposal is due, but not once a decision needs its state.
+            auto early = [&] {
+                auto least = std::chrono::steady_clock::duration::max();
+                for (int i = 0; i < 5; ++i) {
+                    pace.pace();
+                    const auto start = std::chrono::steady_clock::now();
+                    if (!pace.take(1, 1000, true).raw.empty()) return std::chrono::steady_clock::duration::max();
+                    least = std::min(least, std::chrono::steady_clock::now() - start);
+                }
+                return least;
+            };
+            CHECK(early() >= std::chrono::milliseconds(100));
+            pace.hurry(true);
+            CHECK(early() < std::chrono::milliseconds(70));
+            pace.hurry(false);
+            CHECK(early() >= std::chrono::milliseconds(100));
         }
         CHECK(voter.recover()); // Else the first decision only gives the state to compare the next one with.
         const int fd = socket(AF_INET, SOCK_STREAM, 0);
