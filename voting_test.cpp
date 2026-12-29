@@ -1061,7 +1061,7 @@ int main(int argc, char** argv) {
                         CHECK(fs::create_directory(node.directory) && node.initialize({}));
                         secret = secrets[0];
                         auto proposal = ProfileVoter(node, g).lead_peers(routes, view, h.time, pending, sign, 0);
-                        CHECK(proposal && proposal->block == block);
+                        CHECK(proposal && *proposal->block == block);
                         if (committed) {
                             CHECK(ProfileVoter(node, g).commit_peers(routes, encode_consensus_gossip(prepared), block, view, sign));
                         }
@@ -1560,7 +1560,7 @@ int main(int argc, char** argv) {
                 auto proposal = active_leader.lead_peers(selected, view, h.time + 3, pending,
                     [&](Bytes bytes) { ++signed_count; return sign(bytes); }, 3);
                 if (proposal) {
-                    CHECK(proposal->block == block);
+                    CHECK(*proposal->block == block);
                     PeerSocket missed(-1, genesis);
                     active_leader.serve(missed);
                     CHECK(missed.lookup(0, &h.hash) == block && missed.lookup(h.number, nullptr) == block);

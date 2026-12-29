@@ -731,7 +731,11 @@ int main(int, char** argv) {
             ProfileVoter serial(other, genesis);
             serial.share_executions(1, true);
             auto expected = serial.build_block(1, {}, zero.time + 8, full, sign);
+            CHECK(!setenv("N42_SHARE_SEALED", "1", 1));
             leader.load_from(door, 1000);
+            CHECK(!unsetenv("N42_SHARE_SEALED"));
+            CHECK(!leader.lead_peers({}, 1, zero.time + 8, {}, sign, 2));
+            CHECK(leader.execution_count().shared_seals == 1);
             CHECK(expected && expected == leader.build_block(1, {}, zero.time + 8, {}, sign, ProfileVoter::Batch::contract_pool));
             // The body-only voter checks the frame hashes without handing transactions to execution.
             SharedWork work{2, [](Bytes) { return false; }, {}, true};
@@ -847,6 +851,13 @@ int main(int, char** argv) {
             // The child carries the roots, gas and bloom of the payment block.
             const auto prepare = certificate(VotePhase::prepare, id, 1);
             const auto commit = certificate(VotePhase::commit, id, 1);
+            auto bad_seal = *expected;
+            auto sealed = block_header(bad_seal).value();
+            auto sig = std::ranges::search(bad_seal, Bytes(sealed.extra).last(96));
+            CHECK(!sig.empty());
+            sig.back() ^= 1;
+            CHECK(block_header(bad_seal)->seal_hash == sealed.seal_hash);
+            CHECK(!leader.reserve_commit(1, prepare, bad_seal));
             for (auto* node : {&serial, &leader}) {
                 CHECK(node->reserve(*expected, 1, 1, {}, proposal(*expected, 1), zero.time + 8));
                 CHECK(node->reserve_commit(1, prepare, *expected));

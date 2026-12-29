@@ -118,7 +118,7 @@ public:
     void load_from(std::shared_ptr<Feed> source, size_t limit);
     // After share_executions: each decided block adds what its accounts were before it.
     void keep_history(std::shared_ptr<History> history);
-    struct ExecutionCount { size_t blocks, reused, ahead, borrowed, prepacked; };
+    struct ExecutionCount { size_t blocks, reused, ahead, borrowed, prepacked, shared_seals; };
     ExecutionCount execution_count() const;
     void serve(PeerSocket& peer) const;
     std::optional<uint64_t> recover_view(std::span<const std::reference_wrapper<PeerSocket>> peers,
@@ -142,7 +142,7 @@ public:
         uint64_t finalized{}; // Only set after accepting Decide.
     };
     struct LeaderProposal {
-        codec::Data block;
+        std::shared_ptr<const codec::Data> block;
         ConsensusResult round;
         std::future<bool> syncing{};
     };
@@ -238,7 +238,7 @@ private:
     std::optional<RoundResult> drive_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, std::optional<uint64_t> now, std::span<const codec::Data> pending,
         const std::function<codec::Data(codec::Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const;
-    std::optional<codec::Data> build_block(uint64_t current, codec::Bytes commit_qc, std::optional<uint64_t> slot_time,
+    std::shared_ptr<codec::Data> build_block(uint64_t current, codec::Bytes commit_qc, std::optional<uint64_t> slot_time,
         std::span<const codec::Data> transactions, const std::function<codec::Data(codec::Bytes)>& sign,
         Batch batch, codec::Data* tip_qc, std::span<const std::reference_wrapper<PeerSocket>> peers = {},
         std::future<bool>* syncing = nullptr) const;
