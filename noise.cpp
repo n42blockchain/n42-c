@@ -274,8 +274,12 @@ bool PeerSocket::receive(std::span<unsigned char> bytes) {
         if (offset == pending.size()) {
             auto packet = read_packet();
             if (packet.empty()) return false;
-            pending = crypt(false, receiving, received++, {}, packet);
-            if (pending.empty()) return false;
+            try {
+                pending = crypt(false, receiving, received++, {}, packet);
+            } catch (const std::runtime_error&) {
+                pending.clear();
+            }
+            if (pending.empty()) return drop("record");
             offset = 0;
         }
         auto n = std::min(bytes.size(), pending.size() - offset);
