@@ -51,7 +51,11 @@ int main(int argc, char** argv) {
     };
     if (!matches(5, 5, 1) || !matches(4, 5, 2) || !matches(5, 9, 1) ||
         matches(4, 5, 1) || matches(3, 5, 2) || matches(2, 5, 1) ||
-        matches(1, 5, 1) || matches(6, 5, 1) || matches(3, UINT64_MAX, 1)) return 1;
+        matches(1, 5, 1) || matches(6, 5, 1) || matches(3, UINT64_MAX, 1) ||
+        matches(5, 5, 0) || matches(9, 5, 1)) return 1;
+    proposed.view = 4;
+    proposed.maker = validators.at(1); // Leader of view 5, but not of view 4.
+    if (proposal_header_ok(proposed, 5, justify, validators, 1)) return 1;
     justify.block[0] ^= 1;
     if (matches(5, 5, 1)) return 1;
     justify.block = proposed.parent;
@@ -169,6 +173,9 @@ int main(int argc, char** argv) {
     if (!deferred_lock_ok(block, justify, lock, parents) ||
         deferred_lock_ok(block, justify, lock, {}) ||
         deferred_lock_ok(block, justify, lock, parents.first(1))) return 1;
+    auto broken = chain[1];
+    broken.hash[0] ^= 1;
+    if (deferred_lock_ok(block, justify, lock, std::span(&broken, 1))) return 1;
     lock.block[0] ^= 1;
     if (deferred_lock_ok(block, justify, lock, parents)) return 1;
     lock.view = justify.view;
