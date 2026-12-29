@@ -62,6 +62,38 @@
         CHECK(later && later->vote.empty() && signatures == 2 && count(later_log, ran) == 1);
     }
     {
+        // A peer alters one part of the body under the good header. None of it reaches the execution.
+        secret = secrets[2];
+        Bytes bytes = block;
+        auto fields = take(bytes, true).value();
+        auto header = list(take(fields, true).value()), transactions = list(take(fields, true).value());
+        CHECK(take(fields, true).value().empty());
+        auto rewards = list(take(fields, true).value());
+        CHECK(fields.empty() && !txs.empty() && !paid.empty());
+        const Data none{0xc0};
+        auto body = [&](Bytes txs, Bytes verifiers, Bytes rewards, Bytes more = {}) {
+            auto out = header;
+            for (auto part : {txs, verifiers, rewards, more}) append(out, part);
+            return list(out);
+        };
+        Data twice;
+        for (int i = 0; i < 2; ++i) for (const auto& tx : txs) append(twice, rlp(tx));
+        auto changed = transactions, less = rewards, trailing = block;
+        changed.back() ^= 1;
+        less.back() ^= 1;
+        trailing.push_back(0);
+        CHECK(body(transactions, none, rewards) == block);
+        ProfileVoter voter(open("copies-altered"), g);
+        signatures = 0;
+        for (const auto& altered : {body(none, none, rewards), body(changed, none, rewards), body(list(twice), none, rewards),
+                                    body(transactions, list(none), rewards), body(transactions, none, none),
+                                    body(transactions, none, less), body(transactions, none, rewards, none), trailing}) {
+            auto [answer, log] = give(voter, offer, altered);
+            CHECK(!answer && !count(log, failed) && !count(log, ran));
+        }
+        CHECK(give(voter, offer, block).first.value().vote.size() && signatures == 1);
+    }
+    {
         // The proposer's own block does not execute.
         secret = secrets[0];
         txs.push_back(txs.front());
