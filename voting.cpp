@@ -130,6 +130,9 @@ std::optional<Hash> save_body(const RoundOne& voter, Bytes block) {
     auto& synced = voter.bodies->synced;
     {
         std::lock_guard guard(voter.bodies->mutex);
+        // The decision and tip usually refer to the same immutable body read from the lock.
+        for (const auto& [hash, bytes] : synced)
+            if (bytes->data() == block.data() && bytes->size() == block.size()) return hash;
         for (const auto& [hash, bytes] : synced)
             if (std::ranges::equal(*bytes, block)) return hash;
     }

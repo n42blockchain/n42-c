@@ -76,7 +76,7 @@ class ProfileVoter {
     bool excuse_gap(const PeerSocket* bearer) const;
     bool skip_gap(const PeerSocket* bearer) const;
     std::nullopt_t drop_route(PeerSocket* peer) const;
-    bool remember(Confirmed&& confirmed) const;
+    bool remember(Confirmed&& confirmed, int64_t journal_start = 0) const;
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct Executions;
     std::shared_ptr<Executions> executions; // Empty unless share_executions was called.

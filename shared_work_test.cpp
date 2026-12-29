@@ -418,6 +418,11 @@ int main(int, char** argv) {
         CHECK(!seat.sync_body(block) && !voter.reserve_commit(view, prepare, block));
         unsetenv("N42_TEST_FAIL_DIR_SYNC");
         CHECK(seat.sync_body(block) && fs::file_size(dir / body) == block.size());
+        const Bytes cached = *seat.bodies->synced.back().second;
+        const auto prefix = cached.first(cached.size() - 1);
+        const auto partial = "body-" + hex(keccak(prefix)).substr(2);
+        setenv("N42_TEST_FAIL_DIR_SYNC", partial.c_str(), 1);
+        CHECK(seat.sync_body(cached) && !seat.sync_body(prefix)); // Same pointer, different length.
         setenv("N42_TEST_FAIL_DIR_SYNC", body.c_str(), 1);
         CHECK(voter.reserve_commit(view, prepare, block)); // Uses the already synced bytes.
         unsetenv("N42_TEST_FAIL_DIR_SYNC");

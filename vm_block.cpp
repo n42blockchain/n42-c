@@ -498,7 +498,8 @@ Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> sto
     return queries->rpc;
 }
 
-bool ProfileVoter::remember(Confirmed&& confirmed) const {
+bool ProfileVoter::remember(Confirmed&& confirmed, int64_t journal_start) const {
+    const auto published = journal_start ? round_ns() : 0;
     if (!confirmed.height) return false;
     if (queries) {
         try {
@@ -512,26 +513,34 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     } else if (pending_pool) pending_pool->advance(confirmed.senders);
     confirmed.senders.clear();
     settle();
+    const auto merging = journal_start ? round_ns() : 0;
     // Decision files are the durable suffix. A failed or cut save leaves the previous one usable.
     if (cached) {
         if (cached.use_count() > 1) {
             cached = std::make_shared<Confirmed>(*cached);
             cached->id = Confirmed::next_id();
         }
-        // The tree shares nothing with the accounts. An early exit waits for it too, and get() passes on what it throws.
-        auto tree = std::async(executions ? std::launch::async : std::launch::deferred,
-                               [&] { confirmed.tree.commit_to(cached->tree); });
-        if (account_history && confirmed.height > cached->height)
-            // Both are states before their block, so the changes are those of the block in between.
-            account_history->add(confirmed.height - 1, cached->accounts, confirmed.accounts, executions->threads);
-        confirmed.accounts.commit_to(cached->accounts);
-        tree.get();
+        if (!unexecuted) {
+            // The tree shares nothing with the accounts. An early exit waits for it too, and get() passes on what it throws.
+            auto tree = std::async(executions ? std::launch::async : std::launch::deferred,
+                                   [&] { confirmed.tree.commit_to(cached->tree); });
+            if (account_history && confirmed.height > cached->height)
+                // Both are states before their block, so the changes are those of the block in between.
+                account_history->add(confirmed.height - 1, cached->accounts, confirmed.accounts, executions->threads);
+            confirmed.accounts.commit_to(cached->accounts);
+            tree.get();
+        }
         cached->height = confirmed.height;
         cached->block = confirmed.block;
     } else cached = std::make_shared<Confirmed>(std::move(confirmed));
     auto& current = *cached;
     if (fed && fed->block == current.block) fed->decided = true;
     if (executions) executions->decided(current);
+    if (journal_start) {
+        const auto end = round_ns();
+        node_log() << "RoundTiming decision height=" << current.height << " journal_us=" << (published - journal_start) / 1000
+                   << " ready_us=" << (merging - published) / 1000 << " merge_us=" << (end - merging) / 1000 << '\n';
+    }
     // Scale the interval with live state, bounded to limit restart work.
     const auto interval = std::clamp<size_t>(current.tree.live() / 96, 32, 256);
     if (!current.snapshot || (current.snapshot == 1 && current.height > 1) ||
@@ -2590,8 +2599,9 @@ std::optional<uint64_t> ProfileVoter::enter_commit(uint64_t current, Bytes commi
             gap = cert->view;
         return {};
     }
+    const auto start = round_timing() ? round_ns() : 0;
     auto next = voter.enter_commit(current, commit, block, keys);
-    if (!next || !remember(std::move(confirmed))) return {};
+    if (!next || !remember(std::move(confirmed), start)) return {};
     return next;
 }
 
@@ -2612,7 +2622,9 @@ std::optional<uint64_t> ProfileVoter::enter_timeout(uint64_t current, Bytes tc, 
 bool ProfileVoter::decide(Bytes commit) const {
     auto voter = local;
     Confirmed confirmed;
-    return replay(voter, {}, &confirmed) && voter.decide(commit, keys) && remember(std::move(confirmed));
+    if (!replay(voter, {}, &confirmed)) return false;
+    const auto start = round_timing() ? round_ns() : 0;
+    return voter.decide(commit, keys) && remember(std::move(confirmed), start);
 }
 
 bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
