@@ -461,7 +461,10 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
                 }
                 return true;
             }
-            if (child && child->hash == head && !candidate.empty()) refused_child = true;
+            if (!candidate.empty()) {
+                if (child && child->hash == head) refused_child = refused = true;
+                else if (!child && h.hash == head) refused = true;
+            }
             return false;
         }, anchor ? &*anchor : nullptr,
             [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); })) return {};
@@ -1497,6 +1500,14 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
     if (!view || view == UINT64_MAX || !read_field(input, hash) || hash.size() != 32 ||
         !read_field(input, qc)) return {};
 
+    // Every peer relays the same bytes. A copy of a message that is done costs no second execution.
+    auto* done = sign && view == current && (kind == 1 || kind == 4) ? &answered[kind == 4] : nullptr;
+    if (done && std::ranges::equal(message, done->message)) {
+        if (!done->refused) return ConsensusResult{current, {}};
+        refused_child = done->child;
+        vote_failure = "proposal refused before";
+        return {};
+    }
     Hash requested;
     std::ranges::copy(hash, requested.begin());
     Data fetched;
@@ -1596,7 +1607,9 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             now = wall_seconds();
         }
         vote_failure = "proposal header or time rejected";
+        refused = refused_child = false;
         reserved = reserve_round(*h, block, view, qc, signature, now, true);
+        if (!reserved && refused) *done = {Data(message.begin(), message.end()), true, refused_child};
     } else {
         if ((kind != 4 && kind != 7) || !input.empty()) return {};
         bool learn = kind == 4 && view != current;
@@ -1646,6 +1659,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         reserved = voter.process_prepare(current, qc, block, keys, true);
     }
     if (!reserved) return {};
+    *done = {Data(message.begin(), message.end())};
     if (kind == 1 && !fetched.empty()) {
         proposal_hash = requested;
         proposal_body = std::move(fetched);

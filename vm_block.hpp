@@ -67,6 +67,10 @@ private:
     mutable const char* vote_failure{};
     mutable uint64_t waiting_view{};
     mutable bool refused_child{}; // Scoped to one serialized gossip delivery.
+    mutable bool refused{}; // The last proposal failed in execution, after its body matched the header.
+    // The last Proposal and Prepared of a current view that were worked through to a vote or a final no.
+    struct Answered { codec::Data message; bool refused{}, child{}; };
+    mutable Answered answered[2];
     mutable bool missing{}; // The last replay lacked ancestors of its block.
     mutable uint64_t gap{}; // View of a verified certificate that names such a block.
     mutable uint64_t unfetched{}; // View of a verified certificate whose block didn't come.

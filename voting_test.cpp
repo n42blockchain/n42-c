@@ -881,6 +881,9 @@ int main(int argc, char** argv) {
                 return 0;
             };
             if (view == 1) {
+#include "copies_test.hpp"
+            }
+            if (view == 1) {
                 int a[2], b[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, a) && !socketpair(AF_UNIX, SOCK_STREAM, 0, b));
                 PeerSocket source(a[0], genesis), sender(a[1]), sink(b[0], genesis), reader(b[1]);
