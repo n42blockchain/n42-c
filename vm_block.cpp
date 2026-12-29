@@ -2092,6 +2092,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         transactions = selected;
     }
     if (transactions.size() > h.limit / minimum_tx_gas) return {};
+    const auto encoding = from_feed && round_timing() ? round_ns() : 0;
     const auto* prepared = from_feed && frame_threads && !fed->batch.parts.empty() ? &fed->batch : nullptr;
     Data encoded;
     if (!prepared) for (const auto& tx : transactions) {
@@ -2131,10 +2132,16 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     block.reserve(block.size() + payload);
     append(block, body);
     append(block, prefix);
-    if (prepared) for (const auto& part : prepared->parts) append(block, part);
-    else append(block, encoded);
-    block.push_back(0xc0);
-    append(block, payments);
+    auto finish_body = [&] {
+        if (prepared) for (const auto& part : prepared->parts) append(block, part);
+        else append(block, encoded);
+        block.push_back(0xc0);
+        append(block, payments);
+    };
+    // The completed execution and the seal only need the header, not the encoded frames.
+    std::future<void> writing;
+    if (ahead && prepared) writing = std::async(std::launch::async, finish_body);
+    else finish_body();
     std::optional<BlockResult> done;
     Header after; // Only the fields that the next header repeats.
     if (ahead) {
@@ -2179,9 +2186,17 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             return build_block(current, commit_qc, h.time, rest, sign, Batch::exact, tip_qc, peers);
         }
     }
+    const auto sealing = encoding ? round_ns() : 0;
     auto seal = sign(header->seal_hash);
     if (!verify_bls_signature(local.voter_key, header->seal_hash, seal)) return {};
+    const auto sealed_at = encoding ? round_ns() : 0;
+    if (writing.valid()) writing.get();
     std::ranges::copy(seal, block.begin() + seal_offset);
+    if (encoding && ahead) {
+        const auto end = round_ns();
+        node_log() << "RoundTiming proposal view=" << current << " bytes=" << block.size()
+                   << " encode_seal_us=" << (end - encoding) / 1000 << " seal_us=" << (sealed_at - sealing) / 1000 << '\n';
+    }
     if (executions && done) {
         // The seal is no input of the execution.
         executions->borrow(cached ? cached->id : 0);
