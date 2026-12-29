@@ -82,6 +82,13 @@ StateTree::Batch changes(const Accounts& before, const Accounts& after) {
     return batch;
 }
 
+StateTree::Total leaves(const Accounts& accounts) {
+    StateTree::Total total;
+    for (const auto& entry : accounts)
+        for (const auto& [key, value] : changes({}, Accounts{entry})) if (value) total.add(StateTree::leaf(key, *value));
+    return total;
+}
+
 Undo undo(const Accounts& before, const Accounts& after, bool empties) {
     Undo out;
     const Account empty;

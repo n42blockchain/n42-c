@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <bit>
 #include <blake3.h>
+#include <boost/endian/conversion.hpp>
 
 namespace n42 {
 using namespace codec;
@@ -50,11 +51,11 @@ void StateTree::clear_bit(size_t slot) {
     twigs[slot / capacity].bitmap[1 + i / 8] &= ~(1 << (i % 8));
 }
 
-static Hash leaf_hash(const Hash& key, Bytes value) {
-    Data leaf{1};
-    append(leaf, key);
-    append(leaf, value);
-    return digest(leaf);
+Hash StateTree::leaf(const Hash& key, Bytes value) {
+    Data bytes{1};
+    append(bytes, key);
+    append(bytes, value);
+    return digest(bytes);
 }
 
 void StateTree::push(Node node) {
@@ -87,9 +88,14 @@ void StateTree::commit_to(StateTree& target) {
         else target.active.insert_or_assign(key, slot);
     }
     if (proof) target.proof->append(*proof);
+    if (!target.since) return;
+    for (const auto& [key, slot] : active)
+        if (slot != SIZE_MAX) target.since->push_back({slot, key});
+    if (target.since->size() > target.active.size()) target.since.reset(); // A whole copy is shorter.
 }
 
 void StateTree::write(const Batch& batch, Undo* undo) {
+    since.reset();
     for (const auto& [key, value] : batch) {
         auto old = active.find(key);
         if (old == active.end() && base) {
@@ -106,7 +112,7 @@ void StateTree::write(const Batch& batch, Undo* undo) {
         }
         const size_t i = next % capacity;
         active.insert_or_assign(key, next);
-        push({0, leaf_hash(key, *value)});
+        push({0, leaf(key, *value)});
         twigs.back().bitmap[1 + i / 8] |= 1 << (i % 8);
     }
 }
@@ -138,11 +144,18 @@ bool StateTree::rollback(Undo&& undo) {
 
 // Replace aligned, inactive sibling subtrees with their parent. Active leaves
 // carry a key instead of a hash so restore must derive them from the accounts.
-StateTree StateTree::lend() {
+StateTree StateTree::lend(StateTree* last) {
     lent = std::make_shared<const size_t>(proof.value().size());
     StateTree copy;
     copy.proof = proof;
-    copy.leaves = live_leaves();
+    copy.twigs = twigs;
+    copy.frontier = frontier;
+    copy.next = next;
+    if (last && since) {
+        copy.leaves = std::move(last->leaves);
+        copy.since = std::move(since);
+    } else copy.leaves = live_leaves();
+    since.emplace();
     copy.taken = lent;
     return copy;
 }
@@ -165,22 +178,31 @@ bool StateTree::shorten(StateTree&& copy) {
     return true;
 }
 
+void StateTree::Total::add(const Hash& leaf) {
+    ++count;
+    for (size_t i = 0; i < sum.size(); ++i) sum[i] += boost::endian::load_little_u64(leaf.data() + 8 * i);
+}
+
 Data StateTree::snapshot() {
     version.reset();
     lent.reset();
     std::vector<Node> nodes;
-    const auto keys = [&] {
-        auto result = taken ? std::move(leaves) : live_leaves();
-        std::ranges::sort(result);
-        return result;
-    }();
-    auto key = keys.begin();
+    if (!taken) leaves = live_leaves();
+    else if (since) {
+        std::erase_if(leaves, [&](const auto& leaf) { return !alive(leaf.first); });
+        since->each([&](const auto& leaf) { if (alive(leaf.first)) leaves.push_back(leaf); });
+        since.reset();
+    }
+    std::ranges::sort(leaves);
+    auto key = leaves.begin();
+    Total total;
     Data out;
     out.reserve(proof.value().size() * 33);
     size_t slot = 0, barrier = 0;
     proof->each([&](Node node) {
         slot += size_t{1} << node.level;
-        if (key != keys.end() && key->first == slot - 1) {
+        if (key != leaves.end() && key->first == slot - 1) {
+            total.add(node.hash);
             barrier = nodes.size() + 1;
             out.push_back(255);
             append(out, key++->second);
@@ -197,6 +219,18 @@ Data StateTree::snapshot() {
         }
         nodes.push_back(node);
     });
+    // The nodes and the bits of the keys must give the root again.
+    StateTree again;
+    key = leaves.begin();
+    for (const auto& node : nodes) {
+        again.push(node);
+        if (key == leaves.end() || key->first != again.next - 1) continue;
+        const auto i = key++->first % capacity;
+        again.twigs.back().bitmap[1 + i / 8] |= 1 << (i % 8);
+    }
+    written.reset();
+    if (key == leaves.end() && again.next == next && again.root() == root()) written = total;
+    if (!taken) leaves = {};
     proof = PieceList(std::move(nodes));
     return out;
 }
@@ -213,7 +247,7 @@ std::optional<StateTree> StateTree::restore(Bytes bytes, const Batch& live) {
             auto entry = live.find(value);
             const auto i = tree.next % capacity;
             if (entry == live.end() || !entry->second || !tree.active.emplace(value, tree.next).second) return {};
-            tree.push({0, leaf_hash(value, *entry->second)});
+            tree.push({0, leaf(value, *entry->second)});
             tree.twigs.back().bitmap[1 + i / 8] |= 1 << (i % 8);
         } else {
             if (level > tree.frontier.size() || tree.next % (size_t{1} << level)) return {};

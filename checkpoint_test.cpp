@@ -5,11 +5,162 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <iostream>
+#include <random>
+#include <sstream>
 #include <unistd.h>
 
 using namespace n42;
 using namespace n42::codec;
 namespace fs = std::filesystem;
+
+static std::string text(const fs::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    std::stringstream all;
+    all << file.rdbuf();
+    return all.str();
+}
+
+// A saver that goes on from its last save writes the same file as one that copies the whole state.
+struct Seat {
+    fs::path dir;
+    Accounts accounts;
+    StateTree tree{true};
+    std::optional<Accounts> changed;
+    StateSaver saver;
+    uint64_t height = 1;
+
+    // As the voter does with a certified block.
+    void block(const Accounts& after) {
+        auto known = accounts.fork();
+        for (const auto& [address, account] : after) known.find(address);
+        auto staged = known;
+        for (const auto& [address, account] : after) staged[address] = account;
+        auto next = tree.fork();
+        next.apply(changes(known, staged));
+        next.commit_to(tree);
+        if (!tree.follows()) changed.reset();
+        if (changed) for (const auto& [address, account] : std::as_const(staged)) (*changed)[address] = account;
+        staged.commit_to(accounts);
+        ++height;
+    }
+    // Between the start of the save and its end comes what `beside` does.
+    bool save(const fs::path& name = "seat", const std::function<void()>& beside = {}) {
+        auto own = tree;
+        const auto path = dir / name;
+        if (!save_validator_state(dir / "whole", height, accounts, own)) return false;
+        const auto expected = text(dir / "whole");
+        if (!saver.begin(path, height, accounts, tree, &changed)) return false;
+        if (beside) beside();
+        saver.running.wait();
+        return fs::is_regular_file(path) && text(path) == expected;
+    }
+};
+
+static Account account(uint64_t nonce, uint64_t slot = 0) {
+    Account result;
+    result.nonce = nonce;
+    result.balance = nonce * 1000;
+    if (slot) result.storage[Hash{static_cast<unsigned char>(slot)}] = Hash{static_cast<unsigned char>(nonce), 1};
+    return result;
+}
+
+#define CHECK(x) do { if (!(x)) { std::cerr << "Failed line " << __LINE__ << '\n'; return false; } } while (false)
+static bool saves(const fs::path& dir) {
+    Seat seat{dir};
+    Accounts many;
+    for (int i = 0; i < 3000; ++i) many[{1, static_cast<unsigned char>(i >> 8), static_cast<unsigned char>(i)}] = account(i + 1, i % 200);
+    const Address one{1, 0, 7}, other{1, 1, 9};
+    seat.block(many);
+    CHECK(!seat.changed && seat.save() && seat.changed);
+    // A key changes, goes and comes again between two saves, and once more while the second is written.
+    for (auto nonce : {5, 0, 6, 0, 7}) seat.block({{one, account(nonce, nonce)}});
+    CHECK(seat.save("seat", [&] { for (auto nonce : {8, 0, 9}) seat.block({{one, account(nonce, nonce)}, {other, {}}}); }));
+    CHECK(seat.save()); // With what came beside the last one.
+    CHECK(seat.save()); // With nothing new.
+    // A state that has changed on another way than by a block must not be saved as if nothing were wrong.
+    const auto before = text(dir / "seat");
+    auto kept = seat.accounts;
+    seat.accounts[one].balance += 1;
+    CHECK(seat.saver.begin(dir / "seat", seat.height, seat.accounts, seat.tree, &seat.changed));
+    seat.saver.running.wait();
+    CHECK(text(dir / "seat") == before); // It has saved what the blocks gave.
+    (*seat.changed)[one] = seat.accounts[one];
+    CHECK(seat.saver.begin(dir / "seat", seat.height, seat.accounts, seat.tree, &seat.changed));
+    seat.saver.running.wait();
+    CHECK(text(dir / "seat") == before); // The accounts and the tree part: refused.
+    seat.accounts = std::move(kept);
+    CHECK(seat.save()); // By a whole copy.
+    // A save that fails before its list is up to date, and one that fails at the end.
+    seat.block({{other, account(77, 3)}});
+    CHECK(!seat.save("none/seat"));
+    seat.block({{one, account(78, 4)}});
+    CHECK(seat.save());
+    fs::create_directory(dir / "taken");
+    seat.block({{other, {}}});
+    CHECK(!seat.save("taken"));
+    seat.block({{one, account(80, 5)}});
+    CHECK(seat.save() && seat.save());
+    fs::remove(dir / "taken");
+    // A block that is taken back: between two saves, beside one, and begun before one and ended after it.
+    auto next = seat.accounts;
+    next[one] = account(90, 6);
+    const auto batch = changes(seat.accounts, next);
+    bool back = false;
+    auto undo = seat.tree.apply_reversible(batch);
+    CHECK(seat.tree.rollback(std::move(undo)) && seat.save());
+    CHECK(seat.save("seat", [&] { back = seat.tree.rollback(seat.tree.apply_reversible(batch)); }) && back);
+    seat.block({{other, account(91, 2)}});
+    CHECK(seat.save());
+    seat.saver = {}; // Taking the last list back would void the undo.
+    next = seat.accounts;
+    next[one] = account(90, 6);
+    undo = seat.tree.apply_reversible(changes(seat.accounts, next));
+    std::swap(seat.accounts, next);
+    CHECK(seat.save("seat", [&] { back = seat.tree.rollback(std::move(undo)); }) && back);
+    std::swap(seat.accounts, next);
+    seat.block({{other, account(92, 3)}});
+    CHECK(seat.save());
+    seat.block({{one, account(93)}});
+    CHECK(seat.save());
+    // A change that comes to the tree without a block.
+    next = seat.accounts;
+    next[one] = account(94, 7);
+    seat.tree.apply(changes(seat.accounts, next));
+    seat.accounts = next;
+    CHECK(!seat.tree.follows() && seat.save());
+    // A restart, then blocks, saves and failures at random. Some have more changes than there are keys.
+    std::mt19937 random(42);
+    for (int round = 0; round < 60; ++round) {
+        if (round % 20 == 0) {
+            if (seat.saver.running.valid()) seat.saver.running.wait();
+            uint64_t height{};
+            bool compact{};
+            auto start = read_validator_state(dir / "seat", height, compact);
+            CHECK(start && compact && start->tree.root() == seat.tree.root());
+            seat.accounts = std::move(start->accounts);
+            seat.tree = std::move(start->tree);
+            seat.changed.reset();
+            seat.saver = {};
+        }
+        auto some = [&](int blocks, int keys) {
+            for (int i = 0; i < blocks; ++i) {
+                Accounts batch;
+                for (int k = 0; k < keys; ++k) {
+                    const auto n = random() % 3000;
+                    batch[{1, static_cast<unsigned char>(n >> 8), static_cast<unsigned char>(n)}] = account(random() % 4 ? random() % 1000 : 0, random() % 250);
+                }
+                seat.block(batch);
+            }
+        };
+        some(random() % 5, round % 10 == 9 ? 3000 : 30);
+        if (round % 7 == 3) CHECK(!seat.save("none/seat"));
+        CHECK(seat.save("seat", [&] { some(random() % 3, 20); }));
+        if (round % 20 == 19) CHECK(seat.save());
+    }
+    fs::remove(dir / "seat");
+    fs::remove(dir / "whole");
+    return true;
+}
 
 int main() {
     auto dir = fs::temp_directory_path() / ("n42-checkpoint-" + std::to_string(getpid()));
@@ -100,6 +251,7 @@ int main() {
     auto saved = read_validator_state(path, height, compact);
     if (!saved || !compact || height != 7 || saved->tree.root() != big.root() || fs::file_size(path) != size) return 1;
     fs::remove(path);
+    if (!saves(dir)) return 1;
     if (!fs::is_empty(dir) || !fs::remove(dir)) return 1;
     std::cout << "Verified checkpoint replacement, recovery and truncation rejection\n";
 }

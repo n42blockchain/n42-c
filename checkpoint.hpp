@@ -1,6 +1,7 @@
 #pragma once
 #include "journal.hpp"
 #include <filesystem>
+#include <future>
 #include <string_view>
 
 namespace n42 {
@@ -27,6 +28,21 @@ inline bool save_checkpoint(const std::filesystem::path& path, codec::Bytes jour
     return publish_checkpoint(path, journal, roots, accounts) == PublishResult::synced;
 }
 bool save_validator_state(const std::filesystem::path& path, uint64_t height, const Accounts& accounts, StateTree& state);
+// Writes confirmed states beside the voting, one at a time. Its end waits for the one that runs.
+struct StateSaver {
+    // What the last save held. The next one brings it up to date instead of copying the whole state.
+    struct Kept {
+        StateTree tree;
+        Accounts accounts;
+        bool good{};
+    };
+    std::future<Kept> running{};
+
+    // False while another one runs. `changed` holds each account that a commit has changed since the last begin(), or
+    // nothing if that isn't known. Without the pointer every save copies the whole state and nothing is kept.
+    bool begin(const std::filesystem::path& path, uint64_t height, const Accounts& accounts, StateTree& tree,
+               std::optional<Accounts>* changed = nullptr);
+};
 // The caller must match the resulting state root to the certified header at height.
 std::optional<Checkpoint> read_validator_state(const std::filesystem::path& path, uint64_t& height, bool& compact);
 std::optional<Checkpoint> load_checkpoint(const std::filesystem::path& path,

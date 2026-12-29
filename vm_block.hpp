@@ -5,6 +5,7 @@
 #include <chrono>
 
 namespace n42 {
+struct StateSaver;
 class PeerSocket;
 class Pool;
 class Rpc;
@@ -56,8 +57,7 @@ private:
         codec::Bytes block, VotePhase phase, uint64_t carrier = 0, bool allow_locked_parent = false) const;
     struct Confirmed;
     mutable std::shared_ptr<Confirmed> cached;
-    struct Saving;
-    mutable std::shared_ptr<Saving> saving; // Of the confirmed state.
+    mutable std::shared_ptr<StateSaver> saving; // Of the confirmed state.
     // A relay of the same proposal or its PrepareQC may not serve the body.
     mutable codec::Hash proposal_hash{};
     mutable codec::Data proposal_body;

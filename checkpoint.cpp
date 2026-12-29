@@ -1,5 +1,6 @@
 #include "checkpoint.hpp"
 #include "json_input.hpp"
+#include "voting.hpp"
 #include <boost/json/serialize.hpp>
 #include <boost/endian/conversion.hpp>
 #include <cstdlib>
@@ -8,6 +9,9 @@
 #include <fstream>
 #include <functional>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace n42 {
 namespace fs = std::filesystem;
@@ -113,7 +117,59 @@ bool save_validator_state(const fs::path& path, uint64_t height, const Accounts&
     unsigned char header[9]{};
     boost::endian::store_little_u64(header + 1, height);
     return publish(path, [&](int fd) { return write_accounts(fd, accounts) && write_all(fd, Bytes(header)); },
-                   [&](int fd) { return write_all(fd, state.snapshot()); }) == PublishResult::synced;
+                   [&](int fd) {
+                       const auto bytes = state.snapshot();
+                       // The accounts and the tree come here by two ways. A start must not be the first to see them part.
+                       return state.saved(leaves(accounts)) && write_all(fd, bytes);
+                   }) == PublishResult::synced;
+}
+
+bool StateSaver::begin(const fs::path& path, uint64_t height, const Accounts& accounts, StateTree& tree,
+                       std::optional<Accounts>* changed) {
+    Kept last;
+    if (running.valid()) {
+        if (running.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        last = running.get();
+        last.good = tree.shorten(std::move(last.tree)) && last.good;
+    }
+    auto failed = [=] {
+        node_log() << "Cannot save the state of height " << height << " to " << path.filename().string()
+                   << ", a restart uses the one before\n";
+    };
+    const bool keep = changed, goes_on = keep && last.good && *changed && tree.follows();
+    try {
+        std::future<Accounts> whole; // The caller waits for both copies.
+        if (!goes_on) whole = std::async(std::launch::async, [&] { return Accounts(accounts); });
+        auto lent = tree.lend(goes_on ? &last.tree : nullptr);
+        auto entries = goes_on ? std::move(**changed) : whole.get();
+        if (keep) changed->emplace();
+        running = std::async(std::launch::async, [=, last = std::move(last), entries = std::move(entries),
+                                                  lent = std::move(lent)]() mutable {
+            Kept now{std::move(lent), {}, false};
+            try {
+                if (goes_on) {
+                    now.accounts = std::move(last.accounts);
+                    entries.commit_to(now.accounts);
+                } else now.accounts = std::move(entries);
+                last = {};
+                entries = {};
+                now.good = save_validator_state(path, height, now.accounts, now.tree);
+                if (!now.good) failed();
+            } catch (const std::exception&) {
+                failed();
+                now.tree = {};
+            }
+            if (!keep || !now.good) now.accounts = {}; // The future would keep it until the next save.
+#ifdef __GLIBC__
+            malloc_trim(0);
+#endif
+            return now;
+        });
+    } catch (const std::exception&) {
+        failed();
+        if (keep) changed->reset();
+    }
+    return true;
 }
 
 static std::optional<Accounts> snapshot(std::istream& file) {

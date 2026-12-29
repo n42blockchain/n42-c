@@ -24,9 +24,6 @@
 #include <set>
 #include <thread>
 #include <blst.h>
-#ifdef __GLIBC__
-#include <malloc.h>
-#endif
 #include <boost/json.hpp>
 #include <boost/endian/conversion.hpp>
 
@@ -148,49 +145,12 @@ struct ProfileVoter::Confirmed {
         std::vector<Receipt> receipts;
     };
     std::optional<Applied> applied{};
+    std::optional<Accounts> changed{}; // Since the last save began.
 
     void after_execution(const Accounts& accounts, const Pool* pool) {
         if (!pool || !pool->size()) return;
         for (const auto& [key, account] : accounts)
             if (pool->next_nonce(key)) senders.emplace_back(key, SenderState{account.nonce, account.balance, !account.code.empty()});
-    }
-};
-
-// Writes confirmed states beside the voting, one at a time. Its end waits for the one that runs.
-struct ProfileVoter::Saving {
-    std::future<StateTree> running{};
-
-    // False while another one runs.
-    bool begin(const std::filesystem::path& path, uint64_t height, const Accounts& accounts, StateTree& tree) {
-        if (running.valid()) {
-            if (running.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
-            tree.shorten(running.get());
-        }
-        auto failed = [=] {
-            node_log() << "Cannot save the state of height " << height << " to " << path.filename().string()
-                       << ", a restart uses the one before\n";
-        };
-        try {
-            // The caller waits for both copies.
-            auto entries = std::async(std::launch::async, [&] { return Accounts(accounts); });
-            auto lent = tree.lend();
-            running = std::async(std::launch::async, [=, state = entries.get(), copy = std::move(lent)]() mutable {
-                try {
-                    if (!save_validator_state(path, height, state, copy)) failed();
-                } catch (const std::exception&) {
-                    failed();
-                    copy = {};
-                }
-                state = {}; // The future would keep it until the next save.
-#ifdef __GLIBC__
-                malloc_trim(0);
-#endif
-                return std::move(copy);
-            });
-        } catch (const std::exception&) {
-            failed();
-        }
-        return true;
     }
 };
 
@@ -203,7 +163,7 @@ struct ProfileVoter::Queries {
     uint64_t height{}, target{};
     const size_t window;
     std::exception_ptr failure;
-    Saving saving;
+    StateSaver saving;
     std::jthread worker;
 
     Queries(const boost::json::object& genesis, Pool* pool, const RpcLimits& limits)
@@ -351,8 +311,11 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     // Decision files are the durable suffix. A failed or cut save leaves the previous one usable.
     if (cached) {
         if (cached.use_count() > 1) cached = std::make_shared<Confirmed>(*cached);
-        confirmed.accounts.commit_to(cached->accounts);
         confirmed.tree.commit_to(cached->tree);
+        if (!cached->tree.follows()) cached->changed.reset();
+        if (cached->changed)
+            for (const auto& [address, account] : std::as_const(confirmed.accounts)) (*cached->changed)[address] = account;
+        confirmed.accounts.commit_to(cached->accounts);
         cached->height = confirmed.height;
     } else cached = std::make_shared<Confirmed>(std::move(confirmed));
     auto& current = *cached;
@@ -360,8 +323,8 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     const auto interval = std::clamp<size_t>(current.tree.live() / 96, 32, 256);
     if (!current.snapshot || (current.snapshot == 1 && current.height > 1) ||
         current.height - current.snapshot >= interval) {
-        if (!saving) saving = std::make_shared<Saving>();
-        if (saving->begin(local.directory / "confirmed.chk", current.height, current.accounts, current.tree))
+        if (!saving) saving = std::make_shared<StateSaver>();
+        if (saving->begin(local.directory / "confirmed.chk", current.height, current.accounts, current.tree, &current.changed))
             current.snapshot = current.height;
     }
     return true;

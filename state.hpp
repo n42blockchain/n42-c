@@ -30,6 +30,8 @@ class StateTree {
     // The live keys by slot, all that a copy needs of `active`.
     using Leaves = std::vector<std::pair<size_t, codec::Hash>>;
     Leaves leaves;
+    // The leaves that came by commit_to() since the last lend(). Any other change ends it.
+    std::optional<PieceList<Leaves::value_type>> since;
 
 public:
     // A block supplies its final value per key. nullopt deletes that key.
@@ -40,7 +42,19 @@ public:
     void commit_to(StateTree& target);
     codec::Data snapshot();
     // A copy only for one snapshot(), which may run on another thread. shorten() then takes over the list that it left.
-    StateTree lend();
+    // With `last`, the copy before, after its snapshot() and shorten(), only what has changed since is handed over.
+    StateTree lend(StateTree* last = nullptr);
+    bool follows() const { return since.has_value(); }
+    // The live leaves of a state, counted and added up in any order.
+    struct Total {
+        size_t count = 0;
+        std::array<uint64_t, 4> sum{};
+        void add(const codec::Hash& leaf);
+        bool operator==(const Total&) const = default;
+    };
+    static codec::Hash leaf(const codec::Hash& key, codec::Bytes value);
+    // Whether the last snapshot() has this tree's root and just these leaves.
+    bool saved(const Total& leaves) const { return written == leaves; }
     // False when this tree no longer begins with what the copy took. It then keeps its own list.
     bool shorten(StateTree&& copy);
     static std::optional<StateTree> restore(codec::Bytes bytes, const Batch& live);
@@ -61,6 +75,8 @@ public:
     size_t live() const { return active.size(); }
 
 private:
+    std::optional<Total> written;
+    bool alive(size_t slot) const { return twigs[slot / capacity].bitmap[1 + slot % capacity / 8] >> (slot % 8) & 1; }
     void write(const Batch& batch, Undo* undo);
     void push(Node node);
     Leaves live_leaves() const;
