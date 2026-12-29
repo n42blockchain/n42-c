@@ -86,7 +86,7 @@ void StateTree::commit_to(StateTree& target) {
         if (slot == SIZE_MAX) target.active.erase(key);
         else target.active.insert_or_assign(key, slot);
     }
-    if (proof) target.proof->insert(target.proof->end(), proof->begin(), proof->end());
+    if (proof) target.proof->append(*proof);
 }
 
 void StateTree::write(const Batch& batch, Undo* undo) {
@@ -126,7 +126,7 @@ bool StateTree::rollback(Undo&& undo) {
         const size_t i = slot % capacity;
         twigs[slot / capacity].bitmap[1 + i / 8] |= 1 << (i % 8);
     }
-    if (proof) proof->resize(proof->size() - (next - undo.slots));
+    if (proof) proof->drop_back(next - undo.slots);
     lent.reset();
     next = undo.slots;
     twigs.resize((next + capacity - 1) / capacity);
@@ -157,8 +157,9 @@ StateTree::Leaves StateTree::live_leaves() const {
 bool StateTree::shorten(StateTree&& copy) {
     if (!lent || lent != copy.taken) return false;
     // What came meanwhile stays behind it. A slot that was dead then stays dead.
-    copy.proof->insert(copy.proof->end(), proof->begin() + *lent, proof->end());
-    proof = std::move(copy.proof);
+    proof->drop_front(*lent);
+    copy.proof->append(*proof);
+    std::swap(proof, copy.proof);
     lent.reset();
     version.reset(); // An undo from before counts its slots on the longer list.
     return true;
@@ -167,7 +168,7 @@ bool StateTree::shorten(StateTree&& copy) {
 Data StateTree::snapshot() {
     version.reset();
     lent.reset();
-    auto& nodes = proof.value();
+    std::vector<Node> nodes;
     const auto keys = [&] {
         auto result = taken ? std::move(leaves) : live_leaves();
         std::ranges::sort(result);
@@ -175,27 +176,28 @@ Data StateTree::snapshot() {
     }();
     auto key = keys.begin();
     Data out;
-    out.reserve(nodes.size() * 33);
-    size_t slot = 0, kept = 0, barrier = 0;
-    for (Node node : nodes) {
+    out.reserve(proof.value().size() * 33);
+    size_t slot = 0, barrier = 0;
+    proof->each([&](Node node) {
         slot += size_t{1} << node.level;
         if (key != keys.end() && key->first == slot - 1) {
-            barrier = kept + 1;
+            barrier = nodes.size() + 1;
             out.push_back(255);
             append(out, key++->second);
         } else {
-            while (kept > barrier && node.level < frontier.size() &&
-                   nodes[kept - 1].level == node.level && slot % (size_t{2} << node.level) == 0) {
-                node.hash = pair_hash(nodes[--kept].hash, node.hash);
+            while (nodes.size() > barrier && node.level < frontier.size() &&
+                   nodes.back().level == node.level && slot % (size_t{2} << node.level) == 0) {
+                node.hash = pair_hash(nodes.back().hash, node.hash);
+                nodes.pop_back();
                 ++node.level;
                 out.resize(out.size() - 33);
             }
             out.push_back(node.level);
             append(out, node.hash);
         }
-        nodes[kept++] = node;
-    }
-    nodes.resize(kept);
+        nodes.push_back(node);
+    });
+    proof = PieceList(std::move(nodes));
     return out;
 }
 

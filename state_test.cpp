@@ -3,7 +3,9 @@
 #include <boost/algorithm/hex.hpp>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <sstream>
+#include <thread>
 
 using namespace n42;
 using namespace n42::codec;
@@ -168,8 +170,65 @@ static bool lending() {
     return state.shorten(std::move(last)) && !state.shorten(StateTree()) && same();
 }
 
+// Copies share the pieces of a list. Each must stay what it was, whatever becomes of the others.
+static bool pieces() {
+    std::mt19937_64 random(20261229);
+    std::vector<std::pair<PieceList<int>, std::vector<int>>> lists(6);
+    for (int step = 0; step < 30000; ++step) {
+        auto& [list, plain] = lists[random() % lists.size()];
+        const auto& [other, others] = lists[random() % lists.size()];
+        const auto some = random() % 3 ? random() % 40 : random() % 5000;
+        switch (random() % 8) {
+        case 0: list = other; plain = others; break;
+        case 1: list.drop_front(some); plain.erase(plain.begin(), plain.begin() + std::min(some, plain.size())); break;
+        case 2: list.drop_back(some); plain.resize(plain.size() - std::min(some, plain.size())); break;
+        case 3: if (&list != &other && plain.size() < 50000) { list.append(other); plain.insert(plain.end(), others.begin(), others.end()); } break;
+        case 4: if (step % 9 == 0) list = PieceList(std::vector<int>(plain)); break;
+        default: for (size_t i = 0; i < some; ++i) list.push_back(step), plain.push_back(step);
+        }
+        if (step % 50 == 0) for (const auto& [each, expected] : lists) {
+            std::vector<int> seen;
+            each.each([&](int i) { seen.push_back(i); });
+            if (seen != expected || each.size() != expected.size()) return false;
+        }
+    }
+    return true;
+}
+
+// The copy is read on its own thread, as for a save, while the tree goes on by small and large blocks.
+static bool written_beside() {
+    StateTree state(true);
+    StateTree::Batch live;
+    auto apply = [&](int from, int count, int value) {
+        StateTree::Batch batch;
+        for (int i = from; i < from + count; ++i) live[key(i)] = batch[key(i)] = little(value);
+        auto fork = state.fork();
+        fork.apply(batch);
+        fork.commit_to(state);
+    };
+    apply(0, 3000, 0);
+    for (int round = 1; round <= 4; ++round) {
+        auto still = state;
+        const auto expected = still.snapshot();
+        const auto then = live;
+        const auto root = state.root();
+        auto copy = state.lend();
+        Data bytes;
+        {
+            std::jthread writer([&] { bytes = copy.snapshot(); });
+            for (int i = 0; i < 40; ++i) apply(50 * i, i % 8 ? 20 : 2500, 100 * round + i);
+        }
+        const auto again = StateTree::restore(bytes, then);
+        if (bytes != expected || !again || again->root() != root || !state.shorten(std::move(copy))) return false;
+        auto last = state;
+        const auto now = StateTree::restore(last.snapshot(), live);
+        if (!now || now->root() != state.root()) return false;
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2 || !reversible_batches() || !snapshots() || !lending()) return 1;
+    if (argc != 2 || !pieces() || !written_beside() || !reversible_batches() || !snapshots() || !lending()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;
