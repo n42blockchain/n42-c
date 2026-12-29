@@ -826,6 +826,8 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
         build->vm.emplace(std::move(vm));
         build->last = std::move(last_run);
     }
+    if (lock && !candidate.empty())
+        if (auto check = round_check.lock()) check->body = blocks.back();
     // Under the write lock accept only the revalidated lock or the exact new body.
     if (saved && saved < blocks.size()) prior = std::move(blocks[saved - 1]);
     voter.import_block = [prior = std::move(prior), last = std::move(blocks.back()), head,
@@ -1984,13 +1986,22 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         }
         if (!sign) return {};
         auto voter = local;
-        vote_failure = "prepared block replay failed";
-        if (!replay(voter, block)) {
-            gap = missing && verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare) ? view : 0;
-            return {};
+        auto check = round_check.lock();
+        if (check && check->import && check->matches(view, requested, block)) {
+            vote_failure = "prepare certificate or commit reservation rejected";
+            voter.import_block = check->import;
+            reserved = voter.process_prepare(current, qc, block, keys, true, check.get());
+            if (reserved && check->import && round_timing()) node_log() << "RoundTiming replay reused view=" << view << '\n';
+        } else check.reset();
+        if (!check || !check->import) {
+            vote_failure = "prepared block replay failed";
+            if (!replay(voter, block)) {
+                gap = missing && verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare) ? view : 0;
+                return {};
+            }
+            vote_failure = "prepare certificate or commit reservation rejected";
+            reserved = voter.process_prepare(current, qc, block, keys, true);
         }
-        vote_failure = "prepare certificate or commit reservation rejected";
-        reserved = voter.process_prepare(current, qc, block, keys, true);
     }
     if (!reserved) return {};
     if (kind == 1 && !fetched.empty()) {
@@ -2475,7 +2486,14 @@ std::optional<Data> ProfileVoter::lead_round(std::span<const std::reference_wrap
 std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
     uint64_t current, std::optional<uint64_t> now, std::span<const Data> pending,
     const std::function<Data(Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const {
+    std::shared_ptr<RoundOne::ReplayCheck> check;
+    if (feed && local.chain_id == 1220) {
+        const auto* enabled = std::getenv("N42_REUSE_REPLAY");
+        if (enabled && std::string_view(enabled) == "1") check = std::make_shared<RoundOne::ReplayCheck>();
+    }
+    if (check) round_check = check;
     auto proposal = lead_peers(peers, current, now, pending, sign, push_stream);
+    if (check) round_check.reset();
     if (!proposal) return {};
     struct Reset {
         bool& enabled;
@@ -2490,7 +2508,10 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<con
         if (!proposal->syncing.get()) return {};
         if (start) node_log() << "RoundTiming body view=" << current << " wait_us=" << (round_ns() - start) / 1000 << '\n';
     }
+    if (check) round_check = check;
     auto commit = commit_peers(peers, result->packet, proposal->block, current, sign);
+    if (check) round_check.reset();
+    check.reset();
     if (!commit) return {};
     return collect_phase(peers, commit->vote, proposal->block, finalized);
 }
@@ -2662,12 +2683,14 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
         !live_time_ok(h.time, now)) return {};
     auto voter = local;
     Certificate lock{};
+    auto check = signature ? nullptr : round_check.lock();
+    if (check) check->pin(voter);
     vote_failure = "proposal replay failed";
     if (!replay(voter, block, nullptr, nullptr, nullptr, &lock)) return {};
     if (allow_repeat) node_log() << (unexecuted ? "Proposal checked without execution view=" : "Proposal executed view=") << view << " height=" << h.number << '\n';
     vote_failure = "vote reservation rejected";
     return voter.reserve_round(h, view, view, parent, lock, {}, members, tenure,
-                               keys[*leader(keys.size(), tenure, view)], signature, now, allow_repeat);
+                               keys[*leader(keys.size(), tenure, view)], signature, now, allow_repeat, check.get());
 }
 
 std::optional<Data> ProfileVoter::reserve_commit(uint64_t current, Bytes prepare, Bytes block) const {

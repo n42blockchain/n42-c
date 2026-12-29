@@ -30,6 +30,16 @@ struct RoundOne {
     // Called under the directory lock, including on recovery. Must be idempotent.
     std::function<std::optional<codec::Hash>(codec::Bytes)> import_block{};
 
+    struct ReplayCheck {
+        uint64_t view{};
+        codec::Hash hash{};
+        std::shared_ptr<const codec::Data> body;
+        decltype(import_block) import;
+        std::function<bool()> current;
+        void pin(const RoundOne& voter);
+        bool matches(uint64_t round, const codec::Hash& requested, codec::Bytes candidate) const;
+    };
+
     // With this, records name a block by its digest. The bytes stand once in their own file.
     // Without it they hold the bytes. Both forms are always read.
     struct Bodies {
@@ -87,7 +97,7 @@ private:
     codec::Data locked_block(const codec::Hash& hash) const;
     codec::Data locked_block(std::optional<uint64_t> view, bool require_commit_vote) const;
     std::optional<codec::Data> process_prepare(uint64_t current, codec::Bytes prepare_qc,
-        codec::Bytes block, std::span<const codec::Data> keys, bool allow_adoption) const;
+        codec::Bytes block, std::span<const codec::Data> keys, bool allow_adoption, ReplayCheck* check = nullptr) const;
     bool adopt_verified(const Certificate& cert, codec::Bytes qc, codec::Bytes block, VotePhase phase,
         bool allow_locked_parent = false) const;
     std::optional<uint64_t> enter_verified(uint64_t current, const Certificate& cert, codec::Bytes qc,
@@ -95,6 +105,7 @@ private:
     std::optional<codec::Data> reserve_round(const Header& h, uint64_t current, uint64_t view,
         const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
         std::span<const Address> validators, uint64_t tenure, codec::Bytes leader_key,
-        std::optional<codec::Bytes> proposal_signature, uint64_t now, bool allow_repeat = false) const;
+        std::optional<codec::Bytes> proposal_signature, uint64_t now, bool allow_repeat = false,
+        ReplayCheck* check = nullptr) const;
 };
 }

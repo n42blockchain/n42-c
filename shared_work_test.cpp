@@ -213,13 +213,20 @@ int main(int, char** argv) {
             headers.reserve(packet, view, view, proof, sign(Data(88)), now) ||
             headers.reserve(packet, view, view, proof, signature, now) != x) return false;
         const auto prepare = certificate(VotePhase::prepare, hash, view), commit = certificate(VotePhase::commit, hash, view);
+        RoundOne::ReplayCheck checked;
+        checked.pin(shared_seat);
+        if (!checked.current()) return false;
         x = plain.reserve_commit(view, prepare, *a);
         y = shared.reserve_commit(view, prepare, *a);
         if (!x || x != y || x != trusting.reserve_commit(view, prepare, *a)) return false;
+        if (checked.current()) return false; // New lock.
+        checked.pin(shared_seat);
+        if (!checked.current()) return false;
         if (headers.reserve_commit(view, prepare, packet) != x ||
             headers.enter_commit(view, commit, packet) != view + 1) return false;
         if (trusting.enter_commit(view, commit, *a) != view + 1) return false;
         if (plain.enter_commit(view, commit, *a) != view + 1 || shared.enter_commit(view, commit, *a) != view + 1) return false;
+        if (checked.current()) return false; // New tip.
         proof = commit;
         last = *a;
         ++view;
@@ -270,6 +277,27 @@ int main(int, char** argv) {
     auto forged = *lost;
     forged[forged.size() - 60] ^= 1;
     CHECK(block_header(forged)->hash == block_header(*lost)->hash);
+    {
+        RoundOne::ReplayCheck checked;
+        checked.pin(shared_seat);
+        checked.view = view;
+        checked.body = std::make_shared<const Data>(*lost);
+        checked.hash = block_header(*lost)->hash;
+        CHECK(checked.matches(view, checked.hash, Data(*lost)));
+        CHECK(!checked.matches(view, checked.hash, forged));
+        CHECK(!checked.matches(view, {}, *lost));
+        CHECK(!checked.matches(view + 1, checked.hash, *lost));
+        const auto record = shared_seat.directory / "round1";
+        fs::copy_file(record, root / "replacement");
+        fs::rename(root / "replacement", record);
+        CHECK(!checked.current()); // Even a rewrite of the same record invalidates it.
+        RoundOne failed{root / "failed-round", chain, zero.hash, own};
+        fs::create_directory(failed.directory);
+        CHECK(failed.initialize({}));
+        checked.pin(failed);
+        CHECK(checked.current() && ProfileVoter(failed, genesis).reserve_timeout(1));
+        CHECK(!checked.current());
+    }
     CHECK(!shared.reserve_commit(view, certificate(VotePhase::prepare, block_header(*lost)->hash, view), forged));
     CHECK(!plain.reserve_commit(view, certificate(VotePhase::prepare, block_header(*lost)->hash, view), forged));
     ++view;

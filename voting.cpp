@@ -8,12 +8,14 @@
 #include <boost/algorithm/hex.hpp>
 #include <boost/endian/conversion.hpp>
 #include <chrono>
+#include <cstdio>
 #include <ctime>
 #include <iomanip>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace n42 {
@@ -438,6 +440,25 @@ bool publish(const RoundOne& voter, Record& record, const Header& h, Bytes commi
 }
 }
 
+// round1 is replaced on every journal publication. Keep the old inode alive to prevent reuse.
+void RoundOne::ReplayCheck::pin(const RoundOne& voter) {
+    auto path = journal(voter, 0);
+    auto file = std::shared_ptr<FILE>(std::fopen(path.c_str(), "r"), [](FILE* f) { if (f) std::fclose(f); });
+    std::error_code error;
+    auto stamp = std::filesystem::last_write_time(path, error);
+    current = [file, path, stamp, error, pid = getpid()] {
+        struct stat held{}, live{};
+        std::error_code ec;
+        return file && !error && pid == getpid() && !fstat(fileno(file.get()), &held) && !stat(path.c_str(), &live) &&
+            held.st_dev == live.st_dev && held.st_ino == live.st_ino &&
+            std::filesystem::last_write_time(path, ec) == stamp && !ec;
+    };
+}
+
+bool RoundOne::ReplayCheck::matches(uint64_t round, const Hash& requested, Bytes candidate) const {
+    return view == round && requested == hash && body && std::ranges::equal(*body, candidate);
+}
+
 bool RoundOne::sync_body(Bytes block) const {
     return bodies && !block.empty() && block.size() <= max_block && save_body(*this, block).has_value();
 }
@@ -484,7 +505,7 @@ std::optional<Data> RoundOne::reserve(const Header& h, uint64_t current, uint64_
 std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, uint64_t view,
     const Certificate& justify, const Certificate& lock, std::span<const Header> ancestors,
     std::span<const Address> validators, uint64_t tenure, Bytes leader_key,
-    std::optional<Bytes> proposal_signature, uint64_t now, bool allow_repeat) const {
+    std::optional<Bytes> proposal_signature, uint64_t now, bool allow_repeat, ReplayCheck* check) const {
     if (voter_key.empty() || !above_floor(view) || (void_views && (!void_views->accepts(h) ||
         void_views->contains(justify.view) || void_views->contains(lock.view)))) return {};
     if (lock.view > current || !proposal_header_ok(h, view, justify, validators, tenure) ||
@@ -510,7 +531,14 @@ std::optional<Data> RoundOne::reserve_round(const Header& h, uint64_t current, u
             !deferred_lock_ok(h, justify, *record->lock, ancestors)))) return {};
     record->marks.voted = view;
     record->voted_block = h.hash;
+    const bool same = check && check->current();
     if (!save(*this, *record)) return {};
+    if (same) {
+        check->pin(*this);
+        check->view = view;
+        check->hash = h.hash;
+        check->import = import_block;
+    }
     return vote_message(VotePhase::prepare, chain_id, genesis, view, h.hash);
 }
 
@@ -658,7 +686,7 @@ std::optional<Data> RoundOne::reserve_commit(uint64_t current, Bytes prepare_qc,
 }
 
 std::optional<Data> RoundOne::process_prepare(uint64_t current, Bytes prepare_qc, Bytes block,
-                                             std::span<const Data> keys, bool allow_adoption) const {
+                                             std::span<const Data> keys, bool allow_adoption, ReplayCheck* check) const {
     if (!import_block || block.empty() || block.size() > max_block ||
         std::ranges::find(keys, voter_key) == keys.end()) return {};
     auto cert = verify_qc(prepare_qc, keys, chain_id, genesis, VotePhase::prepare);
@@ -666,6 +694,10 @@ std::optional<Data> RoundOne::process_prepare(uint64_t current, Bytes prepare_qc
 
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};
+    if (check && !check->current()) {
+        check->import = {}; // Ask the caller for a full replay.
+        return {};
+    }
     auto record = load(*this);
     if (!record) return {};
     if (!record->may_commit(current, *cert)) {

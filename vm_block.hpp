@@ -84,6 +84,7 @@ class ProfileVoter {
     bool unexecuted{}, header_vote{};
     unsigned frame_threads{};
     std::shared_ptr<Feed> feed;
+    mutable std::weak_ptr<RoundOne::ReplayCheck> round_check;
     size_t feed_limit{}; // Transactions in a block.
     struct Fed;
     mutable std::shared_ptr<Fed> fed; // The last batch and the block that got it.
