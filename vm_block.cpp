@@ -20,6 +20,7 @@
 #include <boost/algorithm/hex.hpp>
 #include <iostream>
 #include <chrono>
+#include <future>
 #include <set>
 #include <thread>
 #include <blst.h>
@@ -148,6 +149,37 @@ struct ProfileVoter::Confirmed {
     }
 };
 
+// Writes confirmed states beside the voting, one at a time. Its end waits for the one that runs.
+struct ProfileVoter::Saving {
+    std::future<StateTree> running{};
+
+    // False while another one runs.
+    bool begin(const std::filesystem::path& path, uint64_t height, const Accounts& accounts, StateTree& tree) {
+        if (running.valid()) {
+            if (running.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+            tree.shorten(running.get());
+        }
+        auto failed = [=] {
+            node_log() << "Cannot save the state of height " << height << " to " << path.filename().string()
+                       << ", a restart uses the one before\n";
+        };
+        try {
+            running = std::async(std::launch::async, [=, copy = tree.lend()]() mutable {
+                try {
+                    if (!save_validator_state(path, height, accounts, copy)) failed();
+                    return std::move(copy);
+                } catch (const std::exception&) {
+                    failed();
+                    return StateTree();
+                }
+            });
+        } catch (const std::exception&) {
+            failed();
+        }
+        return true;
+    }
+};
+
 // RPC reads the state after the last decision. The voter checkpoint precedes that block.
 struct ProfileVoter::Queries {
     ReplayVM vm;
@@ -157,6 +189,7 @@ struct ProfileVoter::Queries {
     uint64_t height{}, target{};
     const size_t window;
     std::exception_ptr failure;
+    Saving saving;
     std::jthread worker;
 
     Queries(const boost::json::object& genesis, Pool* pool, const RpcLimits& limits)
@@ -237,9 +270,11 @@ struct ProfileVoter::Queries {
             if (!rpc.add(std::move(*block))) throw std::runtime_error("Cannot index final RPC block");
             ++height;
             if (guard.owns_lock()) guard.unlock();
-            if (window && height % window == 0 &&
-                !save_validator_state(snapshot(local, height / window), height, vm.accounts, vm.state))
-                node_log() << "Cannot save RPC checkpoint at height " << height << '\n';
+            if (window && height % window == 0) {
+                if (!rpc.ready && saving.running.valid()) saving.running.wait(); // No vote waits for the rebuild.
+                if (!saving.begin(snapshot(local, height / window), height, vm.accounts, vm.state))
+                    node_log() << "No RPC checkpoint at height " << height << ", the last one is still being written\n";
+            }
         }
     }
 
@@ -285,7 +320,7 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
         }
     } else if (pending_pool) pending_pool->advance(confirmed.senders);
     confirmed.senders.clear();
-    // Decision files are the durable suffix. A failed snapshot leaves the previous one usable.
+    // Decision files are the durable suffix. A failed or cut save leaves the previous one usable.
     if (cached) {
         if (cached.use_count() > 1) cached = std::make_shared<Confirmed>(*cached);
         confirmed.accounts.commit_to(cached->accounts);
@@ -297,9 +332,9 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     const auto interval = std::clamp<size_t>(current.tree.live() / 96, 32, 256);
     if (!current.snapshot || (current.snapshot == 1 && current.height > 1) ||
         current.height - current.snapshot >= interval) {
-        if (!save_validator_state(local.directory / "confirmed.chk", current.height,
-                                  current.accounts, current.tree)) return false;
-        current.snapshot = current.height;
+        if (!saving) saving = std::make_shared<Saving>();
+        if (saving->begin(local.directory / "confirmed.chk", current.height, current.accounts, current.tree))
+            current.snapshot = current.height;
     }
     return true;
 }

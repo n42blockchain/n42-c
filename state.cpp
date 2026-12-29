@@ -127,6 +127,7 @@ bool StateTree::rollback(Undo&& undo) {
         twigs[slot / capacity].bitmap[1 + i / 8] |= 1 << (i % 8);
     }
     if (proof) proof->resize(proof->size() - (next - undo.slots));
+    lent.reset();
     next = undo.slots;
     twigs.resize((next + capacity - 1) / capacity);
     frontier = undo.frontier;
@@ -137,8 +138,26 @@ bool StateTree::rollback(Undo&& undo) {
 
 // Replace aligned, inactive sibling subtrees with their parent. Active leaves
 // carry a key instead of a hash so restore must derive them from the accounts.
+StateTree StateTree::lend() {
+    lent = std::make_shared<const size_t>(proof.value().size());
+    auto copy = *this;
+    copy.taken = lent;
+    return copy;
+}
+
+bool StateTree::shorten(StateTree&& copy) {
+    if (!lent || lent != copy.taken) return false;
+    // What came meanwhile stays behind it. A slot that was dead then stays dead.
+    copy.proof->insert(copy.proof->end(), proof->begin() + *lent, proof->end());
+    proof = std::move(copy.proof);
+    lent.reset();
+    version.reset(); // An undo from before counts its slots on the longer list.
+    return true;
+}
+
 Data StateTree::snapshot() {
     version.reset();
+    lent.reset();
     auto& nodes = proof.value();
     std::map<size_t, Hash> keys;
     for (const auto& [key, slot] : active) keys.emplace(slot, key);

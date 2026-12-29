@@ -42,8 +42,12 @@ static PublishResult publish(const fs::path& path, std::string_view text, Bytes 
             !--journal_write) fault = journal_fault;
         if (fault == JournalFault::file_sync) sync_file = -1;
 #endif
-        bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()}) &&
-                  write_all(fd, journal) && fsync(sync_file) == 0;
+        bool ok = write_all(fd, {reinterpret_cast<const unsigned char*>(text.data()), text.size()});
+#ifdef N42_TEST_FAIL_DIR_SYNC
+        if (auto name = std::getenv("N42_TEST_HOLD_WRITE"); name && path.filename() == name)
+            while (fs::exists(path.string() + ".hold")) usleep(1000);
+#endif
+        ok = ok && write_all(fd, journal) && fsync(sync_file) == 0;
         if (close(fd) != 0) ok = false;
         if (ok) ok = rename(temp.c_str(), path.c_str()) == 0;
         if (!ok) unlink(temp.c_str());

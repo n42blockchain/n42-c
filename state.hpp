@@ -24,6 +24,8 @@ class StateTree {
     std::optional<std::vector<Node>> proof;
     struct Version {};
     std::shared_ptr<Version> version;
+    // How many of the first nodes a copy took to shorten them. The copy holds the same object in `taken`.
+    std::shared_ptr<const size_t> lent, taken;
 
 public:
     // A block supplies its final value per key. nullopt deletes that key.
@@ -33,6 +35,10 @@ public:
     StateTree fork() const &;
     void commit_to(StateTree& target);
     codec::Data snapshot();
+    // A copy whose snapshot() may run on another thread. shorten() then takes over the list that it left.
+    StateTree lend();
+    // False when this tree no longer begins with what the copy took. It then keeps its own list.
+    bool shorten(StateTree&& copy);
     static std::optional<StateTree> restore(codec::Bytes bytes, const Batch& live);
     class Undo {
         friend class StateTree;

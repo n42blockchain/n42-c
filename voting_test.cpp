@@ -3682,7 +3682,7 @@ int main(int argc, char** argv) {
             justify = decision;
             if (view == 2) {
                 CHECK(setenv("N42_TEST_FAIL_DIR_SYNC", "confirmed.chk", 1) == 0);
-                CHECK(!voter().decide(justify));
+                CHECK(voter().decide(justify)); // The decision doesn't depend on this save.
                 CHECK(unsetenv("N42_TEST_FAIL_DIR_SYNC") == 0);
                 CHECK(fs::remove(dir / "confirmed.chk"));
             } else CHECK(voter().decide(justify));

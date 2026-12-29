@@ -19,12 +19,17 @@
     };
     RoundOne maker{dir / "old-maker", 7742, zero.hash, unhex(members[maker_index].at("blsKey").as_string())};
     RoundOne seat{dir / "old-seat", 7742, zero.hash, unhex(members[(maker_index + 1) % 4].at("blsKey").as_string())};
-    std::vector<Data> commits{{}};
+    std::vector<Data> commits{{}}, blocks{{}};
     std::vector<Hash> hashes{zero.hash};
     Data candidate;
     {
         for (const auto* one : {&maker, &seat}) CHECK(fs::create_directory(one->directory) && one->initialize({}));
         ProfileVoter leads(maker, chain), follows(seat, chain);
+        // The saves of blocks 1 and 2 end with their voter, so the later ones have fixed heights.
+        auto enters = [&](unsigned i, const Data& block) {
+            if (i == 3) follows = ProfileVoter(seat, chain);
+            return (i < 3 ? ProfileVoter(seat, chain) : follows).enter_commit(view_of(i) - 1, commits.back(), block);
+        };
         // The views are even, so that a block can be certified in the odd view after its own.
         for (unsigned i = 1; i <= length + 1; ++i) {
             secret = secrets[maker_index];
@@ -36,7 +41,8 @@
             }
             hashes.push_back(block_header(*block)->hash);
             commits.push_back(certify(view_of(i), hashes.back()));
-            for (const auto* voter : {&leads, &follows}) CHECK(voter->enter_commit(view_of(i) - 1, commits.back(), *block));
+            blocks.push_back(*block);
+            CHECK(leads.enter_commit(view_of(i) - 1, commits.back(), *block) && enters(i, *block));
         }
     }
     uint64_t start{};
@@ -127,5 +133,6 @@
     auto unsigned_one = commits[30];
     std::ranges::copy(commits[29].begin() + 48, commits[29].begin() + 144, unsigned_one.begin() + 48);
     CHECK(takes(unsigned_one, 100) == false);
+#include "state_save_test.hpp"
     secret = secrets[2];
 }
