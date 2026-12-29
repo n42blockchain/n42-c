@@ -1,7 +1,9 @@
 #include "allocation.hpp"
 #include "state.hpp"
 #include <boost/algorithm/hex.hpp>
+#include <array>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <random>
 #include <sstream>
@@ -167,6 +169,76 @@ static bool threads() {
 }
 
 // A copy shortens the list of nodes while blocks go on.
+// Each root is asked for before and after each change, and compared with a tree that took the same batches and never gave one.
+static bool kept_roots() {
+    std::vector<StateTree::Batch> taken;
+    auto fresh = [&] {
+        StateTree plain;
+        for (const auto& batch : taken) plain.apply(batch);
+        return plain.root();
+    };
+    auto batch = [&](size_t from, size_t to, uint64_t value) -> const StateTree::Batch& {
+        auto& last = taken.emplace_back();
+        for (size_t i = from; i < to; ++i) last[key(i)] = value ? std::optional(little(value)) : std::nullopt;
+        return last;
+    };
+    StateTree state(true);
+    auto same = [&](const StateTree& tree) { return tree.root() == fresh() && tree.root(3) == fresh(); };
+    if (!same(state)) return false;
+    state.apply(batch(0, 5000, 1));
+    if (!same(state)) return false;
+    state.apply(batch(10, 11, 0)); // A deletion adds no leaf and clears one bit.
+    if (!same(state)) return false;
+    auto parts = std::make_unique<StateTree::Leaves>();
+    for (const auto& [k, value] : batch(0, 300, 2)) (*parts)[k.front()].emplace_back(k, value);
+    state.apply_ordered(*parts, 3);
+    if (!same(state)) return false;
+    auto undo = state.apply_reversible(batch(20, 30, 0));
+    if (!same(state)) return false;
+    taken.pop_back();
+    if (!state.rollback(std::move(undo)) || !same(state)) return false;
+
+    auto fork = state.fork();
+    if (!same(fork)) return false;
+    fork.apply(batch(100, 4000, 3), 3);
+    if (!same(fork) || fork.root() == state.root()) return false;
+    fork.freeze();
+    auto child = fork; // The next block on the same base.
+    if (!same(child)) return false;
+    child.apply(batch(5000, 5001, 4));
+    if (!same(child) || child.root() == fork.root()) return false;
+    const auto middle = fork.root();
+    fork.commit_to(state, 3);
+    if (state.root() != middle || !same(child)) return false;
+    child.commit_to(state);
+    if (!same(state)) return false;
+
+    // While others ask a copy for its root, the first tree goes on.
+    const auto copy = state;
+    const auto before = fresh();
+    std::array<std::future<bool>, 3> readers;
+    for (auto& reader : readers) reader = std::async(std::launch::async, [&] {
+        for (int i = 0; i < 20; ++i) if (copy.root() != before || StateTree(copy).root() != before || copy.fork().root() != before) return false;
+        return true;
+    });
+    state.apply(batch(0, 100, 5), 3);
+    bool good = same(state);
+    for (auto& reader : readers) good &= reader.get();
+    if (!good || copy.root() != before) return false;
+
+    auto lent = state.lend();
+    state.apply(batch(200, 210, 6));
+    const auto bytes = lent.snapshot();
+    if (!state.shorten(std::move(lent)) || !same(state)) return false;
+    StateTree::Batch live;
+    for (const auto& one : taken) for (const auto& [k, value] : one) live[k] = value;
+    std::erase_if(live, [](const auto& entry) { return !entry.second; });
+    auto again = StateTree::restore(state.snapshot(), live);
+    if (!same(state) || !again || !same(*again)) return false;
+    again->apply(batch(0, 3, 7));
+    return same(*again) && !bytes.empty();
+}
+
 static bool lending() {
     StateTree state(true), plain(true);
     StateTree::Batch live;
@@ -283,7 +355,7 @@ static bool written_beside() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 || !pieces() || !written_beside() || !reversible_batches() || !threads() || !long_branch(false) || !long_branch(true) || !snapshots() || !lending()) return 1;
+    if (argc != 2 || !pieces() || !written_beside() || !reversible_batches() || !threads() || !long_branch(false) || !long_branch(true) || !snapshots() || !lending() || !kept_roots()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;

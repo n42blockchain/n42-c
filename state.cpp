@@ -81,6 +81,7 @@ StateTree StateTree::fork() const & {
     result.twigs = twigs;
     result.frontier = frontier;
     result.next = result.proven = next;
+    result.kept = kept;
     result.base = this;
     return result;
 }
@@ -105,6 +106,7 @@ void StateTree::commit_to(StateTree& target, unsigned threads, bool beside) {
     target.twigs = std::move(twigs);
     target.frontier = frontier;
     std::atomic_ref(target.next).store(next);
+    target.kept = kept;
     target.version.reset();
     const auto line = Layer<Slots>::line(below.get());
     in_parallel(256, 1, threads, [&](size_t i, size_t) {
@@ -154,6 +156,7 @@ void StateTree::push_live(std::span<const Hash> leaves, unsigned threads) {
 }
 
 void StateTree::write(const auto& batch, Undo* undo, unsigned threads) {
+    kept.set({});
     if (base) drop_committed(*base);
     struct Change {
         const Hash* key;
@@ -204,6 +207,7 @@ void StateTree::write(const auto& batch, Undo* undo, unsigned threads) {
 
 bool StateTree::rollback(Undo&& undo) {
     if (!version || version != undo.after) return false;
+    kept.set({});
     for (const auto& [key, slot] : undo.previous) {
         if (auto it = active.find(key); it != active.end()) {
             if (it->second != SIZE_MAX) clear_bit(it->second);
@@ -304,6 +308,7 @@ std::optional<StateTree> StateTree::restore(Bytes bytes, const Batch& live) {
 
 Hash StateTree::root(unsigned threads) const {
     if (twigs.empty()) return {};
+    if (const auto known = kept.get()) return *known;
     std::vector<Hash> roots(std::bit_ceil(twigs.size()));
     in_parallel(twigs.size(), 256, threads, [&](size_t from, size_t to) { for (size_t i = from; i < to; ++i) {
         auto leaves = twigs[i].leaves_root;
@@ -324,6 +329,7 @@ Hash StateTree::root(unsigned threads) const {
     }});
     for (size_t n = roots.size(); n > 1; n /= 2)
         for (size_t i = 0; i < n; i += 2) roots[i / 2] = pair_hash(roots[i], roots[i + 1]);
+    kept.set(roots.front());
     return roots.front();
 }
 }

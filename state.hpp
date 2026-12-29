@@ -5,6 +5,7 @@
 #include <bit>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -29,6 +30,19 @@ class StateTree {
     // Validators retain the hashes needed to prove live slots in a compact snapshot.
     struct Node { unsigned char level; codec::Hash hash; };
     std::optional<PieceList<Node>> proof;
+    // The root of the twigs, the frontier and `next` as they are. Whatever changes one of them drops it, and whatever takes
+    // over all three takes it along. Several threads may ask one tree for its root.
+    class KeptRoot {
+        mutable std::mutex mutex;
+        std::optional<codec::Hash> hash;
+    public:
+        KeptRoot() = default;
+        KeptRoot(const KeptRoot& other) : hash(other.get()) {}
+        KeptRoot& operator=(const KeptRoot& other) { set(other.get()); return *this; }
+        std::optional<codec::Hash> get() const { std::lock_guard lock(mutex); return hash; }
+        void set(std::optional<codec::Hash> now) { std::lock_guard lock(mutex); hash = now; }
+    };
+    mutable KeptRoot kept;
     struct Version {};
     std::shared_ptr<Version> version;
     // How many of the first nodes a copy took to shorten them. The copy holds the same object in `taken`.
