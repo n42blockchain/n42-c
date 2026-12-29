@@ -176,17 +176,22 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         local.bodies = std::make_shared<RoundOne::Bodies>(); // The voter gets a copy that shares it.
     }
     ProfileVoter voter(local, genesis, follow ? nullptr : &pool);
-    const bool trust = local.bodies && options < argc && std::string_view(argv[options]) == "--vote-unexecuted";
+    const bool header_vote = internal && !follow && options < argc && std::string_view(argv[options]) == "--vote-header";
+    if (header_vote) ++options;
+    const bool trust = !header_vote && local.bodies && options < argc && std::string_view(argv[options]) == "--vote-unexecuted";
     if (trust) ++options;
-    const bool frames = local.bodies && options < argc && std::string_view(argv[options]) == "--frame-root";
+    const bool frames = (header_vote || local.bodies) && options < argc && std::string_view(argv[options]) == "--frame-root";
     if (frames) {
         ++options;
         node_log() << "Using experimental frame roots.\n";
     }
-    const bool relay_frames = frames && options < argc && std::string_view(argv[options]) == "--frame-relay";
+    const bool relay_frames = !header_vote && frames && options < argc && std::string_view(argv[options]) == "--frame-relay";
     if (relay_frames) ++options;
     std::shared_ptr<Feed> frame_feed;
-    if (trust) {
+    if (header_vote) {
+        voter.vote_header(threads ? threads : 1, frames);
+        node_log() << "U1-H test only: voting on headers WITHOUT bodies or execution.\n";
+    } else if (trust) {
         voter.vote_unexecuted(threads, frames);
         node_log() << "This seat votes WITHOUT executing blocks. It trusts the results of the leader.\n";
     } else if (local.bodies) voter.share_executions(threads, frames);

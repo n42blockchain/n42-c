@@ -283,6 +283,12 @@ void ProfileVoter::vote_unexecuted(unsigned threads, bool frames) {
     unexecuted = true;
 }
 
+void ProfileVoter::vote_header(unsigned threads, bool frames) {
+    vote_unexecuted(threads, frames);
+    local.bodies.reset(); // Persist the header inline in the vote record.
+    header_vote = true;
+}
+
 struct ProfileVoter::Fed {
     Hash block;
     Feed::Batch batch;
@@ -657,12 +663,13 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
         executions->borrow(cached ? cached->id : 0);
         work.threads = executions->threads;
         work.unexecuted = unexecuted;
+        work.header_vote = header_vote;
         work.checked = [&](Bytes block) { return executions->find(block) != nullptr; };
     }
     if (!verify_local_chain(genesis, genesis_header, blocks, head, [&](const Header& h, const Header* child,
                 std::span<const Data> raw, std::span<const Reward> paid) {
             if (unexecuted) {
-                // The header, its seal and certificate, its place in the chain and the root of the body are checked.
+                // Both test modes check the header, seal, certificate and ancestry.
                 const auto& block = blocks[visited++];
                 if (!executions->find(block))
                     executions->keep(std::make_shared<Executions::One>(Executions::One{h, block, {}, {}}), false);
@@ -2448,6 +2455,16 @@ void ProfileVoter::serve(PeerSocket& peer) const {
         if (!verify_high(qc, phase)) return {};
         return {uint8_t(phase == VotePhase::prepare ? 1 : 2), std::move(qc)};
     };
+    peer.header_vote = header_vote;
+    if (local.chain_id == 1220) peer.lookup_header = [this](uint64_t number, const Hash* hash) {
+        auto header = [](Bytes raw) {
+            auto fields = take(raw, true);
+            auto item = fields ? take(*fields, true) : std::nullopt;
+            return item ? list(list(*item)) : Data{};
+        };
+        if (hash && *hash == proposal_hash) return header(proposal_body);
+        return header(local.recent(number, hash, proposal_body));
+    };
     peer.lookup = [this](uint64_t number, const Hash* hash) {
         return local.recent(number, hash, proposal_body);
     };
@@ -2643,6 +2660,8 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     if (!cert || !last || cert->block != last->hash || cert->view < last->view) return false;
     Confirmed confirmed;
     fault = true;
+    SharedWork work{};
+    work.header_vote = work.unexecuted = header_vote;
     if (!verify_local_chain(genesis, genesis_header, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
             if (unexecuted) return true;
             // The checkpoint precedes the tip. Execute the tip on a disposable fork before publishing.
@@ -2656,7 +2675,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
             }
             return true;
         }, anchor ? &*anchor : nullptr,
-            [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); }, nullptr, frame_threads)) return false;
+            [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); }, header_vote ? &work : nullptr, frame_threads)) return false;
     fault = false;
     confirmed.height = last->number;
     confirmed.block = last->hash;

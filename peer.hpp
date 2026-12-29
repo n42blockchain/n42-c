@@ -121,7 +121,7 @@ class PeerSocket {
     struct Inbound {
         uint32_t id{};
         size_t matched{}, consumed{};
-        bool status{}, mesh{}, push{}, by_hash{}, frames{}, range{}, cert{}, unsupported{};
+        bool status{}, mesh{}, push{}, by_hash{}, headers{}, frames{}, range{}, cert{}, unsupported{};
         codec::Data request;
         uint32_t credit{256 << 10};
         size_t sent{};
@@ -155,7 +155,9 @@ public:
     int descriptor() const { return fd; }
     bool drop(std::string reason);
     std::string drop_details() const;
-    std::function<codec::Data(uint64_t, const codec::Hash*)> lookup;
+    using Lookup = std::function<codec::Data(uint64_t, const codec::Hash*)>;
+    Lookup lookup, lookup_header;
+    bool header_vote{};
     std::function<ViewProof(uint64_t)> view_proof;
     std::function<std::optional<uint64_t>()> committed_height;
     explicit PeerSocket(int socket) : fd(socket) {}

@@ -120,7 +120,8 @@ int main(int, char** argv) {
     const fs::path root = mkdtemp(name);
     RoundOne plain_seat{root / "plain", chain, zero.hash, own}, shared_seat{root / "shared", chain, zero.hash, own},
         trusting_seat{root / "trusting", chain, zero.hash, own};
-    for (auto* seat : {&plain_seat, &shared_seat, &trusting_seat}) {
+    RoundOne header_seat{root / "headers", chain, zero.hash, own};
+    for (auto* seat : {&plain_seat, &shared_seat, &trusting_seat, &header_seat}) {
         fs::create_directory(seat->directory);
         CHECK(seat->initialize({}));
     }
@@ -128,6 +129,12 @@ int main(int, char** argv) {
     shared.share_executions(4);
     ProfileVoter trusting(trusting_seat, genesis); // Votes on what the leader executed.
     trusting.vote_unexecuted(4);
+    ProfileVoter headers(header_seat, genesis);
+    headers.vote_header(4);
+    auto only_header = [](Bytes block) {
+        auto fields = take(block, true).value();
+        return n42::codec::list(n42::codec::list(take(fields, true).value()));
+    };
     CHECK(!plain.execution_count().blocks);
 
     auto certificate = [&](VotePhase phase, const Hash& block, uint64_t view) {
@@ -200,10 +207,16 @@ int main(int, char** argv) {
         auto x = plain.reserve(*a, view, view, proof, signature, now);
         auto y = shared.reserve(*a, view, view, proof, signature, now);
         if (!x || x != y || x != trusting.reserve(*a, view, view, proof, signature, now)) return false;
+        auto packet = only_header(*a);
+        if (headers.reserve(*a, view, view, proof, signature, now) ||
+            headers.reserve(packet, view, view, proof, sign(Data(88)), now) ||
+            headers.reserve(packet, view, view, proof, signature, now) != x) return false;
         const auto prepare = certificate(VotePhase::prepare, hash, view), commit = certificate(VotePhase::commit, hash, view);
         x = plain.reserve_commit(view, prepare, *a);
         y = shared.reserve_commit(view, prepare, *a);
         if (!x || x != y || x != trusting.reserve_commit(view, prepare, *a)) return false;
+        if (headers.reserve_commit(view, prepare, packet) != x ||
+            headers.enter_commit(view, commit, packet) != view + 1) return false;
         if (trusting.enter_commit(view, commit, *a) != view + 1) return false;
         if (plain.enter_commit(view, commit, *a) != view + 1 || shared.enter_commit(view, commit, *a) != view + 1) return false;
         proof = commit;
@@ -305,6 +318,7 @@ int main(int, char** argv) {
             changed[fields[field].data() - block.data() + byte] ^= 1;
             if (field == 8) changed[fields[22].data() - block.data()] ^= 1; // The slot repeats the number.
             CHECK(!votes(trusting, seal(changed)));
+            if (field != 4) CHECK(!votes(headers, only_header(seal(changed))));
         }
         CHECK(!votes(trusting, change(Bytes(header.extra).last(96), 50))); // The seal.
         auto forged = block;
@@ -315,6 +329,12 @@ int main(int, char** argv) {
         CHECK(!trusting.reserve(block, view, view, proof, sign(Data(88)), now));
         // It neither builds nor proposes, and a wrong result is what it can't see.
         CHECK(!trusting.build_block(view, proof, now, {}, sign));
+        CHECK(!headers.build_block(view, proof, now, {}, sign));
+        CHECK(!votes(headers, only_header(change(Bytes(header.extra).last(96), 50))));
+        CHECK(!bodies(header_seat.directory) && !ProfileVoter(header_seat, genesis).recover());
+        ProfileVoter reopened(header_seat, genesis);
+        reopened.vote_header(1);
+        CHECK(reopened.recover()->block == block_header(last)->hash);
         const auto wrong = seal(change(header.state_root, 0));
         CHECK(!votes(plain, wrong) && !votes(shared, wrong));
         CHECK(votes(trusting, wrong) && !votes(trusting, block));
@@ -328,6 +348,38 @@ int main(int, char** argv) {
     }
 
     // The bytes of the five decided blocks stand once. The lost one was never locked.
+    // A returning header voter asks for headers only, including the range that it missed.
+    {
+        RoundOne seat{root / "headers-late", chain, zero.hash, own};
+        fs::create_directory(seat.directory);
+        CHECK(seat.initialize({}));
+        ProfileVoter late(seat, genesis);
+        late.vote_header(1);
+        int fd[2];
+        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+        timeval timeout{3, 0};
+        for (int s : fd) {
+            CHECK(!setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout));
+            CHECK(!setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout));
+        }
+        NoiseIdentity caller, receiver;
+        PeerSocket source(fd[0], zero.hash), target(fd[1], zero.hash);
+        plain.serve(source);
+        late.serve(target);
+        unsigned bodies_requested = 0;
+        source.lookup = [&](uint64_t, const Hash*) { ++bodies_requested; return Data{}; };
+        auto serving = std::async(std::launch::async, [&] {
+            if (!source.noise(caller.public_key(), receiver, true) || !source.subscribe(1)) return false;
+            return source.next_publication(zero.hash).has_value();
+        });
+        CHECK(target.noise(receiver.public_key(), caller) && target.subscribe(1));
+        CHECK(target.proposal_block(3, block_header(last)->hash) == only_header(last));
+        uint32_t stream = 3;
+        CHECK(late.catch_up(target, stream, block_header(last)->number));
+        CHECK(target.publish_vote(Data{1}) && serving.get() && !bodies_requested);
+        CHECK(!bodies(seat.directory) && late.recover()->block == block_header(last)->hash);
+        for (int s : fd) close(s);
+    }
     CHECK(bodies(shared_seat.directory) == 5 && !bodies(plain_seat.directory));
     CHECK(fs::file_size(shared_seat.directory / "decision-2") < 1000 && fs::file_size(shared_seat.directory / "round1") < 1000);
 
@@ -695,6 +747,9 @@ int main(int, char** argv) {
         other["extraData"] = hex(config_digest(settings).value());
         ProfileVoter voter(RoundOne{root / "none", id, keccak(block_zero(other).value()), own}, other);
         bool refused = false;
+        try { voter.vote_header(4); } catch (const std::invalid_argument&) { refused = true; }
+        CHECK(refused);
+        refused = false;
         try { voter.vote_unexecuted(4); } catch (const std::invalid_argument&) { refused = true; }
         CHECK(refused);
     }

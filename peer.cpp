@@ -142,9 +142,9 @@ enum : unsigned char { syn = 1, ack = 2, fin = 4, reset = 8 };
 
 bool answer_status(PeerStream& reply, Bytes request, Bytes local);
 Data read_push(Bytes request, const Hash& genesis);
-Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash,
+Data answer_blocks(const PeerSocket::Lookup& lookup, Bytes request, const Hash& genesis, bool by_hash,
                    uint64_t& next, uint64_t& left, BodyWrite* timing);
-Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint64_t& next, uint64_t& left, BodyWrite* timing);
+Data answer_one(const PeerSocket::Lookup& lookup, const Hash& genesis, const Hash* hash, uint64_t& next, uint64_t& left, BodyWrite* timing);
 Data answer_proof(PeerSocket& socket, Bytes request);
 void put_length(Data& out, size_t n);
 
@@ -169,7 +169,7 @@ bool PeerStream::write(Bytes bytes, bool finish) {
 }
 
 void PeerSocket::next_body(Inbound& slot) {
-    slot.request = answer_one(*this, *gossip_genesis, nullptr, slot.next_block, slot.left, nullptr);
+    slot.request = answer_one(slot.headers ? lookup_header : lookup, *gossip_genesis, nullptr, slot.next_block, slot.left, nullptr);
     slot.space->shrink(slot.request.capacity());
 }
 
@@ -340,6 +340,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     constexpr std::string_view status = "\x19/rpc/status/1/ssz_snappy\n";
     constexpr std::string_view mesh = "\x0f/meshsub/1.2.0\n";
     constexpr std::string_view push = "\x1d/rpc/block_push/1/ssz_snappy\n";
+    constexpr std::string_view headers = "\x14/rpc/test_headers/1\n";
     constexpr std::string_view frames = "\x13/rpc/feed_frames/1\n";
     constexpr std::string_view by_hash = "\x20/rpc/block_by_hash/1/ssz_snappy\n";
     constexpr std::string_view cert = "\x1c/rpc/view_cert/1/ssz_snappy\n";
@@ -349,19 +350,20 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     while (!bytes.empty()) {
         if (matched == hello.size()) slot->status = bytes.front() == status.front();
         if (gossip_genesis && matched == hello.size() && bytes.front() == push.front()) {
-            if (std::ranges::any_of(slots, &Inbound::push)) return reject();
+            if (header_vote || std::ranges::any_of(slots, &Inbound::push)) return reject();
             slot->push = true;
         }
         if (lookup && gossip_genesis && matched == hello.size()) {
+            slot->headers = lookup_header && bytes.front() == headers.front();
             slot->frames = frame_feed && bytes.front() == frames.front();
             slot->cert = view_proof && bytes.front() == cert.front();
-            slot->by_hash = bytes.front() == by_hash.front();
-            slot->range = bytes.front() == range.front();
+            slot->by_hash = !header_vote && bytes.front() == by_hash.front();
+            slot->range = !header_vote && bytes.front() == range.front();
         }
         bool first = matched < hello.size();
         // Identify and meshsub share the length and leading slash.
         if (gossip_genesis && matched == hello.size() + 2 && bytes.front() == 'm') slot->mesh = true;
-        auto line = first ? hello : slot->frames ? frames : slot->cert ? cert : slot->by_hash ? by_hash : slot->range ? range :
+        auto line = first ? hello : slot->headers ? headers : slot->frames ? frames : slot->cert ? cert : slot->by_hash ? by_hash : slot->range ? range :
                     slot->push ? push : slot->status ? status : slot->mesh ? mesh : identify;
         auto pos = first ? matched : matched - hello.size();
         if (pos == line.size()) break;
@@ -379,8 +381,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         if (pos + 1 == line.size() && !reply.write({reinterpret_cast<const unsigned char*>(line.data()), line.size()}))
             return false;
     }
-    if (slot->by_hash || slot->range || slot->cert || slot->frames) {
-        if (matched != hello.size() + (slot->frames ? frames : slot->cert ? cert : slot->by_hash ? by_hash : range).size()) return !(flags & fin) || reject();
+    if (slot->by_hash || slot->range || slot->cert || slot->frames || slot->headers) {
+        if (matched != hello.size() + (slot->headers ? headers : slot->frames ? frames : slot->cert ? cert : slot->by_hash ? by_hash : range).size()) return !(flags & fin) || reject();
         if (slot->request.size() + bytes.size() > 512) return reject();
         append(slot->request, bytes);
         if (!(flags & fin)) return true;
@@ -400,7 +402,9 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         if (slot->cert) proof_refill = now + std::chrono::seconds(1);
         auto response = slot->frames ? answer_frames(*frame_feed, slot->request) :
                         slot->cert ? answer_proof(*this, slot->request) :
-                        answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left, slot->timing.get());
+                        answer_blocks(slot->headers ? lookup_header : lookup, slot->request, *gossip_genesis,
+                                      slot->by_hash || (slot->headers && slot->request.size() == 32),
+                                      slot->next_block, slot->left, slot->timing.get());
         if (slot->timing) {
             slot->timing->built = round_ns();
             slot->timing->bytes = response.size();
@@ -866,7 +870,7 @@ Data answer_proof(PeerSocket& socket, Bytes request) {
     return response;
 }
 
-Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash,
+Data answer_blocks(const PeerSocket::Lookup& lookup, Bytes request, const Hash& genesis, bool by_hash,
                    uint64_t& next, uint64_t& left, BodyWrite* timing) {
     Hash hash{};
     uint64_t start = 0, count = 1;
@@ -885,13 +889,13 @@ Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool 
     }
     next = start;
     left = count;
-    return answer_one(socket, genesis, by_hash ? &hash : nullptr, next, left, timing);
+    return answer_one(lookup, genesis, by_hash ? &hash : nullptr, next, left, timing);
 }
 
-Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint64_t& next, uint64_t& left, BodyWrite* timing) {
-    const auto lookup = timing ? round_ns() : 0;
-    auto block = socket.lookup(next++, hash);
-    if (timing) timing->lookup = round_ns() - lookup;
+Data answer_one(const PeerSocket::Lookup& lookup, const Hash& genesis, const Hash* hash, uint64_t& next, uint64_t& left, BodyWrite* timing) {
+    const auto started = timing ? round_ns() : 0;
+    auto block = lookup(next++, hash);
+    if (timing) timing->lookup = round_ns() - started;
     --left;
     Data response;
     if (block.empty() || block.size() > 64 << 20) {
@@ -1832,7 +1836,7 @@ bool PeerStream::push_block(const Hash& genesis, Bytes block) {
 }
 
 Data PeerStream::block_by_hash(const Hash& genesis, const Hash& hash) {
-    if (!negotiate("/rpc/block_by_hash/1/ssz_snappy") || !write(hash, true)) return {};
+    if (!negotiate(socket.header_vote ? "/rpc/test_headers/1" : "/rpc/block_by_hash/1/ssz_snappy") || !write(hash, true)) return {};
     const auto start = round_timing() ? round_ns() : 0;
     if (start) socket.reading.emplace();
     auto block = read_body(genesis);
@@ -1840,7 +1844,7 @@ Data PeerStream::block_by_hash(const Hash& genesis, const Hash& hash) {
         const auto done = round_ns();
         const auto& r = *socket.reading;
         std::ostringstream line;
-        line << "RoundTiming fetch fd=" << socket.fd << " stream=" << id << " bytes=" << block.size()
+        line << (socket.header_vote ? "RoundTiming header fd=" : "RoundTiming fetch fd=") << socket.fd << " stream=" << id << " bytes=" << block.size()
              << " start_us=" << start / 1000 << " done_us=" << done / 1000
              << " first_us=" << r.first / 1000 << " last_us=" << r.last / 1000 << " wait_us=" << r.wait / 1000
              << " decrypt_us=" << r.decrypt / 1000 << " unpack_us=" << r.unpack / 1000;
@@ -1854,7 +1858,7 @@ Data PeerStream::block_by_hash(const Hash& genesis, const Hash& hash) {
 }
 
 bool PeerStream::request_range(uint64_t start, uint64_t count) {
-    if (!start || !count || count > 1024 || !negotiate("/rpc/bodies_by_range/1/ssz_snappy")) return false;
+    if (!start || !count || count > 1024 || !negotiate(socket.header_vote ? "/rpc/test_headers/1" : "/rpc/bodies_by_range/1/ssz_snappy")) return false;
     codec::Data request(52);
     request[0] = 20;
     for (size_t i = 0; i < 8; ++i) request[4 + i] = count >> (8 * i);
@@ -1874,7 +1878,7 @@ codec::Data PeerStream::read_body(const codec::Hash& genesis) {
         return {};
     }
     if (!read(digest) || !std::equal(std::begin(digest), std::end(digest), genesis.begin())) return {};
-    return read_chunk(*this, 64 << 20, socket.reading ? &socket.reading->unpack : nullptr);
+    return read_chunk(*this, socket.header_vote ? 8192 : 64 << 20, socket.reading ? &socket.reading->unpack : nullptr);
 }
 
 bool PeerStream::finished() {

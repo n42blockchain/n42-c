@@ -225,6 +225,14 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         auto fields = take(encoded, true).value();
         if (!encoded.empty()) return false;
         auto header = take(fields, true).value();
+        if (shared && shared->header_vote) {
+            if (chain_id != 1220 || !shared->unexecuted || !fields.empty() ||
+                !accept_header(decode_header(list(header)).value())) return false;
+            const auto& h = chain.back();
+            if (h.rewards_root != rewards_root(block_rewards(h.maker, faucet, reward))) return false;
+            checked = true;
+            return true;
+        }
         auto txs = take(fields, true).value();
         auto verifiers = take(fields, true).value();
         auto rewards = take(fields, true).value();
