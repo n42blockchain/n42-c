@@ -1525,6 +1525,7 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
             return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 5 && bare[0] != 7);
         });
         if (!packet) return {};
+        const auto arrival = round_timing() ? round_ns() : 0;
         source = &packet->source.get();
         if (certificate) break;
         if (packet->decisions) return drop_route(source);
@@ -1556,6 +1557,8 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
         auto vote = decode_consensus_gossip(packet->packet);
         if (!is_vote(vote)) return drop_route(source);
         auto sender = boost::endian::load_little_u32(vote.data() + 49);
+        if (arrival) node_log() << "RoundTiming vote view=" << view << " phase=" << (preparing ? "prepare" : "commit")
+                                << " signer=" << sender << " fd=" << source->descriptor() << " arrival_us=" << arrival / 1000 << '\n';
         if (sender >= keys.size()) return drop_route(source);
         if (positions[sender] != quorum) {
             // The same signature is the same vote. A signer can repeat it with another TC attached.
@@ -1668,8 +1671,16 @@ std::optional<Data> ProfileVoter::collect_votes(std::span<const Data> votes, siz
         }
         auto& bits = qc[150 + index / 8];
         auto bit = 1u << (index % 8);
-        if ((bits & bit) || !verify_bls_signature(keys[index], message, signature) ||
-            blst_aggregate_in_g2(&aggregate, &aggregate, signature.data()) != BLST_SUCCESS) return {};
+        if (bits & bit) return {};
+        const auto start = round_timing() ? round_ns() : 0;
+        const bool valid = verify_bls_signature(keys[index], message, signature);
+        if (start) {
+            const auto end = round_ns();
+            node_log() << "RoundTiming verify view=" << view << " phase=" << (phase == VotePhase::prepare ? "prepare" : "commit")
+                       << " signer=" << index << " start_us=" << start / 1000 << " verify_us=" << (end - start) / 1000
+                       << " valid=" << valid << '\n';
+        }
+        if (!valid || blst_aggregate_in_g2(&aggregate, &aggregate, signature.data()) != BLST_SUCCESS) return {};
         bits |= bit;
         if (checked) ++*checked;
     }

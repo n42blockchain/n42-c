@@ -174,11 +174,13 @@ std::string NoiseIdentity::peer_id() const {
 
 bool PeerSocket::send_packet(Bytes bytes) {
     if (bytes.size() > 65535) return false;
+    const auto start = writing ? round_ns() : 0;
     Data packet;
     packet.reserve(2 + bytes.size());
     packet.push_back(bytes.size() >> 8);
     packet.push_back(bytes.size());
     append(packet, bytes);
+    if (writing) writing->copy += round_ns() - start;
     return send_raw(packet);
 }
 
@@ -262,7 +264,10 @@ bool PeerSocket::send_all(Bytes bytes) {
     if (!encrypted) return send_raw(bytes);
     while (!bytes.empty()) {
         auto part = bytes.first(std::min<size_t>(65519, bytes.size()));
-        if (!send_packet(crypt(true, sending, sent++, {}, part))) return false;
+        const auto start = writing ? round_ns() : 0;
+        auto packet = crypt(true, sending, sent++, {}, part);
+        if (writing) writing->encrypt += round_ns() - start;
+        if (!send_packet(packet)) return false;
         bytes = bytes.subspan(part.size());
     }
     return true;
@@ -274,7 +279,9 @@ bool PeerSocket::receive(std::span<unsigned char> bytes) {
         if (offset == pending.size()) {
             auto packet = read_packet();
             if (packet.empty()) return false;
+            const auto start = reading ? round_ns() : 0;
             pending = crypt(false, receiving, received++, {}, packet);
+            if (reading) reading->decrypt += round_ns() - start;
             if (pending.empty()) return false;
             offset = 0;
         }

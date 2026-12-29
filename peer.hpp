@@ -2,6 +2,7 @@
 #include "codec.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -47,6 +48,28 @@ public:
     ~BlockSpace();
 };
 
+inline bool round_timing() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("N42_ROUND_TIMING");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+inline int64_t round_ns() {
+    using namespace std::chrono;
+    return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+struct BodyWrite {
+    uint32_t stream;
+    int64_t request, built{}, first{}, last{}, compare{}, encrypt{}, copy{}, send{}, blocked{}, stalled{};
+    int64_t lookup{}, cache_copy{};
+    size_t bytes{};
+    bool complete{};
+    void report(int fd) const;
+};
+
 // One borrowed connection. Keep transport counters and unread plaintext across streams.
 class PeerSocket {
     int fd;
@@ -82,6 +105,11 @@ class PeerSocket {
     Clock::time_point tx_reset{};
     size_t tx_bytes{}, attempts{}, refused{};
     codec::Data unsent;
+    std::shared_ptr<BodyWrite> writing, queued_write;
+    struct BodyRead {
+        int64_t first{}, last{}, wait{}, decrypt{}, unpack{};
+    };
+    std::optional<BodyRead> reading;
     Clock::time_point last_write = Clock::now(), vote_wait{}, paused{}, read_until = Clock::time_point::max();
     bool drain();
     std::string rule = "protocol";
@@ -98,6 +126,7 @@ class PeerSocket {
         std::shared_ptr<const codec::Data> outgoing;
         std::shared_ptr<BlockSpace> space;
         bool waiting{}, finished{};
+        std::shared_ptr<BodyWrite> timing{};
         Clock::time_point queued{}, granted{};
     } inbound[6]; // Four inbound streams, then block gossip and a local push.
     Inbound& gossip_writer() { return inbound[4]; }
@@ -119,6 +148,7 @@ public:
     bool expired{}, disconnected{};
     uint64_t deferred_evictions{};
     size_t next_read{}, next_write{}; // On the first socket: whose turn it is, kept across group reads.
+    int descriptor() const { return fd; }
     bool drop(std::string reason);
     std::string drop_details() const;
     std::function<codec::Data(uint64_t, const codec::Hash*)> lookup;

@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <climits>
 #include <poll.h>
+#include <sstream>
 #include <sys/socket.h>
 
 namespace n42 {
@@ -57,9 +58,29 @@ std::string PeerSocket::drop_details() const {
            " since_write_ms=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - last_write).count());
 }
 
+void BodyWrite::report(int fd) const {
+    std::ostringstream line;
+    line << "RoundTiming send fd=" << fd << " stream=" << stream << " request_us=" << request / 1000
+         << " built_us=" << built / 1000 << " bytes=" << bytes << " lookup_us=" << lookup / 1000
+         << " compare_us=" << compare / 1000 << " cache_copy_us=" << cache_copy / 1000
+         << " first_us=" << first / 1000 << " last_us=" << last / 1000 << " send_us=" << send / 1000
+         << " copy_us=" << copy / 1000 << " encrypt_us=" << encrypt / 1000 << " blocked_us=" << blocked / 1000;
+    node_log() << line.str() + "\n";
+}
+
 bool PeerSocket::send_raw(Bytes bytes) {
     while (!bytes.empty() && unsent.empty()) {
+        const auto start = writing ? round_ns() : 0;
         auto n = send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL | (gossip_out ? MSG_DONTWAIT : 0));
+        if (writing) {
+            const int error = errno;
+            const auto end = round_ns();
+            if (!writing->first) writing->first = start;
+            writing->send += end - start;
+            if (n > 0) writing->last = end;
+            if (n < 0 && (error == EAGAIN || error == EWOULDBLOCK) && !writing->stalled) writing->stalled = end;
+            errno = error;
+        }
         if (n < 0 && errno == EINTR) continue;
         if (gossip_out && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         if (n <= 0) return drop("send");
@@ -75,13 +96,20 @@ bool PeerSocket::send_raw(Bytes bytes) {
 bool PeerSocket::drain() {
     Data bytes;
     bytes.swap(unsent);
+    writing = queued_write;
     bool ok = send_raw(bytes);
+    writing.reset();
+    if (queued_write && unsent.empty()) {
+        if (ok && queued_write->complete) queued_write->report(fd);
+        queued_write.reset();
+    }
     if (vote_wait != Clock::time_point{} && unsent.size() < bytes.size()) vote_wait = last_write;
     return ok;
 }
 
 bool PeerSocket::read_raw(std::span<unsigned char> bytes) {
     while (!bytes.empty()) {
+        const auto start = reading ? round_ns() : 0;
         if (read_until != Clock::time_point::max()) {
             // The rest of a frame. Without it the record order is lost, so the connection goes.
             pollfd input{fd, POLLIN, 0};
@@ -92,6 +120,11 @@ bool PeerSocket::read_raw(std::span<unsigned char> bytes) {
         auto n = recv(fd, bytes.data(), bytes.size(), 0);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return drop(n ? "recv" : "eof");
+        if (reading) {
+            reading->last = round_ns();
+            if (!reading->first) reading->first = reading->last;
+            reading->wait += reading->last - start;
+        }
         bytes = bytes.subspan(n);
     }
     return true;
@@ -104,8 +137,8 @@ enum : unsigned char { syn = 1, ack = 2, fin = 4, reset = 8 };
 bool answer_status(PeerStream& reply, Bytes request, Bytes local);
 Data read_push(Bytes request, const Hash& genesis);
 Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash,
-                   uint64_t& next, uint64_t& left);
-Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint64_t& next, uint64_t& left);
+                   uint64_t& next, uint64_t& left, BodyWrite* timing);
+Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint64_t& next, uint64_t& left, BodyWrite* timing);
 Data answer_proof(PeerSocket& socket, Bytes request);
 void put_length(Data& out, size_t n);
 
@@ -130,7 +163,7 @@ bool PeerStream::write(Bytes bytes, bool finish) {
 }
 
 void PeerSocket::next_body(Inbound& slot) {
-    slot.request = answer_one(*this, *gossip_genesis, nullptr, slot.next_block, slot.left);
+    slot.request = answer_one(*this, *gossip_genesis, nullptr, slot.next_block, slot.left, nullptr);
     slot.space->shrink(slot.request.capacity());
 }
 
@@ -146,8 +179,16 @@ bool PeerSocket::flush_blocks(Inbound& slot, bool shared) {
         Bytes payload = slot.outgoing ? *slot.outgoing : slot.request;
         auto n = std::min<size_t>({slot.credit, payload.size() - slot.sent, shared ? 16384u : 262144u});
         bool last = !slot.left && slot.sent + n == payload.size();
-        if (!send_header(*this, data, last && !gossip ? fin : 0, slot.id, n) ||
-            !send_all(payload.subspan(slot.sent, n))) return false;
+        writing = slot.timing;
+        const bool sent = send_header(*this, data, last && !gossip ? fin : 0, slot.id, n) &&
+                          send_all(payload.subspan(slot.sent, n));
+        writing.reset();
+        if (!sent) return false;
+        if (slot.timing) {
+            slot.timing->complete = last;
+            if (!unsent.empty()) queued_write = slot.timing;
+            else if (last) slot.timing->report(fd);
+        }
         slot.credit -= n;
         if (gossip && vote_wait != Clock::time_point{}) vote_wait = Clock::now();
         if (last) {
@@ -329,11 +370,17 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
             if (!requests || (slot->cert && now < proof_refill)) return reject();
             --requests;
         }
+        if (slot->by_hash && round_timing() && !slot->timing)
+            slot->timing = std::make_shared<BodyWrite>(BodyWrite{stream, round_ns()});
         // One lookup and one framed reply. Each range body gets a fresh reservation.
         if (!slot->cert && !reserve(*slot, shared)) return true;
         if (slot->cert) proof_refill = now + std::chrono::seconds(1);
         auto response = slot->cert ? answer_proof(*this, slot->request) :
-                                     answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left);
+                                     answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left, slot->timing.get());
+        if (slot->timing) {
+            slot->timing->built = round_ns();
+            slot->timing->bytes = response.size();
+        }
         if (response.empty()) return reject();
         if (slot->space) slot->space->shrink(response.capacity());
         slot->credit -= matched;
@@ -704,7 +751,7 @@ bool decompress(Bytes in, Data& out, size_t limit) {
 constexpr size_t status_size = 72;
 constexpr unsigned char offsets[] = {8, 0, 0, 0, 40, 0, 0, 0};
 
-Data read_chunk(auto& stream, size_t limit) {
+Data read_chunk(auto& stream, size_t limit, int64_t* unpack = nullptr) {
     auto size = read_length([&](unsigned char& byte) { return stream.read({&byte, 1}); }, limit);
     unsigned char prefix[sizeof magic];
     if (!size || !stream.read(prefix) || !std::ranges::equal(magic, prefix)) return {};
@@ -720,11 +767,13 @@ Data read_chunk(auto& stream, size_t limit) {
         budget -= length + 4;
         Data body(length - 4), decoded;
         if (!stream.read(body)) return {};
+        const auto start = unpack ? round_ns() : 0;
         if (header[0]) decoded = std::move(body);
         else if (!decompress(body, decoded, remaining)) return {};
         if (decoded.size() > remaining ||
             checksum(decoded) != little(Bytes(header).last(4))) return {};
         append(ssz, decoded);
+        if (unpack) *unpack += round_ns() - start;
     }
     return ssz;
 }
@@ -794,7 +843,7 @@ Data answer_proof(PeerSocket& socket, Bytes request) {
 }
 
 Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash,
-                   uint64_t& next, uint64_t& left) {
+                   uint64_t& next, uint64_t& left, BodyWrite* timing) {
     Hash hash{};
     uint64_t start = 0, count = 1;
     if (by_hash) {
@@ -812,11 +861,13 @@ Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool 
     }
     next = start;
     left = count;
-    return answer_one(socket, genesis, by_hash ? &hash : nullptr, next, left);
+    return answer_one(socket, genesis, by_hash ? &hash : nullptr, next, left, timing);
 }
 
-Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint64_t& next, uint64_t& left) {
+Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint64_t& next, uint64_t& left, BodyWrite* timing) {
+    const auto lookup = timing ? round_ns() : 0;
     auto block = socket.lookup(next++, hash);
+    if (timing) timing->lookup = round_ns() - lookup;
     --left;
     Data response;
     if (block.empty() || block.size() > 64 << 20) {
@@ -830,12 +881,17 @@ Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint6
         // All peers ask for a new block at about the same time.
         static thread_local std::pair<Data, Data> last;
         const auto digest = Bytes(genesis).first(4);
-        if (last.first != block || !std::ranges::equal(Bytes(last.second).subspan(1, 4), digest)) {
+        const auto start = timing ? round_ns() : 0;
+        const bool hit = last.first == block && std::ranges::equal(Bytes(last.second).subspan(1, 4), digest);
+        if (timing) timing->compare = round_ns() - start;
+        if (!hit) {
             last.second.clear();
             append_body(last.second, genesis, block);
             last.first = std::move(block);
         }
+        const auto copy = timing ? round_ns() : 0;
         response = last.second;
+        if (timing) timing->cache_copy = round_ns() - copy;
     }
     return response;
 }
@@ -1355,6 +1411,23 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
         int ready = poll(sockets.data(), sockets.size(), buffered || work ? 0 : wait);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) return {};
+        if (round_timing()) {
+            const auto at = round_ns();
+            for (size_t i = 0; i < peers.size(); ++i) {
+                if (!(sockets[i].events & POLLOUT)) continue;
+                auto& peer = peers[i].get();
+                auto* timer = peer.queued_write.get();
+                if (!timer) {
+                    auto slot = std::ranges::find_if(peer.inbound, ready_slot);
+                    if (slot != std::end(peer.inbound)) timer = slot->timing.get();
+                }
+                if (!timer) continue;
+                if (sockets[i].revents & POLLOUT) {
+                    if (timer->stalled) timer->blocked += at - timer->stalled;
+                    timer->stalled = 0;
+                } else if (!timer->stalled) timer->stalled = at;
+            }
+        }
         if (!ready && !buffered) {
             if (work) {
                 if (!timer.background()) timer.background = {};
@@ -1629,7 +1702,20 @@ bool PeerStream::push_block(const Hash& genesis, Bytes block) {
 
 Data PeerStream::block_by_hash(const Hash& genesis, const Hash& hash) {
     if (!negotiate("/rpc/block_by_hash/1/ssz_snappy") || !write(hash, true)) return {};
+    const auto start = round_timing() ? round_ns() : 0;
+    if (start) socket.reading.emplace();
     auto block = read_body(genesis);
+    if (socket.reading) {
+        const auto done = round_ns();
+        const auto& r = *socket.reading;
+        std::ostringstream line;
+        line << "RoundTiming fetch fd=" << socket.fd << " stream=" << id << " bytes=" << block.size()
+             << " start_us=" << start / 1000 << " done_us=" << done / 1000
+             << " first_us=" << r.first / 1000 << " last_us=" << r.last / 1000 << " wait_us=" << r.wait / 1000
+             << " decrypt_us=" << r.decrypt / 1000 << " unpack_us=" << r.unpack / 1000;
+        socket.reading.reset();
+        node_log() << line.str() + "\n";
+    }
     if (block.empty() || !finished()) return {};
     auto header = block_header(block);
     if (!header || header->hash != hash) return {};
@@ -1657,7 +1743,7 @@ codec::Data PeerStream::read_body(const codec::Hash& genesis) {
         return {};
     }
     if (!read(digest) || !std::equal(std::begin(digest), std::end(digest), genesis.begin())) return {};
-    return read_chunk(*this, 64 << 20);
+    return read_chunk(*this, 64 << 20, socket.reading ? &socket.reading->unpack : nullptr);
 }
 
 bool PeerStream::finished() {

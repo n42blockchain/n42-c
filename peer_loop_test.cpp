@@ -562,6 +562,25 @@ static int turns() {
 
 namespace n42 {
 struct TransferTest {
+    static int timed_reply() {
+        Link link;
+        auto& node = *link.node;
+        node.lookup = [](uint64_t, const Hash*) { return Data(64, 42); };
+        CHECK(node.respond(4, 1, line("/multistream/1.0.0"), 0, true));
+        CHECK(node.respond(4, 0, line("/rpc/block_by_hash/1/ssz_snappy"), 0, true));
+        CHECK(node.respond(4, 4, Hash{}, 0, true));
+        auto& slot = node.inbound[1];
+        auto timer = slot.timing;
+        CHECK(bool(timer) == round_timing());
+        std::array peers{std::ref(node)};
+        auto now = steady_clock::now(), wake = now + 1s;
+        CHECK(PeerSocket::schedule(peers, now, wake) && node.flush_blocks(slot, true));
+        CHECK(!slot.id && !node.writing && !node.queued_write);
+        if (timer) CHECK(timer->stream == 4 && timer->complete && timer->bytes >= 64 &&
+                         timer->request <= timer->built && timer->built <= timer->first && timer->first <= timer->last);
+        return 0;
+    }
+
     static int lookup_during_push() {
         Link link;
         auto& node = *link.node;
@@ -690,6 +709,7 @@ static int transfer_budget() {
 
 int main() {
     CHECK(!stream_credit());
+    CHECK(!TransferTest::timed_reply());
     CHECK(!TransferTest::lookup_during_push());
     CHECK(!TransferTest::ranges());
     CHECK(!TransferTest::run());
