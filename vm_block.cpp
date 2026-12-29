@@ -243,15 +243,23 @@ struct ProfileVoter::Executions {
         kept.push_back(one);
     }
 
+    // Frees what is left of old blocks beside the voting.
+    std::future<void> sweeping{};
+    void discard(auto old) {
+        sweeping = std::async(std::launch::async, [old = std::move(old)]() mutable { auto gone = std::move(old); });
+    }
+
     // Keep the decided block and what follows it.
-    void decided(const Confirmed& state) {
+    void decided(const Confirmed& state, Confirmed&& old) {
         borrow(state.id);
         std::set<Hash> line{state.block};
+        std::vector<std::shared_ptr<const One>> gone;
         std::erase_if(kept, [&](const auto& one) {
-            if (one->header.hash != state.block && !line.contains(one->header.parent)) return true;
+            if (one->header.hash != state.block && !line.contains(one->header.parent)) return gone.push_back(one), true;
             line.insert(one->header.hash);
             return false;
         });
+        discard(std::pair(std::move(gone), std::move(old)));
     }
 };
 
@@ -474,7 +482,7 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
         cached->block = confirmed.block;
     } else cached = std::make_shared<Confirmed>(std::move(confirmed));
     auto& current = *cached;
-    if (executions) executions->decided(current);
+    if (executions) executions->decided(current, std::move(confirmed));
     // Scale the interval with live state, bounded to limit restart work.
     const auto interval = std::clamp<size_t>(current.tree.live() / 96, 32, 256);
     if (!current.snapshot || (current.snapshot == 1 && current.height > 1) ||
@@ -1887,7 +1895,9 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             feed->give_back(std::move(fed->batch));
         }
         if (ahead && ahead->batch.raw.empty()) ahead.reset();
+        auto old = std::move(fed);
         fed = std::make_shared<Fed>(Fed{{}, ahead ? std::move(ahead->batch) : feed->take(feed_limit, (64 << 20) - 16384)});
+        executions->discard(std::move(old));
         if (ahead) {
             // The parent gives all other fields that the execution reads.
             const auto& used = ahead->header;
