@@ -127,6 +127,10 @@ bool PeerSocket::frame_whole() const {
 
 // Takes what has arrived of one frame, and waits for nothing.
 bool PeerSocket::take_frame() {
+    if (offset == pending.size()) {
+        pending.clear();
+        offset = 0;
+    }
     while (!frame_whole()) {
         const auto have = pending.size() - offset;
         auto& into = encrypted ? record : pending;
