@@ -557,11 +557,11 @@ bool ProfileVoter::remember(Confirmed&& confirmed, int64_t journal_start) const 
         if (!unexecuted) {
             // The tree shares nothing with the accounts. An early exit waits for it too, and get() passes on what it throws.
             auto tree = std::async(executions ? std::launch::async : std::launch::deferred,
-                                   [&] { confirmed.tree.commit_to(cached->tree); });
+                                   [&] { confirmed.tree.commit_to(cached->tree, executions ? executions->threads : 1); });
             if (account_history && confirmed.height > cached->height && confirmed.height - 1 > account_history->height())
                 // Both are states before their block, so the changes are those of the block in between.
                 account_history->add(confirmed.height - 1, cached->accounts, confirmed.accounts);
-            confirmed.accounts.commit_to(cached->accounts);
+            confirmed.accounts.commit_to(cached->accounts, executions ? executions->threads : 1);
             tree.get();
         }
         cached->height = confirmed.height;

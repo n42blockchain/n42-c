@@ -65,7 +65,9 @@ using Undo = std::map<Address, AccountUndo>;
 // A voter fork borrows the confirmed map. Lookups materialize only the
 // accounts used by execution, so copying a fork copies just its working set.
 class Accounts {
-    using Map = std::map<Address, Account>;
+public:
+    using Map = SplitMap<Address, Account>;
+private:
     // What one undecided block loaded or changed. The forks after it read through it and never change it.
     struct Layer {
         Map entries;
@@ -144,19 +146,24 @@ public:
     // Load a shareable fork and return places in input order, null for missing accounts.
     // Empty for other views. A place lasts until its entry is erased.
     std::vector<Account*> load(const std::vector<Address>& keys, unsigned threads);
-    // What this fork loaded, in the order of the addresses, without what `before` shares with it or the base has.
-    std::vector<std::pair<const Address*, const Account*>> touched(const Accounts& before) const {
+    // What this fork loaded in one part of the addresses, in their order, without what `before` shares with it or the base has.
+    std::vector<std::pair<const Address*, const Account*>> touched(const Accounts& before, size_t part) const {
         std::vector<std::pair<const Address*, const Account*>> all, older, both;
         auto less = [](const auto& a, const auto& b) { return *a.first < *b.first; };
-        all.reserve(entries.size());
-        for (const auto& [key, value] : entries) all.emplace_back(&key, &value);
+        all.reserve(entries.part(part).size());
+        for (const auto& [key, value] : entries.part(part)) all.emplace_back(&key, &value);
         for (auto* layer = below.get(); layer && layer != before.below.get() && !layer->committed; layer = layer->below.get()) {
             older.clear();
-            for (const auto& [key, value] : layer->entries) older.emplace_back(&key, &value);
+            for (const auto& [key, value] : layer->entries.part(part)) older.emplace_back(&key, &value);
             both.clear();
             std::ranges::set_union(all, older, std::back_inserter(both), less); // Of two it takes the newer one.
             all.swap(both);
         }
+        return all;
+    }
+    std::vector<std::pair<const Address*, const Account*>> touched(const Accounts& before) const {
+        std::vector<std::pair<const Address*, const Account*>> all;
+        for (size_t i = 0; i < 256; ++i) std::ranges::copy(touched(before, i), std::back_inserter(all));
         return all;
     }
     // Keep only the immutable entries, never the borrowed base or mutable links between layers.
@@ -165,27 +172,11 @@ public:
             (!below->below || below->below->committed || below->below == before.below))
             return {below, &below->entries};
         auto copy = std::make_shared<Map>();
-        for (const auto& [address, account] : touched(before)) copy->emplace_hint(copy->end(), *address, *account);
+        for (const auto& [address, account] : touched(before)) copy->emplace(*address, *account);
         return copy;
     }
     // Nothing may read the target or a fork of it meanwhile.
-    void commit_to(Accounts& target) {
-        std::vector<const Layer*> line;
-        for (auto* layer = below.get(); layer && !layer->committed; layer = layer->below.get()) line.push_back(layer);
-        for (const auto* layer : line | std::views::reverse) {
-            auto hint = target.entries.begin();
-            for (const auto& [key, value] : layer->entries) {
-                if (hint != target.entries.end() && hint->first == key) {
-                    hint->second = value;
-                    ++hint;
-                } else hint = std::next(target.entries.insert_or_assign(hint, key, value));
-            }
-        }
-        for (auto& [key, value] : entries) target.entries.insert_or_assign(key, std::move(value));
-        if (base != &target.entries || line.empty()) return;
-        line.front()->committed = true;
-        line.front()->below.reset();
-    }
+    void commit_to(Accounts& target, unsigned threads = 1);
     auto find(const Address& key) { return lookup(key); }
     Map::const_iterator find(const Address& key) const { return lookup(key); }
     bool contains(const Address& key) const { return lookup(key) != entries.end(); }
@@ -200,7 +191,8 @@ public:
     auto begin() const { return entries.cbegin(); }
     auto end() const { return entries.cend(); }
     void erase(const Address& key) { entries.erase(key); } // Not for a fork.
-    void drop_empty() { std::erase_if(entries, [](const auto& item) { return item.second.empty(); }); }
+    void drop_empty() { entries.erase_if([](const auto& item) { return item.second.empty(); }); }
+    const Map::Part& part(size_t index) const { return entries.part(index); }
     auto size() const { return entries.size(); }
     auto try_emplace(const Address& key) { return entries.try_emplace(key); }
     void emplace(const Address& key, const Account& value) { entries.emplace(key, value); }

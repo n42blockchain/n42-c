@@ -34,7 +34,7 @@ private:
     std::mutex mutex;
     std::condition_variable changed;
     std::map<Address, Entry> current;
-    std::deque<std::pair<uint64_t, std::shared_ptr<const std::map<Address, Account>>>> waiting;
+    std::deque<std::pair<uint64_t, std::shared_ptr<const Accounts::Map>>> waiting;
     std::thread writer;
 };
 }

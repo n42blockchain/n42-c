@@ -53,34 +53,24 @@ static Hash slot_key(const Address& address, const Hash& slot) {
 
 std::vector<Account*> Accounts::load(const std::vector<Address>& keys, unsigned threads) {
     if (!base || !can_share()) return {};
-    struct Place {
-        size_t index;
-        const Account* old{};
-    };
+    struct Place { size_t index; };
     std::array<std::vector<Place>, 256> shards;
     for (size_t i = 0; i < keys.size(); ++i) shards[keys[i].front()].push_back({i});
+    // Repeated addresses share the same place in transaction order.
+    std::vector<Account*> found(keys.size());
     in_parallel(shards.size(), 1, threads, [&](size_t i, size_t) {
         auto& shard = shards[i];
         std::ranges::sort(shard, {}, [&](const Place& p) -> const Address& { return keys[p.index]; });
-        const Address* last = nullptr;
-        for (auto& p : shard) {
-            const auto& key = keys[p.index];
-            if (!last || *last != key) p.old = peek(key);
-            last = &key;
-        }
-    });
-    // Insert once in address order. Repeated addresses share the same place in transaction order.
-    std::vector<Account*> found(keys.size());
-    auto hint = entries.begin();
-    for (const auto& shard : shards) {
+        auto& part = entries.part(i);
+        auto hint = part.begin();
         const Address* last = nullptr;
         Account* current = nullptr;
         for (const auto& p : shard) {
             const auto& key = keys[p.index];
             if (!last || *last != key) {
                 current = nullptr;
-                if (p.old) {
-                    hint = entries.emplace_hint(hint, key, *p.old);
+                if (const auto* old = peek(key)) {
+                    hint = part.emplace_hint(hint, key, *old);
                     current = &hint->second;
                     ++hint;
                 }
@@ -88,18 +78,33 @@ std::vector<Account*> Accounts::load(const std::vector<Address>& keys, unsigned 
             }
             found[p.index] = current;
         }
-    }
+    });
     return found;
 }
 
+void Accounts::commit_to(Accounts& target, unsigned threads) {
+    std::vector<const Layer*> line;
+    for (auto* layer = below.get(); layer && !layer->committed; layer = layer->below.get()) line.push_back(layer);
+    in_parallel(256, 1, threads, [&](size_t i, size_t) {
+        auto& to = target.entries.part(i);
+        for (const auto* layer : line | std::views::reverse) {
+            auto hint = to.begin();
+            for (const auto& [key, value] : layer->entries.part(i)) {
+                if (hint != to.end() && hint->first == key) (hint++)->second = value;
+                else hint = std::next(to.insert_or_assign(hint, key, value));
+            }
+        }
+        for (auto& [key, value] : entries.part(i)) to.insert_or_assign(key, std::move(value));
+    });
+    if (base != &target.entries || line.empty()) return;
+    line.front()->committed = true;
+    line.front()->below.reset();
+}
+
 StateTree::Leaves ordered_changes(const Accounts& before, const Accounts& after, unsigned threads) {
-    const Account empty;
-    auto touched = after.touched(before);
-    for (auto& [address, account] : touched) if (account->empty()) account = &empty;
-    for (const auto& [address, account] : before)
-        if (!after.contains(address)) touched.emplace_back(&address, &empty);
     using Leaves = StateTree::Leaves;
-    auto diff = [](Leaves& batch, const Address& address, const Account& old, const Account& now) {
+    const Account empty;
+    auto diff = [](Leaves::value_type& batch, const Address& address, const Account& old, const Account& now) {
         const auto start = batch.size();
         // Walk the two ordered slot maps once.
         auto prior = old.storage.begin();
@@ -119,42 +124,37 @@ StateTree::Leaves ordered_changes(const Accounts& before, const Accounts& after,
         if (now.empty()) batch.emplace_back(StateTree::key(address), std::nullopt);
         else batch.emplace_back(StateTree::key(address), encode(now));
     };
-    constexpr size_t step = 64;
-    std::vector<Leaves> parts((touched.size() + step - 1) / step);
-    in_parallel(touched.size(), step, before.can_share() ? threads : 1, [&](size_t from, size_t to) {
-        for (size_t i = from; i < to; ++i) {
-            const auto [address, now] = touched[i];
+    // Each thread takes whole parts of the addresses, so a lookup that loads an account changes no other's part.
+    std::array<Leaves::value_type, 256> found;
+    std::vector<std::array<size_t, 256>> counts(256);
+    const auto workers = before.can_share() ? threads : 1;
+    in_parallel(256, 1, workers, [&](size_t i, size_t) {
+        for (const auto& [address, account] : after.touched(before, i)) {
             const auto* old = before.peek(*address);
-            diff(parts[from / step], *address, old ? *old : empty, *now);
+            diff(found[i], *address, old ? *old : empty, account->empty() ? empty : *account);
         }
+        for (const auto& [address, account] : before.part(i))
+            if (!after.contains(address)) diff(found[i], address, account, empty);
+        for (const auto& leaf : found[i]) ++counts[i][leaf.first.front()];
     });
-    size_t count = 0;
-    for (const auto& part : parts) count += part.size();
     Leaves all;
-    if (threads > 1 && count >= 4096) {
-        // Each first byte owns a contiguous range in the final key order.
-        std::array<size_t, 257> ends{};
-        for (const auto& part : parts)
-            for (const auto& leaf : part) ++ends[leaf.first.front() + 1];
-        for (size_t i = 1; i < ends.size(); ++i) ends[i] += ends[i - 1];
-        all.resize(count);
-        for (auto& part : parts)
-            for (auto& leaf : part) all[ends[leaf.first.front()]++] = std::move(leaf);
-        in_parallel(256, 1, threads, [&](size_t i, size_t) {
-            std::ranges::sort(all.begin() + (i ? ends[i - 1] : 0), all.begin() + ends[i], {}, &Leaves::value_type::first);
-        });
-    } else {
-        all.reserve(count);
-        for (auto& part : parts) std::ranges::move(part, std::back_inserter(all));
-        std::ranges::sort(all, {}, &Leaves::value_type::first);
-    }
+    in_parallel(256, 1, threads, [&](size_t to, size_t) {
+        size_t sum = 0;
+        for (auto& count : counts) sum += std::exchange(count[to], sum);
+        all[to].resize(sum);
+    });
+    in_parallel(256, 1, threads, [&](size_t i, size_t) {
+        for (auto& leaf : found[i]) all[leaf.first.front()][counts[i][leaf.first.front()]++] = std::move(leaf);
+        Leaves::value_type().swap(found[i]);
+    });
+    in_parallel(256, 1, threads, [&](size_t i, size_t) { std::ranges::sort(all[i], {}, &Leaves::value_type::value_type::first); });
     return all;
 }
 
 StateTree::Batch changes(const Accounts& before, const Accounts& after, unsigned threads) {
     auto all = ordered_changes(before, after, threads);
     StateTree::Batch batch;
-    for (auto& leaf : all) batch.emplace_hint(batch.end(), std::move(leaf));
+    for (auto& part : all) for (auto& leaf : part) batch.emplace_hint(batch.end(), std::move(leaf));
     return batch;
 }
 

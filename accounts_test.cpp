@@ -39,17 +39,81 @@ int main(int argc, char** argv) {
             }
             auto ordered = ordered_changes(before, after, 4);
             auto batch = changes(before, after);
-            if (ordered.size() != batch.size()) return 1;
             auto it = batch.begin();
-            for (const auto& [key, value] : ordered) {
-                if (it->first != key || it->second != value) return 1;
+            for (const auto& part : ordered) for (const auto& [key, value] : part) {
+                if (it == batch.end() || it->first != key || it->second != value) return 1;
                 ++it;
             }
+            if (it != batch.end()) return 1;
             flat.apply_ordered(ordered, 4);
             mapped.apply(batch);
             if (flat.root() != mapped.root() || flat.slots() != mapped.slots()) return 1;
             before = std::move(after);
         }
+    }
+
+    {
+        // The map in parts against the plain one, with keys that share a part and with empty parts.
+        SplitMap<Address, int> split;
+        std::map<Address, int> plain;
+        auto same = [&] {
+            const auto& fixed = split;
+            return split.size() == plain.size() && split.empty() == plain.empty() && std::ranges::equal(fixed, plain);
+        };
+        if (!same()) return 1;
+        for (size_t i = 0; i < 3000; ++i) {
+            Address key{};
+            std::copy_n(keccak(rlp(i % 1100)).begin(), 2, key.begin());
+            key[0] &= i % 2 ? 0xff : 0x07;
+            if (split.contains(key) != plain.contains(key) || (split.find(key) == split.end()) != !plain.contains(key)) return 1;
+            if (i % 3 == 0) {
+                if (split.erase(key) != plain.erase(key)) return 1;
+            } else if (split.try_emplace(key, i).second != plain.try_emplace(key, i).second ||
+                       split.insert_or_assign(key, i + 1).first->second != (plain[key] = i + 1)) return 1;
+            if (i % 50 == 0 && !same()) return 1;
+        }
+        auto moved = std::exchange(split, {});
+        if (!split.empty() || split.begin() != split.end() || !std::ranges::equal(std::as_const(moved), plain)) return 1;
+        // Two undecided blocks with old, new and removed accounts, written by one thread and by several.
+        Accounts base;
+        StateTree saved(true);
+        auto address = [](size_t i) {
+            Address out;
+            std::copy_n(keccak(rlp(i)).begin(), out.size(), out.begin());
+            return out;
+        };
+        for (size_t i = 0; i < 6000; ++i) base[address(i)].balance = i + 1;
+        saved.apply(changes({}, base));
+        auto first = base.fork();
+        std::vector<Address> wanted;
+        for (size_t i = 0; i < 9000; ++i) wanted.push_back(address(i * 7 % 7000));
+        const auto places = first.load(wanted, 4);
+        for (size_t i = 0; i < wanted.size(); ++i) {
+            if (!places[i] != !base.contains(wanted[i]) || (places[i] && places[i] != &first.find(wanted[i])->second)) return 1;
+            if (places[i]) places[i]->nonce++;
+        }
+        for (size_t i = 6000; i < 6500; ++i) first[address(i)].balance = 1;
+        auto tree = saved.fork();
+        tree.apply_ordered(ordered_changes(base, first, 4), 4);
+        first.freeze();
+        auto second = first;
+        auto next = tree;
+        for (size_t i = 0; i < 300; ++i) second[address(i * 11)] = {};
+        next.apply_ordered(ordered_changes(first, second, 4), 4);
+        second.freeze();
+        Accounts merged[2]{base, base};
+        StateTree trees[2]{saved, saved};
+        for (unsigned i = 0; i < 2; ++i) {
+            auto accounts = second;
+            auto top = next;
+            accounts.commit_to(merged[i], i ? 4 : 1);
+            top.commit_to(trees[i], i ? 4 : 1);
+            merged[i].drop_empty();
+            if (trees[i].root() != next.root() || trees[i].live() != merged[i].size()) return 1;
+            const auto again = StateTree::restore(trees[i].snapshot(), changes({}, merged[i]));
+            if (!again || again->root() != next.root()) return 1;
+        }
+        if (!changes(merged[0], merged[1]).empty()) return 1;
     }
 
     Accounts before;

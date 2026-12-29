@@ -53,7 +53,8 @@ StateTree::Undo StateTree::apply_reversible(const Batch& batch) {
 
 void StateTree::clear_bit(size_t slot) {
     const size_t i = slot % capacity;
-    twigs[slot / capacity].bitmap[1 + i / 8] &= ~(1 << (i % 8));
+    // Keys of several threads can share a byte.
+    std::atomic_ref(twigs[slot / capacity].bitmap[1 + i / 8]).fetch_and(static_cast<unsigned char>(~(1 << (i % 8))));
 }
 
 static Hash leaf_hash(const Hash& key, Bytes value) {
@@ -90,17 +91,21 @@ void StateTree::drop_committed(const StateTree& target) {
     proven = target.next;
 }
 
-void StateTree::commit_to(StateTree& target) {
+void StateTree::commit_to(StateTree& target, unsigned threads) {
     drop_committed(target);
     target.twigs = std::move(twigs);
     target.frontier = frontier;
     target.next = next;
     target.version.reset();
-    auto hint = target.active.begin();
-    for (const auto& [key, slot] : active) {
-        if (slot != SIZE_MAX) hint = std::next(target.active.insert_or_assign(hint, key, slot));
-        else if (auto old = target.active.find(key); old != target.active.end()) hint = target.active.erase(old);
-    }
+    in_parallel(256, 1, threads, [&](size_t i, size_t) {
+        auto& to = target.active.part(i);
+        auto hint = to.begin();
+        for (const auto& [key, slot] : active.part(i)) {
+            if (hint != to.end() && hint->first == key && slot != SIZE_MAX) (hint++)->second = slot;
+            else if (slot != SIZE_MAX) hint = std::next(to.insert_or_assign(hint, key, slot));
+            else if (auto old = to.find(key); old != to.end()) hint = to.erase(old);
+        }
+    });
     if (proof) target.proof->insert(target.proof->end(), proof->begin(), proof->end());
 }
 
@@ -134,35 +139,46 @@ void StateTree::push_live(std::span<const Hash> leaves, unsigned threads) {
 void StateTree::write(const auto& batch, Undo* undo, unsigned threads) {
     if (base) drop_committed(*base);
     struct Change {
-        const std::ranges::range_value_t<decltype(batch)>* entry;
+        const Hash* key;
+        const std::optional<Data>* value;
         size_t slot = SIZE_MAX;
         Hash leaf{};
     };
-    std::vector<Change> all;
-    all.reserve(batch.size());
-    for (const auto& entry : batch) all.push_back({&entry});
-    in_parallel(all.size(), 64, threads, [&](size_t from, size_t to) {
-        for (size_t i = from; i < to; ++i) {
-            const auto& [key, value] = *all[i].entry;
-            if (auto old = active.find(key); old != active.end()) all[i].slot = old->second;
+    std::array<std::vector<Change>, 256> parts;
+    std::array<size_t, 257> places{}; // Of the first new leaf of each part.
+    constexpr bool split = std::is_same_v<std::remove_cvref_t<decltype(batch)>, Leaves>;
+    if constexpr (!split) for (const auto& [key, value] : batch) parts[key.front()].push_back({&key, &value});
+    in_parallel(256, 1, threads, [&](size_t i, size_t) {
+        if constexpr (split) {
+            parts[i].reserve(batch[i].size());
+            for (const auto& [key, value] : batch[i]) parts[i].push_back({&key, &value});
+        }
+        const auto& known = active.part(i);
+        for (auto& [key, value, slot, leaf] : parts[i]) {
+            if (auto old = known.find(*key); old != known.end()) slot = old->second;
             else if (base)
-                if (auto saved = base->active.find(key); saved != base->active.end()) all[i].slot = saved->second;
-            if (value) all[i].leaf = leaf_hash(key, *value);
+                if (auto saved = base->active.find(*key); saved != base->active.end()) slot = saved->second;
+            if (!*value) continue;
+            leaf = leaf_hash(*key, **value);
+            ++places[i + 1];
         }
     });
-    std::vector<Hash> leaves;
-    leaves.reserve(all.size());
-    auto hint = active.begin(); // The batch is in the order of the keys.
-    for (const auto& change : all) {
-        const auto& [key, value] = *change.entry;
-        if (undo) undo->previous.emplace_back(key, change.slot);
-        if (change.slot != SIZE_MAX) clear_bit(change.slot);
-        if (value || base) {
-            // Without a value it shadows a deletion until commit.
-            hint = std::next(active.insert_or_assign(hint, key, value ? next + leaves.size() : SIZE_MAX));
-            if (value) leaves.push_back(change.leaf);
-        } else if (auto old = active.find(key); old != active.end()) hint = active.erase(old);
-    }
+    for (size_t i = 0; i < 256; ++i) places[i + 1] += places[i];
+    if (undo) for (const auto& part : parts) for (const auto& change : part) undo->previous.emplace_back(*change.key, change.slot);
+    std::vector<Hash> leaves(places.back());
+    in_parallel(256, 1, threads, [&](size_t i, size_t) {
+        auto place = places[i];
+        auto& part = active.part(i);
+        auto hint = part.begin(); // The changes are in the order of the keys.
+        for (const auto& [key, value, slot, leaf] : parts[i]) {
+            if (slot != SIZE_MAX) clear_bit(slot);
+            if (*value || base) {
+                // Without a value it shadows a deletion until commit.
+                hint = std::next(part.insert_or_assign(hint, *key, *value ? next + place : SIZE_MAX));
+                if (*value) leaves[place++] = leaf;
+            } else if (auto old = part.find(*key); old != part.end()) hint = part.erase(old);
+        }
+    });
     push_live(leaves, threads);
 }
 
@@ -171,7 +187,7 @@ bool StateTree::rollback(Undo&& undo) {
     for (const auto& [key, slot] : undo.previous) {
         if (auto it = active.find(key); it != active.end()) {
             if (it->second != SIZE_MAX) clear_bit(it->second);
-            active.erase(it);
+            active.erase(key);
         }
         if (slot == SIZE_MAX) {
             if (base) active[key] = SIZE_MAX;

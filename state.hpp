@@ -1,5 +1,6 @@
 #pragma once
 #include "codec.hpp"
+#include "split_map.hpp"
 #include <bit>
 #include <map>
 #include <memory>
@@ -18,7 +19,7 @@ class StateTree {
     // Each set bit in next % capacity names one completed subtree of the open twig.
     using Frontier = std::array<codec::Hash, std::countr_zero(capacity)>;
     Frontier frontier{};
-    std::map<codec::Hash, size_t> active;
+    SplitMap<codec::Hash, size_t> active;
     const StateTree* base{};
     size_t next = 0, proven = 0; // The nodes of a fork begin at this slot, those before are in its base.
     // Validators retain the hashes needed to prove live slots in a compact snapshot.
@@ -31,12 +32,13 @@ class StateTree {
 
 public:
     // A block supplies its final value per key. nullopt deletes that key.
-    using Leaves = std::vector<std::pair<codec::Hash, std::optional<codec::Data>>>;
+    // The same in 256 parts by the first byte of the key, each in the order of the keys.
+    using Leaves = std::array<std::vector<std::pair<codec::Hash, std::optional<codec::Data>>>, 256>;
     using Batch = std::map<codec::Hash, std::optional<codec::Data>>;
     StateTree() = default;
     explicit StateTree(bool track) { if (track) proof.emplace(); }
     StateTree fork() const &;
-    void commit_to(StateTree& target);
+    void commit_to(StateTree& target, unsigned threads = 1);
     codec::Data snapshot();
     // A copy whose snapshot() may run on another thread. shorten() then takes over the list that it left.
     StateTree lend();
@@ -52,7 +54,7 @@ public:
     };
     static codec::Hash key(std::span<const unsigned char> name);
     // The result does not depend on the number of threads.
-    // As for apply, with distinct keys already in ascending order.
+    // As for apply, with distinct keys.
     void apply_ordered(const Leaves& batch, unsigned threads);
     void apply(const Batch& batch, unsigned threads = 1);
     // Only the latest reversible batch can be rolled back. An ordinary apply commits the history.
