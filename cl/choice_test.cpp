@@ -153,20 +153,37 @@ bool networking(const Schema& types, const fs::path& dir) {
     Y meta{&doc.doc, yaml_document_get_root_node(&doc.doc)};
     if (auto topic = meta["topic"]) {
         bool slashing = topic.text() == "proposer_slashing";
-        auto& type = types.at(slashing ? "ProposerSlashing" : "SignedBLSToExecutionChange");
+        bool attester = topic.text() == "attester_slashing";
+        auto& type = types.at(attester ? "AttesterSlashing" : slashing ? "ProposerSlashing" : "SignedBLSToExecutionChange");
+        Document config(read(dir / "config.yaml"));
+        Y cfg{&config.doc, yaml_document_get_root_node(&config.doc)};
         auto state = decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy"));
         auto minimal = static_cast<unsigned char>(types.at("ProposerLookahead").limit == 16);
         std::set<uint64_t> seen;
         for (auto msg : meta["messages"].list()) {
             auto input = decode(type, unpack(dir / (msg["message"].text() + ".ssz_snappy")));
             auto& first = input.children[0].children;
-            auto index = get(slashing ? first[0].children[1] : first[0]);
+            std::set<uint64_t> indices;
+            if (attester) {
+                auto now = msg["current_time_ms"].number() + cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number();
+                auto genesis = get(state.children[0]) * 1000;
+                auto duration = cfg["SLOT_DURATION_MS"].number() * (minimal ? 8 : 32);
+                if (now < genesis || (now - genesis) / duration < cfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"].number()) {
+                    std::set<uint64_t> left;
+                    for (size_t i = 0; i < first[0].bytes.size()/8; ++i) left.insert(get(first[0], i));
+                    auto& right = input.children[1].children[0];
+                    for (size_t i = 0; i < right.bytes.size()/8; ++i)
+                        if (left.contains(get(right, i))) indices.insert(get(right, i));
+                }
+            } else indices.insert(get(slashing ? first[0].children[1] : first[0]));
             std::string_view result = "ignore";
-            if (!seen.contains(index)) {
+            if (!std::ranges::includes(seen, indices)) {
                 auto copy = state;
-                bool valid = slashing ? process_proposer_slashing(types, copy, input) :
+                Votes votes;
+                bool valid = attester ? process_attester_slashing(types, copy, input, votes) :
+                             slashing ? process_proposer_slashing(types, copy, input) :
                                         process_address_change(types, copy, input, {0, 0, 0, minimal});
-                if (valid) seen.insert(index);
+                if (valid) seen.merge(indices);
                 result = valid ? "valid" : "reject";
             }
             if (result != msg["expected"].text()) return false;
