@@ -2,6 +2,7 @@
 #include "ssz.hpp"
 #include <functional>
 #include <set>
+#include <tuple>
 
 namespace n42::cl {
 struct Votes;
@@ -13,6 +14,12 @@ uint64_t equivocating_balance(const Schema&, Value&, const Value&, const Votes&)
 // Mutate a working state only. Discard it on rejection or exception.
 bool process_epoch_step(const Schema&, Value&, std::string_view);
 enum class Verdict { valid, ignore, reject };
+struct SyncGossip {
+    std::set<std::tuple<bool, uint64_t, uint64_t, uint64_t>> seen;
+    std::map<std::tuple<uint64_t, Data, uint64_t>, std::vector<Data>> contributions;
+    Verdict check(const Schema&, Value&, const Value&, bool aggregate, uint64_t subnet,
+                  uint64_t time_ms, uint64_t slot_ms, uint64_t disparity);
+};
 Verdict validate_exit(const Schema&, Value&, const Value&);
 bool process_voluntary_exit(const Schema&, Value&, const Value&);
 bool process_withdrawal_request(const Schema&, Value&, const Value&);

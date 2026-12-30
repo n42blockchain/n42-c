@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
             auto dir = entry.path().parent_path();
             if (runner == "networking") {
                 auto topic = dir.parent_path().parent_path().filename().string();
-                if (topic.starts_with("gossip_") && topic != "gossip_attester_slashing" && topic != "gossip_proposer_slashing" &&
+                if (!topic.starts_with("gossip_sync_committee_") && topic.starts_with("gossip_") && topic != "gossip_attester_slashing" && topic != "gossip_proposer_slashing" &&
                     topic != "gossip_voluntary_exit" && topic != "gossip_bls_to_execution_change") continue;
             }
             try {
@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
         int left = total - passed - failed;
         std::cout << preset << '/' << fork << " " << runner << " passed=" << passed
                   << " failed=" << failed << " not_run=" << left << std::endl;
-        ok &= !failed && (runner == "networking" ? passed == 62 : !left);
+        ok &= !failed && (runner == "networking" ? passed == (minimal ? 86 : 85) : !left);
     }
     return !ok;
 }

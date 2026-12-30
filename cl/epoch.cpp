@@ -729,6 +729,52 @@ static bool infinity(const Value& sig) {
     return sig.bytes[0] == 0xc0 && std::all_of(sig.bytes.begin()+1, sig.bytes.end(), [](auto b) { return !b; });
 }
 
+Verdict SyncGossip::check(const Schema& types, Value& state, const Value& input, bool aggregate,
+                          uint64_t subnet, uint64_t time_ms, uint64_t slot_ms, uint64_t disparity) {
+    Epoch e{types, state.children};
+    auto& proof = input.children[0].children;
+    auto& m = aggregate ? proof[1].children : input.children;
+    auto slot = get(m[0]), index = get(aggregate ? proof[0] : m[2]);
+    if (aggregate) subnet = get(m[2]);
+    auto id = std::tuple{aggregate, slot, index, subnet};
+    auto genesis = get(e.s[0]) * 1000;
+    if (seen.contains(id) || time_ms + disparity < genesis ||
+        slot > (time_ms + disparity - genesis) / slot_ms ||
+        time_ms > genesis + (slot + 1) * slot_ms + disparity) return Verdict::ignore;
+    auto key = std::tuple{slot, m[1].bytes, subnet};
+    if (aggregate) {
+        auto it = contributions.find(key);
+        if (it != contributions.end()) for (auto& bits : it->second)
+            if (std::ranges::equal(bits, m[3].bytes, [](auto a, auto b) { return (a & b) == b; }))
+                return Verdict::ignore;
+    }
+    if (subnet >= 4 || index >= e.validators.size()) return Verdict::reject;
+    auto period = e.minimal ? 8 : 256;
+    bool next = e.now / period != (slot + 1) / e.slots / period;
+    auto& keys = e.s[next ? 23 : 22].children[0].children;
+    auto size = keys.size() / 4;
+    auto members = std::span(keys).subspan(subnet * size, size);
+    auto& pubkey = e.validators[index].children[0].bytes;
+    if (std::ranges::find(members, pubkey, &Value::bytes) == members.end()) return Verdict::reject;
+    auto epoch = slot / e.slots;
+    auto signing = e.signing(root(types.at("Root"), m[1]), 7, epoch);
+    if (aggregate) {
+        auto& selection = proof[2].bytes;
+        if (load_little_u64(sha(selection).data()) % std::max<size_t>(1, size / 16)) return Verdict::reject;
+        auto data = root(types.at("SyncAggregatorSelectionData"), {{}, {m[0], m[2]}});
+        auto object = root(types.at("ContributionAndProof"), input.children[0]);
+        if (!verify_bls_signature(pubkey, e.signing(data, 8, epoch), selection) ||
+            !verify_bls_signature(pubkey, e.signing(object, 9, epoch), input.children[1].bytes)) return Verdict::reject;
+        Epoch::Indices voters;
+        for (size_t i = 0; i < size; ++i) if (bit(m[3], i))
+            voters.push_back(by_key(e.validators, members[i]) - e.validators.begin());
+        if (!e.verify_indices(voters, signing, m[4])) return Verdict::reject;
+        contributions[key].push_back(m[3].bytes);
+    } else if (!verify_bls_signature(pubkey, signing, m[3].bytes)) return Verdict::reject;
+    seen.insert(id);
+    return Verdict::valid;
+}
+
 bool process_sync_aggregate(const Schema& types, Value& state, const Value& aggregate) {
     Epoch e{types, state.children};
     auto& s = e.s;

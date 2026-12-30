@@ -152,13 +152,32 @@ bool networking(const Schema& types, const fs::path& dir) {
     Document doc(read(dir / "meta.yaml"));
     Y meta{&doc.doc, yaml_document_get_root_node(&doc.doc)};
     if (auto topic = meta["topic"]) {
+        Document config(read(dir / "config.yaml"));
+        Y cfg{&config.doc, yaml_document_get_root_node(&config.doc)};
+        auto state = decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy"));
+        if (topic.text().starts_with("sync_committee")) {
+            bool aggregate = topic.text() == "sync_committee_contribution_and_proof";
+            auto& message = types.at(aggregate ? "SignedContributionAndProof" : "SyncCommitteeMessage");
+            auto blocks = meta["blocks"].list();
+            Votes votes;
+            for (size_t i = 1; i < blocks.size(); ++i) {
+                auto block = decode(types.at("SignedBeaconBlock"), unpack(dir / (blocks[i]["block"].text() + ".ssz_snappy")));
+                if (!apply_block(types, state, block, [](const Value&) { return true; }, votes)) return false;
+            }
+            SyncGossip sync;
+            for (auto msg : meta["messages"].list()) {
+                auto input = decode(message, unpack(dir / (msg["message"].text() + ".ssz_snappy")));
+                auto verdict = sync.check(types, state, input, aggregate, aggregate ? 0 : msg["subnet_id"].number(),
+                    msg["current_time_ms"].number(), cfg["SLOT_DURATION_MS"].number(), cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number());
+                auto result = verdict == Verdict::valid ? "valid" : verdict == Verdict::ignore ? "ignore" : "reject";
+                if (msg["expected"].text() != result) return false;
+            }
+            return true;
+        }
         bool slashing = topic.text() == "proposer_slashing";
         bool attester = topic.text() == "attester_slashing";
         bool exiting = topic.text() == "voluntary_exit";
         auto& type = types.at(exiting ? "SignedVoluntaryExit" : attester ? "AttesterSlashing" : slashing ? "ProposerSlashing" : "SignedBLSToExecutionChange");
-        Document config(read(dir / "config.yaml"));
-        Y cfg{&config.doc, yaml_document_get_root_node(&config.doc)};
-        auto state = decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy"));
         auto minimal = static_cast<unsigned char>(types.at("ProposerLookahead").limit == 16);
         std::set<uint64_t> seen;
         for (auto msg : meta["messages"].list()) {
