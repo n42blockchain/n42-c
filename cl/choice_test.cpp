@@ -288,6 +288,38 @@ bool networking(const Schema& types, const fs::path& dir) {
 }
 
 bool choice_regressions(const fs::path& tests) {
+    for (std::string name : {"data_column_sidecar", "execution_payload_envelope"}) {
+        bool payload = name == "execution_payload_envelope";
+        for (bool gloas : {false, true}) {
+            if (payload && !gloas) continue;
+            auto types = schema(true, gloas);
+            auto topic = "gossip_" + name;
+            auto dir = tests / "minimal" / (gloas ? "gloas" : "fulu") / "networking" /
+                       topic / "pyspec_tests" / (topic + "__valid");
+            Document doc(read(dir / "meta.yaml"));
+            Y meta{&doc.doc, yaml_document_get_root_node(&doc.doc)};
+            auto load = [&](const char* type, Y file) {
+                return decode(types.at(type), unpack(dir / (file.text() + ".ssz_snappy")));
+            };
+            auto input = load(payload ? "SignedExecutionPayloadEnvelope" : "DataColumnSidecar",
+                              meta["messages"].list().front()["message"]);
+            auto block = load("SignedBeaconBlock", meta["blocks"].list().back()["block"]).children[0];
+            auto id = gloas ? root(types.at("BeaconBlock"), block) :
+                              root(types.at("BeaconBlockHeader"), input.children[4].children[0]);
+            if (payload) {
+                if (!matches_envelope(types, id, block, input)) return false;
+                id[0] ^= 1;
+                if (matches_envelope(types, id, block, input)) return false;
+            } else {
+                auto bid = gloas ? &block.children[4].children[10].children[0] : nullptr;
+                if (!verify_column(types, id, input, bid)) return false;
+                input.children[1].children[0].bytes[0] ^= 1;
+                if (verify_column(types, id, input, bid)) return false;
+            }
+        }
+    }
+    std::cout << "Fulu and Gloas column and envelope responses passed\n";
+
     Choice::Entry target{};
     target.presence = target.availability = {-1, -1, -1};
     Value ptc{Data(24), {}};

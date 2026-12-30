@@ -104,8 +104,11 @@ yamux. The peer ID must embed an Ed25519 or secp256k1 key. The follower checks
 Identify against the authenticated key, exchanges Status v2, checks the fork
 digest and known finalized roots, requests Ping and Metadata v3, then fetches
 up to 128 slots in the checkpoint fork. It checks fork context, slot order and
-parent roots, requests the last block by root and sends Goodbye. Use an isolated
-test network. The minimal preset assumes Electra at genesis and the checkpoint
-fork is current. Mainnet uses the v1.7.4 fork and blob schedule.
-The follower reports four custody groups for the handshake.
+parent roots and requests the last block by root. For that block it requests
+column zero and, on Gloas, the payload envelope by range and root. Empty
+responses do not establish availability. It checks returned column proofs and
+envelope linkage and sends Goodbye. Use an isolated test network.
+The minimal preset assumes Electra at
+genesis and the checkpoint fork is current. Mainnet uses the v1.7.4 fork and
+blob schedule. The follower reports four custody groups for the handshake.
 It does not yet sample columns, execute blocks or advance fork choice.
