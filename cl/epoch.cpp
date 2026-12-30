@@ -75,21 +75,41 @@ struct Epoch {
         return gloas && exiting ? n : std::min(n, 2 * floor);
     }
 
+    bool reserve_exit(uint64_t amount, uint64_t limit) {
+        auto epoch = std::max(now + 5, get(s[31]));
+        auto left = epoch > get(s[31]) ? limit : get(s[30]);
+        auto extra = extra_epochs(amount, left, limit);
+        if (epoch > UINT64_MAX - 256 - extra) return false;
+        put(s[30], left + extra * limit - amount);
+        put(s[31], epoch + extra);
+        return true;
+    }
+
+    bool exit(Values& v, uint64_t limit) {
+        if (get(v[6]) != UINT64_MAX) return true;
+        if (!reserve_exit(get(v[2]), limit)) return false;
+        put(v[6], get(s[31]));
+        put(v[7], get(s[31]) + 256);
+        return true;
+    }
+
+    bool can_exit(const Values& v) const {
+        return get(v[6]) == UINT64_MAX && active(v, now) && now - get(v[5]) >= (minimal ? 64 : 256);
+    }
+
+    uint64_t pending(size_t index) const {
+        uint64_t amount = 0;
+        for (auto& w : s[35].children) if (get(w.children[0]) == index) amount += get(w.children[1]);
+        return amount;
+    }
+
     bool registry() {
         auto limit = churn(true);
         for (auto& validator : validators) {
             auto& v = validator.children;
             if (get(v[4]) == UINT64_MAX && get(v[2]) >= 32 * eth) put(v[4], now + 1);
             else if (active(v, now) && get(v[2]) <= 16 * eth) {
-                if (get(v[6]) != UINT64_MAX) continue;
-                auto epoch = std::max(now + 5, get(s[31]));
-                auto left = epoch > get(s[31]) ? limit : get(s[30]);
-                auto extra = extra_epochs(get(v[2]), left, limit);
-                if (epoch > UINT64_MAX - 256 - extra) return false;
-                put(s[30], left + extra * limit - get(v[2]));
-                put(s[31], epoch + extra);
-                put(v[6], epoch + extra);
-                put(v[7], epoch + extra + 256);
+                if (!exit(v, limit)) return false;
             } else if (get(v[4]) <= finalized && get(v[5]) == UINT64_MAX) put(v[5], now + 5);
         }
         return true;
@@ -334,5 +354,44 @@ struct Epoch {
 
 bool process_epoch_step(const Schema& types, Value& state, std::string_view name) {
     return Epoch{types, state.children}.step(name);
+}
+
+bool process_voluntary_exit(const Schema& types, Value& state, const Value& request) {
+    Epoch e{types, state.children};
+    auto& message = request.children[0];
+    auto index = get(message.children[1]);
+    if (index >= e.validators.size() || get(message.children[0]) > e.now) return false;
+    auto& v = e.validators[index].children;
+    if (!e.can_exit(v) || e.pending(index)) return false;
+    Hash genesis;
+    std::ranges::copy(e.s[1].bytes, genesis.begin());
+    auto domain = proposer_domain({3, 0, 0, static_cast<unsigned char>(e.minimal)}, genesis);
+    domain[0] = 4; // Voluntary exits always use the Capella fork version.
+    auto object = root(types.at("VoluntaryExit"), message);
+    auto signing = root(types.at("SigningData"), {{}, {bytes(object), bytes(domain)}});
+    return verify_bls_signature(v[0].bytes, signing, request.children[1].bytes) && e.exit(v, e.churn(true));
+}
+
+bool process_withdrawal_request(const Schema& types, Value& state, const Value& request) {
+    Epoch e{types, state.children};
+    auto& r = request.children;
+    auto amount = get(r[2]);
+    auto& queue = e.s[35].children;
+    if (amount && queue.size() == (e.minimal ? 64 : 134217728)) return true;
+    auto it = std::ranges::find_if(e.validators, [&](auto& v) { return v.children[0].bytes == r[1].bytes; });
+    if (it == e.validators.end()) return true;
+    auto& v = it->children;
+    auto& cred = v[1].bytes;
+    if ((cred[0] != 1 && cred[0] != 2) || !std::ranges::equal(Bytes(cred).subspan(12), r[0].bytes) ||
+        !e.can_exit(v)) return true;
+    auto index = it - e.validators.begin();
+    auto pending = e.pending(index);
+    if (!amount) return pending || e.exit(v, e.churn(true));
+    auto excess = sub(get(e.s[12], index), 32 * eth + pending);
+    if (!excess || cred[0] != 2 || get(v[2]) < 32 * eth) return true;
+    amount = std::min(amount, excess);
+    if (!e.reserve_exit(amount, e.churn(true))) return false;
+    queue.push_back({{}, {number(index), number(amount), number(get(e.s[31]) + 256)}});
+    return true;
 }
 }
