@@ -390,17 +390,20 @@ struct ProfileVoter::Saving {
 
     // False while another one runs.
     bool begin(const std::filesystem::path& path, uint64_t height, const Accounts& accounts, StateTree& tree) {
-        if (running.valid()) {
-            if (running.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
-            tree.shorten(running.get());
-        }
         auto failed = [=] {
             node_log() << "Cannot save the state of height " << height << " to " << path.filename().string()
                        << ", a restart uses the one before\n";
         };
         try {
+            std::unique_ptr<StateTree> prior;
+            if (running.valid()) {
+                if (running.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+                prior = std::make_unique<StateTree>(running.get());
+                tree.shorten(std::move(*prior));
+            }
             // Pass one copy to the worker. Capturing the const reference by value copies it again on move.
-            running = std::async(std::launch::async, [=, copy = tree.lend()](Accounts saved) mutable {
+            running = std::async(std::launch::async, [=, copy = tree.lend(), prior = std::move(prior)](Accounts saved) mutable {
+                prior.reset();
                 try {
                     if (!save_validator_state(path, height, saved, copy)) failed();
                     return std::move(copy);
