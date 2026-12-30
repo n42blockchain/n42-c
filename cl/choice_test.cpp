@@ -154,7 +154,8 @@ bool networking(const Schema& types, const fs::path& dir) {
     if (auto topic = meta["topic"]) {
         bool slashing = topic.text() == "proposer_slashing";
         bool attester = topic.text() == "attester_slashing";
-        auto& type = types.at(attester ? "AttesterSlashing" : slashing ? "ProposerSlashing" : "SignedBLSToExecutionChange");
+        bool exiting = topic.text() == "voluntary_exit";
+        auto& type = types.at(exiting ? "SignedVoluntaryExit" : attester ? "AttesterSlashing" : slashing ? "ProposerSlashing" : "SignedBLSToExecutionChange");
         Document config(read(dir / "config.yaml"));
         Y cfg{&config.doc, yaml_document_get_root_node(&config.doc)};
         auto state = decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy"));
@@ -164,11 +165,16 @@ bool networking(const Schema& types, const fs::path& dir) {
             auto input = decode(type, unpack(dir / (msg["message"].text() + ".ssz_snappy")));
             auto& first = input.children[0].children;
             std::set<uint64_t> indices;
-            if (attester) {
+            auto future = [&](uint64_t epoch) {
                 auto now = msg["current_time_ms"].number() + cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number();
                 auto genesis = get(state.children[0]) * 1000;
                 auto duration = cfg["SLOT_DURATION_MS"].number() * (minimal ? 8 : 32);
-                if (now < genesis || (now - genesis) / duration < cfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"].number()) {
+                return now < genesis || (now - genesis) / duration < epoch;
+            };
+            if (exiting) {
+                if (!future(get(first[0]))) indices.insert(get(first[1]));
+            } else if (attester) {
+                if (future(cfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"].number())) {
                     std::set<uint64_t> left;
                     for (size_t i = 0; i < first[0].bytes.size()/8; ++i) left.insert(get(first[0], i));
                     auto& right = input.children[1].children[0];
@@ -178,13 +184,19 @@ bool networking(const Schema& types, const fs::path& dir) {
             } else indices.insert(get(slashing ? first[0].children[1] : first[0]));
             std::string_view result = "ignore";
             if (!std::ranges::includes(seen, indices)) {
-                auto copy = state;
-                Votes votes;
-                bool valid = attester ? process_attester_slashing(types, copy, input, votes) :
-                             slashing ? process_proposer_slashing(types, copy, input) :
-                                        process_address_change(types, copy, input, {0, 0, 0, minimal});
-                if (valid) seen.merge(indices);
-                result = valid ? "valid" : "reject";
+                if (exiting) {
+                    auto verdict = validate_exit(types, state, input);
+                    if (verdict == Verdict::valid) result = "valid";
+                    if (verdict == Verdict::reject) result = "reject";
+                } else {
+                    auto copy = state;
+                    Votes votes;
+                    bool valid = attester ? process_attester_slashing(types, copy, input, votes) :
+                                 slashing ? process_proposer_slashing(types, copy, input) :
+                                            process_address_change(types, copy, input, {0, 0, 0, minimal});
+                    result = valid ? "valid" : "reject";
+                }
+                if (result == "valid") seen.merge(indices);
             }
             if (result != msg["expected"].text()) return false;
         }

@@ -12,6 +12,8 @@ bool verify_payload_vote(const Schema&, Value&, const Value&);
 uint64_t equivocating_balance(const Schema&, Value&, const Value&, const Votes&);
 // Mutate a working state only. Discard it on rejection or exception.
 bool process_epoch_step(const Schema&, Value&, std::string_view);
+enum class Verdict { valid, ignore, reject };
+Verdict validate_exit(const Schema&, Value&, const Value&);
 bool process_voluntary_exit(const Schema&, Value&, const Value&);
 bool process_withdrawal_request(const Schema&, Value&, const Value&);
 bool process_consolidation_request(const Schema&, Value&, const Value&);

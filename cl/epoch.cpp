@@ -442,20 +442,29 @@ bool process_epoch_step(const Schema& types, Value& state, std::string_view name
     return Epoch{types, state.children}.step(name);
 }
 
-bool process_voluntary_exit(const Schema& types, Value& state, const Value& request) {
+Verdict validate_exit(const Schema& types, Value& state, const Value& request) {
     Epoch e{types, state.children};
     auto& message = request.children[0];
     auto index = get(message.children[1]);
-    if (index >= e.validators.size() || get(message.children[0]) > e.now) return false;
+    if (index >= e.validators.size()) return Verdict::reject;
     auto& v = e.validators[index].children;
-    if (!e.can_exit(v) || e.pending(index)) return false;
+    if (get(v[6]) != UINT64_MAX) return Verdict::ignore;
+    if (!e.can_exit(v)) return Verdict::reject;
+    if (e.pending(index)) return Verdict::ignore;
     Hash genesis;
     std::ranges::copy(e.s[1].bytes, genesis.begin());
     auto domain = proposer_domain({3, 0, 0, static_cast<unsigned char>(e.minimal)}, genesis);
     domain[0] = 4; // Voluntary exits always use the Capella fork version.
     auto object = root(types.at("VoluntaryExit"), message);
     auto signing = root(types.at("SigningData"), {{}, {bytes(object), bytes(domain)}});
-    return verify_bls_signature(v[0].bytes, signing, request.children[1].bytes) && e.exit(v, e.churn(true));
+    return verify_bls_signature(v[0].bytes, signing, request.children[1].bytes) ? Verdict::valid : Verdict::reject;
+}
+
+bool process_voluntary_exit(const Schema& types, Value& state, const Value& request) {
+    Epoch e{types, state.children};
+    auto& message = request.children[0].children;
+    if (get(message[0]) > e.now || validate_exit(types, state, request) != Verdict::valid) return false;
+    return e.exit(e.validators[get(message[1])].children, e.churn(true));
 }
 
 bool process_withdrawal_request(const Schema& types, Value& state, const Value& request) {

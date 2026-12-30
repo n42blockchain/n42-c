@@ -248,7 +248,7 @@ int main(int argc, char** argv) {
             if (runner == "networking") {
                 auto topic = dir.parent_path().parent_path().filename().string();
                 if (topic.starts_with("gossip_") && topic != "gossip_attester_slashing" && topic != "gossip_proposer_slashing" &&
-                    topic != "gossip_bls_to_execution_change") continue;
+                    topic != "gossip_voluntary_exit" && topic != "gossip_bls_to_execution_change") continue;
             }
             try {
                 bool valid = runner == "operations" || runner == "epoch_processing"
@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
         int left = total - passed - failed;
         std::cout << preset << '/' << fork << " " << runner << " passed=" << passed
                   << " failed=" << failed << " not_run=" << left << std::endl;
-        ok &= !failed && (runner == "networking" ? passed == 47 : !left);
+        ok &= !failed && (runner == "networking" ? passed == 62 : !left);
     }
     return !ok;
 }
