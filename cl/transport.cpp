@@ -2,7 +2,9 @@
 #include "choice.hpp"
 #include "../peer.hpp"
 #include <boost/endian/conversion.hpp>
+#include <csignal>
 #include <ctime>
+#include <thread>
 #include <boost/asio/ip/tcp.hpp>
 #include <charconv>
 #include <iostream>
@@ -113,7 +115,10 @@ static void publications(n42::cl::Gossip& gossip, Data& data) {
     data.erase(data.begin(), data.end() - rest.size());
 }
 
-void n42::cl::dial(std::string_view addr, Choice& store) {
+static volatile std::sig_atomic_t stopping;
+static void stop(int) { stopping = 1; }
+
+void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
     using namespace boost::asio;
     auto take = [&](std::string_view prefix) {
         if (!addr.starts_with(prefix)) throw std::invalid_argument("expected /ip4/IP/tcp/PORT/p2p/ID");
@@ -275,17 +280,6 @@ void n42::cl::dial(std::string_view addr, Choice& store) {
     auto custody = load_little_u64(meta.data() + 17);
     if (custody < 4 || custody > custody_group_count || (meta[16] & 0xf0)) throw std::runtime_error("invalid metadata");
     std::cout << "pong=" << load_little_u64(pong.data()) << " custody=" << custody << '\n';
-    auto at = store.blocks.at(store.anchor).slot;
-    auto head = load_little_u64(remote.data() + 76);
-    if (head < at) throw std::runtime_error("peer behind checkpoint");
-    auto start = head == at ? at : std::max(at + 1, load_little_u64(remote.data() + 84));
-    auto count = std::min<uint64_t>(128, head - start + 1);
-    Data range(24);
-    store_little_u64(range.data(), start);
-    store_little_u64(range.data() + 8, count);
-    range[16] = 1;
-    auto blocks = open("/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy", range);
-    auto id = store.anchor;
     std::array<unsigned char, 4> context;
     auto chunk = [&](PeerStream& rpc) {
         if (rpc.finished()) return Data{};
@@ -300,25 +294,47 @@ void n42::cl::dial(std::string_view addr, Choice& store) {
         if (data.empty()) throw std::runtime_error("invalid SSZ-Snappy chunk");
         return data;
     };
-    size_t received = 0;
+    auto at = store.blocks.at(store.anchor).slot;
+    auto id = store.anchor;
     std::map<uint64_t, Hash> targets;
-    while (!blocks.finished()) {
-        if (++received > count) throw std::runtime_error("extra block");
-        auto signed_block = decode(store.types.at("SignedBeaconBlock"), chunk(blocks));
-        const auto& block = signed_block.children[0];
-        auto slot = get(block.children[0]);
-        if (slot < start || slot - start >= count || context != store.fork_digest(slot / store.slots) ||
-            (head > store.slot() && (slot <= at || !std::ranges::equal(block.children[2].bytes, id))))
-            throw std::runtime_error("inconsistent block range");
-        at = slot;
-        id = root(store.types.at("BeaconBlock"), block);
-        if (store.gloas || !block.children[4].children[11].children.empty()) targets[at] = id;
-    }
-    if (!received || (start == store.slot() && id != store.anchor) ||
-        (head == at && !std::ranges::equal(Bytes(remote).subspan(44, 32), id)))
-        throw std::runtime_error("missing or conflicting block");
-    targets[at] = id;
-    for (auto& [at, id] : targets) {
+    auto start = at;
+    auto fetch_range = [&](uint64_t head) {
+        if (head > at) start = std::max({start, at + 1, load_little_u64(remote.data() + 84)});
+        auto count = std::min<uint64_t>(128 - targets.size(), head - start + 1);
+        Data range(24);
+        store_little_u64(range.data(), start);
+        store_little_u64(range.data() + 8, count);
+        range[16] = 1;
+        auto blocks = open("/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy", range);
+        // Only a clean empty range below the head can be skipped. Retry unavailable data.
+        if (follow && blocks.finished()) {
+            if (count <= head - start) start += count;
+            return;
+        }
+        size_t received = 0;
+        while (!blocks.finished()) {
+            auto bytes = chunk(blocks);
+            if (bytes.empty()) break;
+            if (++received > count) throw std::runtime_error("extra block");
+            auto signed_block = decode(store.types.at("SignedBeaconBlock"), bytes);
+            const auto& block = signed_block.children[0];
+            auto slot = get(block.children[0]);
+            if (slot < start || slot - start >= count || context != store.fork_digest(slot / store.slots) ||
+                (head > store.slot() && (slot <= at || !std::ranges::equal(block.children[2].bytes, id))))
+                throw std::runtime_error("inconsistent block range");
+            at = slot;
+            id = root(store.types.at("BeaconBlock"), block);
+            if (store.gloas || !block.children[4].children[11].children.empty()) targets[at] = id;
+        }
+        if (!received && follow) return;
+        if (!received || (start == store.slot() && id != store.anchor) ||
+            (head == at && !std::ranges::equal(Bytes(remote).subspan(44, 32), id)))
+            throw std::runtime_error("missing or conflicting block");
+        targets[at] = id;
+        start = at + 1;
+        std::cout << "blocks checked by range count=" << received << " last=" << at << '\n';
+    };
+    auto fetch_data = [&](uint64_t at, const Hash& id) {
         auto fetch = [&](std::string_view protocol, Bytes body) {
             auto rpc = open(protocol, body);
             auto result = chunk(rpc);
@@ -327,6 +343,7 @@ void n42::cl::dial(std::string_view addr, Choice& store) {
             return result;
         };
         auto by_root = fetch("/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy", id);
+        if (follow && by_root.empty()) return false;
         auto signed_block = decode(store.types.at("SignedBeaconBlock"), by_root);
         if (root(store.types.at("BeaconBlock"), signed_block.children[0]) != id)
             throw std::runtime_error("wrong block root");
@@ -349,7 +366,7 @@ void n42::cl::dial(std::string_view addr, Choice& store) {
             check_envelope(fetch("/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy", id));
             if (!envelopes) std::cout << "payload pending slot=" << at << '\n';
         }
-        if ((bid ? bid->children[10] : body[11]).children.empty()) continue;
+        if ((bid ? bid->children[10] : body[11]).children.empty()) return !bid || envelopes != 0;
         auto missing = store.samples;
         std::vector<Value> columns;
         for (bool by_root : {false, true}) {
@@ -380,7 +397,27 @@ void n42::cl::dial(std::string_view addr, Choice& store) {
         if (verdict == Verdict::reject) throw std::runtime_error("invalid column response");
         std::cout << "slot=" << at << " samples=" << columns.size()
                   << (verdict == Verdict::ignore ? " pending" : " verified") << '\n';
+        return verdict == Verdict::valid && (!bid || envelopes);
+    };
+    if (follow) {
+        std::signal(SIGINT, stop);
+        std::signal(SIGTERM, stop);
     }
-    std::cout << "blocks checked by range count=" << received << " last=" << at << '\n';
+    while (!stopping) {
+        auto head = load_little_u64(remote.data() + 76);
+        if (head < at || (head == at && !std::ranges::equal(Bytes(remote).subspan(44, 32), id)))
+            throw std::runtime_error("peer head behind or conflicting with downloaded chain");
+        if (start <= head && targets.size() < 128) fetch_range(head);
+        std::erase_if(targets, [&](auto& target) {
+            return !stopping && fetch_data(target.first, target.second);
+        });
+        if (!follow || stopping) break;
+        std::cout << "downloaded slot=" << at << " pending=" << targets.size() << std::endl;
+        for (unsigned i = 0; !stopping && i < store.duration * 10; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (stopping) break;
+        remote = request(status, local, 92);
+        check(remote);
+    }
     open(goodbye, Data{1,0,0,0,0,0,0,0});
 }

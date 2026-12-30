@@ -8,8 +8,10 @@
 using namespace n42::cl;
 
 int main(int argc, char** argv) try {
-    if (argc < 6 || argc > 8) throw std::invalid_argument(
-        "usage: cl_follower minimal|mainnet fulu|gloas 0xBLOCK_ROOT state.ssz block.ssz [MULTIADDR [0xNODE_ID]]\n"
+    bool follow = argc > 1 && std::string_view(argv[argc - 1]) == "--follow";
+    if (follow) --argc;
+    if (argc < (follow ? 7 : 6) || argc > 8) throw std::invalid_argument(
+        "usage: cl_follower minimal|mainnet fulu|gloas 0xBLOCK_ROOT state.ssz block.ssz [MULTIADDR [0xNODE_ID] [--follow]]\n"
         "The default random node ID is for sampling only. Advertised custody is fixed at 4 groups. No columns are served.");
     std::string_view preset = argv[1], fork = argv[2];
     if (preset != "minimal" && preset != "mainnet") throw std::invalid_argument("unknown preset");
@@ -35,7 +37,7 @@ int main(int argc, char** argv) try {
             std::reverse_copy(bytes.begin(), bytes.end(), node.begin());
         } else if (RAND_bytes(node.data(), node.size()) != 1) throw std::runtime_error("temporary node ID");
         store.samples = custody_groups(node, 8);
-        dial(argv[6], store);
+        dial(argv[6], store, follow);
     }
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

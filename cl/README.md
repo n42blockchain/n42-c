@@ -118,7 +118,12 @@ duplicates by their topic and Snappy message ID. It does not relay them.
 The follower advertises four custody groups and serves no columns.
 All eight sampled columns must be distinct and pass proof checks.
 Missing data leaves the Fulu block or Gloas payload pending.
-The probe sends Goodbye after one pass. It does not execute
+
+By default the probe sends Goodbye after one pass. Append `--follow` after
+the multiaddr and optional node ID to poll Status on the same connection
+once per slot and retry missing data. It tracks up to 128 pending blocks.
+SIGINT or SIGTERM stops polling. A disconnect or conflicting head ends the
+run. The downloaded slot is local to this run. The follower does not execute
 blocks or advance fork choice. Use an isolated test network. The minimal
 preset assumes Electra at genesis and the checkpoint fork is current.
 Mainnet uses the v1.7.4 fork and blob schedule.
