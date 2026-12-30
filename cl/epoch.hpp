@@ -9,4 +9,7 @@ bool process_consolidation_request(const Schema&, Value&, const Value&);
 bool process_builder_deposit_request(const Schema&, Value&, const Value&);
 bool process_builder_exit_request(const Schema&, Value&, const Value&);
 bool process_withdrawals(const Schema&, Value&, const Value&);
+bool process_proposer_slashing(const Schema&, Value&, const Value&);
+bool process_attester_slashing(const Schema&, Value&, const Value&);
+bool process_execution_payload(const Schema&, Value&, const Value&, bool);
 }

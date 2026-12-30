@@ -236,6 +236,55 @@ struct Epoch {
     }
 
     using Indices = std::vector<size_t>;
+    Hash signing(const Hash& object, unsigned char kind, uint64_t epoch) const {
+        auto& fork = s[3].children;
+        std::array<unsigned char, 4> version;
+        std::ranges::copy(fork[epoch < get(fork[2]) ? 0 : 1].bytes, version.begin());
+        Hash genesis;
+        std::ranges::copy(s[1].bytes, genesis.begin());
+        auto domain = proposer_domain(version, genesis);
+        domain[0] = kind;
+        return root(types.at("SigningData"), {{}, {bytes(object), bytes(domain)}});
+    }
+
+    bool slashable(size_t i) const {
+        auto& v = validators[i].children;
+        return !v[3].bytes[0] && get(v[5]) <= now && now < get(v[7]);
+    }
+
+    bool slash(size_t i) {
+        auto& v = validators[i].children;
+        if (!exit(v, churn(true))) return false;
+        v[3].bytes[0] = 1;
+        auto length = s[14].bytes.size()/8;
+        put(v[7], std::max<uint64_t>(get(v[7]), now + length));
+        put(s[14], get(s[14], now % length) + get(v[2]), now % length);
+        auto reward = get(v[2]) / 4096;
+        put(s[12], sub(get(s[12], i), reward), i);
+        auto proposer = get(s[37], get(s[2]) % slots);
+        put(s[12], get(s[12], proposer) + reward, proposer);
+        if (gloas) for (auto& p : s[41].children) if (get(p.children[2]) == i) {
+            auto& type = types.at("BuilderPendingPayment");
+            p = decode(type, Data(type.fixed));
+        }
+        return true;
+    }
+
+    bool verify_indices(const Indices& indices, const Value& data, const Value& signature) const {
+        if (indices.empty()) return false;
+        blst_p1 sum{};
+        for (auto i : indices) {
+            if (i >= validators.size()) return false;
+            blst_p1_affine key;
+            if (blst_p1_uncompress(&key, validators[i].children[0].bytes.data()) != BLST_SUCCESS) return false;
+            blst_p1_add_or_double_affine(&sum, &sum, &key);
+        }
+        std::array<unsigned char, 48> key;
+        blst_p1_compress(key.data(), &sum);
+        auto message = signing(root(types.at("AttestationData"), data), 1, get(data.children[4].children[0]));
+        return verify_bls_signature(key, message, signature.bytes);
+    }
+
     Indices select(const Indices& candidates, const Hash& seed, size_t count, bool shuffled) const {
         if (candidates.empty()) throw std::invalid_argument("empty committee");
         Indices result;
@@ -558,6 +607,64 @@ bool process_withdrawals(const Schema& types, Value& state, const Value& payload
         s[42].children.erase(s[42].children.begin(), s[42].children.begin() + paid);
         s[44] = std::move(expected);
     }
+    return true;
+}
+
+bool process_proposer_slashing(const Schema& types, Value& state, const Value& proof) {
+    Epoch e{types, state.children};
+    auto& a = proof.children[0].children[0].children;
+    auto& b = proof.children[1].children[0].children;
+    auto index = get(a[1]);
+    if (get(a[0]) != get(b[0]) || index != get(b[1]) || index >= e.validators.size() || !e.slashable(index))
+        return false;
+    if (a[2].bytes == b[2].bytes && a[3].bytes == b[3].bytes && a[4].bytes == b[4].bytes) return false;
+    for (auto& h : proof.children) {
+        auto message = e.signing(root(types.at("BeaconBlockHeader"), h.children[0]), 0, get(a[0]) / e.slots);
+        if (!verify_bls_signature(e.validators[index].children[0].bytes, message, h.children[1].bytes)) return false;
+    }
+    return e.slash(index);
+}
+
+bool process_attester_slashing(const Schema& types, Value& state, const Value& proof) {
+    Epoch e{types, state.children};
+    auto& a = proof.children[0].children[1];
+    auto& b = proof.children[1].children[1];
+    auto target = [](auto& d) { return get(d.children[4].children[0]); };
+    auto source = [](auto& d) { return get(d.children[3].children[0]); };
+    auto& type = types.at("AttestationData");
+    if (!(target(a) == target(b) && encode(type, a) != encode(type, b)) &&
+        !(source(a) < source(b) && target(b) < target(a))) return false;
+    Epoch::Indices sets[2];
+    for (size_t k = 0; k < 2; ++k) {
+        auto& att = proof.children[k].children;
+        for (size_t i = 0; i < att[0].bytes.size()/8; ++i) {
+            auto index = get(att[0], i);
+            if (i && index <= sets[k].back()) return false;
+            sets[k].push_back(index);
+        }
+        if (!e.verify_indices(sets[k], att[1], att[2])) return false;
+    }
+    bool any = false;
+    for (auto i : sets[0]) if (std::ranges::binary_search(sets[1], i) && e.slashable(i)) {
+        if (!e.slash(i)) return false;
+        any = true;
+    }
+    return any;
+}
+
+bool process_execution_payload(const Schema& types, Value& state, const Value& body, bool engine_valid) {
+    Epoch e{types, state.children};
+    auto& s = e.s;
+    auto& p = body.children[9].children;
+    auto& mixes = s[13].children;
+    size_t limit = e.minimal || e.now < 412672 ? 9 : e.now < 419072 ? 15 : 21;
+    if (!engine_valid || p[0].bytes != s[24].children[12].bytes || p[5].bytes != mixes[e.now % mixes.size()].bytes ||
+        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > limit)
+        return false;
+    auto& header = s[24].children;
+    header = p;
+    header[13] = bytes(root(types.at("Transactions"), p[13]));
+    header[14] = bytes(root(types.at("Withdrawals"), p[14]));
     return true;
 }
 }
