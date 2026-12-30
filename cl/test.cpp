@@ -27,6 +27,17 @@ static Data unpack(const fs::path& file) {
     return data;
 }
 
+static bool rewards(const Schema& types, const fs::path& dir) {
+    auto state = decode(types.at("BeaconState"), unpack(dir / "pre.ssz_snappy"));
+    auto deltas = reward_deltas(types, state);
+    auto& list = types.at("Balances");
+    Type pair{container, 0, {&list, &list}};
+    size_t i = 0;
+    for (std::string name : {"source", "target", "head", "inactivity_penalty"})
+        if (encode(pair, deltas[i++]) != unpack(dir / (name + "_deltas.ssz_snappy"))) return false;
+    return true;
+}
+
 static bool transition(const Schema& types, const fs::path& dir, bool minimal, bool epoch) {
     auto& type = types.at("BeaconState");
     auto state = decode(type, unpack(dir / "pre.ssz_snappy"));
@@ -109,7 +120,8 @@ int main(int argc, char** argv) {
     std::string_view runner = argv[2];
     bool ops = runner == "operations";
     bool epoch = runner == "epoch_processing";
-    if (!ops && !epoch && runner != "ssz_static") return 1;
+    bool ssz = runner == "ssz_static";
+    if (!ops && !epoch && !ssz && runner != "rewards") return 1;
     int epochs[] = {158, 176, 143, 158};
     int totals[] = {373, 460, 337, 419};
     int expected[] = {7380, 9065, 300, 451};
@@ -121,16 +133,16 @@ int main(int argc, char** argv) {
         int passed = 0, failed = 0;
         auto path = fs::path(argv[1]) / preset / fork / runner;
         if (fs::is_directory(path)) for (auto& entry : fs::recursive_directory_iterator(path)) {
-            if (entry.path().filename() != (ops || epoch ? "pre.ssz_snappy" : "serialized.ssz_snappy")) continue;
+            if (entry.path().filename() != (ssz ? "serialized.ssz_snappy" : "pre.ssz_snappy")) continue;
             auto dir = entry.path().parent_path();
             try {
-                if (ops || epoch ? transition(types, dir, minimal, epoch) : check(types, dir)) { ++passed; continue; }
+                if (ssz ? check(types, dir) : ops || epoch ? transition(types, dir, minimal, epoch) : rewards(types, dir)) { ++passed; continue; }
             } catch (const std::exception& e) {
                 if (failed < 10) std::cerr << e.what() << ' ';
             }
             if (++failed <= 10) std::cerr << dir << '\n';
         }
-        int total = epoch ? epochs[i] : ops ? totals[i] : expected[i];
+        int total = epoch ? epochs[i] : ops ? totals[i] : ssz ? expected[i] : 46;
         int left = total - passed - failed;
         ++i;
         std::cout << preset << '/' << fork << " " << runner << " passed=" << passed

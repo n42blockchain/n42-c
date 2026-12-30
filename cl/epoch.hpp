@@ -17,4 +17,5 @@ bool process_payload_attestation(const Schema&, Value&, const Value&);
 bool process_execution_payload_bid(const Schema&, Value&, const Value&);
 bool process_parent_execution_payload(const Schema&, Value&, const Value&);
 bool process_attestation(const Schema&, Value&, const Value&, uint64_t);
+std::array<Value, 4> reward_deltas(const Schema&, Value&);
 }

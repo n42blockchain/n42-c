@@ -156,31 +156,34 @@ struct Epoch {
         return eth * 64 / divisor;
     }
 
-    void participation(bool scores) {
+    bool eligible(const Values& v) const {
+        return active(v, prev) || (v[3].bytes[0] && prev + 1 < get(v[7]));
+    }
+
+    void inactivity() {
         if (!now) return;
-        bool leak = prev > finalized + 4;
+        for (size_t i = 0; i < validators.size(); ++i) if (eligible(validators[i].children)) {
+            auto score = get(s[21], i);
+            score = flags(i, prev) & 2 ? sub(score, 1) : score + 4;
+            put(s[21], prev > finalized + 4 ? score : sub(score, 16), i);
+        }
+    }
+
+    void deltas(auto apply) const {
         auto total = balance(now);
         auto base = base_reward(total);
         uint64_t participating[] = {balance(prev, 1), balance(prev, 2), balance(prev, 4)};
         for (size_t i = 0; i < validators.size(); ++i) {
             auto& v = validators[i].children;
-            if (!active(v, prev) && !(v[3].bytes[0] && now < get(v[7]))) continue;
-            auto mask = flags(i, prev), score = get(s[21], i);
-            if (scores) {
-                score = mask & 2 ? sub(score, 1) : score + 4;
-                put(s[21], leak ? score : sub(score, 16), i);
-                continue;
-            }
-            auto effective = get(v[2]);
-            auto amount = get(s[12], i);
+            if (!eligible(v)) continue;
+            auto mask = flags(i, prev), effective = get(v[2]);
             for (unsigned j = 0; j < 3; ++j) {
                 auto weighted = effective / eth * base * weights[j];
                 if (mask & (1 << j)) {
-                    if (!leak) amount += weighted * (participating[j] / eth) / (total / eth * 64);
-                } else if (j != 2) amount = sub(amount, weighted / 64);
+                    if (prev <= finalized + 4) apply(i, j, weighted * (participating[j] / eth) / (total / eth * 64), 0);
+                } else if (j != 2) apply(i, j, 0, weighted / 64);
             }
-            if (!(mask & 2)) amount = sub(amount, effective * score / (4 * 16777216));
-            put(s[12], amount, i);
+            if (!(mask & 2)) apply(i, 3, 0, effective * get(s[21], i) / (4 * 16777216));
         }
     }
 
@@ -365,8 +368,12 @@ struct Epoch {
             committees(name == "sync_committee_updates", name == "ptc_window");
         else if (name == "pending_deposits" || name == "pending_deposits_churn") deposits();
         else if (name == "justification_and_finalization") justification();
-        else if (name == "inactivity_updates" || name == "rewards_and_penalties")
-            participation(name == "inactivity_updates");
+        else if (name == "inactivity_updates") inactivity();
+        else if (name == "rewards_and_penalties") {
+            if (now) deltas([&](size_t i, unsigned, uint64_t reward, uint64_t penalty) {
+                put(s[12], sub(get(s[12], i) + reward, penalty), i);
+            });
+        }
         else if (name == "eth1_data_reset") {
             if ((now + 1) % (minimal ? 4 : 64) == 0) s[9].children.clear();
         } else if (name == "slashings_reset") put(s[14], 0, (now + 1) % length);
@@ -846,5 +853,16 @@ bool process_attestation(const Schema& types, Value& state, const Value& att, ui
     auto proposer = get(s[37], get(s[2]) % e.slots);
     put(s[12], get(s[12], proposer) + reward / 448, proposer);
     return true;
+}
+
+std::array<Value, 4> reward_deltas(const Schema& types, Value& state) {
+    Epoch e{types, state.children};
+    std::array<Value, 4> result;
+    for (auto& pair : result) pair.children.resize(2, Value{Data(e.validators.size() * 8), {}});
+    e.deltas([&](size_t i, unsigned j, uint64_t reward, uint64_t penalty) {
+        put(result[j].children[0], reward, i);
+        put(result[j].children[1], penalty, i);
+    });
+    return result;
 }
 }
