@@ -84,3 +84,16 @@ locally. It does not retrieve sampled columns from peers or execute transactions
 Run `build/cl/cl_test /path/to/tests sync` for the two Fulu optimistic sync
 cases. The runner replays the supplied execution responses and checks the
 head after a previously optimistic branch is invalidated.
+
+## Follower checkpoint
+
+Build the standalone checkpoint loader with `cmake --build build/cl --target cl_follower`.
+Supply a trusted beacon block root and two raw SSZ files at the same slot, a
+`BeaconState` and an unsigned `BeaconBlock`. For example:
+
+```sh
+build/cl/cl_follower minimal fulu "$TRUSTED_BLOCK_ROOT" state.ssz block.ssz
+```
+
+Select `minimal` or `mainnet` and `fulu` or `gloas`. The loader checks the slot,
+state root and block root, initializes fork choice and exits without dialing peers.
