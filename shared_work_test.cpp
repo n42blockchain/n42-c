@@ -900,6 +900,27 @@ int main(int, char** argv) {
                 CHECK(sent && *sent == part);
             }
             CHECK(!door->next_frame(cursor));
+            // A slow route still gets the rest of the batch that is proposed when the next one starts, but nothing older.
+            uint64_t behind = cursor - 1, stopped = 0;
+            auto next_frame = [&](uint64_t& at) { // The feed's own threads can hold its lock for a moment.
+                auto sent = door->next_frame(at);
+                for (int i = 0; !sent && i < 1000; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    sent = door->next_frame(at);
+                }
+                return sent;
+            };
+            door->give_back(std::move(recovered));
+            recovered = door->take(1000, 1 << 20, true);
+            CHECK(recovered.parts.size() == 2);
+            for (size_t i : {1, 0, 1}) {
+                auto sent = next_frame(behind);
+                CHECK(sent && *sent == recovered.parts[i]);
+            }
+            CHECK(!door->next_frame(behind));
+            door->give_back(std::move(recovered));
+            recovered = door->take(1000, 1 << 20, true);
+            CHECK(next_frame(stopped) && stopped == cursor + 1);
             const SignedView indexed(recovered.senders);
             CHECK(recovered.raw == full && indexed.size() == 1000);
             for (size_t i = 0; i < 1000; ++i) CHECK(indexed[i].tx.nonce == i / payers && indexed[i].sender == account(i % payers));

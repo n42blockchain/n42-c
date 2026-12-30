@@ -324,7 +324,7 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead, Batch* retired) {
     if (start) node_log() << "RoundTiming take ahead=" << ahead << " had=" << had << " unrecovered_frames=" << queue << " open_frames=" << working
                           << " count=" << limit - count
                           << " wait_us=" << (round_ns() - start) / 1000 << '\n';
-    // Send only the batch that starts executing, in order. Slow routes skip the previous batch.
+    // Send the batch that starts executing after the previous one, which is proposed now. Slow routes skip older frames.
     if (batch_frames && ahead && !taken.empty()) {
         decltype(ready) parts;
         for (const auto& frame : taken) {
@@ -338,8 +338,10 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead, Batch* retired) {
             }
         }
         std::lock_guard lock(mutex);
-        oldest += ready.size();
-        ready.swap(parts);
+        const auto old = ready.size() - std::exchange(latest, parts.size());
+        oldest += old;
+        ready.erase(ready.begin(), ready.begin() + old);
+        std::ranges::move(parts, std::back_inserter(ready));
     }
     if (taken.size() == 1) return std::move(taken.front()->batch);
     {

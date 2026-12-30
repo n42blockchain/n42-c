@@ -75,7 +75,7 @@ private:
     bool prepare, relay, batch_frames;
     std::chrono::milliseconds spacing; // Between two proposals.
     uint64_t oldest{};
-    size_t queued{};
+    size_t queued{}, latest{}; // The frames of the batch taken last.
     Batch spare;
     std::deque<std::pair<codec::Hash, std::shared_ptr<const codec::Data>>> ready;
     std::chrono::steady_clock::time_point next{}; // Earliest next proposal.
