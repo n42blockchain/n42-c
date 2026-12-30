@@ -442,7 +442,7 @@ bool process_epoch_step(const Schema& types, Value& state, std::string_view name
     return Epoch{types, state.children}.step(name);
 }
 
-Verdict validate_exit(const Schema& types, Value& state, const Value& request) {
+static Verdict validate_exit(const Schema& types, Value& state, const Value& request) {
     Epoch e{types, state.children};
     auto& message = request.children[0];
     auto index = get(message.children[1]);
@@ -732,6 +732,42 @@ static bool infinity(const Value& sig) {
 bool current_slot(uint64_t slot, uint64_t genesis_ms, uint64_t time_ms, uint64_t slot_ms, uint64_t disparity) {
     return time_ms + disparity >= genesis_ms && slot <= (time_ms + disparity - genesis_ms) / slot_ms &&
            time_ms <= genesis_ms + (slot + 1) * slot_ms + disparity;
+}
+
+Verdict OperationGossip::check(const Schema& types, Value& state, const Value& input, Kind kind,
+                               uint64_t time_ms, uint64_t slot_ms, uint64_t disparity, uint64_t disable_slashings) {
+    Epoch e{types, state.children};
+    auto future = [&](uint64_t epoch) {
+        auto now = time_ms + disparity, genesis = get(e.s[0]) * 1000;
+        return now < genesis || (now - genesis) / (slot_ms * e.slots) < epoch;
+    };
+    auto& first = input.children[0].children;
+    std::set<uint64_t> indices;
+    if (kind == exiting) {
+        if (future(get(first[0]))) return Verdict::ignore;
+        indices.insert(get(first[1]));
+    } else if (kind == attester) {
+        if (!future(disable_slashings)) return Verdict::ignore;
+        std::set<uint64_t> left;
+        for (size_t i = 0; i < first[0].bytes.size()/8; ++i) left.insert(get(first[0], i));
+        auto& right = input.children[1].children[0];
+        for (size_t i = 0; i < right.bytes.size()/8; ++i)
+            if (left.contains(get(right, i))) indices.insert(get(right, i));
+    } else indices.insert(get(kind == proposer ? first[0].children[1] : first[0]));
+    if (std::ranges::includes(seen[kind], indices)) return Verdict::ignore;
+    if (kind == exiting) {
+        auto verdict = validate_exit(types, state, input);
+        if (verdict != Verdict::valid) return verdict;
+    } else {
+        auto copy = state;
+        Votes votes;
+        bool valid = kind == attester ? process_attester_slashing(types, copy, input, votes) :
+                     kind == proposer ? process_proposer_slashing(types, copy, input) :
+                                        process_address_change(types, copy, input, {0, 0, 0, e.minimal});
+        if (!valid) return Verdict::reject;
+    }
+    seen[kind].merge(indices);
+    return Verdict::valid;
 }
 
 Verdict SyncGossip::check(const Schema& types, Value& state, const Value& input, bool aggregate,

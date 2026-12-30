@@ -77,7 +77,9 @@ checks group selection, column indices and gossip decisions for beacon blocks,
 single and aggregated attestations, proposer and attester slashings, voluntary exits,
 BLS address changes, sync committee messages,
 contributions, Gloas proposer preferences, payload attestations, execution
-payload bids and envelopes, and full and partial data columns. The runner
+payload bids and envelopes, and full and partial data columns.
+The consensus library tracks duplicates separately for each operation type
+and checks exit and attester slashing times. The runner
 checks KZG cell proofs and recomputes the Amsterdam execution block hash
 locally. It does not retrieve sampled columns from peers or execute transactions.
 
