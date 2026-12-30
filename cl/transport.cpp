@@ -32,7 +32,88 @@ static Data peer_key(std::string_view id) {
     return {bytes.begin() + 5, bytes.end()};
 }
 
-void n42::cl::dial(std::string_view addr, const Choice& store) {
+static void put_length(Data& out, size_t n) {
+    while (n >= 128) {
+        out.push_back(128 | (n & 127));
+        n >>= 7;
+    }
+    out.push_back(n);
+}
+
+static Data subscriptions(const std::vector<std::string>& topics) {
+    auto field = [](Data& out, unsigned char tag, Bytes value) {
+        out.push_back(tag);
+        put_length(out, value.size());
+        append(out, value);
+    };
+    Data rpc, control;
+    for (auto& name : topics) {
+        Bytes topic{reinterpret_cast<const unsigned char*>(name.data()), name.size()};
+        Data sub{8, 1}, join;
+        field(sub, 18, topic);
+        field(rpc, 10, sub);
+        field(join, 10, topic);
+        field(control, 26, join);
+    }
+    field(rpc, 26, control);
+    Data result;
+    put_length(result, rpc.size());
+    append(result, rpc);
+    return result;
+}
+
+static size_t length(Bytes& bytes) {
+    size_t value = 0;
+    for (unsigned shift = 0; shift < 28; shift += 7) {
+        if (bytes.empty()) return SIZE_MAX;
+        auto b = bytes.front();
+        bytes = bytes.subspan(1);
+        value |= size_t(b & 127) << shift;
+        if (b < 128) return value;
+    }
+    throw std::runtime_error("invalid meshsub length");
+}
+
+static Bytes field(Bytes& bytes, size_t& tag) {
+    tag = length(bytes);
+    auto size = length(bytes);
+    if (tag < 10 || (tag & 7) != 2 || size > bytes.size()) throw std::runtime_error("invalid meshsub field");
+    auto value = bytes.first(size);
+    bytes = bytes.subspan(size);
+    return value;
+}
+
+static void publications(n42::cl::Gossip& gossip, Data& data) {
+    using namespace std::chrono;
+    Bytes rest(data);
+    while (!rest.empty()) {
+        auto next = rest;
+        auto size = length(next);
+        if (size == SIZE_MAX) break;
+        if (size > 12 << 20) throw std::runtime_error("oversized meshsub RPC");
+        if (size > next.size()) break;
+        auto rpc = next.first(size);
+        rest = next.subspan(size);
+        while (!rpc.empty()) {
+            size_t tag;
+            auto msg = field(rpc, tag);
+            if (tag != 18) continue;
+            Bytes packet;
+            std::string_view topic;
+            while (!msg.empty()) {
+                auto value = field(msg, tag);
+                if (tag == 18) packet = value;
+                if (tag == 34) topic = {reinterpret_cast<const char*>(value.data()), value.size()};
+            }
+            auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+            if (!packet.empty() && gossip.check(topic, packet, now) == n42::cl::Verdict::valid)
+                std::cout << "accepted " << topic << '\n';
+        }
+    }
+    data.erase(data.begin(), data.end() - rest.size());
+}
+
+void n42::cl::dial(std::string_view addr, Choice& store) {
     using namespace boost::asio;
     auto take = [&](std::string_view prefix) {
         if (!addr.starts_with(prefix)) throw std::invalid_argument("expected /ip4/IP/tcp/PORT/p2p/ID");
@@ -61,6 +142,9 @@ void n42::cl::dial(std::string_view addr, const Choice& store) {
     constexpr std::string_view metadata = "/eth2/beacon_chain/req/metadata/3/ssz_snappy";
     constexpr std::string_view goodbye = "/eth2/beacon_chain/req/goodbye/1/ssz_snappy";
     auto local = store.anchor_status(std::time(nullptr));
+    std::array<unsigned char, 4> digest;
+    std::copy_n(local.begin(), digest.size(), digest.begin());
+    Gossip gossip(store, digest);
     auto check = [&](Bytes msg) {
         if (!store.compatible(local, msg)) throw std::runtime_error("incompatible peer status");
     };
@@ -85,8 +169,8 @@ void n42::cl::dial(std::string_view addr, const Choice& store) {
     };
     std::map<uint32_t, Input> inputs;
     auto inbound = [&](uint32_t id, unsigned flags, Bytes bytes, uint32_t) {
-        auto control = [&](unsigned flag) {
-            uint32_t words[]{htonl(0x10000 | flag), htonl(id), 0};
+        auto control = [&](unsigned flag, uint32_t credit = 0) {
+            uint32_t words[]{htonl(0x10000 | flag), htonl(id), htonl(credit)};
             return peer.send_all({reinterpret_cast<const unsigned char*>(words), sizeof words});
         };
         if (flags & 8) { inputs.erase(id); return true; }
@@ -98,7 +182,7 @@ void n42::cl::dial(std::string_view addr, const Choice& store) {
         if (it == inputs.end()) return true;
         auto& [hello, rpc, data] = it->second;
         PeerStream reply(peer, id);
-        if (data.size() + bytes.size() > 65536) return false;
+        if ((!rpc || rpc->name != mesh) && data.size() + bytes.size() > 65536) return false;
         data.insert(data.end(), bytes.begin(), bytes.end());
         while (!rpc && !data.empty()) {
             size_t n = data.front();
@@ -121,7 +205,11 @@ void n42::cl::dial(std::string_view addr, const Choice& store) {
             if (!reply.write(Bytes(data).first(n + 1))) return false;
             data.erase(data.begin(), data.begin() + n + 1);
         }
-        if (rpc && rpc->name == mesh) data.clear();
+        if (rpc && rpc->name == mesh) {
+            publications(gossip, data);
+            if (flags & 4) inputs.erase(it);
+            return bytes.empty() || control(0, bytes.size());
+        }
 
         if (rpc && rpc->name == identify && data.empty()) {
             inputs.erase(it);
@@ -133,9 +221,10 @@ void n42::cl::dial(std::string_view addr, const Choice& store) {
                 info.push_back(entry.name.size());
                 info.insert(info.end(), entry.name.begin(), entry.name.end());
             }
-            info.insert(info.begin(), {static_cast<unsigned char>(128 | (info.size() & 127)),
-                                       static_cast<unsigned char>(info.size() >> 7)});
-            return reply.write(info, true);
+            Data message;
+            put_length(message, info.size());
+            append(message, info);
+            return reply.write(message, true);
         }
         if (!(flags & 4)) return true;
         if (!rpc || !rpc->answer) { inputs.erase(it); return true; }
@@ -177,6 +266,10 @@ void n42::cl::dial(std::string_view addr, const Choice& store) {
     check(remote);
     std::cout << "remote head=" << load_little_u64(remote.data() + 76)
               << " finalized=" << load_little_u64(remote.data() + 36) << '\n';
+    auto sub = stream(next);
+    next += 2;
+    if (!sub.negotiate(mesh) || !sub.write(subscriptions(gossip.topics))) throw std::runtime_error("meshsub negotiation failed");
+    std::cout << "subscribed topics=" << gossip.topics.size() << '\n';
     auto pong = request(ping, Data(8), 8);
     auto meta = request(metadata, {}, 25);
     auto custody = load_little_u64(meta.data() + 17);

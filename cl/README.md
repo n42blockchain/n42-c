@@ -110,6 +110,11 @@ eight sampling columns by range and retries missing indices by root. Append
 the local 0x-prefixed, 32-byte discovery node ID after the multiaddr for
 repeatable sampling. Otherwise the isolated run uses a temporary random ID.
 
+During the requests, the follower subscribes to beacon blocks, aggregate votes,
+the four operation topics and its sampled column subnets. Gloas adds payload
+envelopes and payload votes. The follower checks incoming messages and filters
+duplicates by their topic and Snappy message ID. It does not relay them.
+
 The follower advertises four custody groups. All eight distinct sampled
 columns must pass proof checks. Missing data leaves the Fulu block or Gloas
 payload pending. The probe sends Goodbye after one pass. It does not execute

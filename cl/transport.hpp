@@ -3,5 +3,5 @@
 
 namespace n42::cl {
 struct Choice;
-void dial(std::string_view addr, const Choice& store);
+void dial(std::string_view addr, Choice& store);
 }

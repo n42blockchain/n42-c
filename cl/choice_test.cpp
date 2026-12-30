@@ -161,6 +161,14 @@ bool merkle_proof(const Schema& types, const fs::path& dir) {
     return index == 1 && h == root(type, body);
 }
 
+static void blob_schedule(Choice& store, Y cfg) {
+    if (auto schedule = cfg["BLOB_SCHEDULE"]) {
+        store.blob_schedule[0] = cfg["MAX_BLOBS_PER_BLOCK_ELECTRA"].number();
+        for (auto row : schedule.list())
+            store.blob_schedule[row["EPOCH"].number()] = row["MAX_BLOBS_PER_BLOCK"].number();
+    }
+}
+
 bool networking(const Schema& types, const fs::path& dir) {
     Document doc(read(dir / "meta.yaml"));
     Y meta{&doc.doc, yaml_document_get_root_node(&doc.doc)};
@@ -187,11 +195,7 @@ bool networking(const Schema& types, const fs::path& dir) {
                 return decode(types.at("SignedBeaconBlock"), unpack(dir / (b["block"].text() + ".ssz_snappy")));
             };
             Choice store(types, std::move(state), load(blocks.at(0)).children[0], cfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"].number());
-            if (auto schedule = cfg["BLOB_SCHEDULE"]) {
-                store.blob_schedule[0] = cfg["MAX_BLOBS_PER_BLOCK_ELECTRA"].number();
-                for (auto row : schedule.list())
-                    store.blob_schedule[row["EPOCH"].number()] = row["MAX_BLOBS_PER_BLOCK"].number();
-            }
+            blob_schedule(store, cfg);
             for (size_t i = 1; i < blocks.size(); ++i) {
                 auto block = load(blocks[i]);
                 if (auto status = blocks[i]["payload_status"]; status && status.text() != "NOT_VALIDATED")
@@ -303,7 +307,23 @@ bool choice_regressions(const fs::path& tests) {
             };
             auto input = load(payload ? "SignedExecutionPayloadEnvelope" : "DataColumnSidecar",
                               meta["messages"].list().front()["message"]);
-            auto block = load("SignedBeaconBlock", meta["blocks"].list().back()["block"]).children[0];
+            auto signed_block = load("SignedBeaconBlock", meta["blocks"].list().back()["block"]);
+            const auto& block = signed_block.children[0];
+            auto anchor = load("SignedBeaconBlock", meta["blocks"].list().front()["block"]);
+            Choice store(types, decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy")), anchor.children[0], UINT64_MAX);
+            Document config(read(dir / "config.yaml"));
+            blob_schedule(store, {&config.doc, yaml_document_get_root_node(&config.doc)});
+            store.tick(store.genesis + store.duration);
+            if (gloas && !store.block(signed_block, [](const Value&) { return true; })) return false;
+            store.samples = {0};
+            Gossip gossip(store, store.fork_digest(0));
+            auto file = meta["messages"].list().front()["message"].text();
+            auto packet = read(dir / (file + ".ssz_snappy"));
+            auto key = payload ? "/execution_payload/" : "/data_column_sidecar_0/";
+            auto topic_it = std::ranges::find_if(gossip.topics, [&](auto& t) { return t.find(key) != t.npos; });
+            if (topic_it == gossip.topics.end() ||
+                gossip.check(*topic_it, {reinterpret_cast<const unsigned char*>(packet.data()), packet.size()}, 6500) != Verdict::valid)
+                return false;
             auto id = gloas ? root(types.at("BeaconBlock"), block) :
                               root(types.at("BeaconBlockHeader"), input.children[4].children[0]);
             if (payload) {
@@ -333,6 +353,9 @@ bool choice_regressions(const fs::path& tests) {
     std::cout << "repeated committee seats passed\n";
 
     auto types = schema(true, false);
+    auto expected_id = unhex("0xcb32324cb3a4cd46954bae9d997da91064a26046");
+    if (!std::ranges::equal(gossip_id("/eth2/01020304/beacon_block/ssz_snappy", Data{'a','b','c'}, true), expected_id))
+        return false;
     // Both fixtures use validator zero. Only a repeat on the same topic is a duplicate.
     OperationGossip gossip;
     for (auto kind : {OperationGossip::exiting, OperationGossip::address}) {
@@ -360,8 +383,18 @@ bool choice_regressions(const fs::path& tests) {
         Y steps{&doc.doc, yaml_document_get_root_node(&doc.doc)};
         Choice store(types, load("BeaconState", "anchor_state"), load("BeaconBlock", "anchor_block"), UINT64_MAX);
         store.samples = custody_groups({}, 8);
+        Gossip gossip(store, store.fork_digest(0));
         for (auto step : steps.list()) if (auto file = step["block"]) {
             auto block = load("SignedBeaconBlock", file.text());
+            if (store.slot() == 0) {
+                auto compressed = read(dir / (file.text() + ".ssz_snappy"));
+                Bytes packet{reinterpret_cast<const unsigned char*>(compressed.data()), compressed.size()};
+                auto& topic = gossip.topics.front();
+                if (gossip.check(topic, packet, 6000) != Verdict::valid ||
+                    gossip.check(topic, packet, 6000) != Verdict::ignore ||
+                    gossip.check(topic, Data{255}, 6000) != Verdict::reject) return false;
+                std::cout << "beacon gossip passed\n";
+            }
             auto id = root(types.at("BeaconBlock"), block.children[0]);
             store.tick(store.genesis + get(block.children[0].children[0]) * store.duration);
             auto files = step["columns"].list();

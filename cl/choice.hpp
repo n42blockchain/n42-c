@@ -93,4 +93,15 @@ private:
     Node ancestor(Node, uint64_t) const;
     void update(Checkpoint, Checkpoint);
 };
+
+using MessageId = std::array<unsigned char, 20>;
+MessageId gossip_id(std::string_view topic, Bytes data, bool valid_snappy);
+struct Gossip {
+    Choice& store;
+    OperationGossip operations;
+    std::vector<std::string> topics;
+    std::set<MessageId> seen;
+    Gossip(Choice&, std::array<unsigned char, 4> digest);
+    Verdict check(std::string_view topic, Bytes packet, uint64_t time_ms);
+};
 }
