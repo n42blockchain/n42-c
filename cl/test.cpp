@@ -27,6 +27,37 @@ static Data unpack(const fs::path& file) {
     return data;
 }
 
+// Check just the envelope step, not the fork-choice head or subsequent children.
+static bool envelope(const Schema& types, const fs::path& dir) {
+    auto steps = read(dir / "steps.yaml");
+    auto input = [&](std::string prefix, const char* name) {
+        auto file = steps.substr(steps.find(prefix), prefix.size() + 64);
+        return decode(types.at(name), unpack(dir / (file + ".ssz_snappy")));
+    };
+    auto state = decode(types.at("BeaconState"), unpack(dir / "anchor_state.ssz_snappy"));
+    Votes votes;
+    auto block = input("block_0x", "SignedBeaconBlock");
+    auto no_payload = [](const Value&) -> bool { throw std::logic_error("unexpected engine call"); };
+    auto rejected = state;
+    block.children[1].bytes[0] ^= 1;
+    if (apply_block(types, rejected, block, no_payload, votes) || !votes.latest.empty() || !votes.equivocating.empty())
+        return false;
+    block.children[1].bytes[0] ^= 1;
+    if (!apply_block(types, state, block, no_payload, votes)) return false;
+    auto signed_payload = input("execution_payload_envelope_0x", "SignedExecutionPayloadEnvelope");
+    auto pos = steps.find("valid:", steps.find("execution_payload:"));
+    bool valid = steps.compare(pos, 11, "valid: true") == 0;
+    if (!valid && steps.compare(pos, 12, "valid: false") != 0) return false;
+    int calls = 0;
+    auto engine = [&](const Value&) { ++calls; return true; };
+    if (valid) {
+        signed_payload.children[1].bytes[0] ^= 1;
+        if (verify_envelope(types, state, signed_payload, engine) || calls) return false;
+        signed_payload.children[1].bytes[0] ^= 1;
+    }
+    return verify_envelope(types, state, signed_payload, engine) == valid && calls == int(valid);
+}
+
 static bool chain(const Schema& types, const fs::path& dir) {
     auto& type = types.at("BeaconState");
     auto state = decode(type, unpack(dir / "pre.ssz_snappy"));
@@ -157,38 +188,37 @@ static bool check(const Schema& types, const fs::path& dir) {
 int main(int argc, char** argv) {
     if (argc != 3) return 1;
     std::string_view runner = argv[2];
-    bool ops = runner == "operations";
-    bool epoch = runner == "epoch_processing";
-    bool ssz = runner == "ssz_static";
-    bool blocks = runner == "sanity" || runner == "finality" || runner == "random";
-    if (!ops && !epoch && !ssz && !blocks && runner != "rewards") return 1;
-    int sanity[] = {103, 105, 91, 90};
-    int epochs[] = {158, 176, 143, 158};
-    int totals[] = {373, 460, 337, 419};
-    int expected[] = {7380, 9065, 300, 451};
+    const std::map<std::string_view, std::array<int, 4>> counts{
+        {"ssz_static", {7380, 9065, 300, 451}}, {"epoch_processing", {158, 176, 143, 158}},
+        {"operations", {373, 460, 337, 419}}, {"rewards", {46, 46, 46, 46}},
+        {"sanity", {103, 105, 91, 90}}, {"finality", {5, 5, 5, 5}},
+        {"random", {16, 16, 16, 16}}, {"envelopes", {0, 15, 0, 15}}};
+    if (!counts.contains(runner)) return 1;
+    bool envelopes = runner == "envelopes";
+    auto file = envelopes ? "steps.yaml" : runner == "ssz_static" ? "serialized.ssz_snappy" : "pre.ssz_snappy";
+    auto run = envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
     int i = 0;
     bool ok = true;
     for (auto preset : {"minimal", "mainnet"}) for (auto fork : {"fulu", "gloas"}) {
         bool minimal = preset == std::string_view("minimal"), gloas = fork == std::string_view("gloas");
+        int total = counts.at(runner)[i++];
+        if (!total) continue;
         auto types = schema(minimal, gloas);
         int passed = 0, failed = 0;
-        auto path = fs::path(argv[1]) / preset / fork / runner;
+        auto path = fs::path(argv[1]) / preset / fork / (envelopes ? "fork_choice/on_execution_payload_envelope" : runner);
         if (fs::is_directory(path)) for (auto& entry : fs::recursive_directory_iterator(path)) {
-            if (entry.path().filename() != (ssz ? "serialized.ssz_snappy" : "pre.ssz_snappy")) continue;
+            if (entry.path().filename() != file) continue;
             auto dir = entry.path().parent_path();
             try {
-                bool valid = blocks ? chain(types, dir) : ssz ? check(types, dir) :
-                             ops || epoch ? transition(types, dir, minimal, epoch) : rewards(types, dir);
+                bool valid = runner == "operations" || runner == "epoch_processing"
+                    ? transition(types, dir, minimal, runner == "epoch_processing") : run(types, dir);
                 if (valid) { ++passed; continue; }
             } catch (const std::exception& e) {
                 if (failed < 10) std::cerr << e.what() << ' ';
             }
             if (++failed <= 10) std::cerr << dir << '\n';
         }
-        int total = runner == "sanity" ? sanity[i] : runner == "finality" ? 5 : runner == "random" ? 16 :
-                    epoch ? epochs[i] : ops ? totals[i] : ssz ? expected[i] : 46;
         int left = total - passed - failed;
-        ++i;
         std::cout << preset << '/' << fork << " " << runner << " passed=" << passed
                   << " failed=" << failed << " not_run=" << left << std::endl;
         ok &= !failed && !left;

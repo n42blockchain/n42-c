@@ -47,3 +47,8 @@ build/cl/cl_test /path/to/tests sanity
 build/cl/cl_test /path/to/tests finality
 build/cl/cl_test /path/to/tests random
 ```
+
+Run `build/cl/cl_test /path/to/tests envelopes` to check the envelope step in
+30 Gloas fork-choice fixtures. The runner verifies the block first, then
+checks the envelope against the bid and signature before calling a mock
+engine. It does not check fork-choice heads or subsequent child blocks.

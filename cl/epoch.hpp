@@ -15,7 +15,7 @@ bool process_builder_exit_request(const Schema&, Value&, const Value&);
 bool process_withdrawals(const Schema&, Value&, const Value&);
 bool process_proposer_slashing(const Schema&, Value&, const Value&);
 bool process_attester_slashing(const Schema&, Value&, const Value&, Votes&);
-using Engine = std::function<bool(const Value& body)>;
+using Engine = std::function<bool(const Value&)>;
 bool process_execution_payload(const Schema&, Value&, const Value&, const Engine&);
 bool process_sync_aggregate(const Schema&, Value&, const Value&);
 bool process_payload_attestation(const Schema&, Value&, const Value&);
@@ -32,4 +32,5 @@ struct Votes {
     void accept(const Votes& block, size_t period);
 };
 bool apply_block(const Schema&, Value&, const Value&, const Engine&, Votes&);
+bool verify_envelope(const Schema&, Value&, const Value&, const Engine&);
 }

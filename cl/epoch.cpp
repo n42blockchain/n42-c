@@ -968,4 +968,29 @@ bool apply_block(const Schema& types, Value& state, const Value& signed_block, c
     store.accept(pending, e.gloas ? 1 : e.slots);
     return true;
 }
+
+bool verify_envelope(const Schema& types, Value& state, const Value& signed_payload, const Engine& engine) {
+    Epoch e{types, state.children};
+    auto& s = e.s;
+    auto& message = signed_payload.children[0];
+    auto& envelope = message.children;
+    auto& p = envelope[0].children;
+    auto& bid = s[43].children;
+    auto index = get(envelope[2]), slot = get(s[2]);
+    if (index != get(bid[6]) || get(p[7]) != get(bid[5]) || get(p[18]) != slot ||
+        envelope[4].bytes != s[4].children[2].bytes || p[5].bytes != bid[3].bytes ||
+        p[12].bytes != bid[2].bytes || p[0].bytes != s[24].bytes ||
+        get(p[9]) != get(s[0]) + slot * (e.minimal ? 6 : 12) ||
+        !std::ranges::equal(root(types.at("ExecutionRequests"), envelope[1]), bid[11].bytes) ||
+        root(types.at("Withdrawals"), p[14]) != root(types.at("Withdrawals"), s[44])) return false;
+    auto header = s[4];
+    header.children[3] = bytes(root(types.at("BeaconState"), state));
+    if (!std::ranges::equal(root(types.at("BeaconBlockHeader"), header), envelope[3].bytes)) return false;
+    auto& registry = index == UINT64_MAX ? e.validators : s[38].children;
+    if (index == UINT64_MAX) index = get(header.children[1]);
+    if (index >= registry.size()) return false;
+    auto signing = e.signing(root(types.at("ExecutionPayloadEnvelope"), message), 11, e.now);
+    return verify_bls_signature(registry[index].children[0].bytes, signing, signed_payload.children[1].bytes) &&
+           engine(message);
+}
 }
