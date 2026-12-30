@@ -1305,6 +1305,10 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             }
             wake = relay_at;
         }
+        if (timer.interrupted) {
+            if (timer.interrupted()) return {};
+            wake = std::min(wake, now + std::chrono::milliseconds(100));
+        }
         if (!schedule(peers, now, wake)) return {};
         bool active = false;
         for (size_t i = 0; i < peers.size(); ++i) {
@@ -1613,8 +1617,12 @@ ViewProof PeerStream::view_proof(std::chrono::steady_clock::time_point until, st
     return {answer[0], Data(qc.begin(), qc.end())};
 }
 
+ViewProof PeerStream::newest_proof() {
+    return ask_view_proof(0) ? view_proof(PeerSocket::Clock::now() + PeerSocket::frame_limit) : ViewProof{};
+}
+
 Data PeerStream::commit_proof() {
-    auto proof = ask_view_proof(0) ? view_proof(PeerSocket::Clock::now() + PeerSocket::frame_limit) : ViewProof{};
+    auto proof = newest_proof();
     return proof.kind == 2 ? std::move(proof.bytes) : Data{};
 }
 

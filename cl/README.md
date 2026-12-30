@@ -18,6 +18,7 @@ build/cl/cl_test /path/to/tests ssz_static
 build/cl/cl_test /path/to/tests epoch_processing
 build/cl/cl_test /path/to/tests operations
 build/cl/cl_test /path/to/tests fork_choice
+build/cl/cl_test /path/to/tests choice_regressions
 ```
 
 The argument contains the `minimal` and `mainnet` directories. The runner checks

@@ -30,20 +30,21 @@ static Choice::Checkpoint point(const Value& v) {
     return {get(v.children[0]), hash(v.children[1])};
 }
 
-Choice::Choice(const Schema& schema, Value state, const Value& block, uint64_t disable) : types(schema), disable_slashings(disable) {
+Choice::Choice(const Schema& schema, Value state, const Value& block, uint64_t disable,
+               std::optional<uint64_t> checkpoint_epoch) : types(schema), disable_slashings(disable) {
     auto& b = block.children;
     if (root(types.at("BeaconState"), state) != hash(b[3])) throw std::invalid_argument("anchor state");
     genesis = get(state.children[0]);
     time = genesis + get(state.children[2]) * duration;
-    auto id = root(types.at("BeaconBlock"), block);
-    justified = finalized = best_justified = best_finalized = {slot()/slots, id};
+    anchor = root(types.at("BeaconBlock"), block);
+    justified = finalized = best_justified = best_finalized = {checkpoint_epoch.value_or(slot()/slots), anchor};
     std::vector<int> unseen(gloas ? types.at("PayloadTimelinessCommittee").limit : 0, -1);
-    blocks.emplace(id, Entry{std::move(state), {hash(b[2])}, get(b[0]), get(b[1]), justified.epoch,
+    blocks.emplace(anchor, Entry{std::move(state), {hash(b[2])}, get(b[0]), get(b[1]), justified.epoch,
                              true, false, unseen, unseen});
 }
 
 Choice::Node Choice::ancestor(Node n, uint64_t at) const {
-    while (blocks.at(n.id).slot > at) n = blocks.at(n.id).parent;
+    while (n.id != anchor && blocks.at(n.id).slot > at) n = blocks.at(n.id).parent;
     return n;
 }
 
@@ -164,7 +165,8 @@ bool Choice::block(const Value& signed_block, const Engine& engine, std::span<co
         !available(types, id, columns)) return false;
     auto state = previous.state;
     Votes changes;
-    if (!apply_block(types, state, signed_block, engine, changes)) return false;
+    if (!apply_block(types, state, signed_block, engine, changes, false,
+                     [&](const Value& att) { return valid_vote(att); })) return false;
     auto elapsed = (time - genesis) % duration;
     bool first = boost == Hash{} && slot() == at && elapsed * (gloas ? 4 : 3) < duration;
     auto epoch = slot()/slots;
@@ -184,8 +186,8 @@ bool Choice::block(const Value& signed_block, const Engine& engine, std::span<co
         auto& data = a.children[1];
         auto& target = blocks.at(hash(data.children[0]));
         if (get(data.children[1]) != target.slot) continue;
-        for (size_t i = 0; i < unseen.size(); ++i)
-            if (a.children[0].bytes[i/8] & (1 << (i%8))) notify(target, data, i);
+        auto& ptc = target.state.children[45].children[slots + target.slot % slots];
+        target.notify(data, ptc, a.children[0], true);
     }
     if (boostable) boost = id;
     update(j, f);
@@ -195,18 +197,27 @@ bool Choice::block(const Value& signed_block, const Engine& engine, std::span<co
     return true;
 }
 
-bool Choice::attestation(const Value& att) {
+bool Choice::valid_vote(const Value& att) const {
     auto& d = att.children[1].children;
     auto target = point(d[4]);
-    auto at = get(d[0]), index = get(d[1]), epoch = slot()/slots;
+    auto at = get(d[0]), index = get(d[1]);
     auto id = hash(d[2]);
-    if (target.epoch > epoch || epoch - target.epoch > 1 || at/slots != target.epoch || at >= slot() ||
+    if (at/slots != target.epoch || at >= slot() ||
         !blocks.contains(id) || !blocks.contains(target.id) || blocks.at(id).slot > at ||
         ancestor({id}, target.epoch * slots).id != target.id) return false;
     if (gloas && (index > 1 || (index && (blocks.at(id).slot == at || !blocks.at(id).verified)))) return false;
+    return true;
+}
+
+bool Choice::attestation(const Value& att) {
+    auto& d = att.children[1].children;
+    auto target = point(d[4]);
+    auto epoch = slot()/slots;
+    if (target.epoch > epoch || epoch - target.epoch > 1 || !valid_vote(att)) return false;
     std::vector<size_t> voters;
     if (!verify_vote(types, checkpoint(target), att, voters)) return false;
-    for (auto i : voters) votes.record(i, {at, id, index == 1}, gloas ? 1 : slots);
+    Votes::Message vote{get(d[0]), hash(d[2]), get(d[1]) == 1};
+    for (auto i : voters) votes.record(i, vote, gloas ? 1 : slots);
     return true;
 }
 
@@ -217,13 +228,23 @@ bool Choice::slashing(const Value& proof) {
 bool Choice::envelope(const Value& signed_payload, const Engine& engine) {
     auto id = hash(signed_payload.children[0].children[3]);
     if (!blocks.contains(id) || !verify_envelope(types, blocks.at(id).state, signed_payload, engine)) return false;
-    blocks.at(id).verified = true;
+    blocks.at(id).verified = true; // Envelope only, data availability not checked.
     return true;
 }
 
-void Choice::notify(Entry& b, const Value& data, size_t i) {
-    b.presence[i] = data.children[2].bytes[0];
-    b.availability[i] = data.children[3].bytes[0];
+bool Choice::Entry::notify(const Value& data, const Value& ptc, const Value& voters, bool aggregate) {
+    std::set<uint64_t> members;
+    if (aggregate) {
+        for (size_t i = 0; i < presence.size(); ++i)
+            if (voters.bytes[i/8] & (1 << (i%8))) members.insert(get(ptc, i));
+    } else members.insert(get(voters));
+    bool found = false;
+    for (size_t i = 0; i < presence.size(); ++i) if (members.contains(get(ptc, i))) {
+        presence[i] = data.children[2].bytes[0];
+        availability[i] = data.children[3].bytes[0];
+        found = true;
+    }
+    return found;
 }
 
 bool Choice::payload_vote(const Value& message) {
@@ -234,12 +255,7 @@ bool Choice::payload_vote(const Value& message) {
     if (b.slot != get(data.children[1])) return true;
     if (b.slot != slot() || !verify_payload_vote(types, b.state, message)) return false;
     auto& ptc = b.state.children[45].children[slots + b.slot % slots];
-    bool found = false;
-    for (size_t i = 0; i < b.presence.size(); ++i) if (get(ptc, i) == get(message.children[0])) {
-        notify(b, data, i);
-        found = true;
-    }
-    return found;
+    return b.notify(data, ptc, message.children[0], false);
 }
 
 Choice::Node Choice::head(std::map<Node, uint64_t>* leaves) {

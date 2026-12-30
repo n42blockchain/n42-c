@@ -196,7 +196,8 @@ public:
     bool decide(codec::Bytes commit) const;
     struct Source { PeerSocket* peer; uint64_t height; };
     bool catch_up(std::span<Source> sources, uint32_t& stream) const;
-    bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed = nullptr) const;
+    bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed = nullptr,
+                  bool* ahead = nullptr) const;
     bool join() const { return local.join(keys); }
     std::optional<Certificate> recover() const;
 private:
