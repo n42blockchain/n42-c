@@ -789,7 +789,10 @@ int main(int argc, char** argv) {
                     return tc;
                 };
                 unsigned missed = 0, number = 0;
-                for (auto [kind, answer] : {std::pair{1, prepared}, std::pair{3, timeout(prepared)}, std::pair{3, timeout(decision)}}) {
+                for (auto [kind, answer] : {std::pair{1, prepared}, std::pair{3, timeout(prepared)}, std::pair{3, timeout(decision)}, std::pair{3, timeout(qc)}}) {
+                    // A TC over the PrepareQC of the missing block itself. The member can't decide it, but it can join the
+                    // views, take that lock and learn the decision there.
+                    const bool joins = answer == timeout(qc);
                     auto behind = local;
                     behind.directory = dir / ("behind-" + std::to_string(number++));
                     CHECK(fs::create_directory(behind.directory));
@@ -812,7 +815,7 @@ int main(int argc, char** argv) {
                         auto at = ProfileVoter(behind, g).recover();
                         std::cerr << "one block behind, answer kind=" << kind << " caught up=" << caught
                                   << " height=" << behind.height().value_or(0) << " of " << h.number << '\n';
-                        if (!caught || !at || at->block != h.hash) ++missed;
+                        if (!caught || !at || (at->block == h.hash) == joins) ++missed;
                     }
                     close(ends[0]);
                     close(ends[1]);

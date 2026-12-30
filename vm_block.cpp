@@ -2265,6 +2265,9 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     VotePhase phase;
     auto cert = verify_high(proof, phase);
     auto last = block_header(blocks.back());
+    // With a PrepareQC of the missing block itself nobody can prove its decision now. The member joins the views, where
+    // it takes this lock under the rules of every timeout, and a later block brings the CommitQC.
+    if (cert && phase == VotePhase::prepare && last && cert->block == last->hash && count == 1) return true;
     if (cert && phase == VotePhase::prepare) {
         // Peers that can't go on without this member have no newer decision. The block that they
         // prepared carries the CommitQC of its parent. It is read for that only, and not kept.
