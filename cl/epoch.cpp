@@ -2,6 +2,8 @@
 #include "operations.hpp"
 #include "../beacon.hpp"
 #include "../seal.hpp"
+#include "../eth_header.hpp"
+#include "../trie.hpp"
 #include <algorithm>
 #include <boost/endian/conversion.hpp>
 #include <cmath>
@@ -1079,6 +1081,53 @@ bool apply_block(const Schema& types, Value& state, const Value& signed_block, c
         !std::ranges::equal(root(types.at("BeaconState"), state), b[3].bytes)) return false;
     store.accept(pending, e.gloas ? 1 : e.slots);
     return true;
+}
+
+bool execution_hash_matches(const Schema& types, const Value& message) {
+    auto& e = message.children;
+    auto& p = e[0].children;
+    EthHeader h;
+    auto copy = [](auto& v, auto& field) { std::ranges::copy(v.bytes, field.begin()); };
+    copy(p[0], h.parent);
+    copy(p[1], h.maker);
+    copy(p[2], h.state_root);
+    copy(p[3], h.receipts_root);
+    copy(p[4], h.bloom);
+    copy(p[5], h.prev_randao);
+    h.number = get(p[6]);
+    h.limit = get(p[7]);
+    h.used = get(p[8]);
+    h.time = get(p[9]);
+    h.extra = p[10].bytes;
+    import_bits(h.fee, p[11].bytes.begin(), p[11].bytes.end(), 8, false);
+    h.ommers = keccak(list({}));
+    std::vector<Data> txs, withdrawals;
+    for (auto& tx : p[13].children) {
+        if (tx.bytes.empty()) return false;
+        txs.push_back(tx.bytes);
+    }
+    for (auto& w : p[14].children) {
+        Data fields;
+        for (auto& field : w.children)
+            append(fields, field.bytes.size() == 20 ? rlp(field.bytes) : rlp(get(field)));
+        withdrawals.push_back(list(fields));
+    }
+    h.tx_root = transaction_root(txs);
+    h.withdrawals_root = transaction_root(withdrawals);
+    h.blobs_used = get(p[15]);
+    h.excess_blobs = get(p[16]);
+    copy(e[4], h.beacon_root);
+    Data hashes;
+    auto& fields = types.at("ExecutionRequests").fields;
+    for (size_t i = 0; i < fields.size(); ++i) if (!e[1].children[i].children.empty()) {
+        Data request{static_cast<unsigned char>(i)};
+        append(request, encode(*fields[i], e[1].children[i]));
+        append(hashes, sha(request));
+    }
+    h.requests_hash = sha(hashes);
+    h.access_hash = keccak(p[17].bytes);
+    h.slot = get(p[18]);
+    return std::ranges::equal(keccak(write_eth_header(h, EthFork::Amsterdam)), p[12].bytes);
 }
 
 bool verify_envelope(const Schema& types, Value& state, const Value& signed_payload, const Engine& engine) {

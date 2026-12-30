@@ -71,9 +71,11 @@ byte for byte in 130 Electra-to-Fulu and Fulu-to-Gloas cases. Run
 `build/cl/cl_test /path/to/tests merkle_proof` to verify the eight Fulu
 commitment branches against their block body roots.
 
-Run `build/cl/cl_test /path/to/tests networking` for 424 of 1,114 cases.
+Run `build/cl/cl_test /path/to/tests networking` for 482 of 1,114 cases.
 Both presets have 128 custody groups and one column per group. The runner
 checks group selection, column indices and gossip decisions for proposer and attester
 slashings, voluntary exits, BLS address changes, sync committee messages,
-contributions, Gloas proposer preferences and payload attestations.
+contributions, Gloas proposer preferences, payload attestations and execution
+payload envelopes. The gossip check recomputes the Amsterdam execution block
+hash locally. It does not check data availability or execute transactions.
 It reports unsupported topics as not run.

@@ -156,7 +156,8 @@ bool networking(const Schema& types, const fs::path& dir) {
         Y cfg{&config.doc, yaml_document_get_root_node(&config.doc)};
         auto state = decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy"));
         bool payload = topic.text() == "payload_attestation_message";
-        if (payload || topic.text() == "proposer_preferences") {
+        bool envelope = topic.text() == "execution_payload";
+        if (envelope || payload || topic.text() == "proposer_preferences") {
             auto blocks = meta["blocks"].list();
             auto load = [&](Y b) {
                 return decode(types.at("SignedBeaconBlock"), unpack(dir / (b["block"].text() + ".ssz_snappy")));
@@ -169,14 +170,20 @@ bool networking(const Schema& types, const fs::path& dir) {
                     continue;
                 }
                 store.tick(store.genesis + get(block.children[0].children[0]) * store.duration);
-                if (!store.block(block, [](const Value&) { return true; })) return false;
+                auto engine = [](const Value&) { return true; };
+                if (!store.block(block, engine)) return false;
+                if (auto file = blocks[i]["payload"]) {
+                    auto signed_payload = decode(types.at("SignedExecutionPayloadEnvelope"), unpack(dir / (file.text() + ".ssz_snappy")));
+                    if (!store.envelope(signed_payload, engine)) return false;
+                }
             }
             for (auto msg : meta["messages"].list()) {
-                auto input = decode(types.at(payload ? "PayloadAttestationMessage" : "SignedProposerPreferences"), unpack(dir / (msg["message"].text() + ".ssz_snappy")));
-                auto now = msg["current_time_ms"].number();
-                store.tick(now / 1000);
+                auto name = envelope ? "SignedExecutionPayloadEnvelope" : payload ? "PayloadAttestationMessage" : "SignedProposerPreferences";
+                auto input = decode(types.at(name), unpack(dir / (msg["message"].text() + ".ssz_snappy")));
+                auto now = envelope ? 0 : msg["current_time_ms"].number();
+                if (!envelope) store.tick(now / 1000);
                 auto skew = cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number(), fork = cfg["GLOAS_FORK_EPOCH"].number();
-                auto verdict = payload ? store.payload_gossip(input, now, skew, fork) : store.preference(input, now, skew, fork);
+                auto verdict = envelope ? store.envelope_gossip(input) : payload ? store.payload_gossip(input, now, skew, fork) : store.preference(input, now, skew, fork);
                 auto result = verdict == Verdict::valid ? "valid" : verdict == Verdict::ignore ? "ignore" : "reject";
                 if (msg["expected"].text() != result) return false;
             }

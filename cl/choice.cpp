@@ -247,6 +247,29 @@ bool Choice::Entry::notify(const Value& data, const Value& ptc, const Value& vot
     return found;
 }
 
+Verdict Choice::envelope_gossip(const Value& input) {
+    auto& e = input.children[0].children;
+    auto& p = e[0].children;
+    auto id = hash(e[3]);
+    auto key = std::pair{id, get(e[2])};
+    if (seen_envelopes.contains(key)) return Verdict::ignore;
+    if (blocks_without_state.contains(id)) return Verdict::reject;
+    if (!blocks.contains(id) || get(p[18]) < finalized.epoch * slots) return Verdict::ignore;
+    auto& block = blocks.at(id);
+    auto limit = get(block.state.children[43].children[5]);
+    for (auto parent = block.parent; blocks.contains(parent.id); parent = blocks.at(parent.id).parent) {
+        if (parent.status != full) continue;
+        limit = get(blocks.at(parent.id).state.children[43].children[5]);
+        if (limit >= 1024) limit += limit / 1024 - 1;
+        break;
+    }
+    if (p[13].children.size() > limit / 4096 ||
+        !verify_envelope(types, block.state, input, [&](auto& m) { return execution_hash_matches(types, m); }))
+        return Verdict::reject;
+    seen_envelopes.insert(key);
+    return Verdict::valid;
+}
+
 Verdict Choice::payload_gossip(const Value& message, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch) {
     auto& data = message.children[1].children;
     auto at = get(data[1]), index = get(message.children[0]);

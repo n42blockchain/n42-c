@@ -48,6 +48,7 @@ struct Votes {
 };
 bool apply_block(const Schema&, Value&, const Value&, const Engine&, Votes&, bool upgraded = false,
                  const std::function<bool(const Value&)>& count_vote = {});
+bool execution_hash_matches(const Schema&, const Value&);
 bool verify_envelope(const Schema&, Value&, const Value&, const Engine&);
 void upgrade(const Schema&, Value&);
 }

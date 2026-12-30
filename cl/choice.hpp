@@ -40,6 +40,8 @@ struct Choice {
     std::map<std::pair<uint64_t, Hash>, Value> preferences;
     std::set<Hash> blocks_without_state;
     std::set<std::pair<uint64_t, uint64_t>> payload_voters;
+    std::set<std::pair<Hash, uint64_t>> seen_envelopes;
+    Verdict envelope_gossip(const Value&);
     Verdict payload_gossip(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch);
     Verdict preference(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch);
 
