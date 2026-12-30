@@ -45,6 +45,14 @@ static bool transition(const Schema& types, const fs::path& dir, bool minimal, b
         accepted = process_builder_deposit_request(types, state, input("BuilderDepositRequest", "builder_deposit_request"));
     else if (handler == "builder_exit_request")
         accepted = process_builder_exit_request(types, state, input("BuilderExitRequest", "builder_exit_request"));
+    else if (handler == "sync_aggregate")
+        accepted = process_sync_aggregate(types, state, input("SyncAggregate", "sync_aggregate"));
+    else if (handler == "payload_attestation")
+        accepted = process_payload_attestation(types, state, input("PayloadAttestation", "payload_attestation"));
+    else if (handler == "execution_payload_bid")
+        accepted = process_execution_payload_bid(types, state, input("SignedExecutionPayloadBid", "execution_payload_bid"));
+    else if (handler == "parent_execution_payload")
+        accepted = process_parent_execution_payload(types, state, input("BeaconBlock", "block"));
     else if (handler == "proposer_slashing")
         accepted = process_proposer_slashing(types, state, input("ProposerSlashing", "proposer_slashing"));
     else if (handler == "attester_slashing")
@@ -95,7 +103,7 @@ int main(int argc, char** argv) {
     bool epoch = runner == "epoch_processing";
     if (!ops && !epoch && runner != "ssz_static") return 1;
     int epochs[] = {158, 176, 143, 158};
-    int supported[] = {298, 317, 264, 281};
+    int supported[] = {323, 393, 291, 357};
     int totals[] = {373, 460, 337, 419};
     int expected[] = {7380, 9065, 300, 451};
     int i = 0;
@@ -109,8 +117,7 @@ int main(int argc, char** argv) {
             if (entry.path().filename() != (ops || epoch ? "pre.ssz_snappy" : "serialized.ssz_snappy")) continue;
             auto dir = entry.path().parent_path();
             auto handler = dir.parent_path().parent_path().filename();
-            if (ops && (handler == "attestation" || handler == "sync_aggregate" || handler == "payload_attestation" ||
-                        handler == "execution_payload_bid" || handler == "parent_execution_payload")) continue;
+            if (ops && handler == "attestation") continue;
             try {
                 if (ops || epoch ? transition(types, dir, minimal, epoch) : check(types, dir)) { ++passed; continue; }
             } catch (const std::exception& e) {

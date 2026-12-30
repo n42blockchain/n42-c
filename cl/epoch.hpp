@@ -12,4 +12,8 @@ bool process_withdrawals(const Schema&, Value&, const Value&);
 bool process_proposer_slashing(const Schema&, Value&, const Value&);
 bool process_attester_slashing(const Schema&, Value&, const Value&);
 bool process_execution_payload(const Schema&, Value&, const Value&, bool);
+bool process_sync_aggregate(const Schema&, Value&, const Value&);
+bool process_payload_attestation(const Schema&, Value&, const Value&);
+bool process_execution_payload_bid(const Schema&, Value&, const Value&);
+bool process_parent_execution_payload(const Schema&, Value&, const Value&);
 }

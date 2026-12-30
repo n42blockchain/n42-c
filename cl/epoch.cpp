@@ -1,4 +1,5 @@
 #include "epoch.hpp"
+#include "operations.hpp"
 #include "../beacon.hpp"
 #include "../seal.hpp"
 #include <algorithm>
@@ -138,13 +139,27 @@ struct Epoch {
         finalize(s[18], 3, 1);
     }
 
+    uint64_t builder_pending(size_t index) const {
+        uint64_t total = 0;
+        auto add = [&](const Value& w) { if (get(w.children[2]) == index) total += get(w.children[1]); };
+        for (auto& w : s[42].children) add(w);
+        for (auto& p : s[41].children) add(p.children[1]);
+        return total;
+    }
+
+    size_t blob_limit() const { return minimal || now < 412672 ? 9 : now < 419072 ? 15 : 21; }
+
+    static uint64_t base_reward(uint64_t total) {
+        auto divisor = uint64_t(std::sqrt(total));
+        if (divisor > total / divisor) --divisor;
+        return eth * 64 / divisor;
+    }
+
     void participation(bool scores) {
         if (!now) return;
         bool leak = prev > finalized + 4;
         auto total = balance(now);
-        auto divisor = uint64_t(std::sqrt(total));
-        if (divisor > total / divisor) --divisor;
-        auto base = eth * 64 / divisor;
+        auto base = base_reward(total);
         uint64_t participating[] = {balance(prev, 1), balance(prev, 2), balance(prev, 4)};
         constexpr unsigned weights[] = {14, 26, 14};
         for (size_t i = 0; i < validators.size(); ++i) {
@@ -270,7 +285,7 @@ struct Epoch {
         return true;
     }
 
-    bool verify_indices(const Indices& indices, const Value& data, const Value& signature) const {
+    bool verify_indices(const Indices& indices, const Hash& message, const Value& signature) const {
         if (indices.empty()) return false;
         blst_p1 sum{};
         for (auto i : indices) {
@@ -281,7 +296,6 @@ struct Epoch {
         }
         std::array<unsigned char, 48> key;
         blst_p1_compress(key.data(), &sum);
-        auto message = signing(root(types.at("AttestationData"), data), 1, get(data.children[4].children[0]));
         return verify_bls_signature(key, message, signature.bytes);
     }
 
@@ -517,10 +531,7 @@ bool process_builder_exit_request(const Schema& types, Value& state, const Value
     if (it == builders.end()) return true;
     auto& b = it->children;
     if (get(b[4]) >= e.finalized || get(b[5]) != UINT64_MAX || b[2].bytes != request.children[0].bytes) return true;
-    size_t index = it - builders.begin();
-    auto pending = [&](const Value& w) { return get(w.children[2]) == index && get(w.children[1]); };
-    for (auto& w : e.s[42].children) if (pending(w)) return true;
-    for (auto& p : e.s[41].children) if (pending(p.children[1])) return true;
+    if (e.builder_pending(it - builders.begin())) return true;
     put(b[5], e.now + (e.minimal ? 2 : 64));
     return true;
 }
@@ -642,7 +653,7 @@ bool process_attester_slashing(const Schema& types, Value& state, const Value& p
             if (i && index <= sets[k].back()) return false;
             sets[k].push_back(index);
         }
-        if (!e.verify_indices(sets[k], att[1], att[2])) return false;
+        if (!e.verify_indices(sets[k], e.signing(root(type, att[1]), 1, target(att[1])), att[2])) return false;
     }
     bool any = false;
     for (auto i : sets[0]) if (std::ranges::binary_search(sets[1], i) && e.slashable(i)) {
@@ -657,14 +668,121 @@ bool process_execution_payload(const Schema& types, Value& state, const Value& b
     auto& s = e.s;
     auto& p = body.children[9].children;
     auto& mixes = s[13].children;
-    size_t limit = e.minimal || e.now < 412672 ? 9 : e.now < 419072 ? 15 : 21;
     if (!engine_valid || p[0].bytes != s[24].children[12].bytes || p[5].bytes != mixes[e.now % mixes.size()].bytes ||
-        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > limit)
+        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > e.blob_limit())
         return false;
     auto& header = s[24].children;
     header = p;
     header[13] = bytes(root(types.at("Transactions"), p[13]));
     header[14] = bytes(root(types.at("Withdrawals"), p[14]));
+    return true;
+}
+
+static bool bit(const Value& bits, size_t i) { return bits.bytes.at(i/8) & (1 << (i%8)); }
+static bool infinity(const Value& sig) {
+    return sig.bytes[0] == 0xc0 && std::all_of(sig.bytes.begin()+1, sig.bytes.end(), [](auto b) { return !b; });
+}
+
+bool process_sync_aggregate(const Schema& types, Value& state, const Value& aggregate) {
+    Epoch e{types, state.children};
+    auto& s = e.s;
+    auto& keys = s[22].children[0].children;
+    auto& bits = aggregate.children[0];
+    auto& signature = aggregate.children[1];
+    Epoch::Indices committee, voters;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto it = by_key(e.validators, keys[i]);
+        if (it == e.validators.end()) return false;
+        committee.push_back(it - e.validators.begin());
+        if (bit(bits, i)) voters.push_back(committee.back());
+    }
+    auto previous = sub(get(s[2]), 1);
+    auto& block = s[5].children[previous % s[5].children.size()];
+    auto message = e.signing(root(types.at("Root"), block), 7, previous / e.slots);
+    if (voters.empty() ? !infinity(signature) : !e.verify_indices(voters, message, signature)) return false;
+    auto total = e.balance(e.now);
+    auto reward = e.base_reward(total) * (total / eth) * 2 / 64 / e.slots / keys.size();
+    auto proposer = get(s[37], get(s[2]) % e.slots);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto id = committee[i]; auto amount = get(s[12], id);
+        if (bit(bits, i)) {
+            put(s[12], amount + reward, id);
+            put(s[12], get(s[12], proposer) + reward / 7, proposer);
+        } else put(s[12], sub(amount, reward), id);
+    }
+    return true;
+}
+
+bool process_payload_attestation(const Schema& types, Value& state, const Value& att) {
+    Epoch e{types, state.children};
+    auto& data = att.children[1];
+    auto slot = get(data.children[1]);
+    if (data.children[0].bytes != e.s[4].children[2].bytes || !get(e.s[2]) || slot != get(e.s[2]) - 1) return false;
+    auto epoch = slot / e.slots;
+    if (epoch < get(e.s[3].children[2])) return false;
+    auto& ptc = e.s[45].children[(epoch == e.now ? e.slots : 0) + slot % e.slots];
+    Epoch::Indices voters;
+    for (size_t i = 0; i < ptc.bytes.size()/8; ++i)
+        if (bit(att.children[0], i)) voters.push_back(get(ptc, i));
+    auto message = e.signing(root(types.at("PayloadAttestationData"), data), 12, epoch);
+    return e.verify_indices(voters, message, att.children[2]);
+}
+
+bool process_execution_payload_bid(const Schema& types, Value& state, const Value& signed_bid) {
+    Epoch e{types, state.children};
+    auto& s = e.s;
+    auto& bid = signed_bid.children[0];
+    auto& signature = signed_bid.children[1];
+    auto& b = bid.children;
+    auto index = get(b[6]), slot = get(b[7]), value = get(b[8]);
+    if (!slot || slot != get(s[2]) || b[10].children.size() > e.blob_limit() ||
+        b[0].bytes != s[24].bytes || b[2].bytes == b[0].bytes ||
+        b[1].bytes != s[5].children[(slot - 1) % s[5].children.size()].bytes ||
+        b[3].bytes != s[13].children[e.now % s[13].children.size()].bytes) return false;
+    if (index == UINT64_MAX) {
+        if (value || !infinity(signature)) return false;
+    } else {
+        if (index >= s[38].children.size()) return false;
+        auto& builder = s[38].children[index].children;
+        auto balance = get(builder[3]), reserved = e.builder_pending(index);
+        if (get(builder[4]) >= e.finalized || get(builder[5]) != UINT64_MAX || builder[1].bytes[0] ||
+            balance < eth || balance - eth < reserved || balance - eth - reserved < value) return false;
+        auto message = e.signing(root(types.at("ExecutionPayloadBid"), bid), 11, e.now);
+        if (!verify_bls_signature(builder[0].bytes, message, signature.bytes)) return false;
+    }
+    if (value) {
+        Value withdrawal{{}, {b[4], b[8], b[6]}};
+        s[41].children[e.slots + slot % e.slots].children =
+            {number(0), withdrawal, number(get(s[37], slot % e.slots))};
+    }
+    s[43] = bid;
+    return true;
+}
+
+bool process_parent_execution_payload(const Schema& types, Value& state, const Value& block) {
+    Epoch e{types, state.children};
+    auto& s = e.s;
+    auto& body = block.children[4].children;
+    auto& bid = s[43].children;
+    auto& requests = body[12];
+    if (body[10].children[0].children[0].bytes != bid[2].bytes)
+        return std::ranges::all_of(requests.children, [](auto& list) { return list.children.empty(); });
+    if (!std::ranges::equal(root(types.at("ExecutionRequests"), requests), bid[11].bytes)) return false;
+    auto slot = get(s[4].children[0]), epoch = slot / e.slots;
+    if (epoch == e.now || epoch == e.prev) {
+        auto& payment = s[41].children[(epoch == e.now ? e.slots : 0) + slot % e.slots];
+        if (get(payment.children[1].children[1])) s[42].children.push_back(payment.children[1]);
+        auto& type = types.at("BuilderPendingPayment");
+        payment = decode(type, Data(type.fixed));
+    } else if (get(bid[8])) s[42].children.push_back({{}, {bid[4], bid[8], bid[6]}});
+    for (auto& d : requests.children[0].children) if (!process_deposit_request(types, state, d)) return false;
+    constexpr auto handlers = std::array{process_withdrawal_request, process_consolidation_request,
+                                         process_builder_deposit_request, process_builder_exit_request};
+    for (size_t i = 0; i < handlers.size(); ++i)
+        for (auto& r : requests.children[i+1].children) if (!handlers[i](types, state, r)) return false;
+    auto position = slot % s[5].children.size();
+    s[40].bytes[position/8] |= 1 << (position%8);
+    s[24] = bid[2];
     return true;
 }
 }
