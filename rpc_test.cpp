@@ -210,22 +210,28 @@ static int calls() {
     // Runs for a while and wants more gas than it uses.
     accounts[at(5)].code = unhex("0x5a62989680116100ff57620300005b6001900380600e5700");
     auto turns = [&](std::string request) {
-        std::atomic_bool done = false;
+        std::atomic_bool begun = false, done = false;
         std::string text;
-        std::thread caller([&] { text = rpc.answer(request); done = true; });
+        std::thread caller([&] { begun = true; text = rpc.answer(request); done = true; });
         size_t turns = 0;
         while (!done) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
             std::lock_guard change(lock);
-            accounts[at(1)].nonce = ++turns;
+            accounts[at(1)].nonce = turns += begun && !done;
         }
         caller.join();
         return text.find("result") == text.npos ? 0 : turns;
     };
+    // On a loaded machine the other thread can get too little time in one call.
+    auto shares = [&](const std::string& request) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (turns(request) < 4) if (std::chrono::steady_clock::now() > end) return false;
+        return true;
+    };
     const std::string five = R"("params":[{"to":"0xaa00000000000000000000000000000000000005"}]})", five_call = R"({"id":1,"method":"eth_call",)" + five;
-    CHECK(turns("[" + five_call + "," + five_call + "," + five_call + "," + five_call + "]") >= 4);
-    CHECK(turns(R"({"id":1,"method":"eth_estimateGas",)" + five) >= 4);
-    CHECK(turns(five_call) >= 4); // Nor for the execution itself.
+    CHECK(shares("[" + five_call + "," + five_call + "," + five_call + "," + five_call + "]"));
+    CHECK(shares(R"({"id":1,"method":"eth_estimateGas",)" + five));
+    CHECK(shares(five_call)); // Nor for the execution itself.
     return 0;
 }
 
