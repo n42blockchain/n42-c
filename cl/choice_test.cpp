@@ -1,5 +1,4 @@
 #include "choice.hpp"
-#include "operations.hpp"
 #include <algorithm>
 #include <boost/multiprecision/cpp_int.hpp>
 #include <filesystem>
@@ -263,50 +262,18 @@ bool networking(const Schema& types, const fs::path& dir) {
             }
             return true;
         }
-        bool slashing = topic.text() == "proposer_slashing";
-        bool attester = topic.text() == "attester_slashing";
-        bool exiting = topic.text() == "voluntary_exit";
-        auto& type = types.at(exiting ? "SignedVoluntaryExit" : attester ? "AttesterSlashing" : slashing ? "ProposerSlashing" : "SignedBLSToExecutionChange");
-        auto minimal = static_cast<unsigned char>(types.at("ProposerLookahead").limit == 16);
-        std::set<uint64_t> seen;
+        OperationGossip gossip;
+        auto kind = topic.text() == "proposer_slashing" ? OperationGossip::proposer :
+                    topic.text() == "attester_slashing" ? OperationGossip::attester :
+                    topic.text() == "voluntary_exit" ? OperationGossip::exiting : OperationGossip::address;
+        const char* names[]{"ProposerSlashing", "AttesterSlashing", "SignedVoluntaryExit", "SignedBLSToExecutionChange"};
         for (auto msg : meta["messages"].list()) {
-            auto input = decode(type, unpack(dir / (msg["message"].text() + ".ssz_snappy")));
-            auto& first = input.children[0].children;
-            std::set<uint64_t> indices;
-            auto future = [&](uint64_t epoch) {
-                auto now = msg["current_time_ms"].number() + cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number();
-                auto genesis = get(state.children[0]) * 1000;
-                auto duration = cfg["SLOT_DURATION_MS"].number() * (minimal ? 8 : 32);
-                return now < genesis || (now - genesis) / duration < epoch;
-            };
-            if (exiting) {
-                if (!future(get(first[0]))) indices.insert(get(first[1]));
-            } else if (attester) {
-                if (future(cfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"].number())) {
-                    std::set<uint64_t> left;
-                    for (size_t i = 0; i < first[0].bytes.size()/8; ++i) left.insert(get(first[0], i));
-                    auto& right = input.children[1].children[0];
-                    for (size_t i = 0; i < right.bytes.size()/8; ++i)
-                        if (left.contains(get(right, i))) indices.insert(get(right, i));
-                }
-            } else indices.insert(get(slashing ? first[0].children[1] : first[0]));
-            std::string_view result = "ignore";
-            if (!std::ranges::includes(seen, indices)) {
-                if (exiting) {
-                    auto verdict = validate_exit(types, state, input);
-                    if (verdict == Verdict::valid) result = "valid";
-                    if (verdict == Verdict::reject) result = "reject";
-                } else {
-                    auto copy = state;
-                    Votes votes;
-                    bool valid = attester ? process_attester_slashing(types, copy, input, votes) :
-                                 slashing ? process_proposer_slashing(types, copy, input) :
-                                            process_address_change(types, copy, input, {0, 0, 0, minimal});
-                    result = valid ? "valid" : "reject";
-                }
-                if (result == "valid") seen.merge(indices);
-            }
-            if (result != msg["expected"].text()) return false;
+            auto input = decode(types.at(names[kind]), unpack(dir / (msg["message"].text() + ".ssz_snappy")));
+            auto verdict = gossip.check(types, state, input, kind, msg["current_time_ms"] ? msg["current_time_ms"].number() : 0,
+                cfg["SLOT_DURATION_MS"].number(), cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number(),
+                cfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"].number());
+            auto result = verdict == Verdict::valid ? "valid" : verdict == Verdict::ignore ? "ignore" : "reject";
+            if (msg["expected"].text() != result) return false;
         }
         return true;
     }
@@ -331,9 +298,27 @@ bool choice_regressions(const fs::path& tests) {
         throw std::runtime_error("missing repeated committee seat");
     std::cout << "repeated committee seats passed\n";
 
+    auto types = schema(true, false);
+    // Both fixtures use validator zero. Only a repeat on the same topic is a duplicate.
+    OperationGossip gossip;
+    for (auto kind : {OperationGossip::exiting, OperationGossip::address}) {
+        bool exit = kind == OperationGossip::exiting;
+        std::string topic = exit ? "gossip_voluntary_exit" : "gossip_bls_to_execution_change";
+        auto dir = tests / "minimal/fulu/networking" / topic / "pyspec_tests" / (topic + "__valid");
+        Document doc(read(dir / "meta.yaml"));
+        Y meta{&doc.doc, yaml_document_get_root_node(&doc.doc)};
+        auto msg = meta["messages"].list().front();
+        auto state = decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy"));
+        auto input = decode(types.at(exit ? "SignedVoluntaryExit" : "SignedBLSToExecutionChange"),
+                            unpack(dir / (msg["message"].text() + ".ssz_snappy")));
+        for (auto expected : {Verdict::valid, Verdict::ignore})
+            if (gossip.check(types, state, input, kind, msg["current_time_ms"].number(), 6000, 500, UINT64_MAX) != expected)
+                return false;
+    }
+    std::cout << "independent operation topics passed\n";
+
     // Restart at slot 9 after an empty epoch boundary. The next signed
     // block votes for a root older than the checkpoint.
-    auto types = schema(true, false);
     auto dir = tests / "minimal/fulu/fork_choice/on_block/pyspec_tests/new_finalized_slot_is_justified_checkpoint_ancestor";
     Document doc(read(dir / "steps.yaml"));
     Y steps{&doc.doc, yaml_document_get_root_node(&doc.doc)};

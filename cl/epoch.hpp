@@ -22,7 +22,12 @@ struct SyncGossip {
     Verdict check(const Schema&, Value&, const Value&, bool aggregate, uint64_t subnet,
                   uint64_t time_ms, uint64_t slot_ms, uint64_t disparity);
 };
-Verdict validate_exit(const Schema&, Value&, const Value&);
+struct OperationGossip {
+    enum Kind { proposer, attester, exiting, address };
+    std::set<uint64_t> seen[4];
+    Verdict check(const Schema&, Value&, const Value&, Kind, uint64_t time_ms, uint64_t slot_ms,
+                  uint64_t disparity, uint64_t disable_slashings);
+};
 bool process_voluntary_exit(const Schema&, Value&, const Value&);
 bool process_withdrawal_request(const Schema&, Value&, const Value&);
 bool process_consolidation_request(const Schema&, Value&, const Value&);
