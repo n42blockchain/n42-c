@@ -247,6 +247,25 @@ bool Choice::Entry::notify(const Value& data, const Value& ptc, const Value& vot
     return found;
 }
 
+Verdict Choice::payload_gossip(const Value& message, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch) {
+    auto& data = message.children[1].children;
+    auto at = get(data[1]), index = get(message.children[0]);
+    if (at / slots < fork_epoch) return Verdict::reject;
+    if (payload_voters.contains({at, index}) || !current_slot(at, genesis * 1000, time_ms, duration * 1000, disparity))
+        return Verdict::ignore;
+    auto id = hash(data[0]);
+    if (blocks_without_state.contains(id)) return Verdict::reject;
+    if (!blocks.contains(id) || blocks.at(id).slot != at) return Verdict::ignore;
+    auto& state = blocks.at(id).state;
+    auto& ptc = state.children[45].children[slots + at % slots];
+    for (size_t i = 0; i < ptc.bytes.size()/8; ++i) if (get(ptc, i) == index) {
+        if (!verify_payload_vote(types, state, message)) return Verdict::reject;
+        payload_voters.emplace(at, index);
+        return Verdict::valid;
+    }
+    return Verdict::reject;
+}
+
 bool Choice::payload_vote(const Value& message) {
     auto& data = message.children[1];
     auto id = hash(data.children[0]);

@@ -14,6 +14,7 @@ uint64_t equivocating_balance(const Schema&, Value&, const Value&, const Votes&)
 // Mutate a working state only. Discard it on rejection or exception.
 bool process_epoch_step(const Schema&, Value&, std::string_view);
 enum class Verdict { valid, ignore, reject };
+bool current_slot(uint64_t slot, uint64_t genesis_ms, uint64_t time_ms, uint64_t slot_ms, uint64_t disparity);
 struct SyncGossip {
     std::set<std::tuple<bool, uint64_t, uint64_t, uint64_t>> seen;
     std::map<std::tuple<uint64_t, Data, uint64_t>, std::vector<Data>> contributions;

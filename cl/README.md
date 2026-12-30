@@ -71,8 +71,9 @@ byte for byte in 130 Electra-to-Fulu and Fulu-to-Gloas cases. Run
 `build/cl/cl_test /path/to/tests merkle_proof` to verify the eight Fulu
 commitment branches against their block body roots.
 
-Run `build/cl/cl_test /path/to/tests networking` for 396 of 1,114 cases.
+Run `build/cl/cl_test /path/to/tests networking` for 424 of 1,114 cases.
 Both presets have 128 custody groups and one column per group. The runner
 checks group selection, column indices and gossip decisions for proposer and attester
 slashings, voluntary exits, BLS address changes, sync committee messages,
-contributions and Gloas proposer preferences. It reports unsupported topics as not run.
+contributions, Gloas proposer preferences and payload attestations.
+It reports unsupported topics as not run.

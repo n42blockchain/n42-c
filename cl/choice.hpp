@@ -38,6 +38,9 @@ struct Choice {
     std::map<Checkpoint, Value> advanced;
     Votes votes;
     std::map<std::pair<uint64_t, Hash>, Value> preferences;
+    std::set<Hash> blocks_without_state;
+    std::set<std::pair<uint64_t, uint64_t>> payload_voters;
+    Verdict payload_gossip(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch);
     Verdict preference(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch);
 
     Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings,

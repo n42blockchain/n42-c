@@ -729,6 +729,11 @@ static bool infinity(const Value& sig) {
     return sig.bytes[0] == 0xc0 && std::all_of(sig.bytes.begin()+1, sig.bytes.end(), [](auto b) { return !b; });
 }
 
+bool current_slot(uint64_t slot, uint64_t genesis_ms, uint64_t time_ms, uint64_t slot_ms, uint64_t disparity) {
+    return time_ms + disparity >= genesis_ms && slot <= (time_ms + disparity - genesis_ms) / slot_ms &&
+           time_ms <= genesis_ms + (slot + 1) * slot_ms + disparity;
+}
+
 Verdict SyncGossip::check(const Schema& types, Value& state, const Value& input, bool aggregate,
                           uint64_t subnet, uint64_t time_ms, uint64_t slot_ms, uint64_t disparity) {
     Epoch e{types, state.children};
@@ -738,9 +743,7 @@ Verdict SyncGossip::check(const Schema& types, Value& state, const Value& input,
     if (aggregate) subnet = get(m[2]);
     auto id = std::tuple{aggregate, slot, index, subnet};
     auto genesis = get(e.s[0]) * 1000;
-    if (seen.contains(id) || time_ms + disparity < genesis ||
-        slot > (time_ms + disparity - genesis) / slot_ms ||
-        time_ms > genesis + (slot + 1) * slot_ms + disparity) return Verdict::ignore;
+    if (seen.contains(id) || !current_slot(slot, genesis, time_ms, slot_ms, disparity)) return Verdict::ignore;
     auto key = std::tuple{slot, m[1].bytes, subnet};
     if (aggregate) {
         auto it = contributions.find(key);
