@@ -32,14 +32,14 @@ static Choice::Checkpoint point(const Value& v) {
     return {get(v.children[0]), hash(v.children[1])};
 }
 
-Choice::Choice(const Schema& schema, Value state, const Value& block, uint64_t disable,
-               std::optional<uint64_t> checkpoint_epoch) : types(schema), disable_slashings(disable) {
+Choice::Choice(const Schema& schema, Value state, const Value& block, uint64_t disable)
+    : types(schema), disable_slashings(disable) {
     auto& b = block.children;
     if (root(types.at("BeaconState"), state) != hash(b[3])) throw std::invalid_argument("anchor state");
     genesis = get(state.children[0]);
     time = genesis + get(state.children[2]) * duration;
     anchor = root(types.at("BeaconBlock"), block);
-    justified = finalized = best_justified = best_finalized = {checkpoint_epoch.value_or(slot()/slots), anchor};
+    justified = finalized = best_justified = best_finalized = {slot()/slots, anchor};
     std::vector<int> unseen(gloas ? types.at("PayloadTimelinessCommittee").limit : 0, -1);
     blocks.emplace(anchor, Entry{std::move(state), {hash(b[2])}, get(b[0]), get(b[1]), justified.epoch,
                              true, false, unseen, unseen});
