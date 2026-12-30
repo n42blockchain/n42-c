@@ -292,7 +292,8 @@ bool networking(const Schema& types, const fs::path& dir) {
 }
 
 bool choice_regressions(const fs::path& tests) {
-    for (std::string name : {"data_column_sidecar", "execution_payload_envelope"}) {
+    Value envelope;
+    for (std::string name : {"execution_payload_envelope", "data_column_sidecar"}) {
         bool payload = name == "execution_payload_envelope";
         for (bool gloas : {false, true}) {
             if (payload && !gloas) continue;
@@ -330,11 +331,31 @@ bool choice_regressions(const fs::path& tests) {
                 if (!matches_envelope(types, id, block, input)) return false;
                 id[0] ^= 1;
                 if (matches_envelope(types, id, block, input)) return false;
+                envelope = std::move(input);
             } else {
                 auto bid = gloas ? &block.children[4].children[10].children[0] : nullptr;
                 auto index = get(input.children[0]);
                 if (verify_columns(types, id, {&input, 1}, bid, {index, index + 1}) != Verdict::ignore ||
                     verify_columns(types, id, {&input, 1}, bid, {index}) != Verdict::valid) return false;
+                if (gloas) {
+                    // Bind the envelope fixture to the column fixture's self-built bid.
+                    auto& msg = envelope.children[0].children;
+                    msg[0].children[7] = bid->children[5];
+                    msg[0].children[12] = bid->children[2];
+                    msg[3].bytes.assign(id.begin(), id.end());
+                    // Minimal preset proposer 14 signs the modified message (domain 11).
+                    envelope.children[1].bytes = unhex("0xad27b417727e650dce28dd29983dd9d6225841275ef8d878d21a2def5f4f6e2c"
+                        "562f535bf12d3c77845b10e25d0ae8e80623a348660dc0a3b74151b6c210df7b"
+                        "de16f980846b721727d03b41da9abb07dcf1fc2aa3fabbdca11bfd57cc21bf97");
+                    int calls = 0;
+                    auto engine = [&](const Value&) { ++calls; return true; };
+                    if (verify_columns(types, id, {}, bid, store.samples) != Verdict::ignore ||
+                        store.envelope(envelope, engine) || calls || store.blocks.at(id).verified ||
+                        store.payload_validity.contains(id) || store.builder_exits.contains(id)) return false;
+                    if (!store.envelope(envelope, engine, {&input, 1}) || calls != 1 || !store.blocks.at(id).verified)
+                        return false;
+                    std::cout << "late envelope column passed\n";
+                }
                 input.children[1].children[0].bytes[0] ^= 1;
                 if (verify_columns(types, id, {&input, 1}, bid, {index}) != Verdict::reject) return false;
             }

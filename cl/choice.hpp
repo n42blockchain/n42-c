@@ -78,6 +78,8 @@ struct Choice {
     Data anchor_status(uint64_t now) const;
     bool compatible(Bytes local, Bytes remote) const;
     void tick(uint64_t seconds);
+    // Neither block nor envelope distinguishes pending from invalid. Live importers must
+    // use verify_columns: keep and retry on ignore, drop the peer on reject.
     bool block(const Value&, const Engine&, std::span<const Value> columns = {});
     enum class PayloadStatus { syncing, valid, invalid };
     bool sync_block(const Value&, PayloadStatus, std::optional<Hash> latest_valid);

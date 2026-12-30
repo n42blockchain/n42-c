@@ -9,7 +9,8 @@ using namespace n42::cl;
 
 int main(int argc, char** argv) try {
     if (argc < 6 || argc > 8) throw std::invalid_argument(
-        "usage: cl_follower minimal|mainnet fulu|gloas 0xBLOCK_ROOT state.ssz block.ssz [MULTIADDR [0xNODE_ID]]");
+        "usage: cl_follower minimal|mainnet fulu|gloas 0xBLOCK_ROOT state.ssz block.ssz [MULTIADDR [0xNODE_ID]]\n"
+        "The default random node ID is for sampling only. Advertised custody is fixed at 4 groups. No columns are served.");
     std::string_view preset = argv[1], fork = argv[2];
     if (preset != "minimal" && preset != "mainnet") throw std::invalid_argument("unknown preset");
     if (fork != "fulu" && fork != "gloas") throw std::invalid_argument("unknown fork");

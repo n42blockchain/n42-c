@@ -439,6 +439,7 @@ bool Choice::envelope(const Value& signed_payload, const Engine& engine, std::sp
     if (!gloas || !blocks.contains(id)) return false;
     auto& state = blocks.at(id).state;
     auto& bid = state.children[43];
+    // Only test vectors may leave samples empty to skip the availability check.
     if (!samples.empty() && !bid.children[10].children.empty() &&
         verify_columns(types, id, columns, &bid, samples) != Verdict::valid) return false;
     if (!verify_envelope(types, state, signed_payload, engine)) return false;
