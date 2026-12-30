@@ -180,7 +180,7 @@ bool Choice::block(const Value& signed_block, const Engine& engine, std::span<co
     std::move(saved.begin(), saved.end(), s.begin()+17);
     std::vector<int> unseen(previous.presence.size(), -1);
     blocks.emplace(id, Entry{std::move(state), parent, at, get(b[1]), pulled.epoch,
-                             slot() == at && elapsed * 4 < duration * 3, false, unseen, unseen});
+                             slot() == at && elapsed * 4 < duration * 3, false, unseen, unseen, slot() != at || elapsed * 4 >= duration});
     votes.accept(changes, gloas ? 1 : slots);
     if (gloas) for (auto& a : body[11].children) {
         auto& data = a.children[1];
@@ -228,6 +228,9 @@ bool Choice::slashing(const Value& proof) {
 bool Choice::envelope(const Value& signed_payload, const Engine& engine) {
     auto id = hash(signed_payload.children[0].children[3]);
     if (!blocks.contains(id) || !verify_envelope(types, blocks.at(id).state, signed_payload, engine)) return false;
+    auto& e = signed_payload.children[0].children;
+    payload_gas_limits[hash(e[0].children[12])] = get(e[0].children[7]);
+    builder_exits[id] = e[1].children[4];
     blocks.at(id).verified = true; // Envelope only, data availability not checked.
     return true;
 }
@@ -245,6 +248,60 @@ bool Choice::Entry::notify(const Value& data, const Value& ptc, const Value& vot
         found = true;
     }
     return found;
+}
+
+Verdict Choice::bid_gossip(const Value& input, uint64_t now, uint64_t skew, uint64_t due) {
+    auto& b = input.children[0].children;
+    auto at = get(b[7]), value = get(b[8]), builder = get(b[6]), epoch = at / slots;
+    auto parent = hash(b[1]), payload = hash(b[0]);
+    auto key = std::tuple{at, payload, parent};
+    auto seen = bids.find(key);
+    if (seen != bids.end() && value <= seen->second.best) return Verdict::ignore;
+    auto current = [&](uint64_t s) { return current_slot(s, genesis * 1000, now, duration * 1000, skew); };
+    if (!at || (!current(at) && !current(at - 1)) || now < (genesis + (at - 1) * duration) * 1000 + due)
+        return Verdict::ignore;
+    if (get(b[9]) || b[2].bytes == b[0].bytes || b[10].children.size() > blob_limit(slots == 8, epoch))
+        return Verdict::reject;
+    if (!blocks.contains(parent))
+        return blocks_without_state.contains(parent) && at <= blocks_without_state.at(parent) ? Verdict::reject : Verdict::ignore;
+    auto& block = blocks.at(parent);
+    if (at <= block.slot) return Verdict::reject;
+    if (epoch > block.slot / slots + 1) return Verdict::ignore;
+    auto dependent = ancestor({parent}, epoch > 1 ? (epoch - 1) * slots - 1 : 0);
+    auto pref = preferences.find({at, dependent.id});
+    if (pref == preferences.end() || !payload_gas_limits.contains(payload)) return Verdict::ignore;
+    auto& prefs = pref->second.children;
+    auto limit = payload_gas_limits.at(payload);
+    auto step = std::max<uint64_t>(1, limit / 1024) - 1;
+    if (b[4].bytes != prefs[3].bytes || get(b[5]) != std::clamp(get(prefs[4]), limit - step, limit + step))
+        return Verdict::ignore;
+
+    auto tip = head();
+    auto& h = blocks.at(tip.id);
+    auto& bid = h.state.children[43].children;
+    if (parent == h.parent.id && b[0].bytes == bid[0].bytes) {
+        if (h.slot + 1 != at || (!h.late && std::ranges::none_of(blocks, [&](auto& item) {
+            return item.first != tip.id && item.second.slot == h.slot && item.second.proposer == h.proposer;
+        }))) return Verdict::ignore;
+    } else {
+        auto negative = [](auto& votes) { return size_t(std::ranges::count(votes, 0)) > votes.size()/2; };
+        bool use_full = tip.status == full && (h.slot + 1 != at || (!negative(h.presence) && !negative(h.availability)));
+        if (parent != tip.id || b[0].bytes != bid[use_full ? 2 : 0].bytes) return Verdict::ignore;
+    }
+    auto& mixes = block.state.children[13].children;
+    if (b[3].bytes != mixes[block.slot / slots % mixes.size()].bytes) return Verdict::reject;
+    auto state = block.state;
+    if (!advance_slots(types, state, at - block.slot)) return Verdict::reject;
+    auto count = seen != bids.end() && seen->second.counts.contains(builder) ? seen->second.counts.at(builder) : 0;
+    bool extends = b[0].bytes == state.children[43].children[2].bytes;
+    if (extends && !block.verified) return Verdict::ignore;
+    auto verdict = validate_builder_bid(types, state, input, count, extends ? &builder_exits.at(parent) : nullptr);
+    if (verdict == Verdict::valid) {
+        auto& accepted = bids[key];
+        accepted.best = value;
+        ++accepted.counts[builder];
+    }
+    return verdict;
 }
 
 Verdict Choice::envelope_gossip(const Value& input) {
@@ -333,7 +390,7 @@ Choice::Node Choice::head(std::map<Node, uint64_t>* leaves) {
         if (gloas && parent.slot + 1 == b.slot &&
             scores[{b.parent.id}] + equivocating_balance(types, parent.state, state, votes) < committee * 20 / 100) {
             for (auto& [id, other] : blocks)
-                if (id != b.parent.id && other.timely && other.slot == parent.slot &&
+                if (id != b.parent.id && other.ptc_timely && other.slot == parent.slot &&
                     other.proposer == parent.proposer) apply = false;
         }
         if (apply) support({boost}, committee * 40 / 100);

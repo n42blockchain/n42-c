@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
             if (runner == "networking") {
                 auto topic = dir.parent_path().parent_path().filename().string();
                 static const std::set<std::string_view> supported{
-                    "attester_slashing", "proposer_slashing", "execution_payload_envelope",
+                    "attester_slashing", "proposer_slashing", "execution_payload_bid", "execution_payload_envelope",
                     "payload_attestation_message", "proposer_preferences", "voluntary_exit",
                     "bls_to_execution_change", "sync_committee_message", "sync_committee_contribution_and_proof"};
                 if (topic.starts_with("gossip_") && !supported.contains(std::string_view(topic).substr(7))) continue;
@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
         int left = total - passed - failed;
         std::cout << preset << '/' << fork << " " << runner << " passed=" << passed
                   << " failed=" << failed << " not_run=" << left << std::endl;
-        ok &= !failed && (runner == "networking" ? passed == (minimal ? 86 : 85) + (gloas ? 70 : 0) : !left);
+        ok &= !failed && (runner == "networking" ? passed == (minimal ? 86 : 85) + (gloas ? 119 : 0) : !left);
     }
     return !ok;
 }

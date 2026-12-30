@@ -34,6 +34,8 @@ using Engine = std::function<bool(const Value&)>;
 bool process_execution_payload(const Schema&, Value&, const Value&, const Engine&);
 bool process_sync_aggregate(const Schema&, Value&, const Value&);
 bool process_payload_attestation(const Schema&, Value&, const Value&);
+size_t blob_limit(bool minimal, uint64_t epoch);
+Verdict validate_builder_bid(const Schema&, Value&, const Value&, uint64_t count, const Value* exits);
 bool process_execution_payload_bid(const Schema&, Value&, const Value&);
 bool process_parent_execution_payload(const Schema&, Value&, const Value&);
 bool process_attestation(const Schema&, Value&, const Value&, uint64_t, Votes*);

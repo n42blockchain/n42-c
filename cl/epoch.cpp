@@ -150,8 +150,6 @@ struct Epoch {
         return total;
     }
 
-    size_t blob_limit() const { return minimal || now < 412672 ? 9 : now < 419072 ? 15 : 21; }
-
     static uint64_t base_reward(uint64_t total) {
         auto divisor = uint64_t(std::sqrt(total));
         if (divisor > total / divisor) --divisor;
@@ -716,7 +714,7 @@ bool process_execution_payload(const Schema& types, Value& state, const Value& b
     auto& p = body.children[9].children;
     auto& mixes = s[13].children;
     if (p[0].bytes != s[24].children[12].bytes || p[5].bytes != mixes[e.now % mixes.size()].bytes ||
-        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > e.blob_limit() ||
+        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > blob_limit(e.minimal, e.now) ||
         !engine(body))
         return false;
     auto& header = s[24].children;
@@ -825,6 +823,26 @@ bool process_payload_attestation(const Schema& types, Value& state, const Value&
     return e.verify_indices(voters, message, att.children[2]);
 }
 
+size_t blob_limit(bool minimal, uint64_t epoch) {
+    return minimal || epoch < 412672 ? 9 : epoch < 419072 ? 15 : 21;
+}
+
+Verdict validate_builder_bid(const Schema& types, Value& state, const Value& signed_bid, uint64_t count, const Value* exits) {
+    Epoch e{types, state.children};
+    auto& bid = signed_bid.children[0];
+    auto index = get(bid.children[6]);
+    if (index >= e.s[38].children.size()) return Verdict::reject;
+    auto& builder = e.s[38].children[index].children;
+    if (get(builder[4]) >= e.finalized || get(builder[5]) != UINT64_MAX || builder[1].bytes[0]) return Verdict::reject;
+    auto balance = sub(get(builder[3]), e.builder_pending(index));
+    if (count >= balance / eth || get(bid.children[8]) > balance - eth) return Verdict::ignore;
+    if (exits) for (auto& request : exits->children)
+        if (request.children[1].bytes == builder[0].bytes && request.children[0].bytes == builder[2].bytes)
+            return Verdict::ignore;
+    auto message = e.signing(root(types.at("ExecutionPayloadBid"), bid), 11, e.now);
+    return verify_bls_signature(builder[0].bytes, message, signed_bid.children[1].bytes) ? Verdict::valid : Verdict::reject;
+}
+
 bool process_execution_payload_bid(const Schema& types, Value& state, const Value& signed_bid) {
     Epoch e{types, state.children};
     auto& s = e.s;
@@ -832,21 +850,13 @@ bool process_execution_payload_bid(const Schema& types, Value& state, const Valu
     auto& signature = signed_bid.children[1];
     auto& b = bid.children;
     auto index = get(b[6]), slot = get(b[7]), value = get(b[8]);
-    if (!slot || slot != get(s[2]) || b[10].children.size() > e.blob_limit() ||
+    if (!slot || slot != get(s[2]) || b[10].children.size() > blob_limit(e.minimal, e.now) ||
         b[0].bytes != s[24].bytes || b[2].bytes == b[0].bytes ||
         b[1].bytes != s[5].children[(slot - 1) % s[5].children.size()].bytes ||
         b[3].bytes != s[13].children[e.now % s[13].children.size()].bytes) return false;
     if (index == UINT64_MAX) {
         if (value || !infinity(signature)) return false;
-    } else {
-        if (index >= s[38].children.size()) return false;
-        auto& builder = s[38].children[index].children;
-        auto balance = get(builder[3]), reserved = e.builder_pending(index);
-        if (get(builder[4]) >= e.finalized || get(builder[5]) != UINT64_MAX || builder[1].bytes[0] ||
-            balance < eth || balance - eth < reserved || balance - eth - reserved < value) return false;
-        auto message = e.signing(root(types.at("ExecutionPayloadBid"), bid), 11, e.now);
-        if (!verify_bls_signature(builder[0].bytes, message, signature.bytes)) return false;
-    }
+    } else if (validate_builder_bid(types, state, signed_bid, 0, nullptr) != Verdict::valid) return false;
     if (value) {
         Value withdrawal{{}, {b[4], b[8], b[6]}};
         s[41].children[e.slots + slot % e.slots].children =

@@ -22,8 +22,9 @@ struct Choice {
         Value state;
         Node parent;
         uint64_t slot, proposer, pulled;
-        bool timely, verified{};
+        bool ptc_timely, verified{};
         std::vector<int> presence, availability;
+        bool late{};
         bool notify(const Value& data, const Value& ptc, const Value& voters, bool aggregate);
     };
 
@@ -38,7 +39,15 @@ struct Choice {
     std::map<Checkpoint, Value> advanced;
     Votes votes;
     std::map<std::pair<uint64_t, Hash>, Value> preferences;
-    std::set<Hash> blocks_without_state;
+    std::map<Hash, uint64_t> blocks_without_state;
+    std::map<Hash, uint64_t> payload_gas_limits;
+    std::map<Hash, Value> builder_exits;
+    struct Bids {
+        uint64_t best{};
+        std::map<uint64_t, uint64_t> counts;
+    };
+    std::map<std::tuple<uint64_t, Hash, Hash>, Bids> bids;
+    Verdict bid_gossip(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t due_ms);
     std::set<std::pair<uint64_t, uint64_t>> payload_voters;
     std::set<std::pair<Hash, uint64_t>> seen_envelopes;
     Verdict envelope_gossip(const Value&);
