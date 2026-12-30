@@ -427,9 +427,15 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     if (slot->mesh) {
         if ((flags & fin) || (gossip_in && gossip_in != stream)) return drop("gossip-stream");
         gossip_in = stream;
-        if (incoming.size() + bytes.size() > 2 << 20) return drop("gossip-buffer-full");
+        if (incoming.size() + bytes.size() > (eth_consensus ? 13 : 2) << 20) return drop("gossip-buffer-full");
         append(incoming, bytes);
         if (!scan_controls()) return drop("gossip-control");
+        if (on_consensus_gossip) {
+            bool incomplete = false;
+            read_publication(incomplete);
+            if (!incomplete) return drop("gossip-message");
+            fields = 0;
+        }
     }
     if (slot->mesh || slot->push) {
         slot->consumed += bytes.size();
@@ -1051,7 +1057,7 @@ bool PeerSocket::scan_controls() {
             }
             byte = incoming[pos++];
             return true;
-        }, 1 << 20);
+        }, (on_consensus_gossip ? 12 : 1) << 20);
         if (!n) return partial;
         if (pos + n > incoming.size()) break;
         Bytes rpc = Bytes(incoming).subspan(pos, n);
@@ -1123,8 +1129,8 @@ bool PeerSocket::send_gossip(Bytes rpc) {
     return PeerStream(*this, gossip_out).write(frame);
 }
 
-bool PeerSocket::subscribe(uint32_t stream, bool enable_transactions) {
-    if (!gossip_genesis || gossip_out || !(stream & 1)) return false;
+bool PeerSocket::subscribe(uint32_t stream, bool enable_transactions, std::span<const std::string> topics) {
+    if ((!gossip_genesis && topics.empty()) || gossip_out || !(stream & 1)) return false;
     PeerStream opened(*this, stream);
     if (!opened.negotiate("/meshsub/1.2.0")) return false;
     // On macOS MSG_DONTWAIT alone can still wait for SO_SNDTIMEO on a short write.
@@ -1133,7 +1139,18 @@ bool PeerSocket::subscribe(uint32_t stream, bool enable_transactions) {
     transactions = enable_transactions;
     gossip_out = stream;
     gossip_writer().credit = opened.credit; // With what the peer granted when it took the stream.
-    return graft(true, Clock::now());
+    if (topics.empty()) return graft(true, Clock::now());
+    Data rpc, control;
+    for (auto& name : topics) {
+        Bytes topic{reinterpret_cast<const unsigned char*>(name.data()), name.size()};
+        Data sub{8, 1}, join;
+        put_field(sub, 18, topic);
+        put_field(rpc, 10, sub);
+        put_field(join, 10, topic);
+        put_field(control, 26, join);
+    }
+    put_field(rpc, 26, control);
+    return send_gossip(rpc);
 }
 
 bool PeerSocket::graft(bool subscribe, Clock::time_point now) {
@@ -1491,7 +1508,7 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
             auto n = read_length([&](unsigned char& byte) {
                 byte = incoming[cursor++];
                 return true;
-            }, 1 << 20);
+            }, (on_consensus_gossip ? 12 : 1) << 20);
             rpc_end = cursor + n;
         }
         ++fields;
@@ -1507,6 +1524,11 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
             if (tag == 18 && packet.empty()) packet = value;
             else if (tag == 34 && topic.empty()) topic = value;
             else return {}; // No author, sequence number, signature or key.
+        }
+        if (on_consensus_gossip) {
+            if (topic.empty() || packet.empty()) return {};
+            on_consensus_gossip({reinterpret_cast<const char*>(topic.data()), topic.size()}, packet);
+            continue;
         }
         if (transactions && std::ranges::equal(topic, tx_topic)) {
             fields = 0;

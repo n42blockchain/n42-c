@@ -82,7 +82,7 @@ static void fetch_data(n42::PeerSocket& peer, uint32_t& stream, const Choice& st
               << (verdict == Verdict::ignore ? " pending" : " verified") << '\n';
 }
 
-static void dial(std::string_view addr, const Choice& store) {
+static void dial(std::string_view addr, Choice& store) {
     using namespace boost::asio;
     auto take = [&](std::string_view prefix) {
         if (!addr.starts_with(prefix)) throw std::invalid_argument("expected /ip4/IP/tcp/PORT/p2p/ID");
@@ -128,8 +128,18 @@ static void dial(std::string_view addr, const Choice& store) {
     check(remote);
     std::cout << "remote head=" << load_little_u64(remote.data() + 76)
               << " finalized=" << load_little_u64(remote.data() + 36) << '\n';
-    auto pong = n42::PeerStream(peer, 5).request(ping, Data(8), 8);
-    auto meta = n42::PeerStream(peer, 7).request(metadata, {}, 25);
+    std::array<unsigned char, 4> digest;
+    std::copy_n(local.begin(), digest.size(), digest.begin());
+    Gossip gossip(store, digest);
+    peer.on_consensus_gossip = [&](std::string_view topic, Bytes packet) {
+        using namespace std::chrono;
+        auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        if (gossip.check(topic, packet, now) == Verdict::valid) std::cout << "accepted " << topic << '\n';
+    };
+    if (!peer.subscribe(5, false, gossip.topics)) throw std::runtime_error("meshsub negotiation failed");
+    std::cout << "subscribed topics=" << gossip.topics.size() << '\n';
+    auto pong = n42::PeerStream(peer, 7).request(ping, Data(8), 8);
+    auto meta = n42::PeerStream(peer, 9).request(metadata, {}, 25);
     auto custody = load_little_u64(meta.data() + 17);
     if (custody < 4 || custody > custody_group_count || (meta[16] & 0xf0)) throw std::runtime_error("invalid metadata");
     std::cout << "pong=" << load_little_u64(pong.data()) << " custody=" << custody << '\n';
@@ -142,7 +152,7 @@ static void dial(std::string_view addr, const Choice& store) {
     store_little_u64(range.data(), start);
     store_little_u64(range.data() + 8, count);
     range[16] = 1;
-    n42::PeerStream blocks(peer, 9);
+    n42::PeerStream blocks(peer, 11);
     blocks.request("/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy", range, 0);
     auto id = store.anchor;
     std::array<unsigned char, 4> context;
@@ -163,7 +173,7 @@ static void dial(std::string_view addr, const Choice& store) {
     if (!received || (start == store.slot() && id != store.anchor) ||
         (head == at && !std::ranges::equal(Bytes(remote).subspan(44, 32), id)))
         throw std::runtime_error("missing or conflicting block");
-    uint32_t stream = 11;
+    uint32_t stream = 13;
     targets[at] = id;
     for (auto& [slot, block_root] : targets) fetch_data(peer, stream, store, slot, block_root);
     std::cout << "blocks checked by range count=" << received << " last=" << at << '\n';

@@ -143,7 +143,8 @@ public:
     std::function<std::optional<uint64_t>()> committed_height;
     explicit PeerSocket(int socket) : fd(socket) {}
     PeerSocket(int socket, const codec::Hash& genesis);
-    bool subscribe(uint32_t stream, bool enable_transactions = false);
+    std::function<void(std::string_view, codec::Bytes)> on_consensus_gossip;
+    bool subscribe(uint32_t stream, bool enable_transactions = false, std::span<const std::string> topics = {});
     // Runs while no message waits and a peer has transactions left, until it returns false. Set on the first socket.
     std::function<bool()> background;
     std::function<void()> local_transactions;

@@ -749,6 +749,24 @@ static int transfer_budget() {
 int main() {
     {
         Link link;
+        const std::string topic = "/eth2/01020304/beacon_block/ssz_snappy";
+        Data payload(70000, 7);
+        auto wire = publication(topic, payload);
+        int delivered = 0;
+        link.node->on_consensus_gossip = [&](std::string_view name, Bytes packet) {
+            if (name == topic && std::ranges::equal(packet, payload)) ++delivered;
+        };
+        auto sent = background([&] {
+            return link.remote->send_all(frame(2, 0, Bytes(wire).first(2))) &&
+                   link.remote->send_all(frame(2, 0, Bytes(wire).subspan(2))) &&
+                   link.remote->send_all(frame(3, 4, Data{1}));
+        });
+        const Link::End end{link};
+        unsigned char byte;
+        CHECK(PeerStream(*link.node, 3).read({&byte, 1}) && sent.get() && byte == 1 && delivered == 1);
+    }
+    {
+        Link link;
         Data wire{0, 1, 2, 3, 4};
         chunk(wire, Data{7});
         add(wire, Data{0, 5, 6, 7, 8});
