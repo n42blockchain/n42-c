@@ -72,6 +72,8 @@ struct Choice {
     uint64_t slot() const { return (time - genesis) / duration; }
     void tick(uint64_t seconds);
     bool block(const Value&, const Engine&, std::span<const Value> columns = {});
+    enum class PayloadStatus { syncing, valid, invalid };
+    bool sync_block(const Value&, PayloadStatus, std::optional<Hash> latest_valid);
     bool envelope(const Value&, const Engine&);
     bool attestation(const Value&);
     bool slashing(const Value&);

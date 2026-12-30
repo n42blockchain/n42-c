@@ -291,6 +291,46 @@ bool Choice::block(const Value& signed_block, const Engine& engine, std::span<co
     return true;
 }
 
+bool Choice::sync_block(const Value& signed_block, PayloadStatus status, std::optional<Hash> latest_valid) {
+    auto& message = signed_block.children[0];
+    auto id = root(types.at("BeaconBlock"), message);
+    auto parent = hash(message.children[2]);
+    if (gloas || !blocks.contains(parent) || (payload_validity.contains(parent) && !payload_validity.at(parent)))
+        return false;
+    auto mark_valid = [&](Hash n) {
+        for (; n != anchor && !payload_validity.contains(n); n = blocks.at(n).parent.id)
+            payload_validity[n] = true;
+    };
+    if (status != PayloadStatus::invalid) {
+        if (payload_validity.contains(id) && !payload_validity.at(id)) return false;
+        if (!block(signed_block, [](const Value&) { return true; })) return false;
+        if (status == PayloadStatus::valid) mark_valid(id);
+        return true;
+    }
+
+    // Invalidate the branch starting just after the last valid execution hash.
+    payload_validity[id] = false;
+    if (!latest_valid) return false;
+    auto first = id;
+    for (auto n = parent; ; n = blocks.at(n).parent.id) {
+        auto& entry = blocks.at(n);
+        if (hash(entry.state.children[24].children[12]) == *latest_valid) {
+            mark_valid(n);
+            break;
+        }
+        if (n == anchor || payload_validity.contains(n)) return false;
+        first = n;
+    }
+    if (first != id) {
+        auto at = blocks.at(first).slot;
+        for (auto& [root, entry] : blocks) if (entry.slot >= at && ancestor({root}, at).id == first) {
+            payload_validity[root] = false;
+            if (boost == root) boost = {};
+        }
+    }
+    return false;
+}
+
 bool Choice::valid_vote(const Value& att) const {
     auto& d = att.children[1].children;
     auto target = point(d[4]);
@@ -546,7 +586,7 @@ Choice::Node Choice::head(std::map<Node, uint64_t>* leaves) {
         total += balance;
         if (!votes.latest.contains(i) || votes.equivocating.contains(i)) continue;
         auto& msg = votes.latest.at(i);
-        if (!blocks.contains(msg.root)) continue;
+        if (!blocks.contains(msg.root) || (payload_validity.contains(msg.root) && !payload_validity.at(msg.root))) continue;
         Node n{msg.root};
         if (gloas && blocks.at(msg.root).slot < msg.slot) n.status = msg.payload ? full : empty;
         support(n, balance);
@@ -586,6 +626,7 @@ Choice::Node Choice::head(std::map<Node, uint64_t>* leaves) {
         }
     }
     auto viable = [&](auto& self, Node n) -> bool {
+        if (payload_validity.contains(n.id) && !payload_validity.at(n.id)) return false;
         auto& list = children[n];
         if (!list.empty()) {
             std::erase_if(list, [&](Node c) { return !self(self, c); });

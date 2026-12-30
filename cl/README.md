@@ -80,3 +80,7 @@ contributions, Gloas proposer preferences, payload attestations, execution
 payload bids and envelopes, and full and partial data columns. The runner
 checks KZG cell proofs and recomputes the Amsterdam execution block hash
 locally. It does not retrieve sampled columns from peers or execute transactions.
+
+Run `build/cl/cl_test /path/to/tests sync` for the two Fulu optimistic sync
+cases. The runner replays the supplied execution responses and checks the
+head after a previously optimistic branch is invalidated.

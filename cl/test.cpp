@@ -227,14 +227,15 @@ int main(int argc, char** argv) {
         {"ssz_static", {7380, 9065, 300, 451}}, {"epoch_processing", {158, 176, 143, 158}},
         {"operations", {373, 460, 337, 419}}, {"rewards", {46, 46, 46, 46}},
         {"sanity", {103, 105, 91, 90}}, {"finality", {5, 5, 5, 5}},
-        {"networking", {221, 337, 220, 336}}, {"transition", {31, 37, 25, 29}}, {"fork", {20, 47, 18, 45}}, {"merkle_proof", {4, 0, 4, 0}},
+        {"sync", {1, 0, 1, 0}}, {"networking", {221, 337, 220, 336}}, {"transition", {31, 37, 25, 29}}, {"fork", {20, 47, 18, 45}}, {"merkle_proof", {4, 0, 4, 0}},
         {"fork_choice", {74, 98, 43, 60}}, {"random", {16, 16, 16, 16}}, {"envelopes", {0, 15, 0, 15}}};
     if (!counts.contains(runner)) return 1;
     bool envelopes = runner == "envelopes";
+    bool replay = runner == "fork_choice" || runner == "sync";
     auto file = runner == "networking" ? "meta.yaml" : runner == "merkle_proof" ? "object.ssz_snappy" :
-                envelopes || runner == "fork_choice" ? "steps.yaml" : runner == "ssz_static" ? "serialized.ssz_snappy" : "pre.ssz_snappy";
+                envelopes || replay ? "steps.yaml" : runner == "ssz_static" ? "serialized.ssz_snappy" : "pre.ssz_snappy";
     auto run = runner == "networking" ? networking : runner == "fork" || runner == "transition" ? fork_upgrade : runner == "merkle_proof" ? merkle_proof :
-               runner == "fork_choice" ? choice : envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
+               replay ? choice : envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
     int i = 0;
     bool ok = true;
     for (auto preset : {"minimal", "mainnet"}) for (auto fork : {"fulu", "gloas"}) {

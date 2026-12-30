@@ -103,6 +103,7 @@ bool choice(const Schema& types, const fs::path& dir) {
     Document doc(read(dir / "steps.yaml"));
     Y steps{&doc.doc, yaml_document_get_root_node(&doc.doc)};
     auto engine = [](const Value&) { return true; };
+    Y response{};
     size_t i = 0;
     for (auto step : steps.list()) {
         ++i;
@@ -112,8 +113,21 @@ bool choice(const Schema& types, const fs::path& dir) {
             if (checks["get_proposer_head"]) std::cout << dir << '\n';
             continue;
         }
+        if (step["payload_status"]) { response = step; continue; }
         bool accepted;
-        if (auto v = step["block"]) {
+        if (auto v = step["block"]; v && response) {
+            auto block = load("SignedBeaconBlock", v.text());
+            auto& payload = block.children[0].children[4].children[9];
+            if (response["block_hash"].hash() != root(types.at("Root"), payload.children[12])) return false;
+            auto status = response["payload_status"];
+            auto name = status["status"].text();
+            auto latest = status["latest_valid_hash"];
+            using S = Choice::PayloadStatus;
+            if (name != "VALID" && name != "SYNCING" && name != "INVALID") return false;
+            accepted = store.sync_block(block, name == "VALID" ? S::valid : name == "SYNCING" ? S::syncing : S::invalid,
+                                        latest.text() == "null" ? std::nullopt : std::optional{latest.hash()});
+            response = {};
+        } else if (auto v = step["block"]) {
             std::vector<Value> columns;
             if (auto list = step["columns"])
                 for (auto c : list.list()) columns.push_back(load("DataColumnSidecar", c.text()));
@@ -130,7 +144,7 @@ bool choice(const Schema& types, const fs::path& dir) {
         if (accepted != (!step["valid"] || step["valid"].text() == "true"))
             throw std::runtime_error("step " + std::to_string(i) + (accepted ? " accepted" : " rejected"));
     }
-    return i != 0;
+    return i != 0 && !response;
 }
 
 bool merkle_proof(const Schema& types, const fs::path& dir) {
