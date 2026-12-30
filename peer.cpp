@@ -1792,6 +1792,23 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
                 auto assemble = [&] { return frame_inbox->assemble(hash, list(*header), *hashes, *paid, missing); };
                 auto body = assemble();
                 size_t requested = 0;
+                // The rest can follow the proposal in order. Wait while the route sends frames of this block.
+                if (!missing.empty()) {
+                    const auto end = std::min(until, Clock::now() + std::chrono::milliseconds(500));
+                    const auto last = missing.back();
+                    for (auto seen = frame_inbox->newest(route); Clock::now() < end;) {
+                        if (const auto now = frame_inbox->newest(route); now != seen) {
+                            seen = now;
+                            bool ours = false;
+                            for (size_t i = 0; i < hashes->size() && !ours; i += 32) ours = std::ranges::equal(hashes->subspan(i, 32), now);
+                            if (!ours || now == last) break;
+                        }
+                        pollfd input{fd, POLLIN, 0};
+                        if (offset == pending.size() && poll(&input, 1, 100) <= 0) break;
+                        if (!PeerStream(*this).next_frame()) return {};
+                    }
+                    body = assemble();
+                }
                 // A single request fits the 512-byte inbound RPC limit. Leave larger gaps to the body RPC.
                 if (repair && !missing.empty() && missing.size() <= 16 && stream <= UINT32_MAX - 2) {
                     PeerStream query(*this, stream);

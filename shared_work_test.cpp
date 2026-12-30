@@ -1015,8 +1015,7 @@ int main(int, char** argv) {
                            target.publish_vote(Data{4});
                 });
                 CHECK(source.noise(receiver.public_key(), caller) && source.subscribe(1));
-                source.deadline = std::chrono::steady_clock::now() + 150ms;
-                CHECK(!source.next_publication(zero.hash) && source.expired);
+                // The proposal overtakes the frames. The voter waits for them instead of asking for the whole block.
                 source.publish_manifest(*expected, hashes);
                 CHECK(source.publish_vote(Data{1}));
                 source.deadline = std::chrono::steady_clock::now() + 3s;

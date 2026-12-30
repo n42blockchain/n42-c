@@ -22,6 +22,10 @@ class FrameInbox {
 public:
     explicit FrameInbox(size_t count) : routes(count) {}
     bool accept(size_t source, codec::Bytes part);
+    // The hash of the last new frame of a route.
+    codec::Hash newest(size_t source) const {
+        return source < routes.size() && !routes[source].order.empty() ? routes[source].order.back() : codec::Hash{};
+    }
     codec::Data assemble(const codec::Hash& id, codec::Bytes header, codec::Bytes hashes,
                          codec::Bytes rewards, std::vector<codec::Hash>& missing) const;
 };
