@@ -155,6 +155,28 @@ bool networking(const Schema& types, const fs::path& dir) {
         Document config(read(dir / "config.yaml"));
         Y cfg{&config.doc, yaml_document_get_root_node(&config.doc)};
         auto state = decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy"));
+        if (topic.text() == "proposer_preferences") {
+            auto blocks = meta["blocks"].list();
+            auto load = [&](Y b) {
+                return decode(types.at("SignedBeaconBlock"), unpack(dir / (b["block"].text() + ".ssz_snappy")));
+            };
+            Choice store(types, std::move(state), load(blocks.at(0)).children[0], cfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"].number());
+            for (size_t i = 1; i < blocks.size(); ++i) {
+                if (blocks[i]["pending"] || blocks[i]["failed"]) continue;
+                auto block = load(blocks[i]);
+                store.tick(store.genesis + get(block.children[0].children[0]) * store.duration);
+                if (!store.block(block, [](const Value&) { return true; })) return false;
+            }
+            for (auto msg : meta["messages"].list()) {
+                auto input = decode(types.at("SignedProposerPreferences"), unpack(dir / (msg["message"].text() + ".ssz_snappy")));
+                auto now = msg["current_time_ms"].number();
+                store.tick(now / 1000);
+                auto verdict = store.preference(input, now, cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number(), cfg["GLOAS_FORK_EPOCH"].number());
+                auto result = verdict == Verdict::valid ? "valid" : verdict == Verdict::ignore ? "ignore" : "reject";
+                if (msg["expected"].text() != result) return false;
+            }
+            return true;
+        }
         if (topic.text().starts_with("sync_committee")) {
             bool aggregate = topic.text() == "sync_committee_contribution_and_proof";
             auto& message = types.at(aggregate ? "SignedContributionAndProof" : "SyncCommitteeMessage");

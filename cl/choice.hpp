@@ -36,6 +36,8 @@ struct Choice {
     std::map<Hash, Entry> blocks;
     std::map<Checkpoint, Value> advanced;
     Votes votes;
+    std::map<std::pair<uint64_t, Hash>, Value> preferences;
+    Verdict preference(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch);
 
     Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings);
     uint64_t slot() const { return (time - genesis) / duration; }

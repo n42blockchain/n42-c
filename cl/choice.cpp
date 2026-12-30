@@ -1,4 +1,6 @@
 #include "choice.hpp"
+#include "../beacon.hpp"
+#include "../seal.hpp"
 #include <algorithm>
 #include <ckzg.h>
 #include <cstdio>
@@ -59,6 +61,35 @@ Value& Choice::checkpoint(Checkpoint cp) {
 void Choice::update(Checkpoint j, Checkpoint f) {
     if (j.epoch > justified.epoch) justified = j;
     if (f.epoch > finalized.epoch) finalized = f;
+}
+
+Verdict Choice::preference(const Value& input, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch) {
+    auto& message = input.children[0];
+    auto& p = message.children;
+    auto id = hash(p[0]);
+    auto proposal = get(p[1]), epoch = proposal / slots;
+    auto start = epoch ? (epoch - 1) * slots : 0;
+    auto dependent = start ? start - 1 : 0;
+    if (preferences.contains({proposal, id}) || epoch < fork_epoch ||
+        time_ms > (genesis + proposal * duration) * 1000 + disparity ||
+        time_ms + disparity < (genesis + start * duration) * 1000 || !blocks.contains(id)) return Verdict::ignore;
+    auto& block = blocks.at(id);
+    if (block.slot > dependent) return Verdict::reject;
+    if (head().id != id && std::ranges::none_of(blocks, [&](auto& item) {
+        return item.second.parent.id == id && item.second.slot > dependent;
+    })) return Verdict::ignore;
+    auto state = block.state;
+    if (!advance_slots(types, state, start - block.slot)) return Verdict::reject;
+    auto& s = state.children;
+    auto index = get(p[2]);
+    if (get(s[37], proposal - start) != index || index >= s[11].children.size()) return Verdict::reject;
+    auto domain = proposer_domain({7, 0, 0, static_cast<unsigned char>(slots == 8)}, hash(s[1]));
+    domain[0] = 13;
+    auto signing = pair(root(types.at("ProposerPreferences"), message), domain);
+    if (!verify_bls_signature(s[11].children[index].children[0].bytes, signing, input.children[1].bytes))
+        return Verdict::reject;
+    preferences.emplace(std::pair{proposal, id}, message);
+    return Verdict::valid;
 }
 
 void Choice::tick(uint64_t seconds) {
