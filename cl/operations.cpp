@@ -1,4 +1,7 @@
 #include "operations.hpp"
+#include "../beacon.hpp"
+#include "../seal.hpp"
+#include <openssl/sha.h>
 #include <algorithm>
 #include <boost/endian/conversion.hpp>
 
@@ -29,6 +32,32 @@ bool process_block_header(const Schema& types, Value& state, const Value& block)
         !std::ranges::equal(b[2].bytes, root(types.at("BeaconBlockHeader"), header))) return false;
     auto body = root(types.at("BeaconBlockBody"), b[4]);
     header.children = {b[0], b[1], b[2], Value{Data(32), {}}, Value{Data(body.begin(), body.end()), {}}};
+    return true;
+}
+
+bool process_address_change(const Schema& types, Value& state, const Value& change,
+                            std::array<unsigned char, 4> genesis_version) {
+    auto& message = change.children[0];
+    auto& fields = message.children;
+    auto index = load_little_u64(fields[0].bytes.data());
+    auto& registry = state.children[validators].children;
+    if (index >= registry.size()) return false;
+    auto& credentials = registry[index].children[1].bytes;
+    auto& key = fields[1].bytes;
+    Hash digest, genesis;
+    if (!SHA256(key.data(), key.size(), digest.data())) throw std::runtime_error("SHA256 unavailable");
+    digest[0] = 0;
+    if (!std::ranges::equal(credentials, digest)) return false;
+
+    std::ranges::copy(state.children[1].bytes, genesis.begin());
+    auto domain = proposer_domain(genesis_version, genesis);
+    domain[0] = 0x0a; // DOMAIN_BLS_TO_EXECUTION_CHANGE
+    auto object = root(types.at("BLSToExecutionChange"), message);
+    Value signing{{}, {{Data(object.begin(), object.end()), {}}, {Data(domain.begin(), domain.end()), {}}}};
+    if (!verify_bls_signature(key, root(types.at("SigningData"), signing), change.children[1].bytes)) return false;
+    credentials.assign(12, 0);
+    credentials[0] = 1;
+    append(credentials, fields[2].bytes);
     return true;
 }
 }

@@ -25,7 +25,7 @@ mismatch or a failed case returns a nonzero exit status.
 | minimal | 7380 | 9065 |
 | mainnet | 300 | 451 |
 
-The operations run currently checks only `block_header` and `deposit_request`
-(82 cases). It compares each accepted post-state byte for byte and expects
+The operations run currently checks only `block_header`, `deposit_request`
+and `bls_to_execution_change` (138 cases). It compares each accepted post-state byte for byte and expects
 rejection when the vector has no post-state. Other handlers count as not run.
 Exit status zero applies only to the supported subset.
