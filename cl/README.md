@@ -11,7 +11,8 @@ source tree. From the repository root, with the node build dependencies installe
 ```sh
 cmake -S cl -B build/cl -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cl --target cl_test -j 4
-build/cl/cl_test /path/to/tests
+build/cl/cl_test /path/to/tests ssz_static
+build/cl/cl_test /path/to/tests operations
 ```
 
 The argument contains the `minimal` and `mainnet` directories. The runner checks
@@ -23,3 +24,8 @@ mismatch or a failed case returns a nonzero exit status.
 | --- | ---: | ---: |
 | minimal | 7380 | 9065 |
 | mainnet | 300 | 451 |
+
+The operations run currently checks only `block_header` and `deposit_request`
+(82 cases). It compares each accepted post-state byte for byte and expects
+rejection when the vector has no post-state. Other handlers count as not run.
+Exit status zero applies only to the supported subset.

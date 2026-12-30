@@ -1,4 +1,4 @@
-#include "ssz.hpp"
+#include "operations.hpp"
 #include "../beacon.hpp"
 #include <algorithm>
 #include <filesystem>
@@ -15,17 +15,35 @@ static std::string read(const fs::path& file) {
     return {std::istreambuf_iterator<char>(in), {}};
 }
 
+static Data unpack(const fs::path& file) {
+    auto packed = read(file);
+    Data data;
+    size_t size;
+    if (!snappy::GetUncompressedLength(packed.data(), packed.size(), &size)) throw std::runtime_error(file.string());
+    data.resize(size);
+    if (!snappy::RawUncompress(packed.data(), packed.size(), reinterpret_cast<char*>(data.data())))
+        throw std::runtime_error(file.string());
+    return data;
+}
+
+static bool operation(const Schema& types, const fs::path& dir) {
+    auto& type = types.at("BeaconState");
+    auto state = decode(type, unpack(dir / "pre.ssz_snappy"));
+    bool accepted = dir.parent_path().parent_path().filename() == "block_header"
+        ? process_block_header(types, state, decode(types.at("BeaconBlock"), unpack(dir / "block.ssz_snappy")))
+        : process_deposit_request(types, state, decode(types.at("DepositRequest"), unpack(dir / "deposit_request.ssz_snappy")));
+    auto post = dir / "post.ssz_snappy";
+    return accepted ? encode(type, state) == unpack(post) : !fs::exists(post);
+}
+
 static bool check(const Schema& types, const fs::path& dir) {
     auto name = dir.parent_path().parent_path().filename().string();
     auto& type = types.at(name);
-    auto packed = read(dir / "serialized.ssz_snappy");
-    std::string raw;
-    if (!snappy::Uncompress(packed.data(), packed.size(), &raw)) throw std::runtime_error(dir.string());
+    auto bytes = unpack(dir / "serialized.ssz_snappy");
     bool valid = !fs::exists(dir / "meta.yaml") || read(dir / "meta.yaml").find("valid: false") == std::string::npos;
     try {
-        Bytes bytes{reinterpret_cast<const unsigned char*>(raw.data()), raw.size()};
         auto value = decode(type, bytes);
-        if (!valid || !std::ranges::equal(encode(type, value), bytes)) return false;
+        if (!valid || encode(type, value) != bytes) return false;
         auto roots = read(dir / "roots.yaml");
         auto hash = root(type, value);
         if (name == "BeaconBlockHeader") {
@@ -40,28 +58,36 @@ static bool check(const Schema& types, const fs::path& dir) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 1;
+    if (argc != 3) return 1;
+    std::string_view runner = argv[2];
+    bool ops = runner == "operations";
+    if (!ops && runner != "ssz_static") return 1;
+    int totals[] = {373, 460, 337, 419};
     int expected[] = {7380, 9065, 300, 451};
     int i = 0;
     bool ok = true;
     for (auto preset : {"minimal", "mainnet"}) for (auto fork : {"fulu", "gloas"}) {
         auto types = schema(preset == std::string_view("minimal"), fork == std::string_view("gloas"));
         int passed = 0, failed = 0;
-        auto path = fs::path(argv[1]) / preset / fork / "ssz_static";
+        auto path = fs::path(argv[1]) / preset / fork / runner;
         if (fs::is_directory(path)) for (auto& entry : fs::recursive_directory_iterator(path)) {
-            if (entry.path().filename() != "serialized.ssz_snappy") continue;
+            if (entry.path().filename() != (ops ? "pre.ssz_snappy" : "serialized.ssz_snappy")) continue;
             auto dir = entry.path().parent_path();
+            auto handler = dir.parent_path().parent_path().filename();
+            if (ops && handler != "deposit_request" && handler != "block_header") continue;
             try {
-                if (check(types, dir)) { ++passed; continue; }
+                if (ops ? operation(types, dir) : check(types, dir)) { ++passed; continue; }
             } catch (const std::exception& e) {
                 if (failed < 10) std::cerr << e.what() << ' ';
             }
             if (++failed <= 10) std::cerr << dir << '\n';
         }
-        int left = expected[i++] - passed - failed;
-        std::cout << preset << '/' << fork << " ssz_static passed=" << passed
+        int left = (ops ? totals[i] : expected[i]) - passed - failed;
+        int required = ops ? (fork == std::string_view("gloas") ? 22 : 19) : expected[i];
+        ++i;
+        std::cout << preset << '/' << fork << " " << runner << " passed=" << passed
                   << " failed=" << failed << " not_run=" << left << std::endl;
-        ok &= !failed && !left;
+        ok &= !failed && passed == required;
     }
     return !ok;
 }
