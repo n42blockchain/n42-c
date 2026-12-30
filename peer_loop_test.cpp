@@ -747,6 +747,23 @@ static int transfer_budget() {
 }
 
 int main() {
+    for (bool intercept : {false, true}) {
+        Link link;
+        PeerStream stream(*link.node, 3);
+        auto hello = line("/multistream/1.0.0");
+        unsigned calls = 0;
+        if (intercept) stream.on_inbound = [&](uint32_t id, unsigned flags, Bytes data, uint32_t credit) {
+            ++calls;
+            return id == 4 && flags == 1 && std::ranges::equal(data, hello) && !credit;
+        };
+        CHECK(link.remote->send_all(frame(4, 1, hello)));
+        CHECK(link.remote->send_all(frame(3, 0, PeerStream::rpc_frame(Data{42}))));
+        CHECK(stream.rpc_chunk(1) == Data{42} && calls == unsigned(intercept));
+        if (!intercept) {
+            auto ack = link.next();
+            CHECK(ack && ack->stream == 4 && ack->kind == 1 && ack->flags == 2);
+        }
+    }
     CHECK(!stream_credit());
     CHECK(!TransferTest::lookup_during_push());
     CHECK(!TransferTest::ranges());

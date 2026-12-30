@@ -234,6 +234,10 @@ public:
     // The peer answered with a code or reset the stream, or the deadline passed. The connection can go on.
     bool was_refused() const { return refused; }
     bool was_silent() const { return silent; } // Only the deadline.
+    std::function<bool(uint32_t, unsigned, codec::Bytes, uint32_t)> on_inbound;
+    static codec::Data rpc_frame(codec::Bytes data);
+    static codec::Data rpc_chunk(codec::Bytes data, size_t limit);
+    codec::Data rpc_chunk(size_t limit);
     bool negotiate(std::string_view protocol);
     bool write(codec::Bytes bytes, bool finish = false);
     bool read(std::span<unsigned char> bytes);

@@ -533,7 +533,9 @@ bool PeerStream::next_frame(bool await_credit) {
             Data payload(kind == data ? value : 0);
             auto before = socket.incoming.size();
             if (!receive(payload)) return false;
-            if (!socket.respond(stream, flags, payload, kind == update ? value : 0, !id))
+            auto increase = kind == update ? value : 0;
+            if (!(on_inbound ? on_inbound(stream, flags, payload, increase)
+                             : socket.respond(stream, flags, payload, increase, !id)))
                 return socket.drop("yamux-respond stream=" + std::to_string(ntohl(words[1])));
             if (!id && socket.incoming.size() > before) {
                 socket.controls = socket.pushes = 0;
@@ -893,6 +895,19 @@ bool answer_status(PeerStream& reply, Bytes request, Bytes local) {
     return reply.write(response, true);
 }
 }
+
+Data PeerStream::rpc_frame(Bytes data) {
+    if (data.size() >= 128) throw std::invalid_argument("short RPC frame");
+    return frame(data);
+}
+
+Data PeerStream::rpc_chunk(Bytes data, size_t limit) {
+    Reader input{data};
+    auto body = read_chunk(input, limit);
+    return input.remaining.empty() ? body : Data{};
+}
+
+Data PeerStream::rpc_chunk(size_t limit) { return read_chunk(*this, limit); }
 
 // E16 uses raw Snappy with no RPC framing. One literal suffices for small messages.
 static constexpr size_t consensus_limit = 5 + 8192;
