@@ -575,12 +575,13 @@ int main(int argc, char** argv) {
                        route.send_all(frame(7, 0, line("/rpc/view_cert/1/ssz_snappy"))) &&
                        route.send_all(frame(7, 4, answer));
             };
-            auto range_reply = [&](PeerSocket& remote, unsigned char id, Bytes body, Bytes proof) {
+            auto range_reply = [&](PeerSocket& remote, unsigned char id, Bytes body, Bytes proof, unsigned char kind = 2) {
                 Data bodies{0}, answer{0}, cert(37);
                 append(bodies, Bytes(genesis).first(4));
                 chunk(bodies, body);
-                cert[0] = 2;
+                cert[0] = kind;
                 cert[33] = proof.size();
+                cert[34] = proof.size() >> 8;
                 append(cert, proof);
                 chunk(answer, cert);
                 auto reply = [&](unsigned char id, std::string_view method, Bytes data) {
@@ -770,6 +771,93 @@ int main(int argc, char** argv) {
                 fs::rename(joining.directory / "older", snapshot);
                 auto recovered = ProfileVoter(joining, g).recover();
                 CHECK(recovered && recovered->block == h.hash);
+                // The peers have left the view of the last decision and can't go on without this member. They then
+                // answer with a PrepareQC of the next block, or with a TC, and not with the CommitQC.
+                secret = secrets[0]; // It leads view 40.
+                auto child = ProfileVoter(joining, g).build_empty_block(40, decision, h.time + 8, sign).value();
+                const auto child_hash = block_header(child)->hash;
+                auto prepared = quorum(vote_message(VotePhase::prepare, vm.chain_id, genesis, 40, child_hash), child_hash);
+                prepared[0] = 40;
+                auto timeout = [&](const Data& high) {
+                    auto joined = quorum(vote_message(VotePhase::timeout, vm.chain_id, genesis, 40, {}), {});
+                    Data tc(8);
+                    tc[0] = 40;
+                    append(tc, Bytes(joined).subspan(44));
+                    tc.resize(tc.size() + 4);
+                    tc[tc.size() - 4] = high.size();
+                    append(tc, high);
+                    return tc;
+                };
+                // The next block may lawfully name no CommitQC.
+                Data bare;
+                {
+                    Bytes whole_child = child;
+                    auto rest = take(whole_child, true).value();
+                    auto header = take(rest, true).value();
+                    Data fields;
+                    for (int at = 0; !header.empty(); ++at) {
+                        const auto whole = header;
+                        const bool nested = header.front() >= 0xc0;
+                        auto item = take(header, nested).value();
+                        if (at == 12) {
+                            Data extra(item.begin(), item.begin() + 12);
+                            append(extra, item.last(96));
+                            append(fields, rlp(extra));
+                        } else append(fields, whole.first(whole.size() - header.size()));
+                    }
+                    auto plain = list(fields);
+                    append(plain, rest);
+                    bare = list(plain);
+                }
+                const auto silent = block_header(bare);
+                CHECK(silent && !silent->qc && silent->parent == h.hash);
+                auto silent_qc = quorum(vote_message(VotePhase::prepare, vm.chain_id, genesis, 40, silent->hash), silent->hash);
+                silent_qc[0] = 40;
+                struct Answer { unsigned char kind; Data proof, next; };
+                const Answer own{3, timeout(qc), {}}, above{1, prepared, child}, none{1, silent_qc, bare};
+                unsigned missed = 0, number = 0;
+                // Whether the member then has the block. If not, it has to join the views with what it has.
+                for (const auto& [answers, has] : {std::pair{std::vector{above}, true}, {{Answer{3, timeout(prepared), child}}, true},
+                         {{Answer{3, timeout(decision), {}}}, true}, {{own}, false}, {{own, above}, true}, {{none}, false}}) {
+                    auto behind = local;
+                    behind.directory = dir / ("behind-" + std::to_string(number));
+                    CHECK(fs::create_directory(behind.directory));
+                    for (auto name : {"round1", "decision-2", "confirmed.chk"})
+                        CHECK(fs::copy_file(name == std::string_view("confirmed.chk") ? joining.directory / name : dir / name,
+                                            behind.directory / name));
+                    std::vector<int> ends;
+                    {
+                        std::deque<PeerSocket> clients;
+                        std::vector<ProfileVoter::Source> sources;
+                        unsigned char at = 5;
+                        for (const auto& answer : answers) {
+                            int pair[2];
+                            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+                            ends.insert(ends.end(), {pair[0], pair[1]});
+                            sources.push_back({&clients.emplace_back(pair[0], genesis), h.number});
+                            PeerSocket server(pair[1]);
+                            CHECK(range_reply(server, at += 2, block, answer.proof, answer.kind));
+                            at += 2;
+                            if (answer.next.empty()) continue;
+                            Data body{0};
+                            append(body, Bytes(genesis).first(4));
+                            chunk(body, answer.next);
+                            at += 2;
+                            CHECK(server.send_all(frame(at, 2, hello)) &&
+                                  server.send_all(frame(at, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                                  server.send_all(frame(at, 4, body)));
+                        }
+                        id = 5;
+                        const bool caught = ProfileVoter(behind, g).catch_up(sources, id);
+                        auto tip = ProfileVoter(behind, g).recover();
+                        std::cerr << "one block behind, case " << number++ << " caught up=" << caught
+                                  << " height=" << behind.height().value_or(0) << " of " << h.number << '\n';
+                        if (!caught || !tip || (tip->block == h.hash) != has) ++missed;
+                    }
+                    for (int end : ends) close(end);
+                }
+                CHECK(!missed);
+                secret = secrets[proposer];
                 fs::resize_file(joining.directory / "confirmed.chk", 1);
                 CHECK(!ProfileVoter(joining, g).recover());
             }
@@ -1095,15 +1183,22 @@ int main(int argc, char** argv) {
                     CHECK(fs::create_directory(live.directory) && live.initialize({}));
                     using namespace std::chrono;
                     auto grid = sys_seconds{seconds(parent.time)};
+                    // Another member's connection ends while the leader waits for its second slot.
+                    int gone[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, gone));
+                    PeerSocket lost(gone[0], genesis), lost_end(gone[1]);
+                    CHECK(!connect_peer(lost, lost_end, gone[1]));
+                    std::vector<std::reference_wrapper<PeerSocket>> links(routes.begin(), routes.end());
+                    links.push_back(std::ref(lost));
                     unsigned signatures = 0;
                     Hash last{};
                     auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
                         if (!leading || current > 2) return {};
-                        if (current == 2 && !remote.send_all(frame(0, 1, {}, 2))) return {};
+                        if (current == 2 && (!remote.send_all(frame(0, 1, {}, 2)) || shutdown(gone[1], SHUT_RDWR))) return {};
                         grid += ceil<duration<int64_t, std::ratio<8>>>(system_clock::now() - grid);
                         return ProfileVoter::Tick{std::nullopt, {}, uint32_t(2 * current + 1)};
                     };
-                    auto stopped = ProfileVoter(live, g).run_views(routes, 0, next, [&](Bytes bytes) {
+                    auto stopped = ProfileVoter(live, g).run_views(links, 0, next, [&](Bytes bytes) {
                         if (system_clock::now() < grid) return Data{};
                         if (signatures == 4) {
                             Data queued(65536);
@@ -1123,7 +1218,10 @@ int main(int argc, char** argv) {
                         secret = secrets[0];
                         return sign(bytes);
                     });
-                    CHECK(stopped == 3 && signatures == 8);
+                    std::cerr << "a connection ends before the slot, views led up to " << stopped.value_or(0) << '\n';
+                    close(gone[0]);
+                    close(gone[1]);
+                    CHECK(stopped == 3 && signatures == 8 && lost.disconnected);
                     CHECK(ProfileVoter(live, g).recover().value().block == last);
                     CHECK(!ProfileVoter(live, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
                     for (auto kind : {2, 3}) {
@@ -1705,6 +1803,27 @@ int main(int argc, char** argv) {
                         client_peer.disconnected = false; // Reuse the connection after each rejection.
                         return collector.collect_peer(client_peer, vote);
                     };
+                    if (view == 10 && request.front() == 1) {
+                        // One member's connection ends while the leader collects. The votes of the others still count.
+                        int gone[2], stays[2];
+                        if (socketpair(AF_UNIX, SOCK_STREAM, 0, gone) || socketpair(AF_UNIX, SOCK_STREAM, 0, stays)) return Data{};
+                        PeerSocket lost(gone[0], genesis), lost_end(gone[1]), kept(stays[0], genesis), kept_end(stays[1]);
+                        if (connect_peer(lost, lost_end, gone[1]) || connect_peer(kept, kept_end, stays[1])) return Data{};
+                        std::thread end([&] {
+                            shutdown(gone[1], SHUT_RDWR);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                            kept_end.send_all(frame(2, 0, publication(topic, left->vote)));
+                            kept_end.send_all(frame(2, 0, publication(topic, right->vote)));
+                        });
+                        std::array links{std::ref(lost), std::ref(kept)};
+                        lost.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                        auto formed = collector.collect_peers(links, reply);
+                        end.join();
+                        for (int fd : {gone[0], gone[1], stays[0], stays[1]}) close(fd);
+                        std::cerr << "a connection ends while votes are collected, certificate=" << (formed == expected)
+                                  << " others kept=" << !kept.disconnected << '\n';
+                        if (formed != expected || !lost.disconnected || kept.disconnected) return Data{};
+                    }
                     if (view == 10 && request.front() == 1) {
                         // Of two different votes of one signer the false one costs its route, whichever comes first.
                         auto fake = decode_consensus_gossip(left->vote);
@@ -2538,8 +2657,29 @@ int main(int argc, char** argv) {
                     CHECK(!reopen().reserve_commit(1, qc, block));
                     CHECK(!reopen().enter_commit(2, decision, conflict));
                     CHECK(reopen().reserve_timeout(2).value().high_qc == (commit ? decision : qc));
-                    CHECK(other_script.send_all(frame(2, 0, publication(topic, left_timeout))));
-                    auto rotation = reopen().timeout_peers(partial, id + 4, 2, sign);
+                    // Connections that come again and again must not throw away the shares that have been collected.
+                    partial.front().get().interrupted = [] { return true; };
+                    // Nor may a connection that ends.
+                    int gone[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, gone));
+                    PeerSocket lost(gone[0], genesis), lost_end(gone[1]);
+                    CHECK(!connect_peer(lost, lost_end, gone[1]));
+                    std::vector<std::reference_wrapper<PeerSocket>> links{std::ref(lost)};
+                    links.insert(links.end(), partial.begin(), partial.end());
+                    lost.interrupted = std::exchange(partial.front().get().interrupted, {});
+                    lost.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    auto last = std::async(std::launch::async, [&] {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        shutdown(gone[1], SHUT_RDWR);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        return other_script.send_all(frame(2, 0, publication(topic, left_timeout)));
+                    });
+                    auto rotation = reopen().timeout_peers(links, id + 4, 2, sign);
+                    CHECK(last.get());
+                    close(gone[0]);
+                    close(gone[1]);
+                    std::cerr << "a connection ends while Timeouts are collected, TC=" << bool(rotation) << '\n';
+                    CHECK(lost.interrupted && lost.disconnected);
                     CHECK(rotation && rotation->view == 10 && rotation->tc.size() > 114 && rotation->tc[114] == 0x0b);
                     CHECK(reopen().enter_commit(10, decision, block) == 10);
                     CHECK(reopen().recover().value().block == h.hash);

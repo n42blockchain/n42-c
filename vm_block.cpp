@@ -631,6 +631,25 @@ static bool publishing(PeerSocket& peer) {
     return !peer.disconnected && peer.can_publish();
 }
 
+// A new connection has to wait for the end of this scope.
+struct Uninterrupted {
+    PeerSocket& peer;
+    std::function<bool()> kept = std::exchange(peer.interrupted, {});
+    ~Uninterrupted() { peer.interrupted = std::move(kept); }
+};
+
+static ptrdiff_t connected(std::span<const std::reference_wrapper<PeerSocket>> peers) {
+    return std::ranges::count_if(peers, [](PeerSocket& peer) { return !peer.disconnected; });
+}
+
+// After a wait for messages ended without one: whether only a connection was lost and others are left. A leader goes on
+// then, because it proposes a view once and nobody collects the votes of that view a second time. So does a member with
+// the Timeouts that it has, because the others don't send them again before their next timeout.
+static bool only_lost_one(std::span<const std::reference_wrapper<PeerSocket>> peers, ptrdiff_t& links) {
+    const auto left = connected(peers);
+    return left && left < std::exchange(links, left);
+}
+
 static bool publish_to_peers(std::span<const std::reference_wrapper<PeerSocket>> peers, Bytes packet,
                              bool decision = false) {
     bool sent = false;
@@ -651,6 +670,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         !std::ranges::any_of(peers, publishing)) return {};
     auto reserved = reserve_timeout(current);
     if (!reserved) return {};
+    const Uninterrupted whole{peers.front()}; // The others don't send again the Timeouts that are collected here.
     Data start(52);
     start[8] = 32;
     auto high = reserved->high_qc.empty() ? start : reserved->high_qc;
@@ -690,6 +710,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     PeerSocket* source = nullptr; // Of a highest certificate that is not locked yet.
     Hash hash{};
     Data block;
+    auto links = connected(peers);
     for (unsigned count = 1; count < quorum_size(keys.size());) {
         Data proposal_qc;
         auto item = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& pub) {
@@ -721,7 +742,10 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 !advancing_tc(bare, current, tenure, epoch_length).empty() ||
                 (bare.size() >= 25 && load_little_u64(bare.data() + 17) > highest);
         });
-        if (!item) return {};
+        if (!item) {
+            if (only_lost_one(peers, links)) continue;
+            return {};
+        }
         block.clear(); // It belongs to the certificate of the last message.
         auto* sender_peer = &item->source.get();
         // B+ ends at local timeout. Recheck held proofs against the durable CommitVote body.
@@ -1196,6 +1220,7 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
     const auto view = boost::endian::load_little_u64(votes.front().data() + 5);
     Data locked;
     std::optional<uint64_t> highest;
+    auto links = connected(peers);
     while (votes.size() < quorum) {
         bool proof_packet = false;
         uint64_t timeout_view = 0;
@@ -1252,7 +1277,10 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
             // Leave proposals and other certificates for vote_peer. Fail on unsupported input.
             return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 5 && bare[0] != 7);
         });
-        if (!packet) return {};
+        if (!packet) {
+            if (only_lost_one(peers, links)) continue;
+            return {};
+        }
         source = &packet->source.get();
         if (certificate) break;
         if (packet->decisions) return drop_route(source);
@@ -1438,6 +1466,8 @@ static bool wait_until_slot(std::chrono::sys_time<std::chrono::milliseconds> bou
     if (peers.empty()) return false;
     auto& timer = peers.front().get();
     const auto deadline = timer.deadline;
+    auto links = connected(peers);
+    const Uninterrupted whole{timer}; // The proposal at hand would be lost with the wait.
     while (system_clock::now() < boundary) {
         auto left = ceil<steady_clock::duration>(boundary - system_clock::now());
         auto now = steady_clock::now();
@@ -1445,7 +1475,7 @@ static bool wait_until_slot(std::chrono::sys_time<std::chrono::milliseconds> bou
         // Answer transport requests and leave gossip in the existing bounded queue.
         PeerSocket::next_from(peers, hash, [](const auto&) { return false; });
         timer.deadline = deadline;
-        if (!timer.expired || steady_clock::now() >= deadline) return false;
+        if (steady_clock::now() >= deadline || (!timer.expired && !only_lost_one(peers, links))) return false;
         timer.expired = false;
     }
     return true;
@@ -2190,17 +2220,22 @@ bool ProfileVoter::decide(Bytes commit) const {
 
 bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
     std::ranges::sort(sources, std::greater{}, &Source::height);
+    const auto height_before = local.height();
+    bool ahead = false;
     for (auto [peer, height] : sources) {
         bool failed = false;
-        if (catch_up(*peer, stream, height, &failed)) return true;
+        if (catch_up(*peer, stream, height, &failed, &ahead)) return true;
         // It said that it is ahead, but did not deliver. The bearers of the certificates are not to pay for that.
         if (failed && behind_) peer->drop("catch-up");
-        if (void_views && void_views->wrong) break;
+        if (void_views && void_views->wrong) return false;
     }
-    return false;
+    // Nobody could prove the decision of the next block, but the chain is certified above it. The others may wait for this
+    // member, so it joins the views. There it takes a lock under the rules of every message. It still lacks the block if the
+    // one certified above it carries no CommitQC of it. Then the member only helps to change views.
+    return ahead && local.height() == height_before;
 }
 
-bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed) const {
+bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed, bool* ahead) const {
     auto height = local.height();
     if (!height) return false;
     if (*height >= head) return true;
@@ -2240,9 +2275,26 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     }
     if (!cut && !range.finished()) return stopped();
     // The proof can be for a newer block, or come from another peer.
-    auto proof = count == head - *height ? PeerStream(peer, stream += 2).commit_proof() : Data{};
-    auto cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
+    auto newest = count == head - *height ? PeerStream(peer, stream += 2).newest_proof() : ViewProof{};
+    auto proof = std::move(newest.bytes);
+    if (newest.kind == 3) {
+        auto timeout = verify_timeout(proof, keys, local.chain_id, local.genesis);
+        proof = timeout ? std::move(timeout->high_qc) : Data{};
+    }
+    VotePhase phase;
+    auto cert = verify_high(proof, phase);
     auto last = block_header(blocks.back());
+    if (ahead && cert && cert->view > tip->view) *ahead = true;
+    if (cert && phase == VotePhase::prepare) {
+        // Peers that can't go on without this member have no newer decision. The block that they
+        // prepared carries the CommitQC of its parent. It is read for that only, and not kept.
+        auto child = last && cert->block != last->hash ? peer.proposal_block(stream += 2, cert->block) : Data{};
+        cert.reset();
+        if (auto next = block_header(child); next && last && next->parent == last->hash) {
+            blocks.push_back(std::move(child));
+            last = std::move(next);
+        }
+    }
     if (!last || !cert || cert->block != last->hash) {
         // The peer may have moved on during the download. Use the last embedded parent proof. A header may lawfully
         // name an older ancestor or none, and then the one before it decides.

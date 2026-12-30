@@ -392,13 +392,14 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             }
         });
     }
-    auto incoming = [&] {
+    // The height for the greeting is read from the vote record, so only once a view.
+    auto incoming = [&](bool new_view = true) {
         bool added = false;
         if (listeners.empty()) return false;
-        auto height = local.height();
+        const auto height = new_view ? local.height() : std::nullopt;
         for (auto& [address, listener] : listeners) {
             std::lock_guard guard(listener.mutex);
-            listener.height = height;
+            if (new_view) listener.height = height;
             auto& pending = listener.pending;
             for (auto it = pending.begin(); it != pending.end();) {
                 if (it->ready.wait_for(seconds(0)) != std::future_status::ready) { ++it; continue; }
@@ -418,8 +419,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         return added;
     };
     // Only connection setup runs off the voting thread. Transfer a fully negotiated socket once.
-    auto refresh = [&] {
-        bool added = incoming();
+    auto refresh = [&](bool new_view = true) {
+        bool added = incoming(new_view);
         for (auto& route : routes) {
             if (route.link || route.address.starts_with("listen:")) continue;
             if (!route.pending.valid()) {
@@ -540,8 +541,13 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
                 ++messages;
             }
         };
-        auto next = [&](uint64_t view, bool) -> std::optional<ProfileVoter::Tick> {
+        bool joined = false;
+        auto next = [&](uint64_t view, bool leading) -> std::optional<ProfileVoter::Tick> {
             check_clock();
+            // A new connection counts at once, not only in the next view. A leader keeps the view that it proposes in.
+            auto& interrupted = peers.front().get().interrupted;
+            interrupted = {};
+            if (retry && !leading) interrupted = [&] { return joined = refresh(false); };
             if (retry && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
             shown_view = view;
             if (stopping || record_unwritable || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
@@ -570,6 +576,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             if (relay_lock) peers.front().get().local_transactions = relay;
             auto stopped = voter.run_views(peers, 0, next, sign, !stop, &clock);
             peers.front().get().local_transactions = {};
+            peers.front().get().interrupted = {};
             behind = refresh_heads = voter.behind(); // Ask the peers how far they are, then catch up.
             if (!retry) return stop && stopped && *stopped >= stop ? 0 : 1;
             if (stopped && stream != UINT32_MAX &&
@@ -589,7 +596,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         if (stream == UINT32_MAX) {
             for (auto& route : routes) route.link.reset();
             stream = 5;
-        } else if (!dropped && !behind) {
+        } else if (!dropped && !behind && !joined) {
             // A local failure has no offending route. Keep authenticated connections.
             std::this_thread::sleep_for(seconds(1));
         }
