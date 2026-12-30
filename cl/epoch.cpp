@@ -643,7 +643,21 @@ bool process_proposer_slashing(const Schema& types, Value& state, const Value& p
     return e.slash(index);
 }
 
-bool process_attester_slashing(const Schema& types, Value& state, const Value& proof) {
+void Votes::record(size_t id, Message vote, size_t period) {
+    if (equivocating.contains(id)) return;
+    auto [it, added] = latest.try_emplace(id, vote);
+    if (!added && vote.slot / period > it->second.slot / period) it->second = vote;
+}
+
+void Votes::accept(const Votes& block, size_t period) {
+    for (auto id : block.equivocating) {
+        latest.erase(id);
+        equivocating.insert(id);
+    }
+    for (auto& [id, vote] : block.latest) record(id, vote, period);
+}
+
+bool process_attester_slashing(const Schema& types, Value& state, const Value& proof, Votes& votes) {
     Epoch e{types, state.children};
     auto& a = proof.children[0].children[1];
     auto& b = proof.children[1].children[1];
@@ -663,7 +677,9 @@ bool process_attester_slashing(const Schema& types, Value& state, const Value& p
         if (!e.verify_indices(sets[k], e.signing(root(type, att[1]), 1, target(att[1])), att[2])) return false;
     }
     bool any = false;
-    for (auto i : sets[0]) if (std::ranges::binary_search(sets[1], i) && e.slashable(i)) {
+    for (auto i : sets[0]) if (std::ranges::binary_search(sets[1], i)) {
+        votes.equivocating.insert(i);
+        if (!e.slashable(i)) continue;
         if (!e.slash(i)) return false;
         any = true;
     }
@@ -799,7 +815,7 @@ bool process_parent_execution_payload(const Schema& types, Value& state, const V
     return true;
 }
 
-bool process_attestation(const Schema& types, Value& state, const Value& att, uint64_t parent_slot) {
+bool process_attestation(const Schema& types, Value& state, const Value& att, uint64_t parent_slot, Votes& votes) {
     Epoch e{types, state.children};
     auto& s = e.s;
     auto& a = att.children;
@@ -845,7 +861,9 @@ bool process_attestation(const Schema& types, Value& state, const Value& att, ui
         flags |= head && delay == 1 ? 6 : 2;
     auto base = e.base_reward(e.balance(e.now));
     uint64_t reward = 0;
+    Votes::Message vote{slot, root(types.at("Root"), d[2]), index == 1};
     for (auto id : voters) {
+        votes.record(id, vote, e.gloas ? 1 : e.slots);
         auto& previous = s[current ? 16 : 15].bytes.at(id);
         auto effective = get(e.validators[id].children[2]);
         for (size_t j = 0; j < 3; ++j)
@@ -903,7 +921,7 @@ bool advance_slots(const Schema& types, Value& state, uint64_t count) {
     return true;
 }
 
-bool apply_block(const Schema& types, Value& state, const Value& signed_block, const Engine& engine) {
+bool apply_block(const Schema& types, Value& state, const Value& signed_block, const Engine& engine, Votes& store) {
     auto& block = signed_block.children[0];
     auto& b = block.children;
     auto slot = get(b[0]), proposer = get(b[1]), current = get(state.children[2]);
@@ -934,17 +952,20 @@ bool apply_block(const Schema& types, Value& state, const Value& signed_block, c
     size_t matches = std::ranges::count_if(votes, [&](auto& v) { return encode(eth1, v) == vote; });
     if (matches * 2 > types.at("Eth1DataVotes").limit) s[8] = body[1];
 
+    Votes pending;
     if (!body[6].children.empty()) return false;
     for (auto& v : body[3].children) if (!process_proposer_slashing(types, state, v)) return false;
-    for (auto& v : body[4].children) if (!process_attester_slashing(types, state, v)) return false;
-    for (auto& v : body[5].children) if (!process_attestation(types, state, v, parent)) return false;
+    for (auto& v : body[4].children) if (!process_attester_slashing(types, state, v, pending)) return false;
+    for (auto& v : body[5].children) if (!process_attestation(types, state, v, parent, pending)) return false;
     for (auto& v : body[7].children) if (!process_voluntary_exit(types, state, v)) return false;
     for (auto& v : body[e.gloas ? 9 : 10].children)
         if (!process_address_change(types, state, v, {0, 0, 0, static_cast<unsigned char>(e.minimal)})) return false;
     if (e.gloas) {
         for (auto& v : body[11].children) if (!process_payload_attestation(types, state, v)) return false;
     } else if (!process_requests(types, state, body[12])) return false;
-    return process_sync_aggregate(types, state, body[8]) &&
-           std::ranges::equal(root(types.at("BeaconState"), state), b[3].bytes);
+    if (!process_sync_aggregate(types, state, body[8]) ||
+        !std::ranges::equal(root(types.at("BeaconState"), state), b[3].bytes)) return false;
+    store.accept(pending, e.gloas ? 1 : e.slots);
+    return true;
 }
 }

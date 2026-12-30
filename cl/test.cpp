@@ -34,12 +34,27 @@ static bool chain(const Schema& types, const fs::path& dir) {
     if (fs::exists(dir / "slots.yaml")) {
         if (!advance_slots(types, state, std::stoull(read(dir / "slots.yaml")))) return false;
     } else {
+        Votes votes;
         auto meta = read(dir / "meta.yaml");
         auto count = std::stoull(meta.substr(meta.find("blocks_count:") + 13));
         for (size_t i = 0; i < count; ++i) {
             auto block = decode(types.at("SignedBeaconBlock"), unpack(dir / ("blocks_" + std::to_string(i) + ".ssz_snappy")));
-            if (!apply_block(types, state, block, [](const Value&) { return true; }))
+            if (!apply_block(types, state, block, [](const Value&) { return true; }, votes))
                 return i + 1 == count && !fs::exists(post);
+            // Independent expectations from the two minimal sanity fixtures.
+            if (i == 0 && types.at("ProposerLookahead").limit == 16) {
+                if (dir.filename() == "attester_slashing" && votes.equivocating != std::set<size_t>{6, 15, 30, 33})
+                    return false;
+                if (dir.filename() == "attestation") {
+                    auto& att = block.children[0].children[4].children[5].children[0];
+                    if (votes.latest.size() != 4) return false;
+                    for (auto id : {2, 9, 25, 43}) {
+                        auto& vote = votes.latest.at(id);
+                        if (vote.slot != 8 || !std::ranges::equal(vote.root, att.children[1].children[2].bytes))
+                            return false;
+                    }
+                }
+            }
         }
     }
     return encode(type, state) == unpack(post);
@@ -63,6 +78,7 @@ static bool transition(const Schema& types, const fs::path& dir, bool minimal, b
     auto input = [&](const char* name, std::string file) {
         return decode(types.at(name), unpack(dir / (file + ".ssz_snappy")));
     };
+    Votes votes;
     bool accepted;
     if (epoch)
         accepted = process_epoch_step(types, state, handler.string());
@@ -80,7 +96,7 @@ static bool transition(const Schema& types, const fs::path& dir, bool minimal, b
             auto meta = read(dir / "meta.yaml");
             parent = std::stoull(meta.substr(meta.find("parent_slot:") + 12));
         }
-        accepted = process_attestation(types, state, input("Attestation", "attestation"), parent);
+        accepted = process_attestation(types, state, input("Attestation", "attestation"), parent, votes);
     } else if (handler == "sync_aggregate")
         accepted = process_sync_aggregate(types, state, input("SyncAggregate", "sync_aggregate"));
     else if (handler == "payload_attestation")
@@ -92,7 +108,7 @@ static bool transition(const Schema& types, const fs::path& dir, bool minimal, b
     else if (handler == "proposer_slashing")
         accepted = process_proposer_slashing(types, state, input("ProposerSlashing", "proposer_slashing"));
     else if (handler == "attester_slashing")
-        accepted = process_attester_slashing(types, state, input("AttesterSlashing", "attester_slashing"));
+        accepted = process_attester_slashing(types, state, input("AttesterSlashing", "attester_slashing"), votes);
     else if (handler == "execution_payload") {
         auto verdict = read(dir / "execution.yaml");
         if (verdict != "{execution_valid: true}\n" && verdict != "{execution_valid: false}\n") return false;
