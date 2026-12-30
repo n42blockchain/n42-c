@@ -2230,8 +2230,8 @@ bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
         if (void_views && void_views->wrong) return false;
     }
     // Nobody could prove the decision of the next block, but the chain is certified above it. The others may wait for this
-    // member, so it joins the views. There it takes a lock under the rules of every message, and a later block can bring
-    // the CommitQC.
+    // member, so it joins the views. There it takes a lock under the rules of every message. It still lacks the block if the
+    // one certified above it carries no CommitQC of it. Then the member only helps to change views.
     return ahead && local.height() == height_before;
 }
 
