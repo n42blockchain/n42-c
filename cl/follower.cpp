@@ -32,9 +32,13 @@ static void dial(std::string_view addr) {
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout)) throw std::runtime_error("timeout setup");
     n42::PeerSocket peer(fd);
+    peer.eth_consensus = true;
     if (!peer.noise(pin)) throw std::runtime_error("Noise handshake failed");
     if (!n42::PeerStream(peer).negotiate("/yamux/1.0.0")) throw std::runtime_error("yamux negotiation failed");
-    std::cout << "Noise authenticated, yamux negotiated\n";
+    constexpr std::string_view status = "/eth2/beacon_chain/req/status/2/ssz_snappy";
+    if (!n42::PeerStream(peer, 1).identify(status)) throw std::runtime_error("peer identification failed");
+    if (!n42::PeerStream(peer, 3).negotiate(status)) throw std::runtime_error("status negotiation failed");
+    std::cout << "negotiated " << status << '\n';
 }
 
 int main(int argc, char** argv) try {

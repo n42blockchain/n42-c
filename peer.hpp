@@ -123,6 +123,7 @@ public:
     // The first socket owns the absolute deadline for a serialized group read.
     Clock::time_point deadline = Clock::time_point::max();
     bool expired{}, disconnected{};
+    bool eth_consensus{};
     uint64_t deferred_evictions{};
     Clock::time_point answers_until = Clock::time_point::max(); // The end of the view, for answers without an earlier one.
     size_t next_read{}, next_write{}; // On the first socket: whose turn it is, kept across group reads.
@@ -249,7 +250,7 @@ public:
                          std::chrono::steady_clock::time_point last = {});
     ViewProof newest_proof();
     codec::Data commit_proof();
-    bool identify();
+    bool identify(std::string_view required = {});
     bool push_block(const codec::Hash& genesis, codec::Bytes block);
     codec::Data block_by_hash(const codec::Hash& genesis, const codec::Hash& hash);
     // After `until` no frame is awaited. The stream is reset, and the connection stays.

@@ -83,7 +83,9 @@ static bool inbound(bool wrong_pin, bool shared) {
         if (wrong_pin && side) return !ready;
         return ready && std::ranges::equal(peer.remote_pin(), side ? pin : other) &&
                n42::peer_status(peer, genesis, 8 + side, true) == uint64_t(9 - side) &&
-               n42::PeerStream(peer, 3).identify() && peer.subscribe(5);
+               n42::PeerStream(peer, 3).identify("/rpc/status/1/ssz_snappy") &&
+               !n42::PeerStream(peer, 5).identify("/eth2/beacon_chain/req/status/2/ssz_snappy") &&
+               peer.subscribe(7);
     };
     auto accepted = std::async(std::launch::async, [&] {
         bool ok = connect(1);

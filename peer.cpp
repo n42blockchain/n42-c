@@ -294,7 +294,7 @@ bool PeerSocket::schedule(std::span<const std::reference_wrapper<PeerSocket>> pe
 }
 
 bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t increase, bool shared) {
-    auto slots = std::span(inbound).first(gossip_genesis ? 4 : 2);
+    auto slots = std::span(inbound).first((eth_consensus || gossip_genesis) ? 4 : 2);
     auto slot = std::ranges::find(slots, stream, &Inbound::id);
     if (stream == gossip_in && (flags & (reset | fin))) return drop("gossip-closed");
     if (flags & reset) {
@@ -328,7 +328,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     PeerStream reply(*this, stream);
     auto& matched = slot->matched;
     while (!bytes.empty()) {
-        if (matched == hello.size()) slot->status = bytes.front() == status.front();
+        if (matched == hello.size()) slot->status = !eth_consensus && bytes.front() == status.front();
         if (gossip_genesis && matched == hello.size() && bytes.front() == push.front()) {
             if (std::ranges::any_of(slots, &Inbound::push)) return reject();
             slot->push = true;
@@ -340,7 +340,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         }
         bool first = matched < hello.size();
         // Identify and meshsub share the length and leading slash.
-        if (gossip_genesis && matched == hello.size() + 2 && bytes.front() == 'm') slot->mesh = true;
+        if ((eth_consensus || gossip_genesis) && matched == hello.size() + 2 && bytes.front() == 'm') slot->mesh = true;
         auto line = first ? hello : slot->cert ? cert : slot->by_hash ? by_hash : slot->range ? range :
                     slot->push ? push : slot->status ? status : slot->mesh ? mesh : identify;
         auto pos = first ? matched : matched - hello.size();
@@ -451,14 +451,14 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         info.insert(info.end(), text.begin(), text.end());
     };
     field(26, "/ipfs/id/1.0.0");
-    field(26, "/rpc/status/1/ssz_snappy");
+    field(26, eth_consensus ? "/meshsub/1.2.0" : "/rpc/status/1/ssz_snappy");
     if (gossip_genesis) {
         field(26, "/meshsub/1.2.0");
         field(26, "/rpc/block_push/1/ssz_snappy");
         field(26, "/rpc/block_by_hash/1/ssz_snappy");
         field(26, "/rpc/bodies_by_range/1/ssz_snappy");
     }
-    field(42, "/n42/1.0.0");
+    if (!eth_consensus) field(42, "/n42/1.0.0");
     field(50, "n42-c");
     Data message;
     put_length(message, info.size());
@@ -1504,13 +1504,13 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
     return {};
 }
 
-bool PeerStream::identify() {
+bool PeerStream::identify(std::string_view required) {
     if (!negotiate("/ipfs/id/1.0.0") || !write({}, true)) return false;
     auto size = read_length([&](unsigned char& byte) { return read({&byte, 1}); }, 8192);
     Data message(size);
     if (!size || !read(message) || !finished()) return false;
 
-    // n42-ra sends one message with length-delimited fields, including a single PublicKey.
+    bool supported = required.empty();
     Bytes rest(message);
     Bytes key;
     auto next = [&](unsigned char& byte) {
@@ -1525,13 +1525,14 @@ bool PeerStream::identify() {
         bool empty = rest.front() == 0;
         auto length = read_length(next, size);
         if ((!length && !empty) || length > rest.size()) return false;
+        if (tag == 26 && std::ranges::equal(rest.first(length), required)) supported = true;
         if (tag == 10) {
             if (!key.empty() || !length) return false;
             key = rest.first(length);
         }
         rest = rest.subspan(length);
     }
-    return !key.empty() && (!socket.encrypted || std::ranges::equal(key, socket.remote_key));
+    return supported && !key.empty() && (!socket.encrypted || std::ranges::equal(key, socket.remote_key));
 }
 
 std::optional<uint64_t> peer_status(PeerSocket& socket, const codec::Hash& genesis, uint64_t height, bool yamux) {
