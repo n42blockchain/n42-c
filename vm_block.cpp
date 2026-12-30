@@ -2240,9 +2240,25 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     }
     if (!cut && !range.finished()) return stopped();
     // The proof can be for a newer block, or come from another peer.
-    auto proof = count == head - *height ? PeerStream(peer, stream += 2).commit_proof() : Data{};
-    auto cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
+    auto newest = count == head - *height ? PeerStream(peer, stream += 2).newest_proof() : ViewProof{};
+    auto proof = std::move(newest.bytes);
+    if (newest.kind == 3) {
+        auto timeout = verify_timeout(proof, keys, local.chain_id, local.genesis);
+        proof = timeout ? std::move(timeout->high_qc) : Data{};
+    }
+    VotePhase phase;
+    auto cert = verify_high(proof, phase);
     auto last = block_header(blocks.back());
+    if (cert && phase == VotePhase::prepare) {
+        // Peers that can't go on without this member have no newer decision. The block that they
+        // prepared carries the CommitQC of its parent. It is read for that only, and not kept.
+        auto child = peer.proposal_block(stream += 2, cert->block);
+        cert.reset();
+        if (auto next = block_header(child); next && last && next->parent == last->hash) {
+            blocks.push_back(std::move(child));
+            last = std::move(next);
+        }
+    }
     if (!last || !cert || cert->block != last->hash) {
         // The peer may have moved on during the download. Use the last embedded parent proof. A header may lawfully
         // name an older ancestor or none, and then the one before it decides.

@@ -575,12 +575,13 @@ int main(int argc, char** argv) {
                        route.send_all(frame(7, 0, line("/rpc/view_cert/1/ssz_snappy"))) &&
                        route.send_all(frame(7, 4, answer));
             };
-            auto range_reply = [&](PeerSocket& remote, unsigned char id, Bytes body, Bytes proof) {
+            auto range_reply = [&](PeerSocket& remote, unsigned char id, Bytes body, Bytes proof, unsigned char kind = 2) {
                 Data bodies{0}, answer{0}, cert(37);
                 append(bodies, Bytes(genesis).first(4));
                 chunk(bodies, body);
-                cert[0] = 2;
+                cert[0] = kind;
                 cert[33] = proof.size();
+                cert[34] = proof.size() >> 8;
                 append(cert, proof);
                 chunk(answer, cert);
                 auto reply = [&](unsigned char id, std::string_view method, Bytes data) {
@@ -770,6 +771,54 @@ int main(int argc, char** argv) {
                 fs::rename(joining.directory / "older", snapshot);
                 auto recovered = ProfileVoter(joining, g).recover();
                 CHECK(recovered && recovered->block == h.hash);
+                // The peers have left the view of the last decision and can't go on without this member. They then
+                // answer with a PrepareQC of the next block, or with a TC, and not with the CommitQC.
+                secret = secrets[0]; // It leads view 40.
+                auto child = ProfileVoter(joining, g).build_empty_block(40, decision, h.time + 8, sign).value();
+                const auto child_hash = block_header(child)->hash;
+                auto prepared = quorum(vote_message(VotePhase::prepare, vm.chain_id, genesis, 40, child_hash), child_hash);
+                prepared[0] = 40;
+                auto timeout = [&](const Data& high) {
+                    auto joined = quorum(vote_message(VotePhase::timeout, vm.chain_id, genesis, 40, {}), {});
+                    Data tc(8);
+                    tc[0] = 40;
+                    append(tc, Bytes(joined).subspan(44));
+                    tc.resize(tc.size() + 4);
+                    tc[tc.size() - 4] = high.size();
+                    append(tc, high);
+                    return tc;
+                };
+                unsigned missed = 0, number = 0;
+                for (auto [kind, answer] : {std::pair{1, prepared}, std::pair{3, timeout(prepared)}, std::pair{3, timeout(decision)}}) {
+                    auto behind = local;
+                    behind.directory = dir / ("behind-" + std::to_string(number++));
+                    CHECK(fs::create_directory(behind.directory));
+                    for (auto name : {"round1", "decision-2", "confirmed.chk"})
+                        CHECK(fs::copy_file(name == std::string_view("confirmed.chk") ? joining.directory / name : dir / name,
+                                            behind.directory / name));
+                    int ends[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+                    {
+                        PeerSocket client(ends[0], genesis), server(ends[1]);
+                        CHECK(range_reply(server, 7, block, answer, kind));
+                        Data body{0};
+                        append(body, Bytes(genesis).first(4));
+                        chunk(body, child);
+                        CHECK(server.send_all(frame(11, 2, hello)) &&
+                              server.send_all(frame(11, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                              server.send_all(frame(11, 4, body)));
+                        id = 5;
+                        const bool caught = ProfileVoter(behind, g).catch_up(client, id, h.number);
+                        auto at = ProfileVoter(behind, g).recover();
+                        std::cerr << "one block behind, answer kind=" << kind << " caught up=" << caught
+                                  << " height=" << behind.height().value_or(0) << " of " << h.number << '\n';
+                        if (!caught || !at || at->block != h.hash) ++missed;
+                    }
+                    close(ends[0]);
+                    close(ends[1]);
+                }
+                CHECK(!missed);
+                secret = secrets[proposer];
                 fs::resize_file(joining.directory / "confirmed.chk", 1);
                 CHECK(!ProfileVoter(joining, g).recover());
             }

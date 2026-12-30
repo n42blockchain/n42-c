@@ -1613,8 +1613,12 @@ ViewProof PeerStream::view_proof(std::chrono::steady_clock::time_point until, st
     return {answer[0], Data(qc.begin(), qc.end())};
 }
 
+ViewProof PeerStream::newest_proof() {
+    return ask_view_proof(0) ? view_proof(PeerSocket::Clock::now() + PeerSocket::frame_limit) : ViewProof{};
+}
+
 Data PeerStream::commit_proof() {
-    auto proof = ask_view_proof(0) ? view_proof(PeerSocket::Clock::now() + PeerSocket::frame_limit) : ViewProof{};
+    auto proof = newest_proof();
     return proof.kind == 2 ? std::move(proof.bytes) : Data{};
 }
 

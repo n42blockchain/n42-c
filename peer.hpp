@@ -245,6 +245,7 @@ public:
     bool ask_view_proof(uint64_t view);
     ViewProof view_proof(std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max(),
                          std::chrono::steady_clock::time_point last = {});
+    ViewProof newest_proof();
     codec::Data commit_proof();
     bool identify();
     bool push_block(const codec::Hash& genesis, codec::Bytes block);
