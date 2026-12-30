@@ -1,4 +1,5 @@
 #include "choice.hpp"
+#include "operations.hpp"
 #include <algorithm>
 #include <boost/multiprecision/cpp_int.hpp>
 #include <filesystem>
@@ -147,9 +148,31 @@ bool merkle_proof(const Schema& types, const fs::path& dir) {
     return index == 1 && h == root(type, body);
 }
 
-bool custody(const Schema&, const fs::path& dir) {
+bool networking(const Schema& types, const fs::path& dir) {
     Document doc(read(dir / "meta.yaml"));
     Y meta{&doc.doc, yaml_document_get_root_node(&doc.doc)};
+    if (auto topic = meta["topic"]) {
+        bool slashing = topic.text() == "proposer_slashing";
+        auto& type = types.at(slashing ? "ProposerSlashing" : "SignedBLSToExecutionChange");
+        auto state = decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy"));
+        auto minimal = static_cast<unsigned char>(types.at("ProposerLookahead").limit == 16);
+        std::set<uint64_t> seen;
+        for (auto msg : meta["messages"].list()) {
+            auto input = decode(type, unpack(dir / (msg["message"].text() + ".ssz_snappy")));
+            auto& first = input.children[0].children;
+            auto index = get(slashing ? first[0].children[1] : first[0]);
+            std::string_view result = "ignore";
+            if (!seen.contains(index)) {
+                auto copy = state;
+                bool valid = slashing ? process_proposer_slashing(types, copy, input) :
+                                        process_address_change(types, copy, input, {0, 0, 0, minimal});
+                if (valid) seen.insert(index);
+                result = valid ? "valid" : "reject";
+            }
+            if (result != msg["expected"].text()) return false;
+        }
+        return true;
+    }
     auto expected = meta["result"].list();
     if (auto group = meta["custody_group"])
         return group.number() < custody_group_count && expected.size() == 1 && expected[0].number() == group.number();
