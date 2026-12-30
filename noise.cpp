@@ -156,12 +156,32 @@ Hash NoiseIdentity::public_key() const {
     return n42::public_key(key);
 }
 
+constexpr std::string_view alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+Data NoiseIdentity::peer_key(std::string_view id) {
+    // Inline identity multihashes have exactly one leading zero.
+    if ((id.size() != 52 && id.size() != 53) || !id.starts_with('1') || id[1] == '1') return {};
+    std::unique_ptr<BIGNUM, decltype(&BN_free)> value(BN_new(), BN_free);
+    require(bool(value));
+    for (char c : id.substr(1)) {
+        auto digit = alphabet.find(c);
+        if (digit == alphabet.npos) return {};
+        require(BN_mul_word(value.get(), 58) && BN_add_word(value.get(), digit));
+    }
+    int n = BN_num_bytes(value.get());
+    if (n != 37 && n != 38) return {};
+    Data bytes(n);
+    BN_bn2bin(value.get(), bytes.data());
+    const Data header = n == 37 ? Data{36, 8, 1, 18, 32} : Data{37, 8, 2, 18, 33};
+    if (!std::equal(header.begin(), header.end(), bytes.begin())) return {};
+    return {bytes.begin() + 5, bytes.end()};
+}
+
 std::string NoiseIdentity::peer_id() const {
     // The identity multihash wraps the same Ed25519 message as Noise.
     auto bytes = identity_bytes(0, key);
     std::unique_ptr<BIGNUM, decltype(&BN_free)> value(BN_bin2bn(bytes.data(), bytes.size(), nullptr), BN_free);
     require(bool(value));
-    constexpr std::string_view alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     std::string digits;
     while (!BN_is_zero(value.get())) {
         auto digit = BN_div_word(value.get(), 58);

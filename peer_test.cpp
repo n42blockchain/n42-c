@@ -202,6 +202,10 @@ static bool transactions() {
 }
 
 int main(int argc, char** argv) {
+    n42::NoiseIdentity local;
+    auto id = local.peer_id();
+    if (!std::ranges::equal(local.peer_key(id), local.public_key()) ||
+        !local.peer_key("1" + id).empty() || !local.peer_key(id.replace(5, 1, "0")).empty()) return 1;
     Data message(5 + 8192, 1);
     if (n42::decode_consensus_gossip(n42::encode_consensus_gossip(message)) != message) return 1;
     message.push_back(1);

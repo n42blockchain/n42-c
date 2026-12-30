@@ -96,4 +96,6 @@ build/cl/cl_follower minimal fulu "$TRUSTED_BLOCK_ROOT" state.ssz block.ssz
 ```
 
 Select `minimal` or `mainnet` and `fulu` or `gloas`. The loader checks the slot,
-state root and block root, initializes fork choice and exits without dialing peers.
+state root and block root and initializes fork choice. Append a static
+`/ip4/IP/tcp/PORT/p2p/PEER_ID` to authenticate the peer with Noise and negotiate
+yamux before exiting. The peer ID must embed an Ed25519 or secp256k1 key.

@@ -31,6 +31,7 @@ public:
     explicit NoiseIdentity(const char* pem);
     codec::Hash public_key() const;
     std::string peer_id() const;
+    static codec::Data peer_key(std::string_view id);
 };
 
 // One process runs one node. All owners of the same transfer share its reservation.
