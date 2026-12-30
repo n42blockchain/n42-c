@@ -760,6 +760,11 @@ int main() {
         CHECK(stream.context_chunk(digest) == Data{7} && std::ranges::equal(digest, Data{1, 2, 3, 4}));
         CHECK(stream.context_chunk(digest) == Data{9} && std::ranges::equal(digest, Data{5, 6, 7, 8}));
         CHECK(stream.finished());
+        Data unavailable{3};
+        chunk(unavailable, text("not available"));
+        CHECK(link.remote->send_all(frame(5, 4, unavailable)));
+        PeerStream late(*link.node, 5);
+        CHECK(late.context_chunk(digest).empty() && late.finished());
     }
     CHECK(!stream_credit());
     CHECK(!TransferTest::lookup_during_push());

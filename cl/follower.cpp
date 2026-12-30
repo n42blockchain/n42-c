@@ -7,10 +7,80 @@
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <openssl/rand.h>
 
 using namespace n42::cl;
 
 using namespace boost::endian;
+
+static void fetch_data(n42::PeerSocket& peer, uint32_t& stream, const Choice& store, uint64_t at, const Hash& id) {
+    std::array<unsigned char, 4> context;
+    auto fetch = [&](std::string_view protocol, Bytes body) {
+        n42::PeerStream rpc(peer, stream);
+        stream += 2;
+        rpc.request(protocol, body, 0);
+        auto chunk = rpc.context_chunk(context);
+        if (!rpc.finished() || (!chunk.empty() && context != store.fork_digest(at / store.slots)))
+            throw std::runtime_error("extra response or wrong fork context");
+        return chunk;
+    };
+    auto by_root = fetch("/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy", id);
+    auto signed_block = decode(store.types.at("SignedBeaconBlock"), by_root);
+    if (root(store.types.at("BeaconBlock"), signed_block.children[0]) != id)
+        throw std::runtime_error("wrong block root");
+    const auto& block = signed_block.children[0].children;
+    const auto& body = block[4].children;
+    Data range(16);
+    store_little_u64(range.data(), at);
+    store_little_u64(range.data() + 8, 1);
+    auto bid = store.gloas ? &body[10].children[0] : nullptr;
+    unsigned envelopes = 0;
+    if (bid) {
+        auto check_envelope = [&](const Data& bytes) {
+            if (bytes.empty()) return;
+            auto envelope = decode(store.types.at("SignedExecutionPayloadEnvelope"), bytes);
+            if (!matches_envelope(store.types, id, signed_block.children[0], envelope))
+                throw std::runtime_error("unrelated payload envelope");
+            ++envelopes;
+        };
+        check_envelope(fetch("/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy", range));
+        check_envelope(fetch("/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy", id));
+        if (!envelopes) std::cout << "payload pending slot=" << at << '\n';
+    }
+    if ((bid ? bid->children[10] : body[11]).children.empty()) return;
+    auto missing = store.samples;
+    std::vector<Value> columns;
+    for (bool by_root : {false, true}) {
+        if (missing.empty()) break;
+        // SSZ offsets for a single variable-length identifier or a one-slot range.
+        Data query = by_root ? Data(40) : range;
+        if (by_root) {
+            query[0] = 4;
+            std::ranges::copy(id, query.begin() + 4);
+            query[36] = 36;
+        } else query.insert(query.end(), {20, 0, 0, 0});
+        for (auto index : missing) {
+            query.push_back(index);
+            query.resize(query.size() + 7);
+        }
+        n42::PeerStream rpc(peer, stream);
+        stream += 2;
+        rpc.request(by_root ? "/eth2/beacon_chain/req/data_column_sidecars_by_root/1/ssz_snappy" :
+                              "/eth2/beacon_chain/req/data_column_sidecars_by_range/1/ssz_snappy", query, 0);
+        while (!rpc.finished()) {
+            auto bytes = rpc.context_chunk(context);
+            if (bytes.empty()) break;
+            auto column = decode(store.types.at("DataColumnSidecar"), bytes);
+            if (context != store.fork_digest(at / store.slots) || !missing.erase(get(column.children[0])))
+                throw std::runtime_error("unexpected column");
+            columns.push_back(std::move(column));
+        }
+    }
+    auto verdict = verify_columns(store.types, id, columns, bid, store.samples);
+    if (verdict == Verdict::reject) throw std::runtime_error("invalid column response");
+    std::cout << "slot=" << at << " samples=" << columns.size()
+              << (verdict == Verdict::ignore ? " pending" : " verified") << '\n';
+}
 
 static void dial(std::string_view addr, const Choice& store) {
     using namespace boost::asio;
@@ -77,6 +147,7 @@ static void dial(std::string_view addr, const Choice& store) {
     auto id = store.anchor;
     std::array<unsigned char, 4> context;
     size_t received = 0;
+    std::map<uint64_t, Hash> targets;
     while (!blocks.finished()) {
         if (++received > count) throw std::runtime_error("extra block");
         auto signed_block = decode(store.types.at("SignedBeaconBlock"), blocks.context_chunk(context));
@@ -87,68 +158,21 @@ static void dial(std::string_view addr, const Choice& store) {
             throw std::runtime_error("inconsistent block range");
         at = slot;
         id = root(store.types.at("BeaconBlock"), block);
+        if (store.gloas || !block.children[4].children[11].children.empty()) targets[at] = id;
     }
     if (!received || (start == store.slot() && id != store.anchor) ||
         (head == at && !std::ranges::equal(Bytes(remote).subspan(44, 32), id)))
         throw std::runtime_error("missing or conflicting block");
     uint32_t stream = 11;
-    auto fetch = [&](std::string_view protocol, Bytes body) {
-        n42::PeerStream rpc(peer, stream);
-        stream += 2;
-        rpc.request(protocol, body, 0);
-        auto chunk = rpc.context_chunk(context);
-        if (!rpc.finished() || (!chunk.empty() && context != store.fork_digest(at / store.slots)))
-            throw std::runtime_error("extra response or wrong fork context");
-        return chunk;
-    };
-    auto by_root = fetch("/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy", id);
-    auto signed_block = decode(store.types.at("SignedBeaconBlock"), by_root);
-    if (root(store.types.at("BeaconBlock"), signed_block.children[0]) != id)
-        throw std::runtime_error("wrong block root");
-    std::cout << "blocks verified by range and root count=" << received << " last=" << at << '\n';
-    const auto& block = signed_block.children[0].children;
-    const auto& body = block[4].children;
-    range.resize(16);
-    store_little_u64(range.data(), at);
-    store_little_u64(range.data() + 8, 1);
-    auto bid = store.gloas ? &body[10].children[0] : nullptr;
-    if (bid) {
-        unsigned envelopes = 0;
-        auto check_envelope = [&](const Data& bytes) {
-            if (bytes.empty()) return;
-            auto envelope = decode(store.types.at("SignedExecutionPayloadEnvelope"), bytes);
-            if (!matches_envelope(store.types, id, signed_block.children[0], envelope))
-                throw std::runtime_error("unrelated payload envelope");
-            ++envelopes;
-        };
-        check_envelope(fetch("/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy", range));
-        check_envelope(fetch("/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy", id));
-        std::cout << "envelope responses=" << envelopes << '\n';
-    }
-    // Request column zero of one block. The variable list starts after the fixed fields.
-    range.resize(28);
-    range[16] = 20;
-    Data identifier(48);
-    identifier[0] = 4;
-    std::ranges::copy(id, identifier.begin() + 4);
-    identifier[36] = 36;
-    unsigned columns = 0;
-    auto check_column = [&](const Data& bytes) {
-        if (bytes.empty()) return;
-        auto column = decode(store.types.at("DataColumnSidecar"), bytes);
-        if (get(column.children[0]) || !verify_column(store.types, id, column, bid))
-            throw std::runtime_error("invalid column response");
-        ++columns;
-    };
-    check_column(fetch("/eth2/beacon_chain/req/data_column_sidecars_by_range/1/ssz_snappy", range));
-    check_column(fetch("/eth2/beacon_chain/req/data_column_sidecars_by_root/1/ssz_snappy", identifier));
-    std::cout << "column responses=" << columns << '\n';
+    targets[at] = id;
+    for (auto& [slot, block_root] : targets) fetch_data(peer, stream, store, slot, block_root);
+    std::cout << "blocks checked by range count=" << received << " last=" << at << '\n';
     n42::PeerStream(peer, stream).request(goodbye, Data{1,0,0,0,0,0,0,0}, 0);
 }
 
 int main(int argc, char** argv) try {
-    if (argc != 6 && argc != 7) throw std::invalid_argument(
-        "usage: cl_follower minimal|mainnet fulu|gloas 0xBLOCK_ROOT state.ssz block.ssz [MULTIADDR]");
+    if (argc < 6 || argc > 8) throw std::invalid_argument(
+        "usage: cl_follower minimal|mainnet fulu|gloas 0xBLOCK_ROOT state.ssz block.ssz [MULTIADDR [0xNODE_ID]]");
     std::string_view preset = argv[1], fork = argv[2];
     if (preset != "minimal" && preset != "mainnet") throw std::invalid_argument("unknown preset");
     if (fork != "fulu" && fork != "gloas") throw std::invalid_argument("unknown fork");
@@ -165,7 +189,16 @@ int main(int argc, char** argv) try {
     Choice store(types, std::move(state), block, preset == "minimal" ? UINT64_MAX : 501248);
     if (!std::ranges::equal(store.anchor, trusted)) throw std::invalid_argument("checkpoint block root");
     std::cout << "checkpoint slot=" << store.slot() << " root=" << argv[3] << '\n';
-    if (argc == 7) dial(argv[6], store);
+    if (argc >= 7) {
+        Hash node{};
+        if (argc == 8) {
+            auto bytes = unhex(argv[7]);
+            if (bytes.size() != node.size()) throw std::invalid_argument("node ID");
+            std::reverse_copy(bytes.begin(), bytes.end(), node.begin());
+        } else if (RAND_bytes(node.data(), node.size()) != 1) throw std::runtime_error("temporary node ID");
+        store.samples = custody_groups(node, 8);
+        dial(argv[6], store);
+    }
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

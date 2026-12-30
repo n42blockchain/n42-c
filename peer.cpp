@@ -1541,6 +1541,10 @@ Data PeerStream::context_chunk(std::array<unsigned char, 4>& context) {
     if (finished()) return {};
     unsigned char code;
     if (!read({&code, 1})) throw std::runtime_error("missing response code");
+    if (code == 3) { // ResourceUnavailable
+        read_chunk(*this, 256);
+        if (finished()) return {};
+    }
     if (code) throw std::runtime_error("RPC error " + std::to_string(code));
     if (!read(context)) throw std::runtime_error("missing fork context");
     auto chunk = read_chunk(*this, 10 << 20);

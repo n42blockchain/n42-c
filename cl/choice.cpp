@@ -209,15 +209,25 @@ struct ColumnBatch {
     }
 };
 
-static bool available(const Schema& types, Hash id, std::span<const Value> columns) {
+Verdict verify_columns(const Schema& types, const Hash& id, std::span<const Value> columns,
+                       const Value* bid, const std::set<size_t>& samples) {
+    auto missing = samples;
     ColumnBatch batch;
     for (auto& column : columns) {
         auto& c = column.children;
-        auto& header = c[4].children[0];
-        if (root(types.at("BeaconBlockHeader"), header) != id || !included(types, c[2], header, c[5]) ||
-            !batch.add(get(c[0]), c[2], c[1], c[3])) return false;
+        auto index = get(c[0]);
+        if (bid) {
+            if (hash(c[4]) != id || get(c[3]) != get(bid->children[7]) ||
+                !batch.add(index, bid->children[10], c[1], c[2])) return Verdict::reject;
+        } else {
+            auto& header = c[4].children[0];
+            if (root(types.at("BeaconBlockHeader"), header) != id || !included(types, c[2], header, c[5]) ||
+                !batch.add(index, c[2], c[1], c[3])) return Verdict::reject;
+        }
+        missing.erase(index);
     }
-    return batch.valid();
+    if (!columns.empty() && !batch.valid()) return Verdict::reject;
+    return missing.empty() && !columns.empty() ? Verdict::valid : Verdict::ignore;
 }
 
 bool matches_envelope(const Schema& types, const Hash& id, const Value& block, const Value& envelope) {
@@ -227,14 +237,6 @@ bool matches_envelope(const Schema& types, const Hash& id, const Value& block, c
     return hash(msg[3]) == id && msg[4].bytes == b[2].bytes && get(msg[2]) == get(bid[6]) &&
            get(msg[0].children[18]) == get(b[0]) && msg[0].children[12].bytes == bid[2].bytes &&
            execution_hash_matches(types, envelope.children[0]);
-}
-
-bool verify_column(const Schema& types, const Hash& id, const Value& column, const Value* bid) {
-    if (!bid) return available(types, id, {&column, 1});
-    const auto& c = column.children;
-    ColumnBatch batch;
-    return hash(c[4]) == id && get(c[3]) == get(bid->children[7]) &&
-           batch.add(get(c[0]), bid->children[10], c[1], c[2]) && batch.valid();
 }
 
 size_t Choice::max_blobs(uint64_t at) const {
@@ -329,7 +331,7 @@ bool Choice::block(const Value& signed_block, const Engine& engine, std::span<co
         if (parent.status == full && !previous.verified) return false;
     }
     if (!gloas && (!body[11].children.empty() || !columns.empty()) &&
-        !available(types, id, columns)) return false;
+        verify_columns(types, id, columns, nullptr, samples) != Verdict::valid) return false;
     auto state = previous.state;
     Votes changes;
     if (!apply_block(types, state, signed_block, engine, changes, false,
@@ -432,13 +434,18 @@ bool Choice::slashing(const Value& proof) {
     return process_attester_slashing(types, blocks.at(justified.id).state, proof, votes, false);
 }
 
-bool Choice::envelope(const Value& signed_payload, const Engine& engine) {
+bool Choice::envelope(const Value& signed_payload, const Engine& engine, std::span<const Value> columns) {
     auto id = hash(signed_payload.children[0].children[3]);
-    if (!blocks.contains(id) || !verify_envelope(types, blocks.at(id).state, signed_payload, engine)) return false;
+    if (!gloas || !blocks.contains(id)) return false;
+    auto& state = blocks.at(id).state;
+    auto& bid = state.children[43];
+    if (!samples.empty() && !bid.children[10].children.empty() &&
+        verify_columns(types, id, columns, &bid, samples) != Verdict::valid) return false;
+    if (!verify_envelope(types, state, signed_payload, engine)) return false;
     auto& e = signed_payload.children[0].children;
     payload_gas_limits[hash(e[0].children[12])] = get(e[0].children[7]);
     builder_exits[id] = e[1].children[4];
-    blocks.at(id).verified = true; // Envelope only, data availability not checked.
+    blocks.at(id).verified = true;
     return true;
 }
 

@@ -7,7 +7,8 @@ constexpr size_t custody_group_count = 128;
 std::set<size_t> custody_groups(Hash little_endian_node_id, size_t count);
 
 bool matches_envelope(const Schema&, const Hash& id, const Value& block, const Value& envelope);
-bool verify_column(const Schema&, const Hash& id, const Value& column, const Value* bid);
+Verdict verify_columns(const Schema&, const Hash& id, std::span<const Value> columns,
+                       const Value* bid, const std::set<size_t>& samples);
 
 struct Choice {
     enum Status { empty, full, pending };
@@ -49,6 +50,7 @@ struct Choice {
     Verdict attestation_gossip(const Value&, uint64_t time_ms, uint64_t disparity, std::optional<uint64_t> subnet);
     std::map<uint64_t, size_t> blob_schedule;
     size_t max_blobs(uint64_t at) const;
+    std::set<size_t> samples;
     std::map<Hash, Value> column_headers;
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> fulu_columns;
     std::set<std::pair<Hash, uint64_t>> gloas_columns;
@@ -79,7 +81,7 @@ struct Choice {
     bool block(const Value&, const Engine&, std::span<const Value> columns = {});
     enum class PayloadStatus { syncing, valid, invalid };
     bool sync_block(const Value&, PayloadStatus, std::optional<Hash> latest_valid);
-    bool envelope(const Value&, const Engine&);
+    bool envelope(const Value&, const Engine&, std::span<const Value> columns = {});
     bool attestation(const Value&);
     bool slashing(const Value&);
     bool payload_vote(const Value&);
