@@ -2156,7 +2156,13 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
     Old old; // The next batch frees them beside its execution. That takes too long for this thread.
     if (from_feed) {
         const auto waiting = round_timing() ? round_ns() : 0;
-        if (fed && fed->next.valid()) ahead = fed->next.get();
+        if (fed && fed->next.valid()) {
+            using namespace std::chrono;
+            if (feed->sends_batch() && !peers.empty())
+                while (fed->next.wait_for(seconds(0)) != std::future_status::ready)
+                    if (!wait_until_slot(ceil<milliseconds>(system_clock::now()) + milliseconds(5), peers, local.genesis)) break;
+            ahead = fed->next.get();
+        }
         const auto executed = waiting ? round_ns() : 0;
         old = settle();
         if (waiting) node_log() << "RoundTiming next wait_us=" << (executed - waiting) / 1000

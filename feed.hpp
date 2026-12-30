@@ -49,6 +49,7 @@ public:
     // Whole frames, the oldest first, up to that many transactions and encoded bytes.
     // A speculative batch can start early. Call pace() before using it for a proposal.
     Batch take(size_t count, size_t bytes, bool ahead = false, Batch* retired = nullptr);
+    bool sends_batch() const { return batch_frames; }
     void pace();
     // While on, a speculative batch takes what there is. A decision must not wait for more transactions to come.
     void hurry(bool on);
@@ -71,7 +72,7 @@ private:
 
     uint64_t chain, gas_limit;
     size_t room;
-    bool prepare, relay;
+    bool prepare, relay, batch_frames;
     std::chrono::milliseconds spacing; // Between two proposals.
     uint64_t oldest{};
     size_t queued{};

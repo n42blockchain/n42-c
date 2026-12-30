@@ -791,7 +791,9 @@ int main(int, char** argv) {
         CHECK(paced("125", chain) && paced("250", chain) && paced("110", chain, true));
         CHECK(!paced("124", chain) && !paced("125", chain + 1) && !paced("0", chain, true) && !paced("12x", chain, true) &&
               !paced("", chain) && !paced("-1", chain, true) && !paced("5000", chain));
+        CHECK(!setenv("N42_BATCH_FRAMES", "1", 1));
         auto door = std::make_shared<Feed>(0, chain, zero.limit, 2, 41, true, true);
+        CHECK(!unsetenv("N42_BATCH_FRAMES"));
         voter.load_from(door, 41);
         voter.keep_history(std::make_shared<History>(root / "history"));
         {
@@ -885,12 +887,19 @@ int main(int, char** argv) {
                 more.push_back(transaction(i % payers, i / payers, second, 21'000));
             CHECK(give(more) && answers(500, 0));
             full.insert(full.end(), more.begin(), more.end());
+            uint64_t cursor{};
+            CHECK(!door->next_frame(cursor));
             door->give_back(std::move(batch));
             const auto start = std::chrono::steady_clock::now();
             door->pace();
             Feed::Batch old{std::vector<Data>(1500, Data(200, 7)), {std::vector<Signed>(1500)}, {Data(9)}, Data(5)};
             door->reuse(std::move(old)); // Nothing of a former batch may show in the next one.
             auto recovered = door->take(1000, 1 << 20, true);
+            for (const auto& part : recovered.parts) {
+                auto sent = door->next_frame(cursor);
+                CHECK(sent && *sent == part);
+            }
+            CHECK(!door->next_frame(cursor));
             const SignedView indexed(recovered.senders);
             CHECK(recovered.raw == full && indexed.size() == 1000);
             for (size_t i = 0; i < 1000; ++i) CHECK(indexed[i].tx.nonce == i / payers && indexed[i].sender == account(i % payers));

@@ -106,6 +106,8 @@ static std::chrono::milliseconds chosen_pace(uint64_t chain, bool prepare) {
 
 Feed::Feed(uint16_t port, uint64_t chain, uint64_t gas_limit, unsigned count, size_t room, bool prepare, bool relay)
     : chain(chain), gas_limit(gas_limit), room(room), prepare(prepare), relay(relay), spacing(chosen_pace(chain, prepare)) {
+    const auto* enabled = std::getenv("N42_BATCH_FRAMES");
+    batch_frames = relay && chain == 1220 && enabled && std::string_view(enabled) == "1";
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -244,7 +246,7 @@ void Feed::recover() {
         const bool whole = decode(*frame);
         frame->bytes = {};
         std::shared_ptr<const codec::Data> part;
-        if (relay && whole && !frame->batch.parts.empty() && frame->batch.parts.front().size() <= (1 << 20) - 128)
+        if (relay && !batch_frames && whole && !frame->batch.parts.empty() && frame->batch.parts.front().size() <= (1 << 20) - 128)
             part = std::make_shared<const codec::Data>(frame->batch.parts.front());
         lock.lock();
         if (!whole) {
@@ -322,6 +324,23 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead, Batch* retired) {
     if (start) node_log() << "RoundTiming take ahead=" << ahead << " had=" << had << " unrecovered_frames=" << queue << " open_frames=" << working
                           << " count=" << limit - count
                           << " wait_us=" << (round_ns() - start) / 1000 << '\n';
+    // Send only the batch that starts executing, in order. Slow routes skip the previous batch.
+    if (batch_frames && ahead && !taken.empty()) {
+        decltype(ready) parts;
+        for (const auto& frame : taken) {
+            const auto& batch = frame->batch;
+            if (batch.hashes.size() != batch.parts.size() * 32) break;
+            for (size_t i = 0; i < batch.parts.size() && parts.size() < 1024; ++i) {
+                if (batch.parts[i].size() > (1 << 20) - 128) continue;
+                codec::Hash hash;
+                std::copy_n(batch.hashes.begin() + i * 32, 32, hash.begin());
+                parts.emplace_back(hash, std::make_shared<const codec::Data>(batch.parts[i]));
+            }
+        }
+        std::lock_guard lock(mutex);
+        oldest += ready.size();
+        ready.swap(parts);
+    }
     if (taken.size() == 1) return std::move(taken.front()->batch);
     {
         std::lock_guard lock(mutex);
