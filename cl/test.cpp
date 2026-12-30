@@ -1,3 +1,4 @@
+#include "epoch.hpp"
 #include "operations.hpp"
 #include "../beacon.hpp"
 #include <algorithm>
@@ -26,12 +27,14 @@ static Data unpack(const fs::path& file) {
     return data;
 }
 
-static bool operation(const Schema& types, const fs::path& dir, bool minimal) {
+static bool transition(const Schema& types, const fs::path& dir, bool minimal, bool epoch) {
     auto& type = types.at("BeaconState");
     auto state = decode(type, unpack(dir / "pre.ssz_snappy"));
     auto handler = dir.parent_path().parent_path().filename();
     bool accepted;
-    if (handler == "block_header")
+    if (epoch)
+        accepted = process_epoch_step(types, state, handler.string());
+    else if (handler == "block_header")
         accepted = process_block_header(types, state, decode(types.at("BeaconBlock"), unpack(dir / "block.ssz_snappy")));
     else if (handler == "bls_to_execution_change")
         accepted = process_address_change(types, state, decode(types.at("SignedBLSToExecutionChange"),
@@ -67,7 +70,9 @@ int main(int argc, char** argv) {
     if (argc != 3) return 1;
     std::string_view runner = argv[2];
     bool ops = runner == "operations";
-    if (!ops && runner != "ssz_static") return 1;
+    bool epoch = runner == "epoch_processing";
+    if (!ops && !epoch && runner != "ssz_static") return 1;
+    int epochs[] = {158, 176, 143, 158};
     int totals[] = {373, 460, 337, 419};
     int expected[] = {7380, 9065, 300, 451};
     int i = 0;
@@ -78,19 +83,20 @@ int main(int argc, char** argv) {
         int passed = 0, failed = 0;
         auto path = fs::path(argv[1]) / preset / fork / runner;
         if (fs::is_directory(path)) for (auto& entry : fs::recursive_directory_iterator(path)) {
-            if (entry.path().filename() != (ops ? "pre.ssz_snappy" : "serialized.ssz_snappy")) continue;
+            if (entry.path().filename() != (ops || epoch ? "pre.ssz_snappy" : "serialized.ssz_snappy")) continue;
             auto dir = entry.path().parent_path();
             auto handler = dir.parent_path().parent_path().filename();
             if (ops && handler != "deposit_request" && handler != "block_header" && handler != "bls_to_execution_change") continue;
             try {
-                if (ops ? operation(types, dir, minimal) : check(types, dir)) { ++passed; continue; }
+                if (ops || epoch ? transition(types, dir, minimal, epoch) : check(types, dir)) { ++passed; continue; }
             } catch (const std::exception& e) {
                 if (failed < 10) std::cerr << e.what() << ' ';
             }
             if (++failed <= 10) std::cerr << dir << '\n';
         }
-        int left = (ops ? totals[i] : expected[i]) - passed - failed;
-        int required = ops ? (gloas ? 36 : 33) : expected[i];
+        int total = epoch ? epochs[i] : ops ? totals[i] : expected[i];
+        int left = total - passed - failed;
+        int required = ops ? (gloas ? 36 : 33) : total;
         ++i;
         std::cout << preset << '/' << fork << " " << runner << " passed=" << passed
                   << " failed=" << failed << " not_run=" << left << std::endl;

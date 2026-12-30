@@ -1,6 +1,6 @@
 # Ethereum consensus tests
 
-This standalone target checks SSZ in memory. It does not start a node or connect
+This standalone target checks SSZ and state transitions in memory. It does not start a node or connect
 to a network. The type table follows [consensus-specs v1.7.4](https://github.com/ethereum/consensus-specs/tree/v1.7.4/specs).
 The runner uses Snappy 1.2.2 to read the official compressed vectors.
 
@@ -12,6 +12,7 @@ source tree. From the repository root, with the node build dependencies installe
 cmake -S cl -B build/cl -DCMAKE_BUILD_TYPE=Release
 cmake --build build/cl --target cl_test -j 4
 build/cl/cl_test /path/to/tests ssz_static
+build/cl/cl_test /path/to/tests epoch_processing
 build/cl/cl_test /path/to/tests operations
 ```
 
@@ -24,6 +25,10 @@ mismatch or a failed case returns a nonzero exit status.
 | --- | ---: | ---: |
 | minimal | 7380 | 9065 |
 | mainnet | 300 | 451 |
+
+The epoch processing run checks all 635 individual steps against their expected
+post-states or rejections. It uses the node's blst dependency for sync committee
+key aggregation. These tests do not exercise a complete chain transition.
 
 The operations run currently checks only `block_header`, `deposit_request`
 and `bls_to_execution_change` (138 cases). It compares each accepted post-state byte for byte and expects

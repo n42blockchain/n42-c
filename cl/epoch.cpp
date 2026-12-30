@@ -1,0 +1,338 @@
+#include "epoch.hpp"
+#include "../beacon.hpp"
+#include "../seal.hpp"
+#include <algorithm>
+#include <boost/endian/conversion.hpp>
+#include <cmath>
+#include <blst.h>
+#include <openssl/sha.h>
+
+namespace n42::cl {
+using namespace boost::endian;
+using Values = std::vector<Value>;
+constexpr uint64_t eth = 1'000'000'000;
+
+static uint64_t get(const Value& v, size_t i = 0) {
+    if (i >= v.bytes.size()/8) throw std::out_of_range("SSZ uint64");
+    return load_little_u64(v.bytes.data() + 8*i);
+}
+static void put(Value& v, uint64_t n, size_t i = 0) {
+    if (i >= v.bytes.size()/8) throw std::out_of_range("SSZ uint64");
+    store_little_u64(v.bytes.data() + 8*i, n);
+}
+static Value number(uint64_t n) { Value v{Data(8), {}}; put(v, n); return v; }
+static Value bytes(const Hash& h) { return {Data(h.begin(), h.end()), {}}; }
+static bool active(const Values& v, uint64_t e) { return get(v[5]) <= e && e < get(v[6]); }
+static uint64_t cap(const Value& credentials) { return (credentials.bytes[0] == 2 ? 2048 : 32) * eth; }
+static uint64_t sub(uint64_t a, uint64_t b) { return a - std::min(a, b); }
+
+static constexpr uint64_t extra_epochs(uint64_t amount, uint64_t left, uint64_t limit) {
+    return amount <= left ? 0 : 1 + (amount - left - 1) / limit;
+}
+static_assert(extra_epochs(64, 64, 64) == 0 && extra_epochs(192, 64, 64) == 2 &&
+              extra_epochs(193, 64, 64) == 3);
+
+static Hash sha(Bytes data) {
+    Hash out;
+    if (!SHA256(data.data(), data.size(), out.data())) throw std::runtime_error("SHA256 unavailable");
+    return out;
+}
+
+static Hash indexed_hash(const Hash& seed, uint64_t index) {
+    std::array<unsigned char, 40> input;
+    std::ranges::copy(seed, input.begin());
+    store_little_u64(input.data() + 32, index);
+    return sha(input);
+}
+
+// State and validator positions follow the field order in types.cpp.
+struct Epoch {
+    const Schema& types;
+    Values& s;
+    Values& validators = s[11].children;
+    size_t slots = types.at("ProposerLookahead").limit / 2;
+    bool minimal = slots == 8, gloas = types.at("BeaconState").progressive;
+    uint64_t now = get(s[2]) / slots, prev = sub(now, 1), finalized = get(s[20].children[0]);
+
+    uint64_t flags(size_t i, uint64_t e) const {
+        auto& v = validators[i].children;
+        return active(v, e) && !v[3].bytes[0] ? s[e == now ? 16 : 15].bytes.at(i) : 0;
+    }
+
+    uint64_t balance(uint64_t e, unsigned flag = 0) const {
+        uint64_t sum = 0;
+        for (size_t i = 0; i < validators.size(); ++i) {
+            auto& v = validators[i].children;
+            if (flag ? flags(i, e) & flag : active(v, e)) sum += get(v[2]);
+        }
+        return std::max(eth, sum);
+    }
+
+    uint64_t churn(bool exiting) const {
+        auto n = balance(now) / ((minimal ? 32 : 65536) / (gloas ? 2 : 1));
+        auto floor = (minimal ? 64 : 128) * eth;
+        n = std::max(floor, n - n % eth);
+        return gloas && exiting ? n : std::min(n, 2 * floor);
+    }
+
+    bool registry() {
+        auto limit = churn(true);
+        for (auto& validator : validators) {
+            auto& v = validator.children;
+            if (get(v[4]) == UINT64_MAX && get(v[2]) >= 32 * eth) put(v[4], now + 1);
+            else if (active(v, now) && get(v[2]) <= 16 * eth) {
+                if (get(v[6]) != UINT64_MAX) continue;
+                auto epoch = std::max(now + 5, get(s[31]));
+                auto left = epoch > get(s[31]) ? limit : get(s[30]);
+                auto extra = extra_epochs(get(v[2]), left, limit);
+                if (epoch > UINT64_MAX - 256 - extra) return false;
+                put(s[30], left + extra * limit - get(v[2]));
+                put(s[31], epoch + extra);
+                put(v[6], epoch + extra);
+                put(v[7], epoch + extra + 256);
+            } else if (get(v[4]) <= finalized && get(v[5]) == UINT64_MAX) put(v[5], now + 5);
+        }
+        return true;
+    }
+
+    void justification() {
+        if (now <= 1) return;
+        auto old = s[18];
+        s[18] = s[19];
+        auto& bits = s[17].bytes[0];
+        bits = (bits << 1) & 15;
+        auto total = balance(now);
+        for (auto e : {prev, now}) if (3 * balance(e, 2) >= 2 * total) {
+            bits |= e == prev ? 2 : 1;
+            s[19].children = {number(e), s[5].children[e * slots % s[5].children.size()]};
+        }
+        auto finalize = [&](const Value& checkpoint, unsigned mask, unsigned age) {
+            if ((bits & mask) == mask && get(checkpoint.children[0]) + age == now) s[20] = checkpoint;
+        };
+        finalize(old, 14, 3);
+        finalize(old, 6, 2);
+        finalize(s[18], 7, 2);
+        finalize(s[18], 3, 1);
+    }
+
+    void participation(bool scores) {
+        if (!now) return;
+        bool leak = prev > finalized + 4;
+        auto total = balance(now);
+        auto divisor = uint64_t(std::sqrt(total));
+        if (divisor > total / divisor) --divisor;
+        auto base = eth * 64 / divisor;
+        uint64_t participating[] = {balance(prev, 1), balance(prev, 2), balance(prev, 4)};
+        constexpr unsigned weights[] = {14, 26, 14};
+        for (size_t i = 0; i < validators.size(); ++i) {
+            auto& v = validators[i].children;
+            if (!active(v, prev) && !(v[3].bytes[0] && now < get(v[7]))) continue;
+            auto mask = flags(i, prev), score = get(s[21], i);
+            if (scores) {
+                score = mask & 2 ? sub(score, 1) : score + 4;
+                put(s[21], leak ? score : sub(score, 16), i);
+                continue;
+            }
+            auto effective = get(v[2]);
+            auto amount = get(s[12], i);
+            for (unsigned j = 0; j < 3; ++j) {
+                auto weighted = effective / eth * base * weights[j];
+                if (mask & (1 << j)) {
+                    if (!leak) amount += weighted * (participating[j] / eth) / (total / eth * 64);
+                } else if (j != 2) amount = sub(amount, weighted / 64);
+            }
+            if (!(mask & 2)) amount = sub(amount, effective * score / (4 * 16777216));
+            put(s[12], amount, i);
+        }
+    }
+
+    void deposits() {
+        auto& queue = s[34].children;
+        auto left = get(s[29]) + churn(false);
+        put(s[29], 0);
+        Values postponed;
+        size_t i = 0;
+        for (; i < queue.size() && i < 16; ++i) {
+            auto& d = queue[i].children;
+            if (get(d[4]) > finalized * slots) break;
+            auto it = std::ranges::find_if(validators, [&](auto& v) { return v.children[0].bytes == d[0].bytes; });
+            auto amount = get(d[2]);
+            if (it == validators.end() || get(it->children[7]) > now) {
+                if (it != validators.end() && get(it->children[6]) != UINT64_MAX) {
+                    postponed.push_back(std::move(queue[i]));
+                    continue;
+                }
+                if (amount > left) { put(s[29], left); break; }
+                left -= amount;
+            }
+            if (it != validators.end()) {
+                auto index = it - validators.begin();
+                put(s[12], get(s[12], index) + amount, index);
+                continue;
+            }
+            auto domain = proposer_domain({0, 0, 0, static_cast<unsigned char>(minimal)}, {});
+            domain[0] = 3; // DOMAIN_DEPOSIT
+            auto object = root(types.at("DepositMessage"), {{}, {d[0], d[1], d[2]}});
+            auto signing = root(types.at("SigningData"), {{}, {bytes(object), bytes(domain)}});
+            if (!verify_bls_signature(d[0].bytes, signing, d[3].bytes)) continue;
+            auto effective = number(std::min(amount - amount % eth, cap(d[1])));
+            auto far = number(UINT64_MAX);
+            validators.push_back({{}, {d[0], d[1], effective, Value{{0}, {}}, far, far, far, far}});
+            append(s[12].bytes, d[2].bytes);
+            for (auto field : {15, 16}) s[field].bytes.push_back(0);
+            s[21].bytes.resize(s[21].bytes.size() + 8);
+        }
+        queue.erase(queue.begin(), queue.begin() + i);
+        for (auto& d : postponed) queue.push_back(std::move(d));
+    }
+
+    Hash seed(uint64_t epoch, unsigned char domain) const {
+        Data input{domain, 0, 0, 0};
+        append(input, number(epoch).bytes);
+        auto& mixes = s[13].children;
+        append(input, mixes[(epoch + mixes.size() - 2) % mixes.size()].bytes);
+        return sha(input);
+    }
+
+    size_t shuffle(size_t index, size_t count, const Hash& seed) const {
+        std::array<unsigned char, 37> input{};
+        std::ranges::copy(seed, input.begin());
+        for (unsigned round = 0; round < (minimal ? 10 : 90); ++round) {
+            input[32] = round;
+            auto pivot = load_little_u64(sha(Bytes(input).first(33)).data()) % count;
+            size_t flip = (pivot + count - index) % count;
+            auto pos = std::max(index, flip);
+            store_little_u32(input.data() + 33, pos / 256);
+            if (sha(input)[pos % 256 / 8] & (1 << (pos % 8))) index = flip;
+        }
+        return index;
+    }
+
+    using Indices = std::vector<size_t>;
+    Indices select(const Indices& candidates, const Hash& seed, size_t count, bool shuffled) const {
+        if (candidates.empty()) throw std::invalid_argument("empty committee");
+        Indices result;
+        Hash random;
+        for (size_t i = 0; result.size() < count; ++i) {
+            if (i % 16 == 0) random = indexed_hash(seed, i / 16);
+            auto pos = i % candidates.size();
+            auto index = candidates[shuffled ? shuffle(pos, candidates.size(), seed) : pos];
+            auto threshold = load_little_u16(random.data() + 2 * (i % 16));
+            if (get(validators[index].children[2]) * 65535 >= 2048 * eth * threshold) result.push_back(index);
+        }
+        return result;
+    }
+
+    void committees(bool sync, bool ptc) {
+        auto epoch = now + (sync ? 1 : 2);
+        if (sync && epoch % (minimal ? 8 : 256)) return;
+        Indices indices;
+        for (size_t i = 0; i < validators.size(); ++i) {
+            auto& v = validators[i].children;
+            if (active(v, epoch) && (sync || ptc || !gloas || !v[3].bytes[0])) indices.push_back(i);
+        }
+        auto base = seed(epoch, sync ? 7 : ptc ? 12 : 0);
+        if (sync) {
+            s[22] = s[23];
+            auto& committee = s[23].children;
+            auto& keys = committee[0].children;
+            blst_p1 sum{};
+            size_t i = 0;
+            for (auto index : select(indices, base, keys.size(), true)) {
+                auto& key = validators[index].children[0];
+                blst_p1_affine pk;
+                if (blst_p1_uncompress(&pk, key.bytes.data()) != BLST_SUCCESS) throw std::invalid_argument("sync key");
+                blst_p1_add_or_double_affine(&sum, &sum, &pk);
+                keys[i++] = key;
+            }
+            blst_p1_compress(committee[1].bytes.data(), &sum);
+        } else if (ptc) {
+            auto& window = s.at(45).children;
+            std::rotate(window.begin(), window.begin() + slots, window.end());
+            auto attester = seed(epoch, 1);
+            for (size_t i = 0; i < slots; ++i) {
+                Indices committee;
+                for (auto j = indices.size() * i / slots; j < indices.size() * (i+1) / slots; ++j)
+                    committee.push_back(indices[shuffle(j, indices.size(), attester)]);
+                auto& target = window[window.size() - slots + i];
+                size_t j = 0;
+                for (auto index : select(committee, indexed_hash(base, epoch * slots + i), target.bytes.size()/8, false))
+                    put(target, index, j++);
+            }
+        } else {
+            for (size_t i = 0; i < slots; ++i) {
+                put(s[37], get(s[37], i + slots), i);
+                put(s[37], select(indices, indexed_hash(base, epoch * slots + i), 1, true).front(), i + slots);
+            }
+        }
+    }
+
+    bool step(std::string_view name) {
+        auto& mixes = s[13].children;
+        auto length = s[14].bytes.size() / 8;
+        if (name == "registry_updates") return registry();
+        if (name == "sync_committee_updates" || name == "ptc_window" || name == "proposer_lookahead")
+            committees(name == "sync_committee_updates", name == "ptc_window");
+        else if (name == "pending_deposits" || name == "pending_deposits_churn") deposits();
+        else if (name == "justification_and_finalization") justification();
+        else if (name == "inactivity_updates" || name == "rewards_and_penalties")
+            participation(name == "inactivity_updates");
+        else if (name == "eth1_data_reset") {
+            if ((now + 1) % (minimal ? 4 : 64) == 0) s[9].children.clear();
+        } else if (name == "slashings_reset") put(s[14], 0, (now + 1) % length);
+        else if (name == "randao_mixes_reset") mixes[(now + 1) % mixes.size()] = mixes[now % mixes.size()];
+        else if (name == "participation_flag_updates") {
+            s[15].bytes.swap(s[16].bytes);
+            s[16].bytes.assign(validators.size(), 0);
+        } else if (name == "historical_summaries_update") {
+            if ((now + 1) * slots % s[5].children.size() == 0)
+                s[27].children.push_back({{}, {bytes(root(types.at("BlockRoots"), s[5])),
+                                               bytes(root(types.at("StateRoots"), s[6]))}});
+        } else if (name == "slashings") {
+            uint64_t sum = 0;
+            for (size_t i = 0; i < length; ++i) sum += get(s[14], i);
+            auto total = balance(now);
+            auto penalty = std::min(3 * sum, total) / (total / eth);
+            for (size_t i = 0; i < validators.size(); ++i) {
+                auto& v = validators[i].children;
+                if (v[3].bytes[0] && get(v[7]) == now + length / 2)
+                    put(s[12], sub(get(s[12], i), penalty * (get(v[2]) / eth)), i);
+            }
+        } else if (name == "effective_balance_updates") {
+            for (size_t i = 0; i < validators.size(); ++i) {
+                auto& v = validators[i].children;
+                auto b = get(s[12], i), e = get(v[2]);
+                if (b + eth/4 < e || e + 5*eth/4 < b) put(v[2], std::min(b - b % eth, cap(v[1])));
+            }
+        } else if (name == "pending_consolidations") {
+            auto& queue = s[36].children;
+            auto it = queue.begin();
+            for (; it != queue.end(); ++it) {
+                auto from = get(it->children[0]), to = get(it->children[1]);
+                auto& v = validators.at(from).children;
+                if (v[3].bytes[0]) continue;
+                if (get(v[7]) > now + 1) break;
+                auto amount = std::min(get(s[12], from), get(v[2]));
+                put(s[12], get(s[12], from) - amount, from);
+                put(s[12], get(s[12], to) + amount, to);
+            }
+            queue.erase(queue.begin(), it);
+        } else if (name == "builder_pending_payments") {
+            auto threshold = balance(now) / slots * 6 / 10;
+            auto& payments = s.at(41).children;
+            auto& type = types.at("BuilderPendingPayment");
+            auto empty = decode(type, Data(type.fixed));
+            for (size_t i = 0; i < slots; ++i) {
+                if (get(payments[i].children[0]) >= threshold) s[42].children.push_back(payments[i].children[1]);
+                payments[i] = std::move(payments[i + slots]);
+                payments[i + slots] = empty;
+            }
+        } else throw std::invalid_argument("unimplemented");
+        return true;
+    }
+};
+
+bool process_epoch_step(const Schema& types, Value& state, std::string_view name) {
+    return Epoch{types, state.children}.step(name);
+}
+}
