@@ -1041,6 +1041,15 @@ bool advance_slots(const Schema& types, Value& state, uint64_t count) {
     return true;
 }
 
+bool verify_block_signature(const Schema& types, Value& state, const Value& signed_block) {
+    Epoch e{types, state.children};
+    auto& block = signed_block.children[0];
+    auto proposer = get(block.children[1]);
+    if (proposer >= e.validators.size()) return false;
+    auto message = e.signing(root(types.at("BeaconBlock"), block), 0, get(block.children[0]) / e.slots);
+    return verify_bls_signature(e.validators[proposer].children[0].bytes, message, signed_block.children[1].bytes);
+}
+
 bool apply_block(const Schema& types, Value& state, const Value& signed_block, const Engine& engine, Votes& store, bool upgraded,
                  const std::function<bool(const Value&)>& count_vote) {
     auto& block = signed_block.children[0];
@@ -1048,10 +1057,8 @@ bool apply_block(const Schema& types, Value& state, const Value& signed_block, c
     auto slot = get(b[0]), proposer = get(b[1]), current = get(state.children[2]);
     if (slot < current || (slot == current && !upgraded) || !advance_slots(types, state, slot - current)) return false;
     Epoch e{types, state.children};
-    if (proposer >= e.validators.size()) return false;
+    if (!verify_block_signature(types, state, signed_block)) return false;
     auto& key = e.validators[proposer].children[0].bytes;
-    auto message = e.signing(root(types.at("BeaconBlock"), block), 0, e.now);
-    if (!verify_bls_signature(key, message, signed_block.children[1].bytes)) return false;
     auto& s = e.s;
     auto& body = b[4].children;
     auto parent = get(s[4].children[0]);

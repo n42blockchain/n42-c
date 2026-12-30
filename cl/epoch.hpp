@@ -48,6 +48,7 @@ struct Votes {
     void record(size_t id, Message vote, size_t period);
     void accept(const Votes& block, size_t period);
 };
+bool verify_block_signature(const Schema&, Value&, const Value&);
 bool apply_block(const Schema&, Value&, const Value&, const Engine&, Votes&, bool upgraded = false,
                  const std::function<bool(const Value&)>& count_vote = {});
 bool execution_hash_matches(const Schema&, const Value&);

@@ -1,4 +1,5 @@
 #include "choice.hpp"
+#include "operations.hpp"
 #include "../beacon.hpp"
 #include "../seal.hpp"
 #include <algorithm>
@@ -248,6 +249,36 @@ bool Choice::Entry::notify(const Value& data, const Value& ptc, const Value& vot
         found = true;
     }
     return found;
+}
+
+Verdict Choice::block_gossip(const Value& input, uint64_t now, uint64_t skew, uint64_t max_blobs) {
+    auto& b = input.children[0].children;
+    auto& body = b[4].children;
+    auto at = get(b[0]), proposer = get(b[1]);
+    if (proposer_slots.contains({at, proposer})) return Verdict::ignore;
+    if (at / slots >= disable_slashings && !body[4].children.empty()) return Verdict::reject;
+    if (now + skew < genesis * 1000 || at > (now + skew - genesis * 1000) / (duration * 1000) ||
+        at <= finalized.epoch * slots) return Verdict::ignore;
+    auto id = hash(b[2]);
+    if (blocks_without_state.contains(id))
+        return !gloas && payload_validity.contains(id) ? Verdict::ignore : Verdict::reject;
+    if (!blocks.contains(id) || (!gloas && payload_validity.contains(id) && !payload_validity.at(id)))
+        return Verdict::ignore;
+    if (!verify_block_signature(types, blocks.at(head().id).state, input)) return Verdict::reject;
+    auto& parent = blocks.at(id);
+    if (gloas) {
+        auto& bid = body[10].children[0].children;
+        bool builds_full = bid[0].bytes == parent.state.children[43].children[2].bytes;
+        if (builds_full && !parent.verified) return Verdict::ignore;
+        if (bid[10].children.size() > max_blobs || bid[1].bytes != b[2].bytes ||
+            (!builds_full && bid[0].bytes != parent.state.children[24].bytes)) return Verdict::reject;
+    } else if (get(body[9].children[9]) != genesis + at * duration || body[11].children.size() > max_blobs)
+        return Verdict::reject;
+    if (at <= parent.slot || ancestor({id}, finalized.epoch * slots).id != finalized.id) return Verdict::reject;
+    auto state = parent.state;
+    if (!advance_slots(types, state, at - parent.slot) || proposer_index(types, state) != proposer) return Verdict::reject;
+    proposer_slots.emplace(at, proposer);
+    return Verdict::valid;
 }
 
 Verdict Choice::bid_gossip(const Value& input, uint64_t now, uint64_t skew, uint64_t due) {

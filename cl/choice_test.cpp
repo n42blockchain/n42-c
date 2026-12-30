@@ -158,7 +158,8 @@ bool networking(const Schema& types, const fs::path& dir) {
         bool payload = topic.text() == "payload_attestation_message";
         bool envelope = topic.text() == "execution_payload";
         bool bids = topic.text() == "execution_payload_bid";
-        if (bids || envelope || payload || topic.text() == "proposer_preferences") {
+        bool beacon = topic.text() == "beacon_block";
+        if (beacon || bids || envelope || payload || topic.text() == "proposer_preferences") {
             auto blocks = meta["blocks"].list();
             auto load = [&](Y b) {
                 return decode(types.at("SignedBeaconBlock"), unpack(dir / (b["block"].text() + ".ssz_snappy")));
@@ -166,6 +167,8 @@ bool networking(const Schema& types, const fs::path& dir) {
             Choice store(types, std::move(state), load(blocks.at(0)).children[0], cfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"].number());
             for (size_t i = 1; i < blocks.size(); ++i) {
                 auto block = load(blocks[i]);
+                if (auto status = blocks[i]["payload_status"]; status && status.text() != "NOT_VALIDATED")
+                    store.payload_validity[root(types.at("BeaconBlock"), block.children[0])] = status.text() == "VALID";
                 if (blocks[i]["pending"] || blocks[i]["failed"]) {
                     store.blocks_without_state[root(types.at("BeaconBlock"), block.children[0])] = get(block.children[0].children[0]);
                     continue;
@@ -180,13 +183,27 @@ bool networking(const Schema& types, const fs::path& dir) {
             }
             for (auto msg : meta["messages"].list()) {
                 bool bid = bids && msg["message"].text().starts_with("execution_payload_bid_");
-                auto name = bid ? "SignedExecutionPayloadBid" : envelope ? "SignedExecutionPayloadEnvelope" : payload ? "PayloadAttestationMessage" : "SignedProposerPreferences";
+                auto name = beacon ? "SignedBeaconBlock" : bid ? "SignedExecutionPayloadBid" :
+                            envelope ? "SignedExecutionPayloadEnvelope" : payload ? "PayloadAttestationMessage" :
+                            "SignedProposerPreferences";
                 auto input = decode(types.at(name), unpack(dir / (msg["message"].text() + ".ssz_snappy")));
                 auto now = envelope ? 0 : msg["current_time_ms"].number();
                 if (!envelope) store.tick(now / 1000);
-                auto skew = cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number(), fork = cfg["GLOAS_FORK_EPOCH"].number();
-                auto due = bids ? (cfg["PAYLOAD_ATTESTATION_DUE_BPS"].number() * store.duration * 1000 + 5000) / 10000 : 0;
-                auto verdict = bid ? store.bid_gossip(input, now, skew, due) : envelope ? store.envelope_gossip(input) : payload ? store.payload_gossip(input, now, skew, fork) : store.preference(input, now, skew, fork);
+                auto skew = cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number();
+                auto fork = store.gloas ? cfg["GLOAS_FORK_EPOCH"].number() : 0;
+                Verdict verdict;
+                if (beacon) {
+                    auto max_blobs = cfg["MAX_BLOBS_PER_BLOCK_ELECTRA"].number();
+                    for (auto row : cfg["BLOB_SCHEDULE"].list())
+                        if (get(input.children[0].children[0]) / store.slots >= row["EPOCH"].number())
+                            max_blobs = row["MAX_BLOBS_PER_BLOCK"].number();
+                    verdict = store.block_gossip(input, now, skew, max_blobs);
+                } else if (bid) {
+                    auto due = (cfg["PAYLOAD_ATTESTATION_DUE_BPS"].number() * store.duration * 1000 + 5000) / 10000;
+                    verdict = store.bid_gossip(input, now, skew, due);
+                } else if (envelope) verdict = store.envelope_gossip(input);
+                else if (payload) verdict = store.payload_gossip(input, now, skew, fork);
+                else verdict = store.preference(input, now, skew, fork);
                 auto result = verdict == Verdict::valid ? "valid" : verdict == Verdict::ignore ? "ignore" : "reject";
                 if (msg["expected"].text() != result) return false;
             }
