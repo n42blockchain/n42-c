@@ -18,6 +18,7 @@ struct Value {
     Data bytes; // Basic values and packed sequences. Bitlists include the delimiter.
     std::vector<Value> children;
 };
+size_t bit_length(Bytes);
 Schema schema(bool minimal, bool gloas);
 Value decode(const Type&, Bytes);
 Data encode(const Type&, const Value&);

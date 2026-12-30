@@ -30,7 +30,6 @@ The epoch processing run checks all 635 individual steps against their expected
 post-states or rejections. It uses the node's blst dependency for sync committee
 key aggregation. These tests do not exercise a complete chain transition.
 
-The operations run covers all handlers except `attestation` (1364 cases).
-It compares accepted post-states byte for byte and expects rejection when
-the vector has no post-state. Fulu execution payload tests use the vector's
-execution engine verdict. Exit status zero applies only to the supported cases.
+The operations run checks all 1589 cases. It compares accepted post-states
+byte for byte and expects rejection when the vector has no post-state.
+Fulu execution payload tests use the vector's execution engine verdict.

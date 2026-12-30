@@ -45,7 +45,14 @@ static bool transition(const Schema& types, const fs::path& dir, bool minimal, b
         accepted = process_builder_deposit_request(types, state, input("BuilderDepositRequest", "builder_deposit_request"));
     else if (handler == "builder_exit_request")
         accepted = process_builder_exit_request(types, state, input("BuilderExitRequest", "builder_exit_request"));
-    else if (handler == "sync_aggregate")
+    else if (handler == "attestation") {
+        uint64_t parent = 0;
+        if (type.progressive) {
+            auto meta = read(dir / "meta.yaml");
+            parent = std::stoull(meta.substr(meta.find("parent_slot:") + 12));
+        }
+        accepted = process_attestation(types, state, input("Attestation", "attestation"), parent);
+    } else if (handler == "sync_aggregate")
         accepted = process_sync_aggregate(types, state, input("SyncAggregate", "sync_aggregate"));
     else if (handler == "payload_attestation")
         accepted = process_payload_attestation(types, state, input("PayloadAttestation", "payload_attestation"));
@@ -69,8 +76,9 @@ static bool transition(const Schema& types, const fs::path& dir, bool minimal, b
         accepted = process_block_header(types, state, input("BeaconBlock", "block"));
     else if (handler == "bls_to_execution_change")
         accepted = process_address_change(types, state, input("SignedBLSToExecutionChange", "address_change"), {0, 0, 0, static_cast<unsigned char>(minimal)});
-    else
+    else if (handler == "deposit_request")
         accepted = process_deposit_request(types, state, input("DepositRequest", "deposit_request"));
+    else throw std::invalid_argument(handler.string());
     auto post = dir / "post.ssz_snappy";
     return accepted ? encode(type, state) == unpack(post) : !fs::exists(post);
 }
@@ -103,7 +111,6 @@ int main(int argc, char** argv) {
     bool epoch = runner == "epoch_processing";
     if (!ops && !epoch && runner != "ssz_static") return 1;
     int epochs[] = {158, 176, 143, 158};
-    int supported[] = {323, 393, 291, 357};
     int totals[] = {373, 460, 337, 419};
     int expected[] = {7380, 9065, 300, 451};
     int i = 0;
@@ -116,8 +123,6 @@ int main(int argc, char** argv) {
         if (fs::is_directory(path)) for (auto& entry : fs::recursive_directory_iterator(path)) {
             if (entry.path().filename() != (ops || epoch ? "pre.ssz_snappy" : "serialized.ssz_snappy")) continue;
             auto dir = entry.path().parent_path();
-            auto handler = dir.parent_path().parent_path().filename();
-            if (ops && handler == "attestation") continue;
             try {
                 if (ops || epoch ? transition(types, dir, minimal, epoch) : check(types, dir)) { ++passed; continue; }
             } catch (const std::exception& e) {
@@ -127,11 +132,10 @@ int main(int argc, char** argv) {
         }
         int total = epoch ? epochs[i] : ops ? totals[i] : expected[i];
         int left = total - passed - failed;
-        int required = ops ? supported[i] : total;
         ++i;
         std::cout << preset << '/' << fork << " " << runner << " passed=" << passed
                   << " failed=" << failed << " not_run=" << left << std::endl;
-        ok &= !failed && passed == required;
+        ok &= !failed && !left;
     }
     return !ok;
 }

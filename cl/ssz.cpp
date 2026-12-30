@@ -12,7 +12,7 @@ static void require(bool ok) {
     if (!ok) throw std::invalid_argument("invalid SSZ");
 }
 
-static size_t bit_length(Bytes b) {
+size_t bit_length(Bytes b) {
     require(!b.empty() && b.back());
     return (b.size() - 1) * 8 + std::bit_width(b.back()) - 1;
 }

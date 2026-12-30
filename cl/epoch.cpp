@@ -12,6 +12,7 @@ namespace n42::cl {
 using namespace boost::endian;
 using Values = std::vector<Value>;
 constexpr uint64_t eth = 1'000'000'000;
+constexpr unsigned weights[] = {14, 26, 14};
 
 static uint64_t get(const Value& v, size_t i = 0) {
     if (i >= v.bytes.size()/8) throw std::out_of_range("SSZ uint64");
@@ -161,7 +162,6 @@ struct Epoch {
         auto total = balance(now);
         auto base = base_reward(total);
         uint64_t participating[] = {balance(prev, 1), balance(prev, 2), balance(prev, 4)};
-        constexpr unsigned weights[] = {14, 26, 14};
         for (size_t i = 0; i < validators.size(); ++i) {
             auto& v = validators[i].children;
             if (!active(v, prev) && !(v[3].bytes[0] && now < get(v[7]))) continue;
@@ -783,6 +783,68 @@ bool process_parent_execution_payload(const Schema& types, Value& state, const V
     auto position = slot % s[5].children.size();
     s[40].bytes[position/8] |= 1 << (position%8);
     s[24] = bid[2];
+    return true;
+}
+
+bool process_attestation(const Schema& types, Value& state, const Value& att, uint64_t parent_slot) {
+    Epoch e{types, state.children};
+    auto& s = e.s;
+    auto& a = att.children;
+    auto& d = a[1].children;
+    auto slot = get(d[0]), index = get(d[1]), epoch = get(d[4].children[0]);
+    if ((epoch != e.now && epoch != e.prev) || epoch != slot / e.slots ||
+        slot >= get(s[2]) || index > unsigned(e.gloas)) return false;
+    bool current = epoch == e.now;
+    auto& checkpoint = types.at("Checkpoint");
+    if (encode(checkpoint, d[3]) != encode(checkpoint, s[current ? 19 : 18])) return false;
+    auto& roots = s[5].children;
+    bool head = d[2].bytes == roots[slot % roots.size()].bytes;
+    bool same_slot = !slot || (head && d[2].bytes != roots[(slot - 1) % roots.size()].bytes);
+    if (e.gloas) {
+        if (same_slot && index) return false;
+        if (!same_slot && index != bit(s[40], parent_slot % roots.size())) head = false;
+    }
+    Epoch::Indices active_set, voters;
+    for (size_t i = 0; i < e.validators.size(); ++i)
+        if (active(e.validators[i].children, epoch)) active_set.push_back(i);
+    auto count = active_set.size();
+    auto max = types.at("CommitteeBits").limit;
+    auto per_slot = std::clamp<size_t>(count / e.slots / (e.minimal ? 4 : 128), 1, max);
+    auto total = per_slot * e.slots;
+    auto seed = e.seed(epoch, 1);
+    auto length = bit_length(a[0].bytes);
+    size_t offset = 0;
+    for (size_t i = 0; i < max; ++i) if (bit(a[3], i)) {
+        if (i >= per_slot) return false;
+        auto committee = (slot % e.slots) * per_slot + i;
+        auto before = voters.size();
+        for (size_t j = count * committee / total; j < count * (committee + 1) / total; ++j) {
+            if (offset >= length) return false;
+            if (bit(a[0], offset++)) voters.push_back(active_set[e.shuffle(j, count, seed)]);
+        }
+        if (before == voters.size()) return false;
+    }
+    auto message = e.signing(root(types.at("AttestationData"), a[1]), 1, epoch);
+    if (offset != length || !e.verify_indices(voters, message, a[2])) return false;
+    auto delay = get(s[2]) - slot;
+    unsigned flags = delay <= (e.minimal ? 2 : 5) ? 1 : 0;
+    if (d[4].children[1].bytes == roots[epoch * e.slots % roots.size()].bytes)
+        flags |= head && delay == 1 ? 6 : 2;
+    auto base = e.base_reward(e.balance(e.now));
+    uint64_t reward = 0;
+    for (auto id : voters) {
+        auto& previous = s[current ? 16 : 15].bytes.at(id);
+        auto effective = get(e.validators[id].children[2]);
+        for (size_t j = 0; j < 3; ++j)
+            if ((flags & ~previous) & (1 << j)) reward += effective / eth * base * weights[j];
+        if (e.gloas && same_slot && !previous && flags) {
+            auto& p = s[41].children[(current ? e.slots : 0) + slot % e.slots].children;
+            if (get(p[1].children[1])) put(p[0], get(p[0]) + effective);
+        }
+        previous |= flags;
+    }
+    auto proposer = get(s[37], get(s[2]) % e.slots);
+    put(s[12], get(s[12], proposer) + reward / 448, proposer);
     return true;
 }
 }
