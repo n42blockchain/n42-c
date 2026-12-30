@@ -898,10 +898,12 @@ bool process_parent_execution_payload(const Schema& types, Value& state, const V
     return true;
 }
 
-bool verify_vote(const Schema& types, Value& state, const Value& att, std::vector<size_t>& voters) {
+bool verify_vote(const Schema& types, Value& state, const Value& att, std::vector<size_t>& voters,
+                 std::optional<uint64_t> subnet) {
     Epoch e{types, state.children};
     auto& a = att.children;
-    auto slot = get(a[1].children[0]), epoch = slot / e.slots;
+    auto& data = a[subnet ? 2 : 1];
+    auto slot = get(data.children[0]), epoch = slot / e.slots;
     Epoch::Indices active_set;
     for (size_t i = 0; i < e.validators.size(); ++i)
         if (active(e.validators[i].children, epoch)) active_set.push_back(i);
@@ -910,6 +912,16 @@ bool verify_vote(const Schema& types, Value& state, const Value& att, std::vecto
     auto per_slot = std::clamp<size_t>(count / e.slots / (e.minimal ? 4 : 128), 1, max);
     auto total = per_slot * e.slots;
     auto seed = e.seed(epoch, 1);
+    auto message = e.signing(root(types.at("AttestationData"), data), 1, epoch);
+    if (subnet) {
+        auto index = get(a[0]), validator = get(a[1]);
+        auto committee = slot % e.slots * per_slot + index;
+        if (index >= per_slot || committee % 64 != *subnet) return false;
+        for (size_t j = count * committee / total; j < count * (committee + 1) / total; ++j)
+            if (active_set[e.shuffle(j, count, seed)] == validator)
+                return e.verify_indices({size_t(validator)}, message, a[3]);
+        return false;
+    }
     auto length = bit_length(a[0].bytes);
     size_t offset = 0;
     for (size_t i = 0; i < max; ++i) if (bit(a[3], i)) {
@@ -922,7 +934,6 @@ bool verify_vote(const Schema& types, Value& state, const Value& att, std::vecto
         }
         if (before == voters.size()) return false;
     }
-    auto message = e.signing(root(types.at("AttestationData"), a[1]), 1, epoch);
     return offset == length && e.verify_indices(voters, message, a[2]);
 }
 

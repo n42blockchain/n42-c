@@ -159,7 +159,8 @@ bool networking(const Schema& types, const fs::path& dir) {
         bool envelope = topic.text() == "execution_payload";
         bool bids = topic.text() == "execution_payload_bid";
         bool beacon = topic.text() == "beacon_block";
-        if (beacon || bids || envelope || payload || topic.text() == "proposer_preferences") {
+        bool single = topic.text() == "beacon_attestation";
+        if (single || beacon || bids || envelope || payload || topic.text() == "proposer_preferences") {
             auto blocks = meta["blocks"].list();
             auto load = [&](Y b) {
                 return decode(types.at("SignedBeaconBlock"), unpack(dir / (b["block"].text() + ".ssz_snappy")));
@@ -183,7 +184,7 @@ bool networking(const Schema& types, const fs::path& dir) {
             }
             for (auto msg : meta["messages"].list()) {
                 bool bid = bids && msg["message"].text().starts_with("execution_payload_bid_");
-                auto name = beacon ? "SignedBeaconBlock" : bid ? "SignedExecutionPayloadBid" :
+                auto name = single ? "SingleAttestation" : beacon ? "SignedBeaconBlock" : bid ? "SignedExecutionPayloadBid" :
                             envelope ? "SignedExecutionPayloadEnvelope" : payload ? "PayloadAttestationMessage" :
                             "SignedProposerPreferences";
                 auto input = decode(types.at(name), unpack(dir / (msg["message"].text() + ".ssz_snappy")));
@@ -192,7 +193,8 @@ bool networking(const Schema& types, const fs::path& dir) {
                 auto skew = cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number();
                 auto fork = store.gloas ? cfg["GLOAS_FORK_EPOCH"].number() : 0;
                 Verdict verdict;
-                if (beacon) {
+                if (single) verdict = store.single_gossip(input, now, skew, msg["subnet_id"].number());
+                else if (beacon) {
                     auto max_blobs = cfg["MAX_BLOBS_PER_BLOCK_ELECTRA"].number();
                     for (auto row : cfg["BLOB_SCHEDULE"].list())
                         if (get(input.children[0].children[0]) / store.slots >= row["EPOCH"].number())

@@ -41,6 +41,8 @@ struct Choice {
     std::map<std::pair<uint64_t, Hash>, Value> preferences;
     std::set<std::pair<uint64_t, uint64_t>> proposer_slots;
     std::map<Hash, bool> payload_validity; // Absent while validation is pending.
+    std::set<std::pair<uint64_t, uint64_t>> attester_epochs;
+    Verdict single_gossip(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t subnet);
     Verdict block_gossip(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t max_blobs);
     std::map<Hash, uint64_t> blocks_without_state;
     std::map<Hash, uint64_t> payload_gas_limits;

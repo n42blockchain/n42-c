@@ -251,6 +251,32 @@ bool Choice::Entry::notify(const Value& data, const Value& ptc, const Value& vot
     return found;
 }
 
+Verdict Choice::single_gossip(const Value& input, uint64_t now, uint64_t skew, uint64_t subnet) {
+    auto& a = input.children;
+    auto& d = a[2].children;
+    auto at = get(d[0]), index = get(d[1]), epoch = at / slots;
+    auto target = point(d[4]);
+    auto key = std::pair{target.epoch, get(a[1])};
+    if (attester_epochs.contains(key)) return Verdict::ignore;
+    if (index > unsigned(gloas)) return Verdict::reject;
+    auto id = hash(d[2]);
+    if (blocks_without_state.contains(id)) return Verdict::reject;
+    if (!blocks.contains(id) || now + skew < genesis * 1000 || at > (now + skew - genesis * 1000) / (duration * 1000) ||
+        now > (genesis + (epoch + 2) * slots * duration) * 1000 + skew) return Verdict::ignore;
+    if (target.epoch != epoch) return Verdict::reject;
+    std::vector<size_t> voters;
+    if (!verify_vote(types, checkpoint({epoch, id}), input, voters, subnet) ||
+        ancestor({id}, epoch * slots).id != target.id) return Verdict::reject;
+    if (ancestor({id}, finalized.epoch * slots).id != finalized.id) return Verdict::ignore;
+    if (index) {
+        if (blocks.at(id).slot == at) return Verdict::reject;
+        if (!blocks.at(id).verified || !payload_validity.contains(id)) return Verdict::ignore;
+        if (!payload_validity.at(id)) return Verdict::reject;
+    }
+    attester_epochs.insert(key);
+    return Verdict::valid;
+}
+
 Verdict Choice::block_gossip(const Value& input, uint64_t now, uint64_t skew, uint64_t max_blobs) {
     auto& b = input.children[0].children;
     auto& body = b[4].children;
