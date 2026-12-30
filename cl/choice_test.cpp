@@ -334,6 +334,23 @@ bool choice_regressions(const fs::path& tests) {
             continue;
         }
         Choice store(types, std::move(state), anchor, UINT64_MAX);
+        auto local = store.anchor_status(store.genesis);
+        if (!store.compatible(local, local) ||
+            !std::ranges::equal(Bytes(local).subspan(4, 32), store.blocks.at(store.anchor).state.children[5].children[8].bytes))
+            return false;
+        for (auto offset : {0, 4, 36, 84}) {
+            auto bad = local;
+            bad[offset] ^= 128;
+            if (store.compatible(local, bad)) return false;
+        }
+        // A skipped epoch boundary can finalize an earlier head block.
+        auto skipped = local;
+        skipped[76] = skipped[84] = 1;
+        std::copy_n(skipped.begin() + 4, 32, skipped.begin() + 44);
+        if (!store.compatible(local, skipped)) return false;
+        skipped[44] ^= 1;
+        if (store.compatible(local, skipped)) return false;
+        std::cout << "checkpoint status passed\n";
         store.tick(store.genesis + 10 * store.duration);
         if (store.finalized.epoch != 1 || !store.block(block, engine) ||
             store.head().id != root(types.at("BeaconBlock"), block.children[0])) return false;

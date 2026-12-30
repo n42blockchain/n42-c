@@ -1,11 +1,15 @@
 #include "transport.hpp"
+#include "choice.hpp"
 #include "../peer.hpp"
+#include <boost/endian/conversion.hpp>
+#include <ctime>
 #include <boost/asio/ip/tcp.hpp>
 #include <charconv>
 #include <iostream>
 #include <openssl/bn.h>
 
 using namespace n42::codec;
+using namespace boost::endian;
 
 constexpr std::string_view alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -28,7 +32,7 @@ static Data peer_key(std::string_view id) {
     return {bytes.begin() + 5, bytes.end()};
 }
 
-void n42::cl::dial(std::string_view addr) {
+void n42::cl::dial(std::string_view addr, const Choice& store) {
     using namespace boost::asio;
     auto take = [&](std::string_view prefix) {
         if (!addr.starts_with(prefix)) throw std::invalid_argument("expected /ip4/IP/tcp/PORT/p2p/ID");
@@ -52,7 +56,126 @@ void n42::cl::dial(std::string_view addr) {
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout)) throw std::runtime_error("timeout setup");
     n42::PeerSocket peer(fd);
-    if (!peer.noise(pin)) throw std::runtime_error("Noise handshake failed");
+    constexpr std::string_view status = "/eth2/beacon_chain/req/status/2/ssz_snappy";
+    constexpr std::string_view ping = "/eth2/beacon_chain/req/ping/1/ssz_snappy";
+    constexpr std::string_view metadata = "/eth2/beacon_chain/req/metadata/3/ssz_snappy";
+    constexpr std::string_view goodbye = "/eth2/beacon_chain/req/goodbye/1/ssz_snappy";
+    auto local = store.anchor_status(std::time(nullptr));
+    auto check = [&](Bytes msg) {
+        if (!store.compatible(local, msg)) throw std::runtime_error("incompatible peer status");
+    };
+    struct Rpc {
+        std::string_view name;
+        size_t size;
+        std::function<Data(Bytes)> answer;
+    };
+    NoiseIdentity identity;
+    constexpr std::string_view identify = "/ipfs/id/1.0.0", mesh = "/meshsub/1.2.0";
+    const Rpc rpcs[]{
+        {identify, 0, {}}, {mesh, 0, {}},
+        {status, 92, [&](Bytes msg) { check(msg); return local; }},
+        {ping, 8, [](Bytes) { return Data(8); }},
+        {metadata, 0, [](Bytes) { Data meta(25); meta[17] = 4; return meta; }},
+        {goodbye, 8, [](Bytes) { return Data{}; }},
+    };
+    struct Input {
+        bool hello{};
+        const Rpc* rpc{};
+        Data data;
+    };
+    std::map<uint32_t, Input> inputs;
+    auto inbound = [&](uint32_t id, unsigned flags, Bytes bytes, uint32_t) {
+        auto control = [&](unsigned flag) {
+            uint32_t words[]{htonl(0x10000 | flag), htonl(id), 0};
+            return peer.send_all({reinterpret_cast<const unsigned char*>(words), sizeof words});
+        };
+        if (flags & 8) { inputs.erase(id); return true; }
+        if (flags & 1) {
+            if (inputs.size() >= 8 || !inputs.try_emplace(id).second) return control(8);
+            if (!control(2)) return false;
+        }
+        auto it = inputs.find(id);
+        if (it == inputs.end()) return true;
+        auto& [hello, rpc, data] = it->second;
+        PeerStream reply(peer, id);
+        if (data.size() + bytes.size() > 65536) return false;
+        data.insert(data.end(), bytes.begin(), bytes.end());
+        while (!rpc && !data.empty()) {
+            size_t n = data.front();
+            if (n < 2 || n >= 128) return false;
+            if (data.size() <= n) break;
+            if (data[n] != '\n') return false;
+            std::string_view name(reinterpret_cast<const char*>(data.data() + 1), n - 1);
+            if (!hello) {
+                if (name != "/multistream/1.0.0") return false;
+                hello = true;
+            } else {
+                rpc = std::ranges::find(rpcs, name, &Rpc::name);
+                if (rpc == std::end(rpcs)) {
+                    rpc = nullptr;
+                    if (!reply.write(Data{3, 'n', 'a', '\n'})) return false;
+                    data.erase(data.begin(), data.begin() + n + 1);
+                    continue;
+                }
+            }
+            if (!reply.write(Bytes(data).first(n + 1))) return false;
+            data.erase(data.begin(), data.begin() + n + 1);
+        }
+        if (rpc && rpc->name == mesh) data.clear();
+
+        if (rpc && rpc->name == identify && data.empty()) {
+            inputs.erase(it);
+            auto key = identity.public_key();
+            Data info{10, 36, 8, 1, 18, 32};
+            info.insert(info.end(), key.begin(), key.end());
+            for (auto& entry : rpcs) {
+                info.push_back(26);
+                info.push_back(entry.name.size());
+                info.insert(info.end(), entry.name.begin(), entry.name.end());
+            }
+            info.insert(info.begin(), {static_cast<unsigned char>(128 | (info.size() & 127)),
+                                       static_cast<unsigned char>(info.size() >> 7)});
+            return reply.write(info, true);
+        }
+        if (!(flags & 4)) return true;
+        if (!rpc || !rpc->answer) { inputs.erase(it); return true; }
+        if (!rpc->size && !data.empty()) return false;
+        auto body = rpc->size ? PeerStream::rpc_chunk(data, rpc->size) : Data{};
+        if (body.size() != rpc->size) return false;
+        auto answer = rpc->answer(body);
+        inputs.erase(it);
+        if (answer.empty()) return false;
+        auto response = PeerStream::rpc_frame(answer);
+        response.insert(response.begin(), 0);
+        return reply.write(response, true);
+    };
+    auto stream = [&](uint32_t id) {
+        PeerStream result(peer, id);
+        result.on_inbound = inbound;
+        return result;
+    };
+    auto request = [&](uint32_t id, std::string_view protocol, Bytes body, size_t size) {
+        auto rpc = stream(id);
+        if (!rpc.negotiate(protocol) || !rpc.write(body.empty() ? Data{} : PeerStream::rpc_frame(body), true))
+            throw std::runtime_error("request failed: " + std::string(protocol));
+        if (!size) return Data{};
+        unsigned char code;
+        if (!rpc.read({&code, 1}) || code) throw std::runtime_error("request refused: " + std::string(protocol));
+        auto result = rpc.rpc_chunk(size);
+        if (result.size() != size || !rpc.finished()) throw std::runtime_error("bad response: " + std::string(protocol));
+        return result;
+    };
+    if (!peer.noise(pin, identity)) throw std::runtime_error("Noise handshake failed");
     if (!n42::PeerStream(peer).negotiate("/yamux/1.0.0")) throw std::runtime_error("yamux negotiation failed");
-    std::cout << "Noise authenticated, yamux negotiated\n";
+    if (!stream(1).identify()) throw std::runtime_error("peer identification failed");
+    auto remote = request(3, status, local, 92);
+    check(remote);
+    std::cout << "remote head=" << load_little_u64(remote.data() + 76)
+              << " finalized=" << load_little_u64(remote.data() + 36) << '\n';
+    auto pong = request(5, ping, Data(8), 8);
+    auto meta = request(7, metadata, {}, 25);
+    auto custody = load_little_u64(meta.data() + 17);
+    if (custody < 4 || custody > custody_group_count || (meta[16] & 0xf0)) throw std::runtime_error("invalid metadata");
+    std::cout << "pong=" << load_little_u64(pong.data()) << " custody=" << custody << '\n';
+    request(9, goodbye, Data{1,0,0,0,0,0,0,0}, 0);
 }

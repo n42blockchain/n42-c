@@ -25,7 +25,7 @@ int main(int argc, char** argv) try {
     Choice store(types, std::move(state), block, preset == "minimal" ? UINT64_MAX : 501248);
     if (!std::ranges::equal(store.anchor, trusted)) throw std::invalid_argument("checkpoint block root");
     std::cout << "checkpoint slot=" << store.slot() << " root=" << argv[3] << '\n';
-    if (argc == 7) dial(argv[6]);
+    if (argc == 7) dial(argv[6], store);
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
