@@ -26,7 +26,7 @@ bool process_sync_aggregate(const Schema&, Value&, const Value&);
 bool process_payload_attestation(const Schema&, Value&, const Value&);
 bool process_execution_payload_bid(const Schema&, Value&, const Value&);
 bool process_parent_execution_payload(const Schema&, Value&, const Value&);
-bool process_attestation(const Schema&, Value&, const Value&, uint64_t, Votes&);
+bool process_attestation(const Schema&, Value&, const Value&, uint64_t, Votes*);
 std::array<Value, 4> reward_deltas(const Schema&, Value&);
 bool advance_slots(const Schema&, Value&, uint64_t);
 struct Votes {
@@ -36,7 +36,8 @@ struct Votes {
     void record(size_t id, Message vote, size_t period);
     void accept(const Votes& block, size_t period);
 };
-bool apply_block(const Schema&, Value&, const Value&, const Engine&, Votes&, bool upgraded = false);
+bool apply_block(const Schema&, Value&, const Value&, const Engine&, Votes&, bool upgraded = false,
+                 const std::function<bool(const Value&)>& count_vote = {});
 bool verify_envelope(const Schema&, Value&, const Value&, const Engine&);
 void upgrade(const Schema&, Value&);
 }

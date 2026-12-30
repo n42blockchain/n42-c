@@ -145,3 +145,44 @@ bool merkle_proof(const Schema& types, const fs::path& dir) {
     }
     return index == 1 && h == root(type, body);
 }
+
+bool choice_regressions(const fs::path& tests) {
+    Choice::Entry target{};
+    target.presence = target.availability = {-1, -1, -1};
+    Value ptc{Data(24), {}};
+    ptc.bytes[8] = 1; // Seats zero and two belong to the same validator.
+    Value data{{}, {{}, {}, Value{{1}, {}}, Value{{0}, {}}}};
+    target.notify(data, ptc, Value{{1}, {}}, true);
+    if (target.presence != std::vector<int>{1, -1, 1} || target.availability != std::vector<int>{0, -1, 0})
+        throw std::runtime_error("missing repeated committee seat");
+    std::cout << "repeated committee seats passed\n";
+
+    // Restart at slot 9 after an empty epoch boundary. The next signed
+    // block votes for a root older than the checkpoint.
+    auto types = schema(true, false);
+    auto dir = tests / "minimal/fulu/fork_choice/on_block/pyspec_tests/new_finalized_slot_is_justified_checkpoint_ancestor";
+    Document doc(read(dir / "steps.yaml"));
+    Y steps{&doc.doc, yaml_document_get_root_node(&doc.doc)};
+    auto state = decode(types.at("BeaconState"), unpack(dir / "anchor_state.ssz_snappy"));
+    auto engine = [](const Value&) { return true; };
+    Value anchor;
+    for (auto step : steps.list()) if (auto file = step["block"]) {
+        auto block = decode(types.at("SignedBeaconBlock"), unpack(dir / (file.text() + ".ssz_snappy")));
+        if (anchor.children.empty()) {
+            Votes votes;
+            if (!apply_block(types, state, block, engine, votes)) return false;
+            anchor = block.children[0];
+            continue;
+        }
+        if (Choice(types, state, anchor, UINT64_MAX, 2).finalized.epoch != 2) return false;
+        Choice store(types, std::move(state), anchor, UINT64_MAX);
+        store.tick(store.genesis + 10 * store.duration);
+        if (store.finalized.epoch != 1 || !store.block(block, engine) ||
+            store.head().id != root(types.at("BeaconBlock"), block.children[0])) return false;
+        std::cout << "mid-epoch anchor passed\n";
+        if (!store.votes.latest.empty()) throw std::runtime_error("unknown block vote counted");
+        std::cout << "unknown block votes skipped\n";
+        return true;
+    }
+    return false;
+}

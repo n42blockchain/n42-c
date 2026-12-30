@@ -127,7 +127,7 @@ static bool transition(const Schema& types, const fs::path& dir, bool minimal, b
             auto meta = read(dir / "meta.yaml");
             parent = std::stoull(meta.substr(meta.find("parent_slot:") + 12));
         }
-        accepted = process_attestation(types, state, input("Attestation", "attestation"), parent, votes);
+        accepted = process_attestation(types, state, input("Attestation", "attestation"), parent, &votes);
     } else if (handler == "sync_aggregate")
         accepted = process_sync_aggregate(types, state, input("SyncAggregate", "sync_aggregate"));
     else if (handler == "payload_attestation")
@@ -185,6 +185,7 @@ static bool check(const Schema& types, const fs::path& dir) {
     }
 }
 
+bool choice_regressions(const fs::path&);
 bool choice(const Schema&, const fs::path&);
 bool merkle_proof(const Schema&, const fs::path&);
 
@@ -220,6 +221,7 @@ static bool fork_upgrade(const Schema& types, const fs::path& dir) {
 int main(int argc, char** argv) {
     if (argc != 3) return 1;
     std::string_view runner = argv[2];
+    if (runner == "choice_regressions") return !choice_regressions(argv[1]);
     const std::map<std::string_view, std::array<int, 4>> counts{
         {"ssz_static", {7380, 9065, 300, 451}}, {"epoch_processing", {158, 176, 143, 158}},
         {"operations", {373, 460, 337, 419}}, {"rewards", {46, 46, 46, 46}},

@@ -20,6 +20,7 @@ struct Choice {
         uint64_t slot, proposer, pulled;
         bool timely, verified{};
         std::vector<int> presence, availability;
+        bool notify(const Value& data, const Value& ptc, const Value& voters, bool aggregate);
     };
 
     const Schema& types;
@@ -27,13 +28,14 @@ struct Choice {
     bool gloas = types.at("BeaconState").progressive;
     uint64_t duration = slots == 8 ? 6 : 12;
     uint64_t genesis, time, disable_slashings;
-    Hash boost{};
+    Hash anchor, boost{};
     Checkpoint justified, finalized, best_justified, best_finalized;
     std::map<Hash, Entry> blocks;
     std::map<Checkpoint, Value> advanced;
     Votes votes;
 
-    Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings);
+    Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings,
+           std::optional<uint64_t> checkpoint_epoch = {});
     uint64_t slot() const { return (time - genesis) / duration; }
     void tick(uint64_t seconds);
     bool block(const Value&, const Engine&, std::span<const Value> columns = {});
@@ -44,9 +46,9 @@ struct Choice {
     Node head(std::map<Node, uint64_t>* leaves = nullptr);
 
 private:
+    bool valid_vote(const Value&) const;
     Value& checkpoint(Checkpoint);
     Node ancestor(Node, uint64_t) const;
     void update(Checkpoint, Checkpoint);
-    void notify(Entry&, const Value&, size_t);
 };
 }

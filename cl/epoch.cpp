@@ -880,7 +880,7 @@ uint64_t equivocating_balance(const Schema& types, Value& state, const Value& ju
     return sum;
 }
 
-bool process_attestation(const Schema& types, Value& state, const Value& att, uint64_t parent_slot, Votes& votes) {
+bool process_attestation(const Schema& types, Value& state, const Value& att, uint64_t parent_slot, Votes* votes) {
     Epoch e{types, state.children};
     auto& s = e.s;
     auto& a = att.children;
@@ -908,7 +908,7 @@ bool process_attestation(const Schema& types, Value& state, const Value& att, ui
     uint64_t reward = 0;
     Votes::Message vote{slot, root(types.at("Root"), d[2]), index == 1};
     for (auto id : voters) {
-        votes.record(id, vote, e.gloas ? 1 : e.slots);
+        if (votes) votes->record(id, vote, e.gloas ? 1 : e.slots);
         auto& previous = s[current ? 16 : 15].bytes.at(id);
         auto effective = get(e.validators[id].children[2]);
         for (size_t j = 0; j < 3; ++j)
@@ -971,7 +971,8 @@ bool advance_slots(const Schema& types, Value& state, uint64_t count) {
     return true;
 }
 
-bool apply_block(const Schema& types, Value& state, const Value& signed_block, const Engine& engine, Votes& store, bool upgraded) {
+bool apply_block(const Schema& types, Value& state, const Value& signed_block, const Engine& engine, Votes& store, bool upgraded,
+                 const std::function<bool(const Value&)>& count_vote) {
     auto& block = signed_block.children[0];
     auto& b = block.children;
     auto slot = get(b[0]), proposer = get(b[1]), current = get(state.children[2]);
@@ -1006,7 +1007,10 @@ bool apply_block(const Schema& types, Value& state, const Value& signed_block, c
     if (!body[6].children.empty()) return false;
     for (auto& v : body[3].children) if (!process_proposer_slashing(types, state, v)) return false;
     for (auto& v : body[4].children) if (!process_attester_slashing(types, state, v, pending)) return false;
-    for (auto& v : body[5].children) if (!process_attestation(types, state, v, parent, pending)) return false;
+    for (auto& v : body[5].children) {
+        auto* sink = !count_vote || count_vote(v) ? &pending : nullptr;
+        if (!process_attestation(types, state, v, parent, sink)) return false;
+    }
     for (auto& v : body[7].children) if (!process_voluntary_exit(types, state, v)) return false;
     for (auto& v : body[e.gloas ? 9 : 10].children)
         if (!process_address_change(types, state, v, {0, 0, 0, static_cast<unsigned char>(e.minimal)})) return false;
