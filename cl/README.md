@@ -1,0 +1,25 @@
+# Ethereum consensus tests
+
+This standalone target checks SSZ in memory. It does not start a node or connect
+to a network. The type table follows [consensus-specs v1.7.4](https://github.com/ethereum/consensus-specs/tree/v1.7.4/specs).
+The runner uses Snappy 1.2.2 to read the official compressed vectors.
+
+Extract both [release archives](https://github.com/ethereum/consensus-specs/releases/tag/v1.7.4)
+(`minimal.tar.gz` and `mainnet.tar.gz`) into the same directory outside the
+source tree. From the repository root, with the node build dependencies installed:
+
+```sh
+cmake -S cl -B build/cl -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cl --target cl_test -j 4
+build/cl/cl_test /path/to/tests
+```
+
+The argument contains the `minimal` and `mainnet` directories. The runner checks
+round trips, roots and invalid inputs for Fulu and Gloas. It also compares
+BeaconBlockHeader with the node implementation. A missing directory, a count
+mismatch or a failed case returns a nonzero exit status.
+
+| ssz_static | Fulu | Gloas |
+| --- | ---: | ---: |
+| minimal | 7380 | 9065 |
+| mainnet | 300 | 451 |

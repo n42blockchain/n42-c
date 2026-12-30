@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.24)
+project(n42_cl LANGUAGES CXX)
+set(BUILD_TESTING OFF)
+add_subdirectory(.. node EXCLUDE_FROM_ALL)
+find_package(OpenSSL REQUIRED)
+include(FetchContent)
+set(SNAPPY_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(SNAPPY_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(snappy URL https://codeload.github.com/google/snappy/tar.gz/refs/tags/1.2.2
+  URL_HASH SHA256=90f74bc1fbf78a6c56b3c4a082a05103b3a56bb17bca1a27e052ea11723292dc)
+FetchContent_MakeAvailable(snappy)
+add_executable(cl_test test.cpp ssz.cpp types.cpp)
+target_link_libraries(cl_test PRIVATE profile1 OpenSSL::Crypto snappy)
