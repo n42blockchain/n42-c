@@ -320,6 +320,10 @@ void ProfileVoter::vote_unexecuted(unsigned threads, bool frames) {
         throw std::invalid_argument("votes without execution are for load tests on chain 1220 only");
     share_executions(threads, frames);
     unexecuted = true;
+    uint64_t seat = std::ranges::find(keys, local.voter_key) - keys.begin();
+    if (!seat && tenure == 1) seat = keys.size(); // View zero is genesis.
+    if (seat <= UINT64_MAX / tenure)
+        node_log() << "This seat cannot propose. Its first turn from genesis is view " << std::max<uint64_t>(1, seat * tenure) << ".\n";
     const auto* enabled = std::getenv("N42_EARLY_BODY");
     early_body = enabled && std::string_view(enabled) == "1";
 }
