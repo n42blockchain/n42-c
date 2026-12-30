@@ -75,8 +75,9 @@ bool Choice::compatible(Bytes local, Bytes remote) const {
     if (local.size() != 92 || remote.size() != 92 || !std::ranges::equal(local.first(4), remote.first(4))) return false;
     auto epoch = load_little_u64(remote.data() + 36);
     auto head = load_little_u64(remote.data() + 76);
-    if (epoch > head / slots || load_little_u64(remote.data() + 84) > head) return false;
     auto id = remote.subspan(4, 32);
+    if (epoch > UINT64_MAX / slots || load_little_u64(remote.data() + 84) > head ||
+        (epoch > head / slots && !std::ranges::equal(id, remote.subspan(44, 32)))) return false;
     if (!head && !blocks.at(anchor).slot && !std::ranges::equal(remote.subspan(44, 32), anchor)) return false;
     if (!epoch) return std::ranges::equal(id, Hash{});
     if (epoch == finalized.epoch) return std::ranges::equal(id, local.subspan(4, 32));
