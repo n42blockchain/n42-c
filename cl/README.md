@@ -32,7 +32,7 @@ key aggregation. These tests do not exercise a complete chain transition.
 
 The operations run checks all 1589 cases. It compares accepted post-states
 byte for byte and expects rejection when the vector has no post-state.
-Fulu execution payload tests use the vector's execution engine verdict.
+Fulu tests request the vector’s engine verdict only after local payload checks.
 
 Run `build/cl/cl_test /path/to/tests rewards` for the 184 reward cases. The
 runner compares separate source, target, head and inactivity deltas, including

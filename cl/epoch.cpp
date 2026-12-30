@@ -670,13 +670,14 @@ bool process_attester_slashing(const Schema& types, Value& state, const Value& p
     return any;
 }
 
-bool process_execution_payload(const Schema& types, Value& state, const Value& body, bool engine_valid) {
+bool process_execution_payload(const Schema& types, Value& state, const Value& body, const Engine& engine) {
     Epoch e{types, state.children};
     auto& s = e.s;
     auto& p = body.children[9].children;
     auto& mixes = s[13].children;
-    if (!engine_valid || p[0].bytes != s[24].children[12].bytes || p[5].bytes != mixes[e.now % mixes.size()].bytes ||
-        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > e.blob_limit())
+    if (p[0].bytes != s[24].children[12].bytes || p[5].bytes != mixes[e.now % mixes.size()].bytes ||
+        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > e.blob_limit() ||
+        !engine(body))
         return false;
     auto& header = s[24].children;
     header = p;

@@ -78,7 +78,12 @@ static bool transition(const Schema& types, const fs::path& dir, bool minimal, b
     else if (handler == "execution_payload") {
         auto verdict = read(dir / "execution.yaml");
         if (verdict != "{execution_valid: true}\n" && verdict != "{execution_valid: false}\n") return false;
-        accepted = process_execution_payload(types, state, input("BeaconBlockBody", "body"), verdict.find("true") != std::string::npos);
+        bool valid = verdict.find("true") != std::string::npos;
+        int calls = 0;
+        auto engine = [&](const Value&) { ++calls; return valid; };
+        auto body = input("BeaconBlockBody", "body");
+        accepted = process_execution_payload(types, state, body, engine);
+        if (calls != (accepted || !valid)) return false;
     } else if (handler == "withdrawals")
         accepted = process_withdrawals(types, state, type.progressive ? Value{} : input("ExecutionPayload", "execution_payload"));
     else if (handler == "withdrawal_request")
