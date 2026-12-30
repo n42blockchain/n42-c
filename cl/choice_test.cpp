@@ -380,7 +380,6 @@ bool choice_regressions(const fs::path& tests) {
             anchor = block.children[0];
             continue;
         }
-        if (Choice(types, state, anchor, UINT64_MAX, 2).finalized.epoch != 2) return false;
         Choice store(types, std::move(state), anchor, UINT64_MAX);
         auto local = store.anchor_status(store.genesis);
         if (!store.compatible(local, local) ||

@@ -70,8 +70,7 @@ struct Choice {
     Verdict payload_gossip(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch);
     Verdict preference(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch);
 
-    Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings,
-           std::optional<uint64_t> checkpoint_epoch = {});
+    Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings);
     uint64_t slot() const { return (time - genesis) / duration; }
     std::array<unsigned char, 4> fork_digest(uint64_t epoch) const;
     Data anchor_status(uint64_t now) const;
