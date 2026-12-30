@@ -45,6 +45,8 @@ static bool transition(const Schema& types, const fs::path& dir, bool minimal, b
         accepted = process_builder_deposit_request(types, state, input("BuilderDepositRequest", "builder_deposit_request"));
     else if (handler == "builder_exit_request")
         accepted = process_builder_exit_request(types, state, input("BuilderExitRequest", "builder_exit_request"));
+    else if (handler == "withdrawals")
+        accepted = process_withdrawals(types, state, type.progressive ? Value{} : input("ExecutionPayload", "execution_payload"));
     else if (handler == "withdrawal_request")
         accepted = process_withdrawal_request(types, state, input("WithdrawalRequest", "withdrawal_request"));
     else if (handler == "block_header")
@@ -85,7 +87,7 @@ int main(int argc, char** argv) {
     bool epoch = runner == "epoch_processing";
     if (!ops && !epoch && runner != "ssz_static") return 1;
     int epochs[] = {158, 176, 143, 158};
-    int supported[] = {120, 162, 87, 127};
+    int supported[] = {201, 248, 167, 212};
     int totals[] = {373, 460, 337, 419};
     int expected[] = {7380, 9065, 300, 451};
     int i = 0;
@@ -101,7 +103,7 @@ int main(int argc, char** argv) {
             auto handler = dir.parent_path().parent_path().filename();
             if (ops && handler != "deposit_request" && handler != "block_header" && handler != "bls_to_execution_change" &&
                 handler != "voluntary_exit" && handler != "voluntary_exit_churn" && handler != "withdrawal_request" &&
-                handler != "consolidation_request" && handler != "builder_exit_request" && handler != "builder_deposit_request") continue;
+                handler != "withdrawals" && handler != "consolidation_request" && handler != "builder_exit_request" && handler != "builder_deposit_request") continue;
             try {
                 if (ops || epoch ? transition(types, dir, minimal, epoch) : check(types, dir)) { ++passed; continue; }
             } catch (const std::exception& e) {

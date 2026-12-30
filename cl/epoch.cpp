@@ -475,4 +475,89 @@ bool process_builder_exit_request(const Schema& types, Value& state, const Value
     put(b[5], e.now + (e.minimal ? 2 : 64));
     return true;
 }
+
+bool process_withdrawals(const Schema& types, Value& state, const Value& payload) {
+    Epoch e{types, state.children};
+    auto& s = e.s;
+    if (e.gloas && s[24].bytes != s[43].children[2].bytes) return true;
+    auto& type = types.at("Withdrawals");
+    constexpr uint64_t builder = uint64_t{1} << 40;
+    size_t sweep = e.minimal ? 16 : 16384;
+    Value expected;
+    auto& out = expected.children;
+    auto add = [&](uint64_t index, const Value& address, uint64_t amount) {
+        out.push_back({{}, {number(get(s[25]) + out.size()), number(index),
+                            Value{Data(address.bytes.end() - 20, address.bytes.end()), {}}, number(amount)}});
+    };
+    auto remaining = [&](uint64_t index, uint64_t balance) {
+        for (auto& w : out) if (get(w.children[1]) == index) balance = sub(balance, get(w.children[3]));
+        return balance;
+    };
+    size_t paid = 0, processed = 0;
+    if (e.gloas) {
+        for (auto& entry : s[42].children) {
+            if (out.size() == type.limit - 1) break;
+            auto& w = entry.children;
+            auto index = get(w[2]);
+            if (index >= s[38].children.size()) return false;
+            add(builder | index, w[0], get(w[1]));
+            ++paid;
+        }
+    }
+    auto limit = std::min(type.limit - 1, paid + (e.minimal ? 2 : 8));
+    for (auto& entry : s[35].children) {
+        auto& w = entry.children;
+        if (out.size() == limit || get(w[2]) > e.now) break;
+        auto index = get(w[0]);
+        if (index >= e.validators.size()) return false;
+        auto& v = e.validators[index].children;
+        auto balance = remaining(index, get(s[12], index));
+        if (get(v[6]) == UINT64_MAX && get(v[2]) >= 32 * eth && balance > 32 * eth)
+            add(index, v[1], std::min(balance - 32 * eth, get(w[1])));
+        ++processed;
+    }
+    uint64_t cursor = 0;
+    if (e.gloas && !s[38].children.empty()) {
+        auto& builders = s[38].children;
+        cursor = get(s[39]);
+        for (size_t i = 0; i < std::min(sweep, builders.size()) && out.size() < type.limit - 1; ++i) {
+            if (cursor >= builders.size()) return false;
+            auto& b = builders[cursor].children;
+            auto balance = remaining(builder | cursor, get(b[3]));
+            if (balance && get(b[5]) <= e.now) add(builder | cursor, b[2], balance);
+            cursor = (cursor + 1) % builders.size();
+        }
+    }
+    auto count = e.validators.size();
+    auto index = get(s[26]);
+    if (index >= count) return false;
+    for (size_t i = 0; i < std::min(sweep, count) && out.size() < type.limit; ++i) {
+        auto& v = e.validators[index].children;
+        auto balance = remaining(index, get(s[12], index));
+        auto prefix = v[1].bytes[0];
+        if (prefix == 1 || prefix == 2) {
+            if (balance && get(v[7]) <= e.now) add(index, v[1], balance);
+            else if (get(v[2]) == cap(v[1]) && balance > get(v[2])) add(index, v[1], balance - get(v[2]));
+        }
+        index = (index + 1) % count;
+    }
+    if (!e.gloas && encode(type, expected) != encode(type, payload.children[14])) return false;
+    for (auto& entry : out) {
+        auto& w = entry.children;
+        auto id = get(w[1]), amount = get(w[3]);
+        if (id & builder) {
+            auto& balance = s[38].children[id ^ builder].children[3];
+            put(balance, sub(get(balance), amount));
+        } else put(s[12], sub(get(s[12], id), amount), id);
+    }
+    put(s[25], get(s[25]) + out.size());
+    put(s[26], out.size() == type.limit ? index : (get(s[26]) + sweep) % count);
+    s[35].children.erase(s[35].children.begin(), s[35].children.begin() + processed);
+    if (e.gloas) {
+        if (!s[38].children.empty()) put(s[39], cursor % s[38].children.size());
+        s[42].children.erase(s[42].children.begin(), s[42].children.begin() + paid);
+        s[44] = std::move(expected);
+    }
+    return true;
+}
 }

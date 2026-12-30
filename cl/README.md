@@ -30,9 +30,9 @@ The epoch processing run checks all 635 individual steps against their expected
 post-states or rejections. It uses the node's blst dependency for sync committee
 key aggregation. These tests do not exercise a complete chain transition.
 
-The operations run covers 496 cases across `block_header`, `deposit_request`,
+The operations run covers 828 cases across `block_header`, `deposit_request`,
 `bls_to_execution_change`, `voluntary_exit`, `voluntary_exit_churn`,
-`withdrawal_request`, `consolidation_request`, `builder_deposit_request` and
-`builder_exit_request`. It compares accepted post-states byte for byte and expects
+`withdrawal_request`, `consolidation_request`, `builder_deposit_request`,
+`builder_exit_request` and `withdrawals`. It compares accepted post-states byte for byte and expects
 rejection when the vector has no post-state. Other handlers count as not run.
 Exit status zero applies only to the supported subset.

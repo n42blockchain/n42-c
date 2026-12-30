@@ -8,4 +8,5 @@ bool process_withdrawal_request(const Schema&, Value&, const Value&);
 bool process_consolidation_request(const Schema&, Value&, const Value&);
 bool process_builder_deposit_request(const Schema&, Value&, const Value&);
 bool process_builder_exit_request(const Schema&, Value&, const Value&);
+bool process_withdrawals(const Schema&, Value&, const Value&);
 }
