@@ -24,6 +24,9 @@ static Value number(uint64_t n) { Value v{Data(8), {}}; put(v, n); return v; }
 static Value bytes(const Hash& h) { return {Data(h.begin(), h.end()), {}}; }
 static bool active(const Values& v, uint64_t e) { return get(v[5]) <= e && e < get(v[6]); }
 static uint64_t cap(const Value& credentials) { return (credentials.bytes[0] == 2 ? 2048 : 32) * eth; }
+static auto by_key(Values& registry, const Value& key) {
+    return std::ranges::find_if(registry, [&](auto& v) { return v.children[0].bytes == key.bytes; });
+}
 static uint64_t sub(uint64_t a, uint64_t b) { return a - std::min(a, b); }
 
 static constexpr uint64_t extra_epochs(uint64_t amount, uint64_t left, uint64_t limit) {
@@ -75,21 +78,21 @@ struct Epoch {
         return gloas && exiting ? n : std::min(n, 2 * floor);
     }
 
-    bool reserve_exit(uint64_t amount, uint64_t limit) {
-        auto epoch = std::max(now + 5, get(s[31]));
-        auto left = epoch > get(s[31]) ? limit : get(s[30]);
+    bool reserve_exit(uint64_t amount, uint64_t limit, size_t queue = 30) {
+        auto epoch = std::max(now + 5, get(s[queue + 1]));
+        auto left = epoch > get(s[queue + 1]) ? limit : get(s[queue]);
         auto extra = extra_epochs(amount, left, limit);
         if (epoch > UINT64_MAX - 256 - extra) return false;
-        put(s[30], left + extra * limit - amount);
-        put(s[31], epoch + extra);
+        put(s[queue], left + extra * limit - amount);
+        put(s[queue + 1], epoch + extra);
         return true;
     }
 
-    bool exit(Values& v, uint64_t limit) {
+    bool exit(Values& v, uint64_t limit, size_t queue = 30) {
         if (get(v[6]) != UINT64_MAX) return true;
-        if (!reserve_exit(get(v[2]), limit)) return false;
-        put(v[6], get(s[31]));
-        put(v[7], get(s[31]) + 256);
+        if (!reserve_exit(get(v[2]), limit, queue)) return false;
+        put(v[6], get(s[queue + 1]));
+        put(v[7], get(s[queue + 1]) + 256);
         return true;
     }
 
@@ -166,6 +169,14 @@ struct Epoch {
         }
     }
 
+    bool valid_deposit(const Values& d, unsigned char kind) const {
+        auto domain = proposer_domain({0, 0, 0, static_cast<unsigned char>(minimal)}, {});
+        domain[0] = kind;
+        auto object = root(types.at("DepositMessage"), {{}, {d[0], d[1], d[2]}});
+        auto signing = root(types.at("SigningData"), {{}, {bytes(object), bytes(domain)}});
+        return verify_bls_signature(d[0].bytes, signing, d[3].bytes);
+    }
+
     void deposits() {
         auto& queue = s[34].children;
         auto left = get(s[29]) + churn(false);
@@ -175,7 +186,7 @@ struct Epoch {
         for (; i < queue.size() && i < 16; ++i) {
             auto& d = queue[i].children;
             if (get(d[4]) > finalized * slots) break;
-            auto it = std::ranges::find_if(validators, [&](auto& v) { return v.children[0].bytes == d[0].bytes; });
+            auto it = by_key(validators, d[0]);
             auto amount = get(d[2]);
             if (it == validators.end() || get(it->children[7]) > now) {
                 if (it != validators.end() && get(it->children[6]) != UINT64_MAX) {
@@ -190,11 +201,7 @@ struct Epoch {
                 put(s[12], get(s[12], index) + amount, index);
                 continue;
             }
-            auto domain = proposer_domain({0, 0, 0, static_cast<unsigned char>(minimal)}, {});
-            domain[0] = 3; // DOMAIN_DEPOSIT
-            auto object = root(types.at("DepositMessage"), {{}, {d[0], d[1], d[2]}});
-            auto signing = root(types.at("SigningData"), {{}, {bytes(object), bytes(domain)}});
-            if (!verify_bls_signature(d[0].bytes, signing, d[3].bytes)) continue;
+            if (!valid_deposit(d, 3)) continue;
             auto effective = number(std::min(amount - amount % eth, cap(d[1])));
             auto far = number(UINT64_MAX);
             validators.push_back({{}, {d[0], d[1], effective, Value{{0}, {}}, far, far, far, far}});
@@ -378,7 +385,7 @@ bool process_withdrawal_request(const Schema& types, Value& state, const Value& 
     auto amount = get(r[2]);
     auto& queue = e.s[35].children;
     if (amount && queue.size() == (e.minimal ? 64 : 134217728)) return true;
-    auto it = std::ranges::find_if(e.validators, [&](auto& v) { return v.children[0].bytes == r[1].bytes; });
+    auto it = by_key(e.validators, r[1]);
     if (it == e.validators.end()) return true;
     auto& v = it->children;
     auto& cred = v[1].bytes;
@@ -392,6 +399,80 @@ bool process_withdrawal_request(const Schema& types, Value& state, const Value& 
     amount = std::min(amount, excess);
     if (!e.reserve_exit(amount, e.churn(true))) return false;
     queue.push_back({{}, {number(index), number(amount), number(get(e.s[31]) + 256)}});
+    return true;
+}
+
+bool process_consolidation_request(const Schema& types, Value& state, const Value& request) {
+    Epoch e{types, state.children};
+    auto& r = request.children;
+    auto source = by_key(e.validators, r[1]);
+    if (source == e.validators.end()) return true;
+    auto index = source - e.validators.begin();
+    auto& v = source->children;
+    auto& cred = v[1].bytes;
+    if (!std::ranges::equal(Bytes(cred).subspan(12), r[0].bytes)) return true;
+    if (r[1].bytes == r[2].bytes) {
+        if (cred[0] != 1 || !active(v, e.now) || get(v[6]) != UINT64_MAX) return true;
+        cred[0] = 2;
+        auto excess = sub(get(e.s[12], index), 32 * eth);
+        if (excess) {
+            put(e.s[12], 32 * eth, index);
+            Value infinity{Data(96), {}};
+            infinity.bytes[0] = 0xc0;
+            e.s[34].children.push_back({{}, {v[0], v[1], number(excess), infinity, number(0)}});
+        }
+        return true;
+    }
+    auto& queue = e.s[36].children;
+    if (queue.size() == (e.minimal ? 64 : 262144) || (cred[0] != 1 && cred[0] != 2) ||
+        !e.can_exit(v) || e.pending(index)) return true;
+    auto target = by_key(e.validators, r[2]);
+    if (target == e.validators.end()) return true;
+    auto& t = target->children;
+    if (t[1].bytes[0] != 2 || !active(t, e.now) || get(t[6]) != UINT64_MAX) return true;
+    auto limit = e.balance(e.now) / (e.minimal ? 32 : 65536);
+    limit -= limit % eth;
+    if (!e.gloas) limit = sub(limit, (e.minimal ? 128 : 256) * eth);
+    if (limit <= 32 * eth) return true;
+    if (!e.exit(v, limit, 32)) return false;
+    queue.push_back({{}, {number(index), number(target - e.validators.begin())}});
+    return true;
+}
+
+bool process_builder_deposit_request(const Schema& types, Value& state, const Value& request) {
+    Epoch e{types, state.children};
+    auto& d = request.children;
+    if (d[1].bytes[0] != 0xb0) return true;
+    auto& builders = e.s.at(38).children;
+    auto it = by_key(builders, d[0]);
+    if (it != builders.end()) {
+        auto& b = it->children;
+        if (get(b[5]) != UINT64_MAX && !get(b[3])) put(b[5], e.now + (e.minimal ? 2 : 64));
+        put(b[3], get(b[3]) + get(d[2]));
+    } else if (e.valid_deposit(d, 14)) {
+        Value address{Data(d[1].bytes.begin() + 12, d[1].bytes.end()), {}};
+        Value builder{{}, {d[0], Value{{0}, {}}, address, d[2], number(e.now), number(UINT64_MAX)}};
+        auto free = std::ranges::find_if(builders, [&](auto& b) {
+            return get(b.children[5]) <= e.now && !get(b.children[3]);
+        });
+        if (free == builders.end()) builders.push_back(std::move(builder));
+        else *free = std::move(builder);
+    }
+    return true;
+}
+
+bool process_builder_exit_request(const Schema& types, Value& state, const Value& request) {
+    Epoch e{types, state.children};
+    auto& builders = e.s.at(38).children;
+    auto it = by_key(builders, request.children[1]);
+    if (it == builders.end()) return true;
+    auto& b = it->children;
+    if (get(b[4]) >= e.finalized || get(b[5]) != UINT64_MAX || b[2].bytes != request.children[0].bytes) return true;
+    size_t index = it - builders.begin();
+    auto pending = [&](const Value& w) { return get(w.children[2]) == index && get(w.children[1]); };
+    for (auto& w : e.s[42].children) if (pending(w)) return true;
+    for (auto& p : e.s[41].children) if (pending(p.children[1])) return true;
+    put(b[5], e.now + (e.minimal ? 2 : 64));
     return true;
 }
 }

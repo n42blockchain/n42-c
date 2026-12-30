@@ -31,20 +31,28 @@ static bool transition(const Schema& types, const fs::path& dir, bool minimal, b
     auto& type = types.at("BeaconState");
     auto state = decode(type, unpack(dir / "pre.ssz_snappy"));
     auto handler = dir.parent_path().parent_path().filename();
+    auto input = [&](const char* name, std::string file) {
+        return decode(types.at(name), unpack(dir / (file + ".ssz_snappy")));
+    };
     bool accepted;
     if (epoch)
         accepted = process_epoch_step(types, state, handler.string());
     else if (handler == "voluntary_exit" || handler == "voluntary_exit_churn")
-        accepted = process_voluntary_exit(types, state, decode(types.at("SignedVoluntaryExit"), unpack(dir / "voluntary_exit.ssz_snappy")));
+        accepted = process_voluntary_exit(types, state, input("SignedVoluntaryExit", "voluntary_exit"));
+    else if (handler == "consolidation_request")
+        accepted = process_consolidation_request(types, state, input("ConsolidationRequest", "consolidation_request"));
+    else if (handler == "builder_deposit_request")
+        accepted = process_builder_deposit_request(types, state, input("BuilderDepositRequest", "builder_deposit_request"));
+    else if (handler == "builder_exit_request")
+        accepted = process_builder_exit_request(types, state, input("BuilderExitRequest", "builder_exit_request"));
     else if (handler == "withdrawal_request")
-        accepted = process_withdrawal_request(types, state, decode(types.at("WithdrawalRequest"), unpack(dir / "withdrawal_request.ssz_snappy")));
+        accepted = process_withdrawal_request(types, state, input("WithdrawalRequest", "withdrawal_request"));
     else if (handler == "block_header")
-        accepted = process_block_header(types, state, decode(types.at("BeaconBlock"), unpack(dir / "block.ssz_snappy")));
+        accepted = process_block_header(types, state, input("BeaconBlock", "block"));
     else if (handler == "bls_to_execution_change")
-        accepted = process_address_change(types, state, decode(types.at("SignedBLSToExecutionChange"),
-            unpack(dir / "address_change.ssz_snappy")), {0, 0, 0, static_cast<unsigned char>(minimal)});
+        accepted = process_address_change(types, state, input("SignedBLSToExecutionChange", "address_change"), {0, 0, 0, static_cast<unsigned char>(minimal)});
     else
-        accepted = process_deposit_request(types, state, decode(types.at("DepositRequest"), unpack(dir / "deposit_request.ssz_snappy")));
+        accepted = process_deposit_request(types, state, input("DepositRequest", "deposit_request"));
     auto post = dir / "post.ssz_snappy";
     return accepted ? encode(type, state) == unpack(post) : !fs::exists(post);
 }
@@ -77,7 +85,7 @@ int main(int argc, char** argv) {
     bool epoch = runner == "epoch_processing";
     if (!ops && !epoch && runner != "ssz_static") return 1;
     int epochs[] = {158, 176, 143, 158};
-    int supported[] = {83, 90, 77, 82};
+    int supported[] = {120, 162, 87, 127};
     int totals[] = {373, 460, 337, 419};
     int expected[] = {7380, 9065, 300, 451};
     int i = 0;
@@ -92,7 +100,8 @@ int main(int argc, char** argv) {
             auto dir = entry.path().parent_path();
             auto handler = dir.parent_path().parent_path().filename();
             if (ops && handler != "deposit_request" && handler != "block_header" && handler != "bls_to_execution_change" &&
-                handler != "voluntary_exit" && handler != "voluntary_exit_churn" && handler != "withdrawal_request") continue;
+                handler != "voluntary_exit" && handler != "voluntary_exit_churn" && handler != "withdrawal_request" &&
+                handler != "consolidation_request" && handler != "builder_exit_request" && handler != "builder_deposit_request") continue;
             try {
                 if (ops || epoch ? transition(types, dir, minimal, epoch) : check(types, dir)) { ++passed; continue; }
             } catch (const std::exception& e) {
