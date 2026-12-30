@@ -1768,13 +1768,11 @@ void PeerSocket::publish_manifest(Bytes block, Bytes hashes) {
     auto frame = publication(frame_topic, list(data));
     auto& writer = gossip_writer();
     // Finish the current frame, then send the manifest before the proposal. Leave room for votes.
-    if (writer.id) {
-        if (writer.request.size() + frame.size() <= 40 << 10) append(writer.request, frame);
-        return;
-    }
-    if (!unsent.empty() || writer.credit < frame.size() || frame.size() > 65536) return;
-    writer.credit -= frame.size();
-    PeerStream(*this, gossip_out).write(frame);
+    if (writer.id && writer.request.size() + frame.size() <= 40 << 10) append(writer.request, frame);
+    else if (!writer.id && unsent.empty() && writer.credit >= frame.size() && frame.size() <= 65536) {
+        writer.credit -= frame.size();
+        PeerStream(*this, gossip_out).write(frame);
+    } else node_log() << "No room for a block's frame list fd=" << fd << ", the peer asks for the whole body\n";
 }
 
 Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused, Clock::time_point until,
