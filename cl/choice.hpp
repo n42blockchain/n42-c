@@ -44,7 +44,14 @@ struct Choice {
     std::set<std::pair<uint64_t, uint64_t>> attester_epochs, aggregator_epochs;
     std::map<std::pair<Hash, Data>, std::vector<Data>> aggregates;
     Verdict attestation_gossip(const Value&, uint64_t time_ms, uint64_t disparity, std::optional<uint64_t> subnet);
-    Verdict block_gossip(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t max_blobs);
+    std::map<uint64_t, size_t> blob_schedule;
+    size_t max_blobs(uint64_t at) const;
+    std::map<Hash, Value> column_headers;
+    std::set<std::tuple<uint64_t, uint64_t, uint64_t>> fulu_columns;
+    std::set<std::pair<Hash, uint64_t>> gloas_columns;
+    Verdict column_gossip(const Value&, uint64_t time_ms, uint64_t skew, uint64_t subnet_or_column,
+                          const Value* group);
+    Verdict block_gossip(const Value&, uint64_t time_ms, uint64_t disparity);
     std::map<Hash, uint64_t> blocks_without_state;
     std::map<Hash, uint64_t> payload_gas_limits;
     std::map<Hash, Value> builder_exits;

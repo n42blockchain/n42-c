@@ -247,14 +247,6 @@ int main(int argc, char** argv) {
         if (fs::is_directory(path)) for (auto& entry : fs::recursive_directory_iterator(path)) {
             if (entry.path().filename() != file) continue;
             auto dir = entry.path().parent_path();
-            if (runner == "networking") {
-                auto topic = dir.parent_path().parent_path().filename().string();
-                static const std::set<std::string_view> supported{
-                    "beacon_aggregate_and_proof", "beacon_attestation", "beacon_block", "attester_slashing", "proposer_slashing", "execution_payload_bid", "execution_payload_envelope",
-                    "payload_attestation_message", "proposer_preferences", "voluntary_exit",
-                    "bls_to_execution_change", "sync_committee_message", "sync_committee_contribution_and_proof"};
-                if (topic.starts_with("gossip_") && !supported.contains(std::string_view(topic).substr(7))) continue;
-            }
             try {
                 bool valid = runner == "operations" || runner == "epoch_processing"
                     ? transition(types, dir, minimal, runner == "epoch_processing") : run(types, dir);
@@ -267,7 +259,7 @@ int main(int argc, char** argv) {
         int left = total - passed - failed;
         std::cout << preset << '/' << fork << " " << runner << " passed=" << passed
                   << " failed=" << failed << " not_run=" << left << std::endl;
-        ok &= !failed && (runner == "networking" ? passed == (minimal ? 175 : 174) + (gloas ? 143 : 0) : !left);
+        ok &= !failed && !left;
     }
     return !ok;
 }

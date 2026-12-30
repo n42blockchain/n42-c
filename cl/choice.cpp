@@ -115,35 +115,127 @@ static const KZGSettings& settings() {
     return setup;
 }
 
-static bool available(const Schema& types, Hash id, std::span<const Value> columns) {
-    if (columns.empty()) return false;
+static bool included(const Schema& types, const Value& commitments, const Value& header, const Value& branch) {
+    auto h = root(types.at("BlobKZGCommitments"), commitments);
+    unsigned field = 11; // blob_kzg_commitments in Fulu BeaconBlockBody
+    for (auto& sibling : branch.children) {
+        h = field & 1 ? pair(hash(sibling), h) : pair(h, hash(sibling));
+        field >>= 1;
+    }
+    return h == hash(header.children[4]);
+}
+
+struct ColumnBatch {
     std::vector<Bytes48> commitments, proofs;
     std::vector<uint64_t> indices;
     std::vector<Cell> cells;
+
+    bool add(uint64_t index, const Value& blobs, const Value& column, const Value& proof, const Data* bitmap = nullptr) {
+        auto size = column.children.size();
+        if (index >= CELLS_PER_EXT_BLOB || !size || size != proof.children.size() ||
+            blobs.children.size() != (bitmap ? bit_length(*bitmap) : size)) return false;
+        size_t pos = 0;
+        for (size_t i = 0; i < blobs.children.size(); ++i) {
+            if (bitmap && !((*bitmap)[i/8] & (1 << (i%8)))) continue;
+            if (pos == size) return false;
+            indices.push_back(index);
+            std::ranges::copy(column.children[pos].bytes, cells.emplace_back().bytes);
+            std::ranges::copy(blobs.children[i].bytes, commitments.emplace_back().bytes);
+            std::ranges::copy(proof.children[pos++].bytes, proofs.emplace_back().bytes);
+        }
+        return pos == size;
+    }
+
+    bool valid() const {
+        bool good = false;
+        return !cells.empty() && verify_cell_kzg_proof_batch(&good, commitments.data(), indices.data(),
+            cells.data(), proofs.data(), cells.size(), &settings()) == C_KZG_OK && good;
+    }
+};
+
+static bool available(const Schema& types, Hash id, std::span<const Value> columns) {
+    ColumnBatch batch;
     for (auto& column : columns) {
         auto& c = column.children;
-        auto index = get(c[0]);
-        auto size = c[1].children.size();
         auto& header = c[4].children[0];
-        if (index >= CELLS_PER_EXT_BLOB || !size || c[2].children.size() != size || c[3].children.size() != size ||
-            root(types.at("BeaconBlockHeader"), header) != id) return false;
-        auto h = root(types.at("BlobKZGCommitments"), c[2]);
-        unsigned field = 11; // blob_kzg_commitments in Fulu BeaconBlockBody
-        for (auto& sibling : c[5].children) {
-            h = field & 1 ? pair(hash(sibling), h) : pair(h, hash(sibling));
-            field >>= 1;
-        }
-        if (h != hash(header.children[4])) return false;
-        for (size_t i = 0; i < size; ++i) {
-            indices.push_back(index);
-            std::ranges::copy(c[1].children[i].bytes, cells.emplace_back().bytes);
-            std::ranges::copy(c[2].children[i].bytes, commitments.emplace_back().bytes);
-            std::ranges::copy(c[3].children[i].bytes, proofs.emplace_back().bytes);
+        if (root(types.at("BeaconBlockHeader"), header) != id || !included(types, c[2], header, c[5]) ||
+            !batch.add(get(c[0]), c[2], c[1], c[3])) return false;
+    }
+    return batch.valid();
+}
+
+size_t Choice::max_blobs(uint64_t at) const {
+    auto it = blob_schedule.upper_bound(at / slots);
+    return it == blob_schedule.begin() ? blob_limit(slots == 8, at / slots) : std::prev(it)->second;
+}
+
+Verdict Choice::column_gossip(const Value& input, uint64_t now, uint64_t skew, uint64_t subnet,
+                              const Value* group) {
+    auto& c = input.children;
+    auto index = group ? subnet : get(c[0]);
+    auto size = c[1].children.size();
+    const Data* bits = group ? &c[0].bytes : nullptr;
+    bool has_header = !gloas && (!group || !c[3].children.empty());
+    if (bits) {
+        size_t count = 0;
+        for (auto byte : *bits) count += std::popcount(byte);
+        if (count != size + 1 || c[2].children.size() != size || (!size && !has_header)) return Verdict::reject;
+    }
+    auto future = [&](uint64_t at) {
+        return now + skew < genesis * 1000 || at > (now + skew - genesis * 1000) / (duration * 1000);
+    };
+    ColumnBatch batch;
+    if (gloas) {
+        auto id = hash(group ? group->children[0] : c[4]);
+        auto at = get(group ? group->children[1] : c[3]);
+        if (!group && gloas_columns.contains({id, index})) return Verdict::ignore;
+        if (!group && index % 128 != subnet) return Verdict::reject;
+        if (!group && future(at)) return Verdict::ignore;
+        if (blocks_without_state.contains(id)) return Verdict::reject;
+        if (!blocks.contains(id)) return Verdict::ignore;
+        auto& block = blocks.at(id);
+        auto& blobs = block.state.children[43].children[10];
+        if (at != block.slot || !batch.add(index, blobs, c[1], c[2], bits) || !batch.valid()) return Verdict::reject;
+        if (!group) gloas_columns.emplace(id, index);
+        return Verdict::valid;
+    }
+
+    auto id = group ? hash(group->children[0]) : root(types.at("BeaconBlockHeader"), c[4].children[0]);
+    if (!has_header && !column_headers.contains(id)) return Verdict::ignore;
+    auto& fields = !group ? c : has_header ? c[3].children[0].children : column_headers.at(id).children;
+    auto& blobs = fields[group ? 0 : 2];
+    auto& signed_header = fields[group ? 1 : 4];
+    auto& header = signed_header.children[0];
+    auto& h = header.children;
+    auto at = get(h[0]), proposer = get(h[1]);
+    auto key = std::tuple{at, proposer, index};
+    if (!group && fulu_columns.contains(key)) return Verdict::ignore;
+    if (!group && (index != subnet || !batch.add(index, blobs, c[1], c[3]))) return Verdict::reject;
+    if (group && has_header) {
+        if (root(types.at("BeaconBlockHeader"), header) != id) return Verdict::reject;
+        if (column_headers.contains(id)) {
+            auto& type = types.at("PartialDataColumnHeader");
+            if (root(type, column_headers.at(id)) != root(type, c[3].children[0])) return Verdict::reject;
         }
     }
-    bool good = false;
-    return verify_cell_kzg_proof_batch(&good, commitments.data(), indices.data(), cells.data(), proofs.data(),
-                                       cells.size(), &settings()) == C_KZG_OK && good;
+    if (has_header && (blobs.children.empty() || blobs.children.size() > max_blobs(at))) return Verdict::reject;
+    if (future(at) || at <= finalized.epoch * slots) return Verdict::ignore;
+    if (has_header) {
+        auto parent = hash(h[2]);
+        if (blocks_without_state.contains(parent)) return Verdict::reject;
+        if (!blocks.contains(parent)) return Verdict::ignore;
+        auto& entry = blocks.at(parent);
+        if (at <= entry.slot || ancestor({parent}, finalized.epoch * slots).id != finalized.id ||
+            !verify_block_signature(types, blocks.at(head().id).state, signed_header, true) ||
+            !included(types, blobs, header, fields[group ? 2 : 5])) return Verdict::reject;
+        auto state = entry.state;
+        if (!advance_slots(types, state, at - entry.slot) || proposer_index(types, state) != proposer) return Verdict::reject;
+        if (group) column_headers[id] = c[3].children[0];
+    }
+    if (group && size && !batch.add(index, blobs, c[1], c[2], bits)) return Verdict::reject;
+    if (size && !batch.valid()) return Verdict::reject;
+    if (!group) fulu_columns.insert(key);
+    return Verdict::valid;
 }
 
 bool Choice::block(const Value& signed_block, const Engine& engine, std::span<const Value> columns) {
@@ -168,7 +260,7 @@ bool Choice::block(const Value& signed_block, const Engine& engine, std::span<co
     auto state = previous.state;
     Votes changes;
     if (!apply_block(types, state, signed_block, engine, changes, false,
-                     [&](const Value& att) { return valid_vote(att); })) return false;
+                     [&](const Value& att) { return valid_vote(att); }, max_blobs(at))) return false;
     auto elapsed = (time - genesis) % duration;
     bool first = boost == Hash{} && slot() == at && elapsed * (gloas ? 4 : 3) < duration;
     auto epoch = slot()/slots;
@@ -297,7 +389,7 @@ Verdict Choice::attestation_gossip(const Value& input, uint64_t now, uint64_t sk
     return Verdict::valid;
 }
 
-Verdict Choice::block_gossip(const Value& input, uint64_t now, uint64_t skew, uint64_t max_blobs) {
+Verdict Choice::block_gossip(const Value& input, uint64_t now, uint64_t skew) {
     auto& b = input.children[0].children;
     auto& body = b[4].children;
     auto at = get(b[0]), proposer = get(b[1]);
@@ -316,9 +408,9 @@ Verdict Choice::block_gossip(const Value& input, uint64_t now, uint64_t skew, ui
         auto& bid = body[10].children[0].children;
         bool builds_full = bid[0].bytes == parent.state.children[43].children[2].bytes;
         if (builds_full && !parent.verified) return Verdict::ignore;
-        if (bid[10].children.size() > max_blobs || bid[1].bytes != b[2].bytes ||
+        if (bid[10].children.size() > max_blobs(at) || bid[1].bytes != b[2].bytes ||
             (!builds_full && bid[0].bytes != parent.state.children[24].bytes)) return Verdict::reject;
-    } else if (get(body[9].children[9]) != genesis + at * duration || body[11].children.size() > max_blobs)
+    } else if (get(body[9].children[9]) != genesis + at * duration || body[11].children.size() > max_blobs(at))
         return Verdict::reject;
     if (at <= parent.slot || ancestor({id}, finalized.epoch * slots).id != finalized.id) return Verdict::reject;
     auto state = parent.state;
@@ -337,7 +429,7 @@ Verdict Choice::bid_gossip(const Value& input, uint64_t now, uint64_t skew, uint
     auto current = [&](uint64_t s) { return current_slot(s, genesis * 1000, now, duration * 1000, skew); };
     if (!at || (!current(at) && !current(at - 1)) || now < (genesis + (at - 1) * duration) * 1000 + due)
         return Verdict::ignore;
-    if (get(b[9]) || b[2].bytes == b[0].bytes || b[10].children.size() > blob_limit(slots == 8, epoch))
+    if (get(b[9]) || b[2].bytes == b[0].bytes || b[10].children.size() > max_blobs(at))
         return Verdict::reject;
     if (!blocks.contains(parent))
         return blocks_without_state.contains(parent) && at <= blocks_without_state.at(parent) ? Verdict::reject : Verdict::ignore;

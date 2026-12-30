@@ -708,13 +708,13 @@ bool process_attester_slashing(const Schema& types, Value& state, const Value& p
     return !apply || any;
 }
 
-bool process_execution_payload(const Schema& types, Value& state, const Value& body, const Engine& engine) {
+bool process_execution_payload(const Schema& types, Value& state, const Value& body, const Engine& engine, std::optional<size_t> limit) {
     Epoch e{types, state.children};
     auto& s = e.s;
     auto& p = body.children[9].children;
     auto& mixes = s[13].children;
     if (p[0].bytes != s[24].children[12].bytes || p[5].bytes != mixes[e.now % mixes.size()].bytes ||
-        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > blob_limit(e.minimal, e.now) ||
+        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > limit.value_or(blob_limit(e.minimal, e.now)) ||
         !engine(body))
         return false;
     auto& header = s[24].children;
@@ -843,14 +843,14 @@ Verdict validate_builder_bid(const Schema& types, Value& state, const Value& sig
     return verify_bls_signature(builder[0].bytes, message, signed_bid.children[1].bytes) ? Verdict::valid : Verdict::reject;
 }
 
-bool process_execution_payload_bid(const Schema& types, Value& state, const Value& signed_bid) {
+bool process_execution_payload_bid(const Schema& types, Value& state, const Value& signed_bid, std::optional<size_t> limit) {
     Epoch e{types, state.children};
     auto& s = e.s;
     auto& bid = signed_bid.children[0];
     auto& signature = signed_bid.children[1];
     auto& b = bid.children;
     auto index = get(b[6]), slot = get(b[7]), value = get(b[8]);
-    if (!slot || slot != get(s[2]) || b[10].children.size() > blob_limit(e.minimal, e.now) ||
+    if (!slot || slot != get(s[2]) || b[10].children.size() > limit.value_or(blob_limit(e.minimal, e.now)) ||
         b[0].bytes != s[24].bytes || b[2].bytes == b[0].bytes ||
         b[1].bytes != s[5].children[(slot - 1) % s[5].children.size()].bytes ||
         b[3].bytes != s[13].children[e.now % s[13].children.size()].bytes) return false;
@@ -1068,17 +1068,17 @@ bool advance_slots(const Schema& types, Value& state, uint64_t count) {
     return true;
 }
 
-bool verify_block_signature(const Schema& types, Value& state, const Value& signed_block) {
+bool verify_block_signature(const Schema& types, Value& state, const Value& signed_block, bool header) {
     Epoch e{types, state.children};
     auto& block = signed_block.children[0];
     auto proposer = get(block.children[1]);
     if (proposer >= e.validators.size()) return false;
-    auto message = e.signing(root(types.at("BeaconBlock"), block), 0, get(block.children[0]) / e.slots);
+    auto message = e.signing(root(types.at(header ? "BeaconBlockHeader" : "BeaconBlock"), block), 0, get(block.children[0]) / e.slots);
     return verify_bls_signature(e.validators[proposer].children[0].bytes, message, signed_block.children[1].bytes);
 }
 
 bool apply_block(const Schema& types, Value& state, const Value& signed_block, const Engine& engine, Votes& store, bool upgraded,
-                 const std::function<bool(const Value&)>& count_vote) {
+                 const std::function<bool(const Value&)>& count_vote, std::optional<size_t> limit) {
     auto& block = signed_block.children[0];
     auto& b = block.children;
     auto slot = get(b[0]), proposer = get(b[1]), current = get(state.children[2]);
@@ -1092,8 +1092,8 @@ bool apply_block(const Schema& types, Value& state, const Value& signed_block, c
     if (e.gloas && !process_parent_execution_payload(types, state, block)) return false;
     if (!process_block_header(types, state, block) || !process_withdrawals(types, state, body[9])) return false;
     if (e.gloas) {
-        if (!process_execution_payload_bid(types, state, body[10])) return false;
-    } else if (!process_execution_payload(types, state, b[4], engine)) return false;
+        if (!process_execution_payload_bid(types, state, body[10], limit)) return false;
+    } else if (!process_execution_payload(types, state, b[4], engine, limit)) return false;
 
     auto reveal = e.signing(root(types.at("Epoch"), number(e.now)), 2, e.now);
     if (!verify_bls_signature(key, reveal, body[0].bytes)) return false;

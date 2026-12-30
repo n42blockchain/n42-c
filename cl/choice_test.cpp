@@ -166,12 +166,19 @@ bool networking(const Schema& types, const fs::path& dir) {
         bool beacon = topic.text() == "beacon_block";
         bool single = topic.text() == "beacon_attestation";
         bool aggregate = topic.text() == "beacon_aggregate_and_proof";
-        if (aggregate || single || beacon || bids || envelope || payload || topic.text() == "proposer_preferences") {
+        bool partial = topic.text() == "partial_data_column_sidecar";
+        bool column = partial || topic.text() == "data_column_sidecar";
+        if (column || aggregate || single || beacon || bids || envelope || payload || topic.text() == "proposer_preferences") {
             auto blocks = meta["blocks"].list();
             auto load = [&](Y b) {
                 return decode(types.at("SignedBeaconBlock"), unpack(dir / (b["block"].text() + ".ssz_snappy")));
             };
             Choice store(types, std::move(state), load(blocks.at(0)).children[0], cfg["ATTESTER_SLASHINGS_DISABLED_EPOCH"].number());
+            if (auto schedule = cfg["BLOB_SCHEDULE"]) {
+                store.blob_schedule[0] = cfg["MAX_BLOBS_PER_BLOCK_ELECTRA"].number();
+                for (auto row : schedule.list())
+                    store.blob_schedule[row["EPOCH"].number()] = row["MAX_BLOBS_PER_BLOCK"].number();
+            }
             for (size_t i = 1; i < blocks.size(); ++i) {
                 auto block = load(blocks[i]);
                 if (auto status = blocks[i]["payload_status"]; status && status.text() != "NOT_VALIDATED")
@@ -188,25 +195,30 @@ bool networking(const Schema& types, const fs::path& dir) {
                     if (!store.envelope(signed_payload, engine)) return false;
                 }
             }
+            if (auto headers = meta["seen_partial_data_column_headers"])
+                for (auto h : headers.list())
+                    store.column_headers[h["block_root"].hash()] = decode(types.at("PartialDataColumnHeader"),
+                        unpack(dir / (h["header"].text() + ".ssz_snappy")));
             for (auto msg : meta["messages"].list()) {
                 bool bid = bids && msg["message"].text().starts_with("execution_payload_bid_");
-                auto name = aggregate ? "SignedAggregateAndProof" : single ? "SingleAttestation" : beacon ? "SignedBeaconBlock" : bid ? "SignedExecutionPayloadBid" :
+                auto name = partial ? "PartialDataColumnSidecar" : column ? "DataColumnSidecar" :
+                            aggregate ? "SignedAggregateAndProof" : single ? "SingleAttestation" : beacon ? "SignedBeaconBlock" : bid ? "SignedExecutionPayloadBid" :
                             envelope ? "SignedExecutionPayloadEnvelope" : payload ? "PayloadAttestationMessage" :
                             "SignedProposerPreferences";
                 auto input = decode(types.at(name), unpack(dir / (msg["message"].text() + ".ssz_snappy")));
-                auto now = envelope ? 0 : msg["current_time_ms"].number();
-                if (!envelope) store.tick(now / 1000);
+                auto now = msg["current_time_ms"] ? msg["current_time_ms"].number() : 0;
+                if (msg["current_time_ms"]) store.tick(now / 1000);
                 auto skew = cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number();
                 auto fork = payload || bids || topic.text() == "proposer_preferences" ? cfg["GLOAS_FORK_EPOCH"].number() : 0;
                 Verdict verdict;
                 if (aggregate) verdict = store.attestation_gossip(input, now, skew, {});
                 else if (single) verdict = store.attestation_gossip(input, now, skew, msg["subnet_id"].number());
-                else if (beacon) {
-                    auto max_blobs = cfg["MAX_BLOBS_PER_BLOCK_ELECTRA"].number();
-                    for (auto row : cfg["BLOB_SCHEDULE"].list())
-                        if (get(input.children[0].children[0]) / store.slots >= row["EPOCH"].number())
-                            max_blobs = row["MAX_BLOBS_PER_BLOCK"].number();
-                    verdict = store.block_gossip(input, now, skew, max_blobs);
+                else if (beacon) verdict = store.block_gossip(input, now, skew);
+                else if (column) {
+                    Value group;
+                    if (partial) group = decode(types.at("PartialDataColumnGroupID"), unpack(dir / (msg["group_id"].text() + ".ssz_snappy")));
+                    auto subnet = msg[partial ? "column_index" : "subnet_id"].number();
+                    verdict = store.column_gossip(input, now, skew, subnet, partial ? &group : nullptr);
                 } else if (bid) {
                     auto due = (cfg["PAYLOAD_ATTESTATION_DUE_BPS"].number() * store.duration * 1000 + 5000) / 10000;
                     verdict = store.bid_gossip(input, now, skew, due);

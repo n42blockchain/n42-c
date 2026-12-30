@@ -32,12 +32,12 @@ bool process_withdrawals(const Schema&, Value&, const Value&);
 bool process_proposer_slashing(const Schema&, Value&, const Value&);
 bool process_attester_slashing(const Schema&, Value&, const Value&, Votes&, bool apply = true);
 using Engine = std::function<bool(const Value&)>;
-bool process_execution_payload(const Schema&, Value&, const Value&, const Engine&);
+bool process_execution_payload(const Schema&, Value&, const Value&, const Engine&, std::optional<size_t> limit = {});
 bool process_sync_aggregate(const Schema&, Value&, const Value&);
 bool process_payload_attestation(const Schema&, Value&, const Value&);
 size_t blob_limit(bool minimal, uint64_t epoch);
 Verdict validate_builder_bid(const Schema&, Value&, const Value&, uint64_t count, const Value* exits);
-bool process_execution_payload_bid(const Schema&, Value&, const Value&);
+bool process_execution_payload_bid(const Schema&, Value&, const Value&, std::optional<size_t> limit = {});
 bool process_parent_execution_payload(const Schema&, Value&, const Value&);
 bool process_attestation(const Schema&, Value&, const Value&, uint64_t, Votes*);
 std::array<Value, 4> reward_deltas(const Schema&, Value&);
@@ -49,9 +49,9 @@ struct Votes {
     void record(size_t id, Message vote, size_t period);
     void accept(const Votes& block, size_t period);
 };
-bool verify_block_signature(const Schema&, Value&, const Value&);
+bool verify_block_signature(const Schema&, Value&, const Value&, bool header = false);
 bool apply_block(const Schema&, Value&, const Value&, const Engine&, Votes&, bool upgraded = false,
-                 const std::function<bool(const Value&)>& count_vote = {});
+                 const std::function<bool(const Value&)>& count_vote = {}, std::optional<size_t> limit = {});
 bool execution_hash_matches(const Schema&, const Value&);
 bool verify_envelope(const Schema&, Value&, const Value&, const Engine&);
 void upgrade(const Schema&, Value&);
