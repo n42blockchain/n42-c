@@ -767,6 +767,15 @@ bool process_execution_payload_bid(const Schema& types, Value& state, const Valu
     return true;
 }
 
+static bool process_requests(const Schema& types, Value& state, const Value& requests) {
+    for (auto& d : requests.children[0].children) if (!process_deposit_request(types, state, d)) return false;
+    constexpr auto handlers = std::array{process_withdrawal_request, process_consolidation_request,
+                                         process_builder_deposit_request, process_builder_exit_request};
+    for (size_t i = 0; i + 1 < requests.children.size(); ++i)
+        for (auto& r : requests.children[i+1].children) if (!handlers[i](types, state, r)) return false;
+    return true;
+}
+
 bool process_parent_execution_payload(const Schema& types, Value& state, const Value& block) {
     Epoch e{types, state.children};
     auto& s = e.s;
@@ -783,11 +792,7 @@ bool process_parent_execution_payload(const Schema& types, Value& state, const V
         auto& type = types.at("BuilderPendingPayment");
         payment = decode(type, Data(type.fixed));
     } else if (get(bid[8])) s[42].children.push_back({{}, {bid[4], bid[8], bid[6]}});
-    for (auto& d : requests.children[0].children) if (!process_deposit_request(types, state, d)) return false;
-    constexpr auto handlers = std::array{process_withdrawal_request, process_consolidation_request,
-                                         process_builder_deposit_request, process_builder_exit_request};
-    for (size_t i = 0; i < handlers.size(); ++i)
-        for (auto& r : requests.children[i+1].children) if (!handlers[i](types, state, r)) return false;
+    if (!process_requests(types, state, requests)) return false;
     auto position = slot % s[5].children.size();
     s[40].bytes[position/8] |= 1 << (position%8);
     s[24] = bid[2];
@@ -865,5 +870,81 @@ std::array<Value, 4> reward_deltas(const Schema& types, Value& state) {
         put(result[j].children[1], penalty, i);
     });
     return result;
+}
+
+bool advance_slots(const Schema& types, Value& state, uint64_t count) {
+    auto& s = state.children;
+    auto& type = types.at("BeaconState");
+    auto slots = types.at("ProposerLookahead").limit / 2;
+    if (count > UINT64_MAX - get(s[2])) return false;
+    while (count--) {
+        auto slot = get(s[2]); auto index = slot % s[5].children.size();
+        auto& header = s[4].children;
+        s[6].children[index] = bytes(root(type, state));
+        if (header[3].bytes == Data(32)) header[3] = s[6].children[index];
+        s[5].children[index] = bytes(root(types.at("BeaconBlockHeader"), s[4]));
+        if (type.progressive) {
+            auto next = (slot + 1) % s[5].children.size();
+            s[40].bytes[next/8] &= ~(1 << (next%8));
+        }
+        if ((slot + 1) % slots == 0) {
+            for (std::string_view step : {"justification_and_finalization", "inactivity_updates",
+                 "rewards_and_penalties", "registry_updates", "slashings", "eth1_data_reset",
+                 "pending_deposits", "pending_consolidations", "builder_pending_payments",
+                 "effective_balance_updates", "slashings_reset", "randao_mixes_reset",
+                 "historical_summaries_update", "participation_flag_updates", "sync_committee_updates",
+                 "proposer_lookahead", "ptc_window"}) {
+                if (!type.progressive && (step == "builder_pending_payments" || step == "ptc_window")) continue;
+                if (!process_epoch_step(types, state, step)) return false;
+            }
+        }
+        put(s[2], slot + 1);
+    }
+    return true;
+}
+
+bool apply_block(const Schema& types, Value& state, const Value& signed_block, const Engine& engine) {
+    auto& block = signed_block.children[0];
+    auto& b = block.children;
+    auto slot = get(b[0]), proposer = get(b[1]), current = get(state.children[2]);
+    if (slot <= current || !advance_slots(types, state, slot - current)) return false;
+    Epoch e{types, state.children};
+    if (proposer >= e.validators.size()) return false;
+    auto& key = e.validators[proposer].children[0].bytes;
+    auto message = e.signing(root(types.at("BeaconBlock"), block), 0, e.now);
+    if (!verify_bls_signature(key, message, signed_block.children[1].bytes)) return false;
+    auto& s = e.s;
+    auto& body = b[4].children;
+    auto parent = get(s[4].children[0]);
+    if (e.gloas && !process_parent_execution_payload(types, state, block)) return false;
+    if (!process_block_header(types, state, block) || !process_withdrawals(types, state, body[9])) return false;
+    if (e.gloas) {
+        if (!process_execution_payload_bid(types, state, body[10])) return false;
+    } else if (!process_execution_payload(types, state, b[4], engine)) return false;
+
+    auto reveal = e.signing(root(types.at("Epoch"), number(e.now)), 2, e.now);
+    if (!verify_bls_signature(key, reveal, body[0].bytes)) return false;
+    auto digest = sha(body[0].bytes);
+    auto& mix = s[13].children[e.now % s[13].children.size()].bytes;
+    for (size_t i = 0; i < digest.size(); ++i) mix[i] ^= digest[i];
+    auto& votes = s[9].children;
+    votes.push_back(body[1]);
+    auto& eth1 = types.at("Eth1Data");
+    auto vote = encode(eth1, body[1]);
+    size_t matches = std::ranges::count_if(votes, [&](auto& v) { return encode(eth1, v) == vote; });
+    if (matches * 2 > types.at("Eth1DataVotes").limit) s[8] = body[1];
+
+    if (!body[6].children.empty()) return false;
+    for (auto& v : body[3].children) if (!process_proposer_slashing(types, state, v)) return false;
+    for (auto& v : body[4].children) if (!process_attester_slashing(types, state, v)) return false;
+    for (auto& v : body[5].children) if (!process_attestation(types, state, v, parent)) return false;
+    for (auto& v : body[7].children) if (!process_voluntary_exit(types, state, v)) return false;
+    for (auto& v : body[e.gloas ? 9 : 10].children)
+        if (!process_address_change(types, state, v, {0, 0, 0, static_cast<unsigned char>(e.minimal)})) return false;
+    if (e.gloas) {
+        for (auto& v : body[11].children) if (!process_payload_attestation(types, state, v)) return false;
+    } else if (!process_requests(types, state, body[12])) return false;
+    return process_sync_aggregate(types, state, body[8]) &&
+           std::ranges::equal(root(types.at("BeaconState"), state), b[3].bytes);
 }
 }

@@ -27,6 +27,24 @@ static Data unpack(const fs::path& file) {
     return data;
 }
 
+static bool chain(const Schema& types, const fs::path& dir) {
+    auto& type = types.at("BeaconState");
+    auto state = decode(type, unpack(dir / "pre.ssz_snappy"));
+    auto post = dir / "post.ssz_snappy";
+    if (fs::exists(dir / "slots.yaml")) {
+        if (!advance_slots(types, state, std::stoull(read(dir / "slots.yaml")))) return false;
+    } else {
+        auto meta = read(dir / "meta.yaml");
+        auto count = std::stoull(meta.substr(meta.find("blocks_count:") + 13));
+        for (size_t i = 0; i < count; ++i) {
+            auto block = decode(types.at("SignedBeaconBlock"), unpack(dir / ("blocks_" + std::to_string(i) + ".ssz_snappy")));
+            if (!apply_block(types, state, block, [](const Value&) { return true; }))
+                return i + 1 == count && !fs::exists(post);
+        }
+    }
+    return encode(type, state) == unpack(post);
+}
+
 static bool rewards(const Schema& types, const fs::path& dir) {
     auto state = decode(types.at("BeaconState"), unpack(dir / "pre.ssz_snappy"));
     auto deltas = reward_deltas(types, state);
@@ -126,7 +144,9 @@ int main(int argc, char** argv) {
     bool ops = runner == "operations";
     bool epoch = runner == "epoch_processing";
     bool ssz = runner == "ssz_static";
-    if (!ops && !epoch && !ssz && runner != "rewards") return 1;
+    bool blocks = runner == "sanity" || runner == "finality" || runner == "random";
+    if (!ops && !epoch && !ssz && !blocks && runner != "rewards") return 1;
+    int sanity[] = {103, 105, 91, 90};
     int epochs[] = {158, 176, 143, 158};
     int totals[] = {373, 460, 337, 419};
     int expected[] = {7380, 9065, 300, 451};
@@ -141,13 +161,16 @@ int main(int argc, char** argv) {
             if (entry.path().filename() != (ssz ? "serialized.ssz_snappy" : "pre.ssz_snappy")) continue;
             auto dir = entry.path().parent_path();
             try {
-                if (ssz ? check(types, dir) : ops || epoch ? transition(types, dir, minimal, epoch) : rewards(types, dir)) { ++passed; continue; }
+                bool valid = blocks ? chain(types, dir) : ssz ? check(types, dir) :
+                             ops || epoch ? transition(types, dir, minimal, epoch) : rewards(types, dir);
+                if (valid) { ++passed; continue; }
             } catch (const std::exception& e) {
                 if (failed < 10) std::cerr << e.what() << ' ';
             }
             if (++failed <= 10) std::cerr << dir << '\n';
         }
-        int total = epoch ? epochs[i] : ops ? totals[i] : ssz ? expected[i] : 46;
+        int total = runner == "sanity" ? sanity[i] : runner == "finality" ? 5 : runner == "random" ? 16 :
+                    epoch ? epochs[i] : ops ? totals[i] : ssz ? expected[i] : 46;
         int left = total - passed - failed;
         ++i;
         std::cout << preset << '/' << fork << " " << runner << " passed=" << passed
