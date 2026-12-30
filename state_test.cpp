@@ -168,7 +168,23 @@ static bool threads() {
     return true;
 }
 
-// Each root is asked for before and after each change, and compared with a tree that took the same batches and never gave one.
+static bool regrow_twigs() {
+    Data prefix(7 * 33);
+    for (size_t i = 0; i < prefix.size(); i += 33) prefix[i] = 11;
+    auto tree = StateTree::restore(prefix, {}).value();
+    const auto before = tree.root();
+    StateTree::Batch batch;
+    for (size_t i = 0; i < 2049; ++i) batch[key(i)] = little(i);
+    auto undo = tree.apply_reversible(batch);
+    const auto discarded = tree.root(); // The eight-twig interval lives in the retained prefix.
+    if (!tree.rollback(std::move(undo)) || tree.root() != before) return false;
+    batch[key(0)] = little(2049);
+    tree.apply(batch);
+    auto fresh = StateTree::restore(prefix, {}).value();
+    fresh.apply(batch);
+    return tree.root() != discarded && tree.root() == fresh.root();
+}
+
 // Compare with a tree that has never computed a root, including the 512 to 513 twig step.
 static bool changed_twigs() {
     std::mt19937 random(81);
@@ -197,6 +213,7 @@ static bool changed_twigs() {
     return true;
 }
 
+// Each root is asked for before and after each change, and compared with a tree that took the same batches and never gave one.
 static bool kept_roots() {
     std::vector<StateTree::Batch> taken;
     auto fresh = [&] {
@@ -383,7 +400,7 @@ static bool written_beside() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 || !pieces() || !written_beside() || !reversible_batches() || !threads() || !long_branch(false) || !long_branch(true) || !snapshots() || !lending() || !changed_twigs() || !kept_roots()) return 1;
+    if (argc != 2 || !pieces() || !written_beside() || !reversible_batches() || !threads() || !long_branch(false) || !long_branch(true) || !snapshots() || !lending() || !regrow_twigs() || !changed_twigs() || !kept_roots()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;
