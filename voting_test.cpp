@@ -2657,11 +2657,29 @@ int main(int argc, char** argv) {
                     CHECK(!reopen().reserve_commit(1, qc, block));
                     CHECK(!reopen().enter_commit(2, decision, conflict));
                     CHECK(reopen().reserve_timeout(2).value().high_qc == (commit ? decision : qc));
-                    CHECK(other_script.send_all(frame(2, 0, publication(topic, left_timeout))));
                     // Connections that come again and again must not throw away the shares that have been collected.
                     partial.front().get().interrupted = [] { return true; };
-                    auto rotation = reopen().timeout_peers(partial, id + 4, 2, sign);
-                    CHECK(std::exchange(partial.front().get().interrupted, {}));
+                    // Nor may a connection that ends.
+                    int gone[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, gone));
+                    PeerSocket lost(gone[0], genesis), lost_end(gone[1]);
+                    CHECK(!connect_peer(lost, lost_end, gone[1]));
+                    std::vector<std::reference_wrapper<PeerSocket>> links{std::ref(lost)};
+                    links.insert(links.end(), partial.begin(), partial.end());
+                    lost.interrupted = std::exchange(partial.front().get().interrupted, {});
+                    lost.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    auto last = std::async(std::launch::async, [&] {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        shutdown(gone[1], SHUT_RDWR);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        return other_script.send_all(frame(2, 0, publication(topic, left_timeout)));
+                    });
+                    auto rotation = reopen().timeout_peers(links, id + 4, 2, sign);
+                    CHECK(last.get());
+                    close(gone[0]);
+                    close(gone[1]);
+                    std::cerr << "a connection ends while Timeouts are collected, TC=" << bool(rotation) << '\n';
+                    CHECK(lost.interrupted && lost.disconnected);
                     CHECK(rotation && rotation->view == 10 && rotation->tc.size() > 114 && rotation->tc[114] == 0x0b);
                     CHECK(reopen().enter_commit(10, decision, block) == 10);
                     CHECK(reopen().recover().value().block == h.hash);

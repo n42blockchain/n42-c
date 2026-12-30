@@ -643,7 +643,8 @@ static ptrdiff_t connected(std::span<const std::reference_wrapper<PeerSocket>> p
 }
 
 // After a wait for messages ended without one: whether only a connection was lost and others are left. A leader goes on
-// then, because it proposes a view once and nobody collects the votes of that view a second time.
+// then, because it proposes a view once and nobody collects the votes of that view a second time. So does a member with
+// the Timeouts that it has, because the others don't send them again before their next timeout.
 static bool only_lost_one(std::span<const std::reference_wrapper<PeerSocket>> peers, ptrdiff_t& links) {
     const auto left = connected(peers);
     return left && left < std::exchange(links, left);
@@ -709,6 +710,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     PeerSocket* source = nullptr; // Of a highest certificate that is not locked yet.
     Hash hash{};
     Data block;
+    auto links = connected(peers);
     for (unsigned count = 1; count < quorum_size(keys.size());) {
         Data proposal_qc;
         auto item = PeerSocket::next_from(peers, local.genesis, [&](const PeerSocket::Publication& pub) {
@@ -740,7 +742,10 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
                 !advancing_tc(bare, current, tenure, epoch_length).empty() ||
                 (bare.size() >= 25 && load_little_u64(bare.data() + 17) > highest);
         });
-        if (!item) return {};
+        if (!item) {
+            if (only_lost_one(peers, links)) continue;
+            return {};
+        }
         block.clear(); // It belongs to the certificate of the last message.
         auto* sender_peer = &item->source.get();
         // B+ ends at local timeout. Recheck held proofs against the durable CommitVote body.
