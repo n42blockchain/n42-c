@@ -1096,15 +1096,22 @@ int main(int argc, char** argv) {
                     CHECK(fs::create_directory(live.directory) && live.initialize({}));
                     using namespace std::chrono;
                     auto grid = sys_seconds{seconds(parent.time)};
+                    // Another member's connection ends while the leader waits for its second slot.
+                    int gone[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, gone));
+                    PeerSocket lost(gone[0], genesis), lost_end(gone[1]);
+                    CHECK(!connect_peer(lost, lost_end, gone[1]));
+                    std::vector<std::reference_wrapper<PeerSocket>> links(routes.begin(), routes.end());
+                    links.push_back(std::ref(lost));
                     unsigned signatures = 0;
                     Hash last{};
                     auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
                         if (!leading || current > 2) return {};
-                        if (current == 2 && !remote.send_all(frame(0, 1, {}, 2))) return {};
+                        if (current == 2 && (!remote.send_all(frame(0, 1, {}, 2)) || shutdown(gone[1], SHUT_RDWR))) return {};
                         grid += ceil<duration<int64_t, std::ratio<8>>>(system_clock::now() - grid);
                         return ProfileVoter::Tick{std::nullopt, {}, uint32_t(2 * current + 1)};
                     };
-                    auto stopped = ProfileVoter(live, g).run_views(routes, 0, next, [&](Bytes bytes) {
+                    auto stopped = ProfileVoter(live, g).run_views(links, 0, next, [&](Bytes bytes) {
                         if (system_clock::now() < grid) return Data{};
                         if (signatures == 4) {
                             Data queued(65536);
@@ -1124,7 +1131,10 @@ int main(int argc, char** argv) {
                         secret = secrets[0];
                         return sign(bytes);
                     });
-                    CHECK(stopped == 3 && signatures == 8);
+                    std::cerr << "a connection ends before the slot, views led up to " << stopped.value_or(0) << '\n';
+                    close(gone[0]);
+                    close(gone[1]);
+                    CHECK(stopped == 3 && signatures == 8 && lost.disconnected);
                     CHECK(ProfileVoter(live, g).recover().value().block == last);
                     CHECK(!ProfileVoter(live, g).handle_consensus(rival_offer, conflict, view, other.time, sign));
                     for (auto kind : {2, 3}) {
@@ -1706,6 +1716,27 @@ int main(int argc, char** argv) {
                         client_peer.disconnected = false; // Reuse the connection after each rejection.
                         return collector.collect_peer(client_peer, vote);
                     };
+                    if (view == 10 && request.front() == 1) {
+                        // One member's connection ends while the leader collects. The votes of the others still count.
+                        int gone[2], stays[2];
+                        if (socketpair(AF_UNIX, SOCK_STREAM, 0, gone) || socketpair(AF_UNIX, SOCK_STREAM, 0, stays)) return Data{};
+                        PeerSocket lost(gone[0], genesis), lost_end(gone[1]), kept(stays[0], genesis), kept_end(stays[1]);
+                        if (connect_peer(lost, lost_end, gone[1]) || connect_peer(kept, kept_end, stays[1])) return Data{};
+                        std::thread end([&] {
+                            shutdown(gone[1], SHUT_RDWR);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                            kept_end.send_all(frame(2, 0, publication(topic, left->vote)));
+                            kept_end.send_all(frame(2, 0, publication(topic, right->vote)));
+                        });
+                        std::array links{std::ref(lost), std::ref(kept)};
+                        lost.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                        auto formed = collector.collect_peers(links, reply);
+                        end.join();
+                        for (int fd : {gone[0], gone[1], stays[0], stays[1]}) close(fd);
+                        std::cerr << "a connection ends while votes are collected, certificate=" << (formed == expected)
+                                  << " others kept=" << !kept.disconnected << '\n';
+                        if (formed != expected || !lost.disconnected || kept.disconnected) return Data{};
+                    }
                     if (view == 10 && request.front() == 1) {
                         // Of two different votes of one signer the false one costs its route, whichever comes first.
                         auto fake = decode_consensus_gossip(left->vote);

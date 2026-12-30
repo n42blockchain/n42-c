@@ -1038,6 +1038,17 @@ static bool publishing(PeerSocket& peer) {
     return !peer.disconnected && peer.can_publish();
 }
 
+static ptrdiff_t connected(std::span<const std::reference_wrapper<PeerSocket>> peers) {
+    return std::ranges::count_if(peers, [](PeerSocket& peer) { return !peer.disconnected; });
+}
+
+// After a wait for messages ended without one: whether only a connection was lost and others are left. A leader goes on
+// then, because it proposes a view once and nobody collects the votes of that view a second time.
+static bool only_lost_one(std::span<const std::reference_wrapper<PeerSocket>> peers, ptrdiff_t& links) {
+    const auto left = connected(peers);
+    return left && left < std::exchange(links, left);
+}
+
 static bool publish_to_peers(std::span<const std::reference_wrapper<PeerSocket>> peers, Bytes packet,
                              bool decision = false, Bytes proposal = {}) {
     bool sent = false;
@@ -1625,6 +1636,7 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
     const auto view = boost::endian::load_little_u64(votes.front().data() + 5);
     Data locked;
     std::optional<uint64_t> highest;
+    auto links = connected(peers);
     const bool fast = fast_qc(local.chain_id);
     for (;;) {
         if (votes.size() == quorum) {
@@ -1699,7 +1711,10 @@ std::optional<ProfileVoter::RoundResult> ProfileVoter::collect_phase(std::span<c
             // Leave proposals and other certificates for vote_peer. Fail on unsupported input.
             return bare.empty() || (bare[0] != 1 && bare[0] != 4 && bare[0] != 5 && bare[0] != 7);
         });
-        if (!packet) return {};
+        if (!packet) {
+            if (only_lost_one(peers, links)) continue;
+            return {};
+        }
         const auto arrival = round_timing() ? round_ns() : 0;
         source = &packet->source.get();
         if (certificate) break;
@@ -1892,6 +1907,7 @@ static bool wait_until_slot(std::chrono::sys_time<std::chrono::milliseconds> bou
     if (peers.empty()) return false;
     auto& timer = peers.front().get();
     const auto deadline = timer.deadline;
+    auto links = connected(peers);
     while (system_clock::now() < boundary) {
         auto left = ceil<steady_clock::duration>(boundary - system_clock::now());
         auto now = steady_clock::now();
@@ -1899,7 +1915,7 @@ static bool wait_until_slot(std::chrono::sys_time<std::chrono::milliseconds> bou
         // Answer transport requests and leave gossip in the existing bounded queue.
         PeerSocket::next_from(peers, hash, [](const auto&) { return false; });
         timer.deadline = deadline;
-        if (!timer.expired || steady_clock::now() >= deadline) return false;
+        if (steady_clock::now() >= deadline || (!timer.expired && !only_lost_one(peers, links))) return false;
         timer.expired = false;
     }
     return true;
