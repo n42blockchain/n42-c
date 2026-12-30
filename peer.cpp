@@ -1767,7 +1767,12 @@ void PeerSocket::publish_manifest(Bytes block, Bytes hashes) {
     append(data, *fields); // Rewards.
     auto frame = publication(frame_topic, list(data));
     auto& writer = gossip_writer();
-    if (writer.id || !unsent.empty() || writer.credit < frame.size() || frame.size() > 65536) return;
+    // Finish the current frame, then send the manifest before the proposal. Leave room for votes.
+    if (writer.id) {
+        if (writer.request.size() + frame.size() <= 40 << 10) append(writer.request, frame);
+        return;
+    }
+    if (!unsent.empty() || writer.credit < frame.size() || frame.size() > 65536) return;
     writer.credit -= frame.size();
     PeerStream(*this, gossip_out).write(frame);
 }

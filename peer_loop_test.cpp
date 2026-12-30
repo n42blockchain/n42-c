@@ -563,6 +563,34 @@ static int turns() {
 
 namespace n42 {
 struct TransferTest {
+    static int manifest_during_frame() {
+        Link link;
+        auto& peer = *link.node;
+        peer.frame_feed = std::make_shared<Feed>(0, 1220, 1, 1, 1);
+        auto& writer = peer.gossip_writer();
+        const auto topic = "/n42/07070707/feed_frames/1";
+        const auto part = publication(topic, Data{0x81, 1});
+        writer.id = peer.gossip_out;
+        writer.outgoing = std::make_shared<Data>(part);
+        CHECK(peer.flush_blocks(writer, true, 1) && writer.sent == 1);
+        peer.publish_manifest(list(Data{0xc0, 0xc0, 0xc0, 0xc0}), Hash{});
+        Data manifest{0xc0};
+        add(manifest, rlp(Hash{}));
+        manifest.push_back(0xc0);
+        CHECK(peer.flush_blocks(writer, true) && writer.id && !writer.outgoing);
+        CHECK(peer.flush_blocks(writer, true) && !writer.id);
+        const auto first = link.next(), rest = link.next(), info = link.next();
+        CHECK(first && first->body == Data{part.front()});
+        CHECK(rest && rest->body == Data(part.begin() + 1, part.end()));
+        CHECK(info && info->body == publication(topic, list(manifest)));
+        writer.credit = 0;
+        CHECK(peer.publish_vote(Data{1}));
+        const auto queued = writer.request.size();
+        peer.publish_manifest(list(Data{0xc0, 0xc0, 0xc0, 0xc0}), Hash{});
+        CHECK(queued && writer.request.size() == queued + info->body.size());
+        return 0;
+    }
+
     static int relay_during_request() {
         const auto topic = "/n42/07070707/feed_frames/1";
         Data part;
@@ -789,6 +817,7 @@ static int transfer_budget() {
 
 int main() {
     CHECK(!stream_credit());
+    CHECK(!TransferTest::manifest_during_frame());
     CHECK(!TransferTest::relay_during_request());
     CHECK(!TransferTest::parallel_replies());
     CHECK(!TransferTest::timed_reply());
