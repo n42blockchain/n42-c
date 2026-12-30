@@ -22,5 +22,6 @@ size_t bit_length(Bytes);
 Schema schema(bool minimal, bool gloas);
 Value decode(const Type&, Bytes);
 Data encode(const Type&, const Value&);
+Hash pair(const Hash&, const Hash&);
 Hash root(const Type&, const Value&);
 }

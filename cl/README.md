@@ -2,7 +2,10 @@
 
 This standalone target checks SSZ and state transitions in memory. It does not start a node or connect
 to a network. The type table follows [consensus-specs v1.7.4](https://github.com/ethereum/consensus-specs/tree/v1.7.4/specs).
-The runner uses Snappy 1.2.2 to read the official compressed vectors.
+The runner uses Snappy 1.2.2 for compressed vectors and libyaml for fork-choice
+steps. Install the libyaml headers and library (Homebrew `libyaml` or Debian
+`libyaml-dev`). The CL target reuses the repository's pinned c-kzg source and
+reads its trusted setup from the build tree for Fulu column proofs.
 
 Extract both [release archives](https://github.com/ethereum/consensus-specs/releases/tag/v1.7.4)
 (`minimal.tar.gz` and `mainnet.tar.gz`) into the same directory outside the
@@ -14,6 +17,7 @@ cmake --build build/cl --target cl_test -j 4
 build/cl/cl_test /path/to/tests ssz_static
 build/cl/cl_test /path/to/tests epoch_processing
 build/cl/cl_test /path/to/tests operations
+build/cl/cl_test /path/to/tests fork_choice
 ```
 
 The argument contains the `minimal` and `mainnet` directories. The runner checks
@@ -52,3 +56,9 @@ Run `build/cl/cl_test /path/to/tests envelopes` to check the envelope step in
 30 Gloas fork-choice fixtures. The runner verifies the block first, then
 checks the envelope against the bid and signature before calling a mock
 engine. It does not check fork-choice heads or subsequent child blocks.
+
+The fork-choice runner replays 275 cases from their anchor states. It checks
+heads, checkpoints, proposer boost, leaf weights and payload votes when supplied.
+It prints the six Fulu `get_proposer_head` checks omitted by this follower. All
+other steps in those cases run. The tests verify supplied Fulu sidecars locally.
+They use a mock engine and do not retrieve data from peers.

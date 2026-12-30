@@ -5,6 +5,11 @@
 
 namespace n42::cl {
 struct Votes;
+uint64_t get(const Value&, size_t i = 0);
+bool active(const std::vector<Value>&, uint64_t);
+bool verify_vote(const Schema&, Value&, const Value&, std::vector<size_t>&);
+bool verify_payload_vote(const Schema&, Value&, const Value&);
+uint64_t equivocating_balance(const Schema&, Value&, const Value&, const Votes&);
 // Mutate a working state only. Discard it on rejection or exception.
 bool process_epoch_step(const Schema&, Value&, std::string_view);
 bool process_voluntary_exit(const Schema&, Value&, const Value&);
@@ -14,7 +19,7 @@ bool process_builder_deposit_request(const Schema&, Value&, const Value&);
 bool process_builder_exit_request(const Schema&, Value&, const Value&);
 bool process_withdrawals(const Schema&, Value&, const Value&);
 bool process_proposer_slashing(const Schema&, Value&, const Value&);
-bool process_attester_slashing(const Schema&, Value&, const Value&, Votes&);
+bool process_attester_slashing(const Schema&, Value&, const Value&, Votes&, bool apply = true);
 using Engine = std::function<bool(const Value&)>;
 bool process_execution_payload(const Schema&, Value&, const Value&, const Engine&);
 bool process_sync_aggregate(const Schema&, Value&, const Value&);

@@ -1,0 +1,52 @@
+#pragma once
+#include "epoch.hpp"
+
+namespace n42::cl {
+struct Choice {
+    enum Status { empty, full, pending };
+    struct Node {
+        Hash id;
+        Status status = pending;
+        auto operator<=>(const Node&) const = default;
+    };
+    struct Checkpoint {
+        uint64_t epoch;
+        Hash id;
+        auto operator<=>(const Checkpoint&) const = default;
+    };
+    struct Entry {
+        Value state;
+        Node parent;
+        uint64_t slot, proposer, pulled;
+        bool timely, verified{};
+        std::vector<int> presence, availability;
+    };
+
+    const Schema& types;
+    size_t slots = types.at("ProposerLookahead").limit / 2;
+    bool gloas = types.at("BeaconState").progressive;
+    uint64_t duration = slots == 8 ? 6 : 12;
+    uint64_t genesis, time, disable_slashings;
+    Hash boost{};
+    Checkpoint justified, finalized, best_justified, best_finalized;
+    std::map<Hash, Entry> blocks;
+    std::map<Checkpoint, Value> advanced;
+    Votes votes;
+
+    Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings);
+    uint64_t slot() const { return (time - genesis) / duration; }
+    void tick(uint64_t seconds);
+    bool block(const Value&, const Engine&, std::span<const Value> columns = {});
+    bool envelope(const Value&, const Engine&);
+    bool attestation(const Value&);
+    bool slashing(const Value&);
+    bool payload_vote(const Value&);
+    Node head(std::map<Node, uint64_t>* leaves = nullptr);
+
+private:
+    Value& checkpoint(Checkpoint);
+    Node ancestor(Node, uint64_t) const;
+    void update(Checkpoint, Checkpoint);
+    void notify(Entry&, const Value&, size_t);
+};
+}

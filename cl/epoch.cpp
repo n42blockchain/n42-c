@@ -14,7 +14,7 @@ using Values = std::vector<Value>;
 constexpr uint64_t eth = 1'000'000'000;
 constexpr unsigned weights[] = {14, 26, 14};
 
-static uint64_t get(const Value& v, size_t i = 0) {
+uint64_t get(const Value& v, size_t i) {
     if (i >= v.bytes.size()/8) throw std::out_of_range("SSZ uint64");
     return load_little_u64(v.bytes.data() + 8*i);
 }
@@ -24,7 +24,7 @@ static void put(Value& v, uint64_t n, size_t i = 0) {
 }
 static Value number(uint64_t n) { Value v{Data(8), {}}; put(v, n); return v; }
 static Value bytes(const Hash& h) { return {Data(h.begin(), h.end()), {}}; }
-static bool active(const Values& v, uint64_t e) { return get(v[5]) <= e && e < get(v[6]); }
+bool active(const Values& v, uint64_t e) { return get(v[5]) <= e && e < get(v[6]); }
 static uint64_t cap(const Value& credentials) { return (credentials.bytes[0] == 2 ? 2048 : 32) * eth; }
 static auto by_key(Values& registry, const Value& key) {
     return std::ranges::find_if(registry, [&](auto& v) { return v.children[0].bytes == key.bytes; });
@@ -657,7 +657,7 @@ void Votes::accept(const Votes& block, size_t period) {
     for (auto& [id, vote] : block.latest) record(id, vote, period);
 }
 
-bool process_attester_slashing(const Schema& types, Value& state, const Value& proof, Votes& votes) {
+bool process_attester_slashing(const Schema& types, Value& state, const Value& proof, Votes& votes, bool apply) {
     Epoch e{types, state.children};
     auto& a = proof.children[0].children[1];
     auto& b = proof.children[1].children[1];
@@ -679,11 +679,11 @@ bool process_attester_slashing(const Schema& types, Value& state, const Value& p
     bool any = false;
     for (auto i : sets[0]) if (std::ranges::binary_search(sets[1], i)) {
         votes.equivocating.insert(i);
-        if (!e.slashable(i)) continue;
+        if (!apply || !e.slashable(i)) continue;
         if (!e.slash(i)) return false;
         any = true;
     }
-    return any;
+    return !apply || any;
 }
 
 bool process_execution_payload(const Schema& types, Value& state, const Value& body, const Engine& engine) {
@@ -815,25 +815,11 @@ bool process_parent_execution_payload(const Schema& types, Value& state, const V
     return true;
 }
 
-bool process_attestation(const Schema& types, Value& state, const Value& att, uint64_t parent_slot, Votes& votes) {
+bool verify_vote(const Schema& types, Value& state, const Value& att, std::vector<size_t>& voters) {
     Epoch e{types, state.children};
-    auto& s = e.s;
     auto& a = att.children;
-    auto& d = a[1].children;
-    auto slot = get(d[0]), index = get(d[1]), epoch = get(d[4].children[0]);
-    if ((epoch != e.now && epoch != e.prev) || epoch != slot / e.slots ||
-        slot >= get(s[2]) || index > unsigned(e.gloas)) return false;
-    bool current = epoch == e.now;
-    auto& checkpoint = types.at("Checkpoint");
-    if (encode(checkpoint, d[3]) != encode(checkpoint, s[current ? 19 : 18])) return false;
-    auto& roots = s[5].children;
-    bool head = d[2].bytes == roots[slot % roots.size()].bytes;
-    bool same_slot = !slot || (head && d[2].bytes != roots[(slot - 1) % roots.size()].bytes);
-    if (e.gloas) {
-        if (same_slot && index) return false;
-        if (!same_slot && index != bit(s[40], parent_slot % roots.size())) head = false;
-    }
-    Epoch::Indices active_set, voters;
+    auto slot = get(a[1].children[0]), epoch = slot / e.slots;
+    Epoch::Indices active_set;
     for (size_t i = 0; i < e.validators.size(); ++i)
         if (active(e.validators[i].children, epoch)) active_set.push_back(i);
     auto count = active_set.size();
@@ -854,7 +840,53 @@ bool process_attestation(const Schema& types, Value& state, const Value& att, ui
         if (before == voters.size()) return false;
     }
     auto message = e.signing(root(types.at("AttestationData"), a[1]), 1, epoch);
-    if (offset != length || !e.verify_indices(voters, message, a[2])) return false;
+    return offset == length && e.verify_indices(voters, message, a[2]);
+}
+
+bool verify_payload_vote(const Schema& types, Value& state, const Value& vote) {
+    Epoch e{types, state.children};
+    auto& data = vote.children[1];
+    auto message = e.signing(root(types.at("PayloadAttestationData"), data), 12, e.now);
+    return e.verify_indices({size_t(get(vote.children[0]))}, message, vote.children[2]);
+}
+
+uint64_t equivocating_balance(const Schema& types, Value& state, const Value& justified, const Votes& votes) {
+    if (votes.equivocating.empty()) return 0;
+    Epoch e{types, state.children};
+    Epoch::Indices indices;
+    for (size_t i = 0; i < e.validators.size(); ++i)
+        if (active(e.validators[i].children, e.now)) indices.push_back(i);
+    auto slot = get(e.s[2]) % e.slots;
+    auto seed = e.seed(e.now, 1);
+    uint64_t sum = 0;
+    for (size_t i = indices.size() * slot / e.slots; i < indices.size() * (slot + 1) / e.slots; ++i) {
+        auto id = indices[e.shuffle(i, indices.size(), seed)];
+        if (votes.equivocating.contains(id) && id < justified.children[11].children.size())
+            sum += get(justified.children[11].children[id].children[2]);
+    }
+    return sum;
+}
+
+bool process_attestation(const Schema& types, Value& state, const Value& att, uint64_t parent_slot, Votes& votes) {
+    Epoch e{types, state.children};
+    auto& s = e.s;
+    auto& a = att.children;
+    auto& d = a[1].children;
+    auto slot = get(d[0]), index = get(d[1]), epoch = get(d[4].children[0]);
+    if ((epoch != e.now && epoch != e.prev) || epoch != slot / e.slots ||
+        slot >= get(s[2]) || index > unsigned(e.gloas)) return false;
+    bool current = epoch == e.now;
+    auto& checkpoint = types.at("Checkpoint");
+    if (encode(checkpoint, d[3]) != encode(checkpoint, s[current ? 19 : 18])) return false;
+    auto& roots = s[5].children;
+    bool head = d[2].bytes == roots[slot % roots.size()].bytes;
+    bool same_slot = !slot || (head && d[2].bytes != roots[(slot - 1) % roots.size()].bytes);
+    if (e.gloas) {
+        if (same_slot && index) return false;
+        if (!same_slot && index != bit(s[40], parent_slot % roots.size())) head = false;
+    }
+    Epoch::Indices voters;
+    if (!verify_vote(types, state, att, voters)) return false;
     auto delay = get(s[2]) - slot;
     unsigned flags = delay <= (e.minimal ? 2 : 5) ? 1 : 0;
     if (d[4].children[1].bytes == roots[epoch * e.slots % roots.size()].bytes)

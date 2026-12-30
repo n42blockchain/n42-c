@@ -1,0 +1,279 @@
+#include "choice.hpp"
+#include <algorithm>
+#include <ckzg.h>
+#include <cstdio>
+#include <stdexcept>
+
+namespace n42::cl {
+static Hash hash(const Value& v) {
+    Hash h;
+    std::ranges::copy(v.bytes, h.begin());
+    return h;
+}
+
+static Choice::Checkpoint point(const Value& v) {
+    return {get(v.children[0]), hash(v.children[1])};
+}
+
+Choice::Choice(const Schema& schema, Value state, const Value& block, uint64_t disable) : types(schema), disable_slashings(disable) {
+    auto& b = block.children;
+    if (root(types.at("BeaconState"), state) != hash(b[3])) throw std::invalid_argument("anchor state");
+    genesis = get(state.children[0]);
+    time = genesis + get(state.children[2]) * duration;
+    auto id = root(types.at("BeaconBlock"), block);
+    justified = finalized = best_justified = best_finalized = {slot()/slots, id};
+    std::vector<int> unseen(gloas ? types.at("PayloadTimelinessCommittee").limit : 0, -1);
+    blocks.emplace(id, Entry{std::move(state), {hash(b[2])}, get(b[0]), get(b[1]), justified.epoch,
+                             true, false, unseen, unseen});
+}
+
+Choice::Node Choice::ancestor(Node n, uint64_t at) const {
+    while (blocks.at(n.id).slot > at) n = blocks.at(n.id).parent;
+    return n;
+}
+
+Value& Choice::checkpoint(Checkpoint cp) {
+    auto& b = blocks.at(cp.id);
+    if (b.slot >= cp.epoch * slots) return b.state;
+    if (!advanced.contains(cp)) {
+        auto state = b.state;
+        if (!advance_slots(types, state, cp.epoch * slots - b.slot)) throw std::invalid_argument("checkpoint");
+        advanced.emplace(cp, std::move(state));
+    }
+    return advanced.at(cp);
+}
+
+void Choice::update(Checkpoint j, Checkpoint f) {
+    if (j.epoch > justified.epoch) justified = j;
+    if (f.epoch > finalized.epoch) finalized = f;
+}
+
+void Choice::tick(uint64_t seconds) {
+    auto old = slot();
+    time = seconds;
+    if (slot() > old) boost = {};
+    if (slot()/slots > old/slots) update(best_justified, best_finalized);
+}
+
+static const KZGSettings& settings() {
+    static const KZGSettings setup = [] {
+        KZGSettings out{};
+        auto* file = std::fopen(KZG_SETUP, "r");
+        if (!file) throw std::runtime_error("KZG setup file");
+        auto result = load_trusted_setup_file(&out, file, 0);
+        std::fclose(file);
+        if (result != C_KZG_OK) throw std::runtime_error("KZG setup");
+        return out;
+    }();
+    return setup;
+}
+
+static bool available(const Schema& types, Hash id, std::span<const Value> columns) {
+    if (columns.empty()) return false;
+    std::vector<Bytes48> commitments, proofs;
+    std::vector<uint64_t> indices;
+    std::vector<Cell> cells;
+    for (auto& column : columns) {
+        auto& c = column.children;
+        auto index = get(c[0]);
+        auto size = c[1].children.size();
+        auto& header = c[4].children[0];
+        if (index >= CELLS_PER_EXT_BLOB || !size || c[2].children.size() != size || c[3].children.size() != size ||
+            root(types.at("BeaconBlockHeader"), header) != id) return false;
+        auto h = root(types.at("BlobKZGCommitments"), c[2]);
+        unsigned field = 11; // blob_kzg_commitments in Fulu BeaconBlockBody
+        for (auto& sibling : c[5].children) {
+            h = field & 1 ? pair(hash(sibling), h) : pair(h, hash(sibling));
+            field >>= 1;
+        }
+        if (h != hash(header.children[4])) return false;
+        for (size_t i = 0; i < size; ++i) {
+            indices.push_back(index);
+            std::ranges::copy(c[1].children[i].bytes, cells.emplace_back().bytes);
+            std::ranges::copy(c[2].children[i].bytes, commitments.emplace_back().bytes);
+            std::ranges::copy(c[3].children[i].bytes, proofs.emplace_back().bytes);
+        }
+    }
+    bool good = false;
+    return verify_cell_kzg_proof_batch(&good, commitments.data(), indices.data(), cells.data(), proofs.data(),
+                                       cells.size(), &settings()) == C_KZG_OK && good;
+}
+
+bool Choice::block(const Value& signed_block, const Engine& engine, std::span<const Value> columns) {
+    auto& block = signed_block.children[0];
+    auto& b = block.children;
+    auto& body = b[4].children;
+    auto id = root(types.at("BeaconBlock"), block);
+    if (blocks.contains(id)) return true;
+    Node parent{hash(b[2])};
+    auto at = get(b[0]);
+    if (!blocks.contains(parent.id) || at > slot() || at <= finalized.epoch * slots ||
+        ancestor(parent, finalized.epoch * slots).id != finalized.id ||
+        (at/slots >= disable_slashings && !body[4].children.empty())) return false;
+    auto& previous = blocks.at(parent.id);
+    if (gloas) {
+        parent.status = body[10].children[0].children[0].bytes == previous.state.children[43].children[2].bytes
+                      ? full : empty;
+        if (parent.status == full && !previous.verified) return false;
+    }
+    if (!gloas && (!body[11].children.empty() || !columns.empty()) &&
+        !available(types, id, columns)) return false;
+    auto state = previous.state;
+    Votes changes;
+    if (!apply_block(types, state, signed_block, engine, changes)) return false;
+    auto elapsed = (time - genesis) % duration;
+    bool first = boost == Hash{} && slot() == at && elapsed * (gloas ? 4 : 3) < duration;
+    auto epoch = slot()/slots;
+    auto dependent = epoch > 1 ? (epoch-1)*slots-1 : 0;
+    bool boostable = first && ancestor(head(), dependent).id == ancestor(parent, dependent).id;
+    auto& s = state.children;
+    auto j = point(s[19]), f = point(s[20]);
+    auto saved = std::array{s[17], s[18], s[19], s[20]};
+    process_epoch_step(types, state, "justification_and_finalization");
+    auto pulled = point(s[19]), final = point(s[20]);
+    std::move(saved.begin(), saved.end(), s.begin()+17);
+    std::vector<int> unseen(previous.presence.size(), -1);
+    blocks.emplace(id, Entry{std::move(state), parent, at, get(b[1]), pulled.epoch,
+                             slot() == at && elapsed * 4 < duration * 3, false, unseen, unseen});
+    votes.accept(changes, gloas ? 1 : slots);
+    if (gloas) for (auto& a : body[11].children) {
+        auto& data = a.children[1];
+        auto& target = blocks.at(hash(data.children[0]));
+        if (get(data.children[1]) != target.slot) continue;
+        for (size_t i = 0; i < unseen.size(); ++i)
+            if (a.children[0].bytes[i/8] & (1 << (i%8))) notify(target, data, i);
+    }
+    if (boostable) boost = id;
+    update(j, f);
+    if (pulled.epoch > best_justified.epoch) best_justified = pulled;
+    if (final.epoch > best_finalized.epoch) best_finalized = final;
+    if (at/slots < epoch) update(pulled, final);
+    return true;
+}
+
+bool Choice::attestation(const Value& att) {
+    auto& d = att.children[1].children;
+    auto target = point(d[4]);
+    auto at = get(d[0]), index = get(d[1]), epoch = slot()/slots;
+    auto id = hash(d[2]);
+    if (target.epoch > epoch || epoch - target.epoch > 1 || at/slots != target.epoch || at >= slot() ||
+        !blocks.contains(id) || !blocks.contains(target.id) || blocks.at(id).slot > at ||
+        ancestor({id}, target.epoch * slots).id != target.id) return false;
+    if (gloas && (index > 1 || (index && (blocks.at(id).slot == at || !blocks.at(id).verified)))) return false;
+    std::vector<size_t> voters;
+    if (!verify_vote(types, checkpoint(target), att, voters)) return false;
+    for (auto i : voters) votes.record(i, {at, id, index == 1}, gloas ? 1 : slots);
+    return true;
+}
+
+bool Choice::slashing(const Value& proof) {
+    return process_attester_slashing(types, blocks.at(justified.id).state, proof, votes, false);
+}
+
+bool Choice::envelope(const Value& signed_payload, const Engine& engine) {
+    auto id = hash(signed_payload.children[0].children[3]);
+    if (!blocks.contains(id) || !verify_envelope(types, blocks.at(id).state, signed_payload, engine)) return false;
+    blocks.at(id).verified = true;
+    return true;
+}
+
+void Choice::notify(Entry& b, const Value& data, size_t i) {
+    b.presence[i] = data.children[2].bytes[0];
+    b.availability[i] = data.children[3].bytes[0];
+}
+
+bool Choice::payload_vote(const Value& message) {
+    auto& data = message.children[1];
+    auto id = hash(data.children[0]);
+    if (!blocks.contains(id)) return false;
+    auto& b = blocks.at(id);
+    if (b.slot != get(data.children[1])) return true;
+    if (b.slot != slot() || !verify_payload_vote(types, b.state, message)) return false;
+    auto& ptc = b.state.children[45].children[slots + b.slot % slots];
+    bool found = false;
+    for (size_t i = 0; i < b.presence.size(); ++i) if (get(ptc, i) == get(message.children[0])) {
+        notify(b, data, i);
+        found = true;
+    }
+    return found;
+}
+
+Choice::Node Choice::head(std::map<Node, uint64_t>* leaves) {
+    auto& state = checkpoint(justified);
+    auto& registry = state.children[11].children;
+    std::map<Node, uint64_t> scores;
+    auto support = [&](Node n, uint64_t amount) {
+        while (blocks.contains(n.id)) {
+            if (n.status != pending) scores[n] += amount;
+            scores[{n.id}] += amount;
+            if (n.id == justified.id) break;
+            n = blocks.at(n.id).parent;
+        }
+    };
+    uint64_t total = 0;
+    for (size_t i = 0; i < registry.size(); ++i) {
+        auto& v = registry[i].children;
+        if (!active(v, get(state.children[2])/slots) || v[3].bytes[0]) continue;
+        auto balance = get(v[2]);
+        total += balance;
+        if (!votes.latest.contains(i) || votes.equivocating.contains(i)) continue;
+        auto& msg = votes.latest.at(i);
+        if (!blocks.contains(msg.root)) continue;
+        Node n{msg.root};
+        if (gloas && blocks.at(msg.root).slot < msg.slot) n.status = msg.payload ? full : empty;
+        support(n, balance);
+    }
+    auto committee = std::max<uint64_t>(total, 1000000000) / slots;
+    if (boost != Hash{}) {
+        auto& b = blocks.at(boost);
+        auto& parent = blocks.at(b.parent.id);
+        bool apply = true;
+        if (gloas && parent.slot + 1 == b.slot &&
+            scores[{b.parent.id}] + equivocating_balance(types, parent.state, state, votes) < committee * 20 / 100) {
+            for (auto& [id, other] : blocks)
+                if (id != b.parent.id && other.timely && other.slot == parent.slot &&
+                    other.proposer == parent.proposer) apply = false;
+        }
+        if (apply) support({boost}, committee * 40 / 100);
+    }
+    auto previous = [&](Node n) { return n.status != pending && blocks.at(n.id).slot + 1 == slot(); };
+    auto weight = [&](Node n) { return previous(n) ? 0 : scores[n]; };
+    auto majority = [](const auto& v) { return size_t(std::ranges::count(v, 1)) > v.size()/2; };
+    auto rank = [&](Node n) {
+        int status = n.status;
+        if (previous(n)) {
+            auto& b = blocks.at(n.id);
+            bool extend = (majority(b.presence) && majority(b.availability)) || boost == Hash{} ||
+                          blocks.at(boost).parent != Node{n.id, empty};
+            status = n.status == empty ? 1 : extend ? 2 : 0;
+        }
+        return std::tuple(weight(n), n.id, status);
+    };
+    std::map<Node, std::vector<Node>> children;
+    for (auto& [id, b] : blocks) {
+        children[b.parent].push_back({id});
+        if (gloas) {
+            children[{id}].push_back({id, empty});
+            if (b.verified) children[{id}].push_back({id, full});
+        }
+    }
+    auto viable = [&](auto& self, Node n) -> bool {
+        auto& list = children[n];
+        if (!list.empty()) {
+            std::erase_if(list, [&](Node c) { return !self(self, c); });
+            return !list.empty();
+        }
+        auto& b = blocks.at(n.id);
+        auto epoch = slot()/slots;
+        auto source = epoch > b.slot/slots ? b.pulled : point(b.state.children[19]).epoch;
+        if (justified.epoch && source != justified.epoch && source + 2 < epoch) return false;
+        if (finalized.epoch && ancestor(n, finalized.epoch * slots).id != finalized.id) return false;
+        if (leaves) leaves->emplace(n, weight(n));
+        return true;
+    };
+    Node result{justified.id};
+    if (!viable(viable, result) && gloas) return {justified.id, empty};
+    while (!children[result].empty()) result = std::ranges::max(children[result], {}, rank);
+    return result;
+}
+}

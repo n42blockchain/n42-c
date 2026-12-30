@@ -10,13 +10,13 @@
 namespace fs = std::filesystem;
 using namespace n42::cl;
 
-static std::string read(const fs::path& file) {
+std::string read(const fs::path& file) {
     std::ifstream in(file, std::ios::binary);
     if (!in) throw std::runtime_error(file.string());
     return {std::istreambuf_iterator<char>(in), {}};
 }
 
-static Data unpack(const fs::path& file) {
+Data unpack(const fs::path& file) {
     auto packed = read(file);
     Data data;
     size_t size;
@@ -185,6 +185,8 @@ static bool check(const Schema& types, const fs::path& dir) {
     }
 }
 
+bool choice(const Schema&, const fs::path&);
+
 int main(int argc, char** argv) {
     if (argc != 3) return 1;
     std::string_view runner = argv[2];
@@ -192,11 +194,11 @@ int main(int argc, char** argv) {
         {"ssz_static", {7380, 9065, 300, 451}}, {"epoch_processing", {158, 176, 143, 158}},
         {"operations", {373, 460, 337, 419}}, {"rewards", {46, 46, 46, 46}},
         {"sanity", {103, 105, 91, 90}}, {"finality", {5, 5, 5, 5}},
-        {"random", {16, 16, 16, 16}}, {"envelopes", {0, 15, 0, 15}}};
+        {"fork_choice", {74, 98, 43, 60}}, {"random", {16, 16, 16, 16}}, {"envelopes", {0, 15, 0, 15}}};
     if (!counts.contains(runner)) return 1;
     bool envelopes = runner == "envelopes";
-    auto file = envelopes ? "steps.yaml" : runner == "ssz_static" ? "serialized.ssz_snappy" : "pre.ssz_snappy";
-    auto run = envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
+    auto file = envelopes || runner == "fork_choice" ? "steps.yaml" : runner == "ssz_static" ? "serialized.ssz_snappy" : "pre.ssz_snappy";
+    auto run = runner == "fork_choice" ? choice : envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
     int i = 0;
     bool ok = true;
     for (auto preset : {"minimal", "mainnet"}) for (auto fork : {"fulu", "gloas"}) {
@@ -214,9 +216,9 @@ int main(int argc, char** argv) {
                     ? transition(types, dir, minimal, runner == "epoch_processing") : run(types, dir);
                 if (valid) { ++passed; continue; }
             } catch (const std::exception& e) {
-                if (failed < 10) std::cerr << e.what() << ' ';
+                if (failed < 10 || runner == "fork_choice") std::cerr << e.what() << ' ';
             }
-            if (++failed <= 10) std::cerr << dir << '\n';
+            if (++failed <= 10 || runner == "fork_choice") std::cerr << dir << '\n';
         }
         int left = total - passed - failed;
         std::cout << preset << '/' << fork << " " << runner << " passed=" << passed

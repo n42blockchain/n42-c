@@ -99,7 +99,7 @@ Data encode(const Type& t, const Value& value) {
     return out;
 }
 
-static Hash pair(const Hash& a, const Hash& b) {
+Hash pair(const Hash& a, const Hash& b) {
     std::array<Hash, 2> input{a, b};
     Hash h;
     if (!SHA256(input.front().data(), 64, h.data())) throw std::runtime_error("SHA256 unavailable");
