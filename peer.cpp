@@ -1540,7 +1540,9 @@ Data PeerStream::request(std::string_view protocol, Bytes body, size_t response_
 Data PeerStream::context_chunk(std::array<unsigned char, 4>& context) {
     if (finished()) return {};
     unsigned char code;
-    if (!read({&code, 1}) || code || !read(context)) throw std::runtime_error("invalid response code or context");
+    if (!read({&code, 1})) throw std::runtime_error("missing response code");
+    if (code) throw std::runtime_error("RPC error " + std::to_string(code));
+    if (!read(context)) throw std::runtime_error("missing fork context");
     auto chunk = read_chunk(*this, 10 << 20);
     if (chunk.empty()) throw std::runtime_error("invalid SSZ-Snappy chunk");
     return chunk;

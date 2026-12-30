@@ -6,6 +6,9 @@ namespace n42::cl {
 constexpr size_t custody_group_count = 128;
 std::set<size_t> custody_groups(Hash little_endian_node_id, size_t count);
 
+bool matches_envelope(const Schema&, const Hash& id, const Value& block, const Value& envelope);
+bool verify_column(const Schema&, const Hash& id, const Value& column, const Value* bid);
+
 struct Choice {
     enum Status { empty, full, pending };
     struct Node {

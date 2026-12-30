@@ -219,6 +219,23 @@ static bool available(const Schema& types, Hash id, std::span<const Value> colum
     return batch.valid();
 }
 
+bool matches_envelope(const Schema& types, const Hash& id, const Value& block, const Value& envelope) {
+    const auto& b = block.children;
+    const auto& bid = b[4].children[10].children[0].children;
+    const auto& msg = envelope.children[0].children;
+    return hash(msg[3]) == id && msg[4].bytes == b[2].bytes && get(msg[2]) == get(bid[6]) &&
+           get(msg[0].children[18]) == get(b[0]) && msg[0].children[12].bytes == bid[2].bytes &&
+           execution_hash_matches(types, envelope.children[0]);
+}
+
+bool verify_column(const Schema& types, const Hash& id, const Value& column, const Value* bid) {
+    if (!bid) return available(types, id, {&column, 1});
+    const auto& c = column.children;
+    ColumnBatch batch;
+    return hash(c[4]) == id && get(c[3]) == get(bid->children[7]) &&
+           batch.add(get(c[0]), bid->children[10], c[1], c[2]) && batch.valid();
+}
+
 size_t Choice::max_blobs(uint64_t at) const {
     auto it = blob_schedule.upper_bound(at / slots);
     return it == blob_schedule.begin() ? blob_limit(slots == 8, at / slots) : std::prev(it)->second;
