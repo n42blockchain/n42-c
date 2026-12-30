@@ -208,6 +208,7 @@ void n42::cl::dial(std::string_view addr, const Choice& store) {
         return data;
     };
     size_t received = 0;
+    std::map<uint64_t, Hash> targets;
     while (!blocks.finished()) {
         if (++received > count) throw std::runtime_error("extra block");
         auto signed_block = decode(store.types.at("SignedBeaconBlock"), chunk(blocks));
@@ -218,58 +219,75 @@ void n42::cl::dial(std::string_view addr, const Choice& store) {
             throw std::runtime_error("inconsistent block range");
         at = slot;
         id = root(store.types.at("BeaconBlock"), block);
+        if (store.gloas || !block.children[4].children[11].children.empty()) targets[at] = id;
     }
     if (!received || (start == store.slot() && id != store.anchor) ||
         (head == at && !std::ranges::equal(Bytes(remote).subspan(44, 32), id)))
         throw std::runtime_error("missing or conflicting block");
-    auto fetch = [&](std::string_view protocol, Bytes body) {
-        auto rpc = open(protocol, body);
-        auto result = chunk(rpc);
-        if (!rpc.finished() || (!result.empty() && context != store.fork_digest(at / store.slots)))
-            throw std::runtime_error("extra response or wrong fork context");
-        return result;
-    };
-    auto by_root = fetch("/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy", id);
-    auto signed_block = decode(store.types.at("SignedBeaconBlock"), by_root);
-    if (root(store.types.at("BeaconBlock"), signed_block.children[0]) != id)
-        throw std::runtime_error("wrong block root");
-    std::cout << "blocks verified by range and root count=" << received << " last=" << at << '\n';
-    const auto& block = signed_block.children[0].children;
-    const auto& body = block[4].children;
-    range.resize(16);
-    store_little_u64(range.data(), at);
-    store_little_u64(range.data() + 8, 1);
-    auto bid = store.gloas ? &body[10].children[0] : nullptr;
-    if (bid) {
-        unsigned envelopes = 0;
-        auto check_envelope = [&](const Data& bytes) {
-            if (bytes.empty()) return;
-            auto envelope = decode(store.types.at("SignedExecutionPayloadEnvelope"), bytes);
-            if (!matches_envelope(store.types, id, signed_block.children[0], envelope))
-                throw std::runtime_error("unrelated payload envelope");
-            ++envelopes;
+    targets[at] = id;
+    for (auto& [at, id] : targets) {
+        auto fetch = [&](std::string_view protocol, Bytes body) {
+            auto rpc = open(protocol, body);
+            auto result = chunk(rpc);
+            if (!rpc.finished() || (!result.empty() && context != store.fork_digest(at / store.slots)))
+                throw std::runtime_error("extra response or wrong fork context");
+            return result;
         };
-        check_envelope(fetch("/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy", range));
-        check_envelope(fetch("/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy", id));
-        std::cout << "envelope responses=" << envelopes << '\n';
+        auto by_root = fetch("/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy", id);
+        auto signed_block = decode(store.types.at("SignedBeaconBlock"), by_root);
+        if (root(store.types.at("BeaconBlock"), signed_block.children[0]) != id)
+            throw std::runtime_error("wrong block root");
+        const auto& block = signed_block.children[0].children;
+        const auto& body = block[4].children;
+        Data range(16);
+        store_little_u64(range.data(), at);
+        store_little_u64(range.data() + 8, 1);
+        auto bid = store.gloas ? &body[10].children[0] : nullptr;
+        unsigned envelopes = 0;
+        if (bid) {
+            auto check_envelope = [&](const Data& bytes) {
+                if (bytes.empty()) return;
+                auto envelope = decode(store.types.at("SignedExecutionPayloadEnvelope"), bytes);
+                if (!matches_envelope(store.types, id, signed_block.children[0], envelope))
+                    throw std::runtime_error("unrelated payload envelope");
+                ++envelopes;
+            };
+            check_envelope(fetch("/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy", range));
+            check_envelope(fetch("/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy", id));
+            if (!envelopes) std::cout << "payload pending slot=" << at << '\n';
+        }
+        if ((bid ? bid->children[10] : body[11]).children.empty()) continue;
+        auto missing = store.samples;
+        std::vector<Value> columns;
+        for (bool by_root : {false, true}) {
+            if (missing.empty()) break;
+            // SSZ offsets for a single variable-length identifier or a one-slot range.
+            Data query = by_root ? Data(40) : range;
+            if (by_root) {
+                query[0] = 4;
+                std::ranges::copy(id, query.begin() + 4);
+                query[36] = 36;
+            } else query.insert(query.end(), {20, 0, 0, 0});
+            for (auto index : missing) {
+                query.push_back(index);
+                query.resize(query.size() + 7);
+            }
+            auto rpc = open(by_root ? "/eth2/beacon_chain/req/data_column_sidecars_by_root/1/ssz_snappy" :
+                                  "/eth2/beacon_chain/req/data_column_sidecars_by_range/1/ssz_snappy", query);
+            while (!rpc.finished()) {
+                auto bytes = chunk(rpc);
+                if (bytes.empty()) break;
+                auto column = decode(store.types.at("DataColumnSidecar"), bytes);
+                if (context != store.fork_digest(at / store.slots) || !missing.erase(get(column.children[0])))
+                    throw std::runtime_error("unexpected column");
+                columns.push_back(std::move(column));
+            }
+        }
+        auto verdict = verify_columns(store.types, id, columns, bid, store.samples);
+        if (verdict == Verdict::reject) throw std::runtime_error("invalid column response");
+        std::cout << "slot=" << at << " samples=" << columns.size()
+                  << (verdict == Verdict::ignore ? " pending" : " verified") << '\n';
     }
-    // Request column zero of one block. The variable list starts after the fixed fields.
-    range.resize(28);
-    range[16] = 20;
-    Data identifier(48);
-    identifier[0] = 4;
-    std::ranges::copy(id, identifier.begin() + 4);
-    identifier[36] = 36;
-    unsigned columns = 0;
-    auto check_column = [&](const Data& bytes) {
-        if (bytes.empty()) return;
-        auto column = decode(store.types.at("DataColumnSidecar"), bytes);
-        if (get(column.children[0]) || !verify_column(store.types, id, column, bid))
-            throw std::runtime_error("invalid column response");
-        ++columns;
-    };
-    check_column(fetch("/eth2/beacon_chain/req/data_column_sidecars_by_range/1/ssz_snappy", range));
-    check_column(fetch("/eth2/beacon_chain/req/data_column_sidecars_by_root/1/ssz_snappy", identifier));
-    std::cout << "column responses=" << columns << '\n';
+    std::cout << "blocks checked by range count=" << received << " last=" << at << '\n';
     open(goodbye, Data{1,0,0,0,0,0,0,0});
 }

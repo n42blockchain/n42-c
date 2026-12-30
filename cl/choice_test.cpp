@@ -312,9 +312,11 @@ bool choice_regressions(const fs::path& tests) {
                 if (matches_envelope(types, id, block, input)) return false;
             } else {
                 auto bid = gloas ? &block.children[4].children[10].children[0] : nullptr;
-                if (!verify_column(types, id, input, bid)) return false;
+                auto index = get(input.children[0]);
+                if (verify_columns(types, id, {&input, 1}, bid, {index, index + 1}) != Verdict::ignore ||
+                    verify_columns(types, id, {&input, 1}, bid, {index}) != Verdict::valid) return false;
                 input.children[1].children[0].bytes[0] ^= 1;
-                if (verify_column(types, id, input, bid)) return false;
+                if (verify_columns(types, id, {&input, 1}, bid, {index}) != Verdict::reject) return false;
             }
         }
     }
@@ -348,6 +350,33 @@ bool choice_regressions(const fs::path& tests) {
                 return false;
     }
     std::cout << "independent operation topics passed\n";
+
+    {
+        auto dir = tests / "minimal/fulu/fork_choice/on_block/pyspec_tests/on_block_peerdas__ok";
+        auto load = [&](const char* name, std::string file) {
+            return decode(types.at(name), unpack(dir / (file + ".ssz_snappy")));
+        };
+        Document doc(read(dir / "steps.yaml"));
+        Y steps{&doc.doc, yaml_document_get_root_node(&doc.doc)};
+        Choice store(types, load("BeaconState", "anchor_state"), load("BeaconBlock", "anchor_block"), UINT64_MAX);
+        store.samples = custody_groups({}, 8);
+        for (auto step : steps.list()) if (auto file = step["block"]) {
+            auto block = load("SignedBeaconBlock", file.text());
+            auto id = root(types.at("BeaconBlock"), block.children[0]);
+            store.tick(store.genesis + get(block.children[0].children[0]) * store.duration);
+            auto files = step["columns"].list();
+            std::vector<Value> columns;
+            for (auto i : store.samples) columns.push_back(load("DataColumnSidecar", files.at(i).text()));
+            auto last = std::exchange(columns.back(), columns.front());
+            bool executed = false;
+            auto engine = [&](const Value&) { return executed = true; };
+            if (store.block(block, engine, columns) || executed || store.blocks.contains(id) ||
+                store.payload_validity.contains(id)) return false;
+            columns.back() = std::move(last);
+            if (!store.block(block, engine, columns) || !executed) return false;
+        }
+        std::cout << "late sampled columns passed\n";
+    }
 
     // Restart at slot 9 after an empty epoch boundary. The next signed
     // block votes for a root older than the checkpoint.
