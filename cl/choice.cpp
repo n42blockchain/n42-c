@@ -3,6 +3,7 @@
 #include "../beacon.hpp"
 #include "../seal.hpp"
 #include <algorithm>
+#include <bit>
 #include <ckzg.h>
 #include <cstdio>
 #include <openssl/sha.h>
@@ -251,21 +252,36 @@ bool Choice::Entry::notify(const Value& data, const Value& ptc, const Value& vot
     return found;
 }
 
-Verdict Choice::single_gossip(const Value& input, uint64_t now, uint64_t skew, uint64_t subnet) {
-    auto& a = input.children;
-    auto& d = a[2].children;
+Verdict Choice::attestation_gossip(const Value& input, uint64_t now, uint64_t skew, std::optional<uint64_t> subnet) {
+    auto& att = subnet ? input : input.children[0].children[1];
+    auto& a = att.children;
+    auto& data = a[subnet ? 2 : 1];
+    auto& d = data.children;
     auto at = get(d[0]), index = get(d[1]), epoch = at / slots;
     auto target = point(d[4]);
-    auto key = std::pair{target.epoch, get(a[1])};
-    if (attester_epochs.contains(key)) return Verdict::ignore;
+    auto key = std::pair{target.epoch, get(subnet ? a[1] : input.children[0].children[0])};
+    if (subnet && attester_epochs.contains(key)) return Verdict::ignore;
     if (index > unsigned(gloas)) return Verdict::reject;
+    std::pair<Hash, Data> cache;
+    if (!subnet) {
+        int committees = 0;
+        for (auto byte : a[3].bytes) committees += std::popcount(byte);
+        if (committees != 1) return Verdict::reject;
+        cache = {root(types.at("AttestationData"), data), a[3].bytes};
+        if (auto it = aggregates.find(cache); it != aggregates.end())
+            for (auto& bits : it->second)
+                if (bit_length(bits) == bit_length(a[0].bytes) &&
+                    std::ranges::equal(bits, a[0].bytes, [](auto x, auto y) { return (x & y) == y; }))
+                    return Verdict::ignore;
+        if (aggregator_epochs.contains(key)) return Verdict::ignore;
+    }
     auto id = hash(d[2]);
     if (blocks_without_state.contains(id)) return Verdict::reject;
     if (!blocks.contains(id) || now + skew < genesis * 1000 || at > (now + skew - genesis * 1000) / (duration * 1000) ||
         now > (genesis + (epoch + 2) * slots * duration) * 1000 + skew) return Verdict::ignore;
     if (target.epoch != epoch) return Verdict::reject;
     std::vector<size_t> voters;
-    if (!verify_vote(types, checkpoint({epoch, id}), input, voters, subnet) ||
+    if (!verify_vote(types, checkpoint({epoch, id}), att, voters, subnet, subnet ? nullptr : &input) ||
         ancestor({id}, epoch * slots).id != target.id) return Verdict::reject;
     if (ancestor({id}, finalized.epoch * slots).id != finalized.id) return Verdict::ignore;
     if (index) {
@@ -273,7 +289,11 @@ Verdict Choice::single_gossip(const Value& input, uint64_t now, uint64_t skew, u
         if (!blocks.at(id).verified || !payload_validity.contains(id)) return Verdict::ignore;
         if (!payload_validity.at(id)) return Verdict::reject;
     }
-    attester_epochs.insert(key);
+    if (subnet) attester_epochs.insert(key);
+    else {
+        aggregator_epochs.insert(key);
+        aggregates[cache].push_back(a[0].bytes);
+    }
     return Verdict::valid;
 }
 

@@ -899,7 +899,7 @@ bool process_parent_execution_payload(const Schema& types, Value& state, const V
 }
 
 bool verify_vote(const Schema& types, Value& state, const Value& att, std::vector<size_t>& voters,
-                 std::optional<uint64_t> subnet) {
+                 std::optional<uint64_t> subnet, const Value* signed_proof) {
     Epoch e{types, state.children};
     auto& a = att.children;
     auto& data = a[subnet ? 2 : 1];
@@ -928,11 +928,27 @@ bool verify_vote(const Schema& types, Value& state, const Value& att, std::vecto
         if (i >= per_slot) return false;
         auto committee = (slot % e.slots) * per_slot + i;
         auto before = voters.size();
-        for (size_t j = count * committee / total; j < count * (committee + 1) / total; ++j) {
+        auto begin = count * committee / total, end = count * (committee + 1) / total;
+        bool member = false;
+        for (size_t j = begin; j < end; ++j) {
             if (offset >= length) return false;
-            if (bit(a[0], offset++)) voters.push_back(active_set[e.shuffle(j, count, seed)]);
+            bool voted = bit(a[0], offset++);
+            if (!voted && !signed_proof) continue;
+            auto id = active_set[e.shuffle(j, count, seed)];
+            if (voted) voters.push_back(id);
+            if (signed_proof && id == get(signed_proof->children[0].children[0])) member = true;
         }
         if (before == voters.size()) return false;
+        if (signed_proof) {
+            auto& proof = signed_proof->children[0];
+            auto& selection = proof.children[2].bytes;
+            if (!member || load_little_u64(sha(selection).data()) % std::max<size_t>(1, (end - begin) / 16)) return false;
+            auto& key = e.validators[get(proof.children[0])].children[0].bytes;
+            auto selection_root = e.signing(root(types.at("Slot"), data.children[0]), 5, epoch);
+            auto proof_root = e.signing(root(types.at("AggregateAndProof"), proof), 6, epoch);
+            if (!verify_bls_signature(key, selection_root, selection) ||
+                !verify_bls_signature(key, proof_root, signed_proof->children[1].bytes)) return false;
+        }
     }
     return offset == length && e.verify_indices(voters, message, a[2]);
 }

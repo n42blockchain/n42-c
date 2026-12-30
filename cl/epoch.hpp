@@ -8,7 +8,8 @@ namespace n42::cl {
 struct Votes;
 uint64_t get(const Value&, size_t i = 0);
 bool active(const std::vector<Value>&, uint64_t);
-bool verify_vote(const Schema&, Value&, const Value&, std::vector<size_t>&, std::optional<uint64_t> subnet = {});
+bool verify_vote(const Schema&, Value&, const Value&, std::vector<size_t>&, std::optional<uint64_t> subnet = {},
+                 const Value* signed_proof = nullptr);
 bool verify_payload_vote(const Schema&, Value&, const Value&);
 uint64_t equivocating_balance(const Schema&, Value&, const Value&, const Votes&);
 // Mutate a working state only. Discard it on rejection or exception.

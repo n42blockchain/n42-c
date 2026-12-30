@@ -152,7 +152,12 @@ bool networking(const Schema& types, const fs::path& dir) {
     Document doc(read(dir / "meta.yaml"));
     Y meta{&doc.doc, yaml_document_get_root_node(&doc.doc)};
     if (auto topic = meta["topic"]) {
-        Document config(read(dir / "config.yaml"));
+        // The mainnet aggregator-selection vectors use the v1.7.4 defaults.
+        auto file = dir / "config.yaml";
+        Document config(!fs::exists(file) && types.at("ProposerLookahead").limit == 64 &&
+                        topic.text() == "beacon_aggregate_and_proof"
+            ? "{ATTESTER_SLASHINGS_DISABLED_EPOCH: 501248, MAXIMUM_GOSSIP_CLOCK_DISPARITY: 500}"
+            : read(file));
         Y cfg{&config.doc, yaml_document_get_root_node(&config.doc)};
         auto state = decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy"));
         bool payload = topic.text() == "payload_attestation_message";
@@ -160,7 +165,8 @@ bool networking(const Schema& types, const fs::path& dir) {
         bool bids = topic.text() == "execution_payload_bid";
         bool beacon = topic.text() == "beacon_block";
         bool single = topic.text() == "beacon_attestation";
-        if (single || beacon || bids || envelope || payload || topic.text() == "proposer_preferences") {
+        bool aggregate = topic.text() == "beacon_aggregate_and_proof";
+        if (aggregate || single || beacon || bids || envelope || payload || topic.text() == "proposer_preferences") {
             auto blocks = meta["blocks"].list();
             auto load = [&](Y b) {
                 return decode(types.at("SignedBeaconBlock"), unpack(dir / (b["block"].text() + ".ssz_snappy")));
@@ -184,16 +190,17 @@ bool networking(const Schema& types, const fs::path& dir) {
             }
             for (auto msg : meta["messages"].list()) {
                 bool bid = bids && msg["message"].text().starts_with("execution_payload_bid_");
-                auto name = single ? "SingleAttestation" : beacon ? "SignedBeaconBlock" : bid ? "SignedExecutionPayloadBid" :
+                auto name = aggregate ? "SignedAggregateAndProof" : single ? "SingleAttestation" : beacon ? "SignedBeaconBlock" : bid ? "SignedExecutionPayloadBid" :
                             envelope ? "SignedExecutionPayloadEnvelope" : payload ? "PayloadAttestationMessage" :
                             "SignedProposerPreferences";
                 auto input = decode(types.at(name), unpack(dir / (msg["message"].text() + ".ssz_snappy")));
                 auto now = envelope ? 0 : msg["current_time_ms"].number();
                 if (!envelope) store.tick(now / 1000);
                 auto skew = cfg["MAXIMUM_GOSSIP_CLOCK_DISPARITY"].number();
-                auto fork = store.gloas ? cfg["GLOAS_FORK_EPOCH"].number() : 0;
+                auto fork = payload || bids || topic.text() == "proposer_preferences" ? cfg["GLOAS_FORK_EPOCH"].number() : 0;
                 Verdict verdict;
-                if (single) verdict = store.single_gossip(input, now, skew, msg["subnet_id"].number());
+                if (aggregate) verdict = store.attestation_gossip(input, now, skew, {});
+                else if (single) verdict = store.attestation_gossip(input, now, skew, msg["subnet_id"].number());
                 else if (beacon) {
                     auto max_blobs = cfg["MAX_BLOBS_PER_BLOCK_ELECTRA"].number();
                     for (auto row : cfg["BLOB_SCHEDULE"].list())
