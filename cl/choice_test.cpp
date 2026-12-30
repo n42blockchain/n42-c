@@ -130,3 +130,18 @@ bool choice(const Schema& types, const fs::path& dir) {
     }
     return i != 0;
 }
+
+bool merkle_proof(const Schema& types, const fs::path& dir) {
+    Document doc(read(dir / "proof.yaml"));
+    Y proof{&doc.doc, yaml_document_get_root_node(&doc.doc)};
+    auto& type = types.at("BeaconBlockBody");
+    auto body = decode(type, unpack(dir / "object.ssz_snappy"));
+    auto index = proof["leaf_index"].number();
+    auto h = root(types.at("BlobKZGCommitments"), body.children[11]);
+    if (index != 27 || h != proof["leaf"].hash()) return false;
+    for (auto sibling : proof["branch"].list()) {
+        h = index & 1 ? pair(sibling.hash(), h) : pair(h, sibling.hash());
+        index >>= 1;
+    }
+    return index == 1 && h == root(type, body);
+}

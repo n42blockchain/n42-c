@@ -62,3 +62,8 @@ heads, checkpoints, proposer boost, leaf weights and payload votes when supplied
 It prints the six Fulu `get_proposer_head` checks omitted by this follower. All
 other steps in those cases run. The tests verify supplied Fulu sidecars locally.
 They use a mock engine and do not retrieve data from peers.
+
+Run `build/cl/cl_test /path/to/tests fork` to compare the upgraded state
+byte for byte in 130 Electra-to-Fulu and Fulu-to-Gloas cases. Run
+`build/cl/cl_test /path/to/tests merkle_proof` to verify the eight Fulu
+commitment branches against their block body roots.

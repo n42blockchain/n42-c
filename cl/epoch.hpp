@@ -38,4 +38,5 @@ struct Votes {
 };
 bool apply_block(const Schema&, Value&, const Value&, const Engine&, Votes&);
 bool verify_envelope(const Schema&, Value&, const Value&, const Engine&);
+void upgrade(const Schema&, Value&);
 }

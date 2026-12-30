@@ -316,8 +316,8 @@ struct Epoch {
         return result;
     }
 
-    void committees(bool sync, bool ptc) {
-        auto epoch = now + (sync ? 1 : 2);
+    void committees(bool sync, bool ptc, uint64_t ahead = 2) {
+        auto epoch = now + (sync ? 1 : ahead);
         if (sync && epoch % (minimal ? 8 : 256)) return;
         Indices indices;
         for (size_t i = 0; i < validators.size(); ++i) {
@@ -509,6 +509,11 @@ bool process_consolidation_request(const Schema& types, Value& state, const Valu
     return true;
 }
 
+static Value new_builder(const Values& d, uint64_t epoch) {
+    Value address{Data(d[1].bytes.begin() + 12, d[1].bytes.end()), {}};
+    return {{}, {d[0], Value{{0}, {}}, address, d[2], number(epoch), number(UINT64_MAX)}};
+}
+
 bool process_builder_deposit_request(const Schema& types, Value& state, const Value& request) {
     Epoch e{types, state.children};
     auto& d = request.children;
@@ -520,8 +525,7 @@ bool process_builder_deposit_request(const Schema& types, Value& state, const Va
         if (get(b[5]) != UINT64_MAX && !get(b[3])) put(b[5], e.now + (e.minimal ? 2 : 64));
         put(b[3], get(b[3]) + get(d[2]));
     } else if (e.valid_deposit(d, 14)) {
-        Value address{Data(d[1].bytes.begin() + 12, d[1].bytes.end()), {}};
-        Value builder{{}, {d[0], Value{{0}, {}}, address, d[2], number(e.now), number(UINT64_MAX)}};
+        auto builder = new_builder(d, e.now);
         auto free = std::ranges::find_if(builders, [&](auto& b) {
             return get(b.children[5]) <= e.now && !get(b.children[3]);
         });
@@ -1024,5 +1028,55 @@ bool verify_envelope(const Schema& types, Value& state, const Value& signed_payl
     auto signing = e.signing(root(types.at("ExecutionPayloadEnvelope"), message), 11, e.now);
     return verify_bls_signature(registry[index].children[0].bytes, signing, signed_payload.children[1].bytes) &&
            engine(message);
+}
+
+void upgrade(const Schema& types, Value& state) {
+    auto& s = state.children;
+    s.resize(types.at("BeaconState").fields.size());
+    Epoch e{types, s};
+    Value version{{static_cast<unsigned char>(e.gloas ? 7 : 6), 0, 0, static_cast<unsigned char>(e.minimal)}, {}};
+    s[3].children = {s[3].children[1], version, number(e.now)};
+    if (!e.gloas) {
+        s[37].bytes.resize(types.at("ProposerLookahead").fixed);
+    } else {
+        auto header = std::move(s[24].children);
+        s[24] = header[12];
+        s[39] = number(0);
+        s[40].bytes.assign(s[5].children.size()/8, 0xff);
+        auto pos = get(s[2]) % s[5].children.size();
+        s[40].bytes[pos/8] &= ~(1 << (pos%8));
+        for (auto i : {41, 45}) {
+            auto& t = *types.at("BeaconState").fields[i];
+            s[i] = decode(t, Data(t.fixed));
+        }
+        auto& requests = types.at("ExecutionRequests");
+        auto empty = root(requests, {{}, Values(requests.fields.size())});
+        s[43].children = {header[0], s[4].children[2], header[12], header[5], Value{Data(20), {}},
+                          header[7], number(UINT64_MAX), s[4].children[0], number(0), number(0), {}, bytes(empty)};
+        auto& builders = s[38].children;
+        Values pending;
+        for (auto& deposit : s[34].children) {
+            auto& d = deposit.children;
+            if (d[1].bytes[0] == 0xb0) {
+                auto it = by_key(builders, d[0]);
+                if (it != builders.end()) {
+                    auto& balance = it->children[3];
+                    put(balance, get(balance) + get(d[2]));
+                    continue;
+                }
+                if (e.valid_deposit(d, 3)) {
+                    builders.push_back(new_builder(d, get(d[4]) / e.slots));
+                    continue;
+                }
+                if (by_key(e.validators, d[0]) == e.validators.end() &&
+                    !std::ranges::any_of(pending, [&](auto& p) {
+                        return p.children[0].bytes == d[0].bytes && e.valid_deposit(p.children, 3);
+                    })) continue;
+            }
+            pending.push_back(std::move(deposit));
+        }
+        s[34].children = std::move(pending);
+    }
+    for (auto ahead : {0, 1}) e.committees(false, e.gloas, ahead);
 }
 }

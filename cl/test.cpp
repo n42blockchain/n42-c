@@ -186,6 +186,17 @@ static bool check(const Schema& types, const fs::path& dir) {
 }
 
 bool choice(const Schema&, const fs::path&);
+bool merkle_proof(const Schema&, const fs::path&);
+
+static bool fork_upgrade(const Schema& types, const fs::path& dir) {
+    auto& post = types.at("BeaconState");
+    auto previous = schema(types.at("ProposerLookahead").limit == 16, false);
+    // Electra has the Fulu fields up to, but excluding, proposer_lookahead.
+    if (!post.progressive) previous.at("BeaconState").fields.pop_back();
+    auto state = decode(previous.at("BeaconState"), unpack(dir / "pre.ssz_snappy"));
+    upgrade(types, state);
+    return encode(post, state) == unpack(dir / "post.ssz_snappy");
+}
 
 int main(int argc, char** argv) {
     if (argc != 3) return 1;
@@ -194,11 +205,14 @@ int main(int argc, char** argv) {
         {"ssz_static", {7380, 9065, 300, 451}}, {"epoch_processing", {158, 176, 143, 158}},
         {"operations", {373, 460, 337, 419}}, {"rewards", {46, 46, 46, 46}},
         {"sanity", {103, 105, 91, 90}}, {"finality", {5, 5, 5, 5}},
+        {"fork", {20, 47, 18, 45}}, {"merkle_proof", {4, 0, 4, 0}},
         {"fork_choice", {74, 98, 43, 60}}, {"random", {16, 16, 16, 16}}, {"envelopes", {0, 15, 0, 15}}};
     if (!counts.contains(runner)) return 1;
     bool envelopes = runner == "envelopes";
-    auto file = envelopes || runner == "fork_choice" ? "steps.yaml" : runner == "ssz_static" ? "serialized.ssz_snappy" : "pre.ssz_snappy";
-    auto run = runner == "fork_choice" ? choice : envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
+    auto file = runner == "merkle_proof" ? "object.ssz_snappy" :
+                envelopes || runner == "fork_choice" ? "steps.yaml" : runner == "ssz_static" ? "serialized.ssz_snappy" : "pre.ssz_snappy";
+    auto run = runner == "fork" ? fork_upgrade : runner == "merkle_proof" ? merkle_proof :
+               runner == "fork_choice" ? choice : envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
     int i = 0;
     bool ok = true;
     for (auto preset : {"minimal", "mainnet"}) for (auto fork : {"fulu", "gloas"}) {
