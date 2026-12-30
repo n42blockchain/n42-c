@@ -2,13 +2,17 @@
 #include "../peer.hpp"
 #include <algorithm>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/endian/conversion.hpp>
 #include <charconv>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 
 using namespace n42::cl;
 
-static void dial(std::string_view addr) {
+using namespace boost::endian;
+
+static void dial(std::string_view addr, const Choice& store) {
     using namespace boost::asio;
     auto take = [&](std::string_view prefix) {
         if (!addr.starts_with(prefix)) throw std::invalid_argument("expected /ip4/IP/tcp/PORT/p2p/ID");
@@ -32,13 +36,34 @@ static void dial(std::string_view addr) {
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout)) throw std::runtime_error("timeout setup");
     n42::PeerSocket peer(fd);
-    peer.eth_consensus = true;
+    constexpr std::string_view status = "/eth2/beacon_chain/req/status/2/ssz_snappy";
+    constexpr std::string_view ping = "/eth2/beacon_chain/req/ping/1/ssz_snappy";
+    constexpr std::string_view metadata = "/eth2/beacon_chain/req/metadata/3/ssz_snappy";
+    constexpr std::string_view goodbye = "/eth2/beacon_chain/req/goodbye/1/ssz_snappy";
+    auto local = store.anchor_status(std::time(nullptr));
+    auto check = [&](Bytes msg) {
+        if (!store.compatible(local, msg)) throw std::runtime_error("incompatible peer status");
+    };
+    const n42::PeerSocket::Rpc rpcs[]{
+        {status, 92, [&](Bytes msg) { check(msg); return local; }},
+        {ping, 8, [](Bytes) { return Data(8); }},
+        {metadata, 0, [](Bytes) { Data meta(25); meta[17] = 4; return meta; }},
+        {goodbye, 8, [](Bytes) { return Data{}; }},
+    };
+    peer.consensus = rpcs;
     if (!peer.noise(pin)) throw std::runtime_error("Noise handshake failed");
     if (!n42::PeerStream(peer).negotiate("/yamux/1.0.0")) throw std::runtime_error("yamux negotiation failed");
-    constexpr std::string_view status = "/eth2/beacon_chain/req/status/2/ssz_snappy";
     if (!n42::PeerStream(peer, 1).identify(status)) throw std::runtime_error("peer identification failed");
-    if (!n42::PeerStream(peer, 3).negotiate(status)) throw std::runtime_error("status negotiation failed");
-    std::cout << "negotiated " << status << '\n';
+    auto remote = n42::PeerStream(peer, 3).request(status, local, 92);
+    check(remote);
+    std::cout << "remote head=" << load_little_u64(remote.data() + 76)
+              << " finalized=" << load_little_u64(remote.data() + 36) << '\n';
+    auto pong = n42::PeerStream(peer, 5).request(ping, Data(8), 8);
+    auto meta = n42::PeerStream(peer, 7).request(metadata, {}, 25);
+    auto custody = load_little_u64(meta.data() + 17);
+    if (custody < 4 || custody > custody_group_count || (meta[16] & 0xf0)) throw std::runtime_error("invalid metadata");
+    std::cout << "pong=" << load_little_u64(pong.data()) << " custody=" << custody << '\n';
+    n42::PeerStream(peer, 9).request(goodbye, Data{1,0,0,0,0,0,0,0}, 0);
 }
 
 int main(int argc, char** argv) try {
@@ -60,7 +85,7 @@ int main(int argc, char** argv) try {
     Choice store(types, std::move(state), block, preset == "minimal" ? UINT64_MAX : 501248);
     if (!std::ranges::equal(store.anchor, trusted)) throw std::invalid_argument("checkpoint block root");
     std::cout << "checkpoint slot=" << store.slot() << " root=" << argv[3] << '\n';
-    if (argc == 7) dial(argv[6]);
+    if (argc == 7) dial(argv[6], store);
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

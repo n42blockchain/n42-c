@@ -99,5 +99,9 @@ Select `minimal` or `mainnet` and `fulu` or `gloas`. The loader checks the slot,
 state root and block root and initializes fork choice. Append a static
 `/ip4/IP/tcp/PORT/p2p/PEER_ID` to authenticate the peer with Noise and negotiate
 yamux. The peer ID must embed an Ed25519 or secp256k1 key. The follower checks
-Identify against the authenticated key and opens a Status v2 stream. It exits
-before exchanging chain status.
+Identify against the authenticated key, exchanges Status v2, checks the fork
+digest and known finalized roots, requests Ping and Metadata v3, then sends
+Goodbye. Use an isolated test network. The minimal preset assumes Electra at
+genesis and the checkpoint fork is current. Mainnet uses the v1.7.4 fork and
+blob schedule. The follower reports four custody groups for the handshake.
+It does not yet sample columns or sync blocks.

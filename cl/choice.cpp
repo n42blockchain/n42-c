@@ -4,6 +4,7 @@
 #include "../seal.hpp"
 #include <algorithm>
 #include <bit>
+#include <boost/endian/conversion.hpp>
 #include <ckzg.h>
 #include <cstdio>
 #include <openssl/sha.h>
@@ -30,6 +31,53 @@ static Hash hash(const Value& v) {
 
 static Choice::Checkpoint point(const Value& v) {
     return {get(v.children[0]), hash(v.children[1])};
+}
+
+Data Choice::anchor_status(uint64_t now) const {
+    using boost::endian::store_little_u64;
+    const auto& state = blocks.at(anchor).state.children;
+    auto at = get(state[2]);
+    auto epoch = (std::max(now, genesis) - genesis) / duration / slots;
+    bool minimal = slots == 8;
+    auto limit = blob_limit(minimal, epoch);
+    unsigned char params[16];
+    store_little_u64(params, minimal ? 0 : limit == 9 ? 364032 : limit == 15 ? 412672 : 419072);
+    store_little_u64(params + 8, limit);
+    Hash mask;
+    SHA256(params, sizeof params, mask.data());
+    auto version = state[3].children[1].bytes;
+    if (!minimal && epoch >= 505600) version = {7, 0, 0, 0};
+    auto digest = pair(Hash{version[0], version[1], version[2], version[3]}, hash(state[1]));
+    Data msg(92);
+    for (size_t i = 0; i < 4; ++i) msg[i] = digest[i] ^ mask[i];
+    if (finalized.epoch) {
+        auto& roots = state[5].children;
+        auto boundary = finalized.epoch * slots;
+        auto id = boundary < at ? hash(roots[boundary % roots.size()]) : anchor;
+        std::ranges::copy(id, msg.begin() + 4);
+    }
+    store_little_u64(msg.data() + 36, finalized.epoch);
+    std::ranges::copy(anchor, msg.begin() + 44);
+    store_little_u64(msg.data() + 76, at);
+    store_little_u64(msg.data() + 84, at);
+    return msg;
+}
+
+bool Choice::compatible(Bytes local, Bytes remote) const {
+    using boost::endian::load_little_u64;
+    if (local.size() != 92 || remote.size() != 92 || !std::ranges::equal(local.first(4), remote.first(4))) return false;
+    auto epoch = load_little_u64(remote.data() + 36);
+    auto head = load_little_u64(remote.data() + 76);
+    if (epoch > head / slots || load_little_u64(remote.data() + 84) > head) return false;
+    auto id = remote.subspan(4, 32);
+    if (!head && !blocks.at(anchor).slot && !std::ranges::equal(remote.subspan(44, 32), anchor)) return false;
+    if (!epoch) return std::ranges::equal(id, Hash{});
+    if (epoch == finalized.epoch) return std::ranges::equal(id, local.subspan(4, 32));
+    const auto& roots = blocks.at(anchor).state.children[5].children;
+    auto at = blocks.at(anchor).slot;
+    auto boundary = epoch * slots;
+    return boundary >= at || at - boundary > roots.size() ||
+           std::ranges::equal(id, roots[boundary % roots.size()].bytes);
 }
 
 Choice::Choice(const Schema& schema, Value state, const Value& block, uint64_t disable,

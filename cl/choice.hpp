@@ -70,6 +70,8 @@ struct Choice {
     Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings,
            std::optional<uint64_t> checkpoint_epoch = {});
     uint64_t slot() const { return (time - genesis) / duration; }
+    Data anchor_status(uint64_t now) const;
+    bool compatible(Bytes local, Bytes remote) const;
     void tick(uint64_t seconds);
     bool block(const Value&, const Engine&, std::span<const Value> columns = {});
     enum class PayloadStatus { syncing, valid, invalid };

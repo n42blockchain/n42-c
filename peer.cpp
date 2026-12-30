@@ -145,6 +145,7 @@ enum : unsigned char { data = 0, update = 1, ping = 2 };
 enum : unsigned char { syn = 1, ack = 2, fin = 4, reset = 8 };
 
 bool answer_status(PeerStream& reply, Bytes request, Bytes local);
+bool answer_rpc(PeerStream& reply, Bytes request, const PeerSocket::Rpc& rpc);
 Data read_push(Bytes request, const Hash& genesis);
 Data answer_blocks(PeerSocket& socket, Bytes request, const Hash& genesis, bool by_hash,
                    uint64_t& next, uint64_t& left);
@@ -294,6 +295,7 @@ bool PeerSocket::schedule(std::span<const std::reference_wrapper<PeerSocket>> pe
 }
 
 bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t increase, bool shared) {
+    bool eth_consensus = !consensus.empty();
     auto slots = std::span(inbound).first((eth_consensus || gossip_genesis) ? 4 : 2);
     auto slot = std::ranges::find(slots, stream, &Inbound::id);
     if (stream == gossip_in && (flags & (reset | fin))) return drop("gossip-closed");
@@ -328,7 +330,12 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     PeerStream reply(*this, stream);
     auto& matched = slot->matched;
     while (!bytes.empty()) {
-        if (matched == hello.size()) slot->status = !eth_consensus && bytes.front() == status.front();
+        if (matched == hello.size()) {
+            slot->status = !eth_consensus && bytes.front() == status.front();
+            // The four CL control protocols have distinct length prefixes.
+            for (const auto& rpc : consensus)
+                if (bytes.front() == rpc.line.front()) slot->rpc = &rpc;
+        }
         if (gossip_genesis && matched == hello.size() && bytes.front() == push.front()) {
             if (std::ranges::any_of(slots, &Inbound::push)) return reject();
             slot->push = true;
@@ -341,7 +348,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         bool first = matched < hello.size();
         // Identify and meshsub share the length and leading slash.
         if ((eth_consensus || gossip_genesis) && matched == hello.size() + 2 && bytes.front() == 'm') slot->mesh = true;
-        auto line = first ? hello : slot->cert ? cert : slot->by_hash ? by_hash : slot->range ? range :
+        auto line = first ? hello : slot->rpc ? std::string_view(slot->rpc->line) :
+                    slot->cert ? cert : slot->by_hash ? by_hash : slot->range ? range :
                     slot->push ? push : slot->status ? status : slot->mesh ? mesh : identify;
         auto pos = first ? matched : matched - hello.size();
         if (pos == line.size()) break;
@@ -385,7 +393,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         slot->progress = now;
         return shared || flush_blocks(*slot, false);
     }
-    if (matched != hello.size() + (slot->push ? push : slot->status ? status : identify).size())
+    auto selected = slot->rpc ? std::string_view(slot->rpc->line) : slot->push ? push : slot->status ? status : identify;
+    if (matched != hello.size() + selected.size())
         return !(flags & fin) || reject();
     if (slot->push) {
         // Same compressed budget as read_chunk, plus digest, optional code and framing.
@@ -429,7 +438,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
         slot->consumed = 0;
         return send_header(*this, update, 0, stream, count);
     }
-    if (slot->status) {
+    if (slot->status || slot->rpc) {
         if (slot->request.size() + bytes.size() > 1024) return reject();
         append(slot->request, bytes);
         if (!(flags & fin)) return true;
@@ -438,7 +447,8 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
             if (!tip) return reject();
             boost::endian::store_little_u64(local_status.data() + 64, *tip);
         }
-        bool ok = answer_status(reply, slot->request, local_status);
+        bool ok = slot->rpc ? answer_rpc(reply, slot->request, *slot->rpc) :
+                              answer_status(reply, slot->request, local_status);
         *slot = {};
         return ok;
     }
@@ -452,6 +462,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     };
     field(26, "/ipfs/id/1.0.0");
     field(26, eth_consensus ? "/meshsub/1.2.0" : "/rpc/status/1/ssz_snappy");
+    for (auto& rpc : consensus) field(26, rpc.protocol);
     if (gossip_genesis) {
         field(26, "/meshsub/1.2.0");
         field(26, "/rpc/block_push/1/ssz_snappy");
@@ -883,6 +894,17 @@ Data answer_one(PeerSocket& socket, const Hash& genesis, const Hash* hash, uint6
         append_body(response, genesis, block);
     }
     return response;
+}
+
+bool answer_rpc(PeerStream& reply, Bytes request, const PeerSocket::Rpc& rpc) {
+    Reader input{request};
+    auto body = rpc.size ? read_chunk(input, rpc.size) : Data{};
+    if (body.size() != rpc.size || !input.remaining.empty()) return false;
+    auto result = rpc.answer(body);
+    if (result.empty()) return false;
+    Data response{0};
+    append(response, frame(result));
+    return reply.write(response, true);
 }
 
 bool answer_status(PeerStream& reply, Bytes request, Bytes local) {
@@ -1502,6 +1524,17 @@ std::optional<PeerSocket::Publication> PeerSocket::read_publication(bool& incomp
         return Publication{Data(packet.begin(), packet.end()), decision, *this};
     }
     return {};
+}
+
+Data PeerStream::request(std::string_view protocol, Bytes body, size_t response_size) {
+    if (body.size() >= 128 || !negotiate(protocol) || !write(body.empty() ? Data{} : frame(body), true))
+        throw std::runtime_error("request failed: " + std::string(protocol));
+    if (!response_size) return {};
+    unsigned char code;
+    if (!read({&code, 1}) || code) throw std::runtime_error("request refused: " + std::string(protocol));
+    auto data = read_chunk(*this, response_size);
+    if (data.size() != response_size || !finished()) throw std::runtime_error("bad response: " + std::string(protocol));
+    return data;
 }
 
 bool PeerStream::identify(std::string_view required) {
