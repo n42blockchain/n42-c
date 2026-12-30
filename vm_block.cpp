@@ -399,15 +399,16 @@ struct ProfileVoter::Saving {
                        << ", a restart uses the one before\n";
         };
         try {
-            running = std::async(std::launch::async, [=, copy = tree.lend()]() mutable {
+            // Pass one copy to the worker. Capturing the const reference by value copies it again on move.
+            running = std::async(std::launch::async, [=, copy = tree.lend()](Accounts saved) mutable {
                 try {
-                    if (!save_validator_state(path, height, accounts, copy)) failed();
+                    if (!save_validator_state(path, height, saved, copy)) failed();
                     return std::move(copy);
                 } catch (const std::exception&) {
                     failed();
                     return StateTree();
                 }
-            });
+            }, accounts);
         } catch (const std::exception&) {
             failed();
         }

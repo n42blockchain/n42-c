@@ -697,6 +697,36 @@ int main(int, char** argv) {
         const auto second = History::before(root / "rebuilt", account(1), 3);
         CHECK(first && first->nonce == 0 && second && second->nonce == 1);
     }
+    // Interrupt replacement of the height-one snapshot, then replay to the same certified tip.
+    for (bool renamed : {false, true}) {
+        const auto dir = root / (renamed ? "saved" : "saving");
+        fs::copy(shared_seat.directory, dir);
+        RoundOne seat{dir, chain, zero.hash, own};
+        const auto path = dir / "confirmed.chk";
+        ReplayVM initial(genesis, false, true);
+        CHECK(save_validator_state(path, 1, initial.accounts, initial.state));
+        const auto child = fork();
+        if (!child) {
+            rlimit small{300, 300};
+            if (renamed) setenv("N42_TEST_KILL_AFTER_RENAME", "confirmed.chk", 1);
+            else setrlimit(RLIMIT_FSIZE, &small);
+            ProfileVoter(seat, genesis).recover();
+            _exit(1);
+        }
+        int status{};
+        CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFSIGNALED(status));
+        CHECK(WTERMSIG(status) == (renamed ? SIGKILL : SIGXFSZ));
+        const auto tip = block_header(last).value();
+        auto matches = [&](uint64_t height, const Hash& expected) {
+            uint64_t saved{};
+            bool compact{};
+            auto state = read_validator_state(path, saved, compact);
+            return state && compact && saved == height && state->tree.root() == expected;
+        };
+        CHECK(renamed ? matches(tip.number, tip.state_root) : matches(1, initial.state.root()));
+        CHECK(ProfileVoter(seat, genesis).recover().value().block == tip.hash);
+        CHECK(seat.height() == tip.number && matches(tip.number, tip.state_root));
+    }
     for (bool after_body : {false, true}) {
         const auto dir = root / (after_body ? "between" : "before");
         fs::copy(shared_seat.directory, dir);
