@@ -70,6 +70,7 @@ struct Choice {
     Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings,
            std::optional<uint64_t> checkpoint_epoch = {});
     uint64_t slot() const { return (time - genesis) / duration; }
+    std::array<unsigned char, 4> fork_digest(uint64_t epoch) const;
     Data anchor_status(uint64_t now) const;
     bool compatible(Bytes local, Bytes remote) const;
     void tick(uint64_t seconds);

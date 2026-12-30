@@ -747,6 +747,20 @@ static int transfer_budget() {
 }
 
 int main() {
+    {
+        Link link;
+        Data wire{0, 1, 2, 3, 4};
+        chunk(wire, Data{7});
+        add(wire, Data{0, 5, 6, 7, 8});
+        chunk(wire, Data{9});
+        CHECK(link.remote->send_all(frame(3, 0, Bytes(wire).first(3))));
+        CHECK(link.remote->send_all(frame(3, 4, Bytes(wire).subspan(3))));
+        PeerStream stream(*link.node, 3);
+        std::array<unsigned char, 4> digest;
+        CHECK(stream.context_chunk(digest) == Data{7} && std::ranges::equal(digest, Data{1, 2, 3, 4}));
+        CHECK(stream.context_chunk(digest) == Data{9} && std::ranges::equal(digest, Data{5, 6, 7, 8}));
+        CHECK(stream.finished());
+    }
     CHECK(!stream_credit());
     CHECK(!TransferTest::lookup_during_push());
     CHECK(!TransferTest::ranges());

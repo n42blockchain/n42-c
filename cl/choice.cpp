@@ -33,11 +33,9 @@ static Choice::Checkpoint point(const Value& v) {
     return {get(v.children[0]), hash(v.children[1])};
 }
 
-Data Choice::anchor_status(uint64_t now) const {
+std::array<unsigned char, 4> Choice::fork_digest(uint64_t epoch) const {
     using boost::endian::store_little_u64;
     const auto& state = blocks.at(anchor).state.children;
-    auto at = get(state[2]);
-    auto epoch = (std::max(now, genesis) - genesis) / duration / slots;
     bool minimal = slots == 8;
     auto limit = blob_limit(minimal, epoch);
     unsigned char params[16];
@@ -48,8 +46,17 @@ Data Choice::anchor_status(uint64_t now) const {
     auto version = state[3].children[1].bytes;
     if (!minimal && epoch >= 505600) version = {7, 0, 0, 0};
     auto digest = pair(Hash{version[0], version[1], version[2], version[3]}, hash(state[1]));
+    std::array<unsigned char, 4> result;
+    for (size_t i = 0; i < 4; ++i) result[i] = digest[i] ^ mask[i];
+    return result;
+}
+
+Data Choice::anchor_status(uint64_t now) const {
+    using boost::endian::store_little_u64;
+    const auto& state = blocks.at(anchor).state.children;
+    auto at = get(state[2]);
     Data msg(92);
-    for (size_t i = 0; i < 4; ++i) msg[i] = digest[i] ^ mask[i];
+    std::ranges::copy(fork_digest((std::max(now, genesis) - genesis) / duration / slots), msg.begin());
     if (finalized.epoch) {
         auto& roots = state[5].children;
         auto boundary = finalized.epoch * slots;

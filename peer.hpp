@@ -261,6 +261,7 @@ public:
     codec::Data commit_proof();
     bool identify(std::string_view required = {});
     codec::Data request(std::string_view protocol, codec::Bytes body, size_t response_size);
+    codec::Data context_chunk(std::array<unsigned char, 4>& context);
     bool push_block(const codec::Hash& genesis, codec::Bytes block);
     codec::Data block_by_hash(const codec::Hash& genesis, const codec::Hash& hash);
     // After `until` no frame is awaited. The stream is reset, and the connection stays.
