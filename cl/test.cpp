@@ -185,6 +185,7 @@ static bool check(const Schema& types, const fs::path& dir) {
     }
 }
 
+bool custody(const Schema&, const fs::path&);
 bool choice(const Schema&, const fs::path&);
 bool merkle_proof(const Schema&, const fs::path&);
 
@@ -224,13 +225,13 @@ int main(int argc, char** argv) {
         {"ssz_static", {7380, 9065, 300, 451}}, {"epoch_processing", {158, 176, 143, 158}},
         {"operations", {373, 460, 337, 419}}, {"rewards", {46, 46, 46, 46}},
         {"sanity", {103, 105, 91, 90}}, {"finality", {5, 5, 5, 5}},
-        {"transition", {31, 37, 25, 29}}, {"fork", {20, 47, 18, 45}}, {"merkle_proof", {4, 0, 4, 0}},
+        {"custody", {16, 16, 16, 16}}, {"transition", {31, 37, 25, 29}}, {"fork", {20, 47, 18, 45}}, {"merkle_proof", {4, 0, 4, 0}},
         {"fork_choice", {74, 98, 43, 60}}, {"random", {16, 16, 16, 16}}, {"envelopes", {0, 15, 0, 15}}};
     if (!counts.contains(runner)) return 1;
     bool envelopes = runner == "envelopes";
-    auto file = runner == "merkle_proof" ? "object.ssz_snappy" :
+    auto file = runner == "custody" ? "meta.yaml" : runner == "merkle_proof" ? "object.ssz_snappy" :
                 envelopes || runner == "fork_choice" ? "steps.yaml" : runner == "ssz_static" ? "serialized.ssz_snappy" : "pre.ssz_snappy";
-    auto run = runner == "fork" || runner == "transition" ? fork_upgrade : runner == "merkle_proof" ? merkle_proof :
+    auto run = runner == "custody" ? custody : runner == "fork" || runner == "transition" ? fork_upgrade : runner == "merkle_proof" ? merkle_proof :
                runner == "fork_choice" ? choice : envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
     int i = 0;
     bool ok = true;
@@ -240,10 +241,11 @@ int main(int argc, char** argv) {
         if (!total) continue;
         auto types = schema(minimal, gloas);
         int passed = 0, failed = 0;
-        auto path = fs::path(argv[1]) / preset / fork / (envelopes ? "fork_choice/on_execution_payload_envelope" : runner);
+        auto path = fs::path(argv[1]) / preset / fork / (runner == "custody" ? "networking" : envelopes ? "fork_choice/on_execution_payload_envelope" : runner);
         if (fs::is_directory(path)) for (auto& entry : fs::recursive_directory_iterator(path)) {
             if (entry.path().filename() != file) continue;
             auto dir = entry.path().parent_path();
+            if (runner == "custody" && dir.parent_path().parent_path().filename().string().starts_with("gossip_")) continue;
             try {
                 bool valid = runner == "operations" || runner == "epoch_processing"
                     ? transition(types, dir, minimal, runner == "epoch_processing") : run(types, dir);

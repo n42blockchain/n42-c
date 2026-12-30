@@ -2,6 +2,10 @@
 #include "epoch.hpp"
 
 namespace n42::cl {
+// Both presets assign one column per custody group.
+constexpr size_t custody_group_count = 128;
+std::set<size_t> custody_groups(Hash little_endian_node_id, size_t count);
+
 struct Choice {
     enum Status { empty, full, pending };
     struct Node {

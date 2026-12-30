@@ -1,5 +1,6 @@
 #include "choice.hpp"
 #include <algorithm>
+#include <boost/multiprecision/cpp_int.hpp>
 #include <filesystem>
 #include <iostream>
 #include <yaml.h>
@@ -144,4 +145,17 @@ bool merkle_proof(const Schema& types, const fs::path& dir) {
         index >>= 1;
     }
     return index == 1 && h == root(type, body);
+}
+
+bool custody(const Schema&, const fs::path& dir) {
+    Document doc(read(dir / "meta.yaml"));
+    Y meta{&doc.doc, yaml_document_get_root_node(&doc.doc)};
+    auto expected = meta["result"].list();
+    if (auto group = meta["custody_group"])
+        return group.number() < custody_group_count && expected.size() == 1 && expected[0].number() == group.number();
+    Hash id{};
+    boost::multiprecision::uint256_t value(meta["node_id"].text());
+    export_bits(value, id.begin(), 8, false);
+    auto groups = custody_groups(id, meta["custody_group_count"].number());
+    return std::ranges::equal(groups, expected, {}, {}, &Y::number);
 }

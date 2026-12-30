@@ -2,9 +2,22 @@
 #include <algorithm>
 #include <ckzg.h>
 #include <cstdio>
+#include <openssl/sha.h>
 #include <stdexcept>
 
 namespace n42::cl {
+std::set<size_t> custody_groups(Hash id, size_t count) {
+    if (count > custody_group_count) throw std::invalid_argument("custody group count");
+    std::set<size_t> groups;
+    while (groups.size() < count) {
+        Hash digest;
+        SHA256(id.data(), id.size(), digest.data());
+        groups.insert(digest[0] % custody_group_count);
+        for (auto& byte : id) if (++byte) break;
+    }
+    return groups;
+}
+
 static Hash hash(const Value& v) {
     Hash h;
     std::ranges::copy(v.bytes, h.begin());
