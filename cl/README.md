@@ -43,13 +43,15 @@ runner compares separate source, target, head and inactivity deltas, including
 genesis cases where the epoch transition itself skips balance changes.
 
 The chain runners advance empty slots, verify signed blocks and compare state
-roots and final states. They assume a valid execution engine response. They
-cover each fork separately and do not test the fork boundary or a live engine.
+roots and final states. They assume a valid execution engine response.
+The transition runner replays 122 cases across fork boundaries, checking
+the final state or the expected rejection of the last block.
 
 ```sh
 build/cl/cl_test /path/to/tests sanity
 build/cl/cl_test /path/to/tests finality
 build/cl/cl_test /path/to/tests random
+build/cl/cl_test /path/to/tests transition
 ```
 
 Run `build/cl/cl_test /path/to/tests envelopes` to check the envelope step in

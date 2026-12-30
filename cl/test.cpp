@@ -194,7 +194,26 @@ static bool fork_upgrade(const Schema& types, const fs::path& dir) {
     // Electra has the Fulu fields up to, but excluding, proposer_lookahead.
     if (!post.progressive) previous.at("BeaconState").fields.pop_back();
     auto state = decode(previous.at("BeaconState"), unpack(dir / "pre.ssz_snappy"));
-    upgrade(types, state);
+    if (dir.parent_path().parent_path().filename() == "fork") upgrade(types, state);
+    else {
+        auto meta = read(dir / "meta.yaml");
+        auto count = std::stoull(meta.substr(meta.find("blocks_count:") + 13));
+        auto fork = std::stoull(meta.substr(meta.find("fork_epoch:") + 11)) * types.at("ProposerLookahead").limit / 2;
+        auto pos = meta.find("fork_block:");
+        auto first = pos == std::string::npos ? 0 : std::stoull(meta.substr(pos + 11)) + 1;
+        Votes votes;
+        for (size_t i = 0; i < count; ++i) {
+            auto& current = i < first ? previous : types;
+            auto block = decode(current.at("SignedBeaconBlock"), unpack(dir / ("blocks_" + std::to_string(i) + ".ssz_snappy")));
+            if ((get(block.children[0].children[0]) < fork) != (i < first)) return false;
+            if (i == first) {
+                if (get(state.children[2]) > fork || !advance_slots(previous, state, fork - get(state.children[2]))) return false;
+                upgrade(types, state);
+            }
+            if (!apply_block(current, state, block, [](const Value&) { return true; }, votes, i == first))
+                return i + 1 == count && !fs::exists(dir / "post.ssz_snappy");
+        }
+    }
     return encode(post, state) == unpack(dir / "post.ssz_snappy");
 }
 
@@ -205,13 +224,13 @@ int main(int argc, char** argv) {
         {"ssz_static", {7380, 9065, 300, 451}}, {"epoch_processing", {158, 176, 143, 158}},
         {"operations", {373, 460, 337, 419}}, {"rewards", {46, 46, 46, 46}},
         {"sanity", {103, 105, 91, 90}}, {"finality", {5, 5, 5, 5}},
-        {"fork", {20, 47, 18, 45}}, {"merkle_proof", {4, 0, 4, 0}},
+        {"transition", {31, 37, 25, 29}}, {"fork", {20, 47, 18, 45}}, {"merkle_proof", {4, 0, 4, 0}},
         {"fork_choice", {74, 98, 43, 60}}, {"random", {16, 16, 16, 16}}, {"envelopes", {0, 15, 0, 15}}};
     if (!counts.contains(runner)) return 1;
     bool envelopes = runner == "envelopes";
     auto file = runner == "merkle_proof" ? "object.ssz_snappy" :
                 envelopes || runner == "fork_choice" ? "steps.yaml" : runner == "ssz_static" ? "serialized.ssz_snappy" : "pre.ssz_snappy";
-    auto run = runner == "fork" ? fork_upgrade : runner == "merkle_proof" ? merkle_proof :
+    auto run = runner == "fork" || runner == "transition" ? fork_upgrade : runner == "merkle_proof" ? merkle_proof :
                runner == "fork_choice" ? choice : envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
     int i = 0;
     bool ok = true;

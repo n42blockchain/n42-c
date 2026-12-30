@@ -203,6 +203,7 @@ struct Epoch {
         size_t i = 0;
         for (; i < queue.size() && i < 16; ++i) {
             auto& d = queue[i].children;
+            if (s.size() == 37 && get(d[4]) && get(s[10]) < get(s[28])) break;
             if (get(d[4]) > finalized * slots) break;
             auto it = by_key(validators, d[0]);
             auto amount = get(d[2]);
@@ -279,7 +280,7 @@ struct Epoch {
         put(s[14], get(s[14], now % length) + get(v[2]), now % length);
         auto reward = get(v[2]) / 4096;
         put(s[12], sub(get(s[12], i), reward), i);
-        auto proposer = get(s[37], get(s[2]) % slots);
+        auto proposer = proposer_index();
         put(s[12], get(s[12], proposer) + reward, proposer);
         if (gloas) for (auto& p : s[41].children) if (get(p.children[2]) == i) {
             auto& type = types.at("BuilderPendingPayment");
@@ -314,6 +315,14 @@ struct Epoch {
             if (get(validators[index].children[2]) * 65535 >= 2048 * eth * threshold) result.push_back(index);
         }
         return result;
+    }
+
+    uint64_t proposer_index() const {
+        if (s.size() > 37) return get(s[37], get(s[2]) % slots);
+        Indices indices;
+        for (size_t i = 0; i < validators.size(); ++i)
+            if (active(validators[i].children, now)) indices.push_back(i);
+        return select(indices, indexed_hash(seed(now, 0), get(s[2])), 1, true).front();
     }
 
     void committees(bool sync, bool ptc, uint64_t ahead = 2) {
@@ -730,7 +739,7 @@ bool process_sync_aggregate(const Schema& types, Value& state, const Value& aggr
     if (voters.empty() ? !infinity(signature) : !e.verify_indices(voters, message, signature)) return false;
     auto total = e.balance(e.now);
     auto reward = e.base_reward(total) * (total / eth) * 2 / 64 / e.slots / keys.size();
-    auto proposer = get(s[37], get(s[2]) % e.slots);
+    auto proposer = e.proposer_index();
     for (size_t i = 0; i < keys.size(); ++i) {
         auto id = committee[i]; auto amount = get(s[12], id);
         if (bit(bits, i)) {
@@ -910,7 +919,7 @@ bool process_attestation(const Schema& types, Value& state, const Value& att, ui
         }
         previous |= flags;
     }
-    auto proposer = get(s[37], get(s[2]) % e.slots);
+    auto proposer = e.proposer_index();
     put(s[12], get(s[12], proposer) + reward / 448, proposer);
     return true;
 }
@@ -924,6 +933,10 @@ std::array<Value, 4> reward_deltas(const Schema& types, Value& state) {
         put(result[j].children[1], penalty, i);
     });
     return result;
+}
+
+uint64_t proposer_index(const Schema& types, Value& state) {
+    return Epoch{types, state.children}.proposer_index();
 }
 
 bool advance_slots(const Schema& types, Value& state, uint64_t count) {
@@ -948,6 +961,7 @@ bool advance_slots(const Schema& types, Value& state, uint64_t count) {
                  "effective_balance_updates", "slashings_reset", "randao_mixes_reset",
                  "historical_summaries_update", "participation_flag_updates", "sync_committee_updates",
                  "proposer_lookahead", "ptc_window"}) {
+                if (s.size() == 37 && step == "proposer_lookahead") continue;
                 if (!type.progressive && (step == "builder_pending_payments" || step == "ptc_window")) continue;
                 if (!process_epoch_step(types, state, step)) return false;
             }
@@ -957,11 +971,11 @@ bool advance_slots(const Schema& types, Value& state, uint64_t count) {
     return true;
 }
 
-bool apply_block(const Schema& types, Value& state, const Value& signed_block, const Engine& engine, Votes& store) {
+bool apply_block(const Schema& types, Value& state, const Value& signed_block, const Engine& engine, Votes& store, bool upgraded) {
     auto& block = signed_block.children[0];
     auto& b = block.children;
     auto slot = get(b[0]), proposer = get(b[1]), current = get(state.children[2]);
-    if (slot <= current || !advance_slots(types, state, slot - current)) return false;
+    if (slot < current || (slot == current && !upgraded) || !advance_slots(types, state, slot - current)) return false;
     Epoch e{types, state.children};
     if (proposer >= e.validators.size()) return false;
     auto& key = e.validators[proposer].children[0].bytes;

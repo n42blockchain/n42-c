@@ -36,7 +36,7 @@ struct Votes {
     void record(size_t id, Message vote, size_t period);
     void accept(const Votes& block, size_t period);
 };
-bool apply_block(const Schema&, Value&, const Value&, const Engine&, Votes&);
+bool apply_block(const Schema&, Value&, const Value&, const Engine&, Votes&, bool upgraded = false);
 bool verify_envelope(const Schema&, Value&, const Value&, const Engine&);
 void upgrade(const Schema&, Value&);
 }

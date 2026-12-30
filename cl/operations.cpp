@@ -14,6 +14,8 @@ enum { slot = 2, latest_header = 4, validators = 11, pending_deposits = 34, prop
 bool process_deposit_request(const Schema& types, Value& state, Value request) {
     auto& pending = state.children[pending_deposits].children;
     if (pending.size() >= types.at("PendingDeposits").limit) return false;
+    if (state.children.size() == proposer_lookahead && load_little_u64(state.children[28].bytes.data()) == UINT64_MAX)
+        state.children[28] = request.children.back();
     request.children.back() = state.children[slot]; // Replace request index with deposit slot.
     pending.push_back(std::move(request));
     return true;
@@ -25,9 +27,8 @@ bool process_block_header(const Schema& types, Value& state, const Value& block)
     auto& header = s[latest_header];
     auto current = load_little_u64(s[slot].bytes.data());
     auto proposer = load_little_u64(b[1].bytes.data());
-    auto& lookahead = s[proposer_lookahead].bytes; // Two epochs of packed indices.
     if (b[0].bytes != s[slot].bytes || current <= load_little_u64(header.children[0].bytes.data()) ||
-        proposer != load_little_u64(lookahead.data() + 8 * (current % (lookahead.size() / 16))) ||
+        proposer != proposer_index(types, state) ||
         proposer >= s[validators].children.size() || s[validators].children[proposer].children[3].bytes[0] ||
         !std::ranges::equal(b[2].bytes, root(types.at("BeaconBlockHeader"), header))) return false;
     auto body = root(types.at("BeaconBlockBody"), b[4]);
