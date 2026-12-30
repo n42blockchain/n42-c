@@ -2622,7 +2622,10 @@ int main(int argc, char** argv) {
                     CHECK(!reopen().enter_commit(2, decision, conflict));
                     CHECK(reopen().reserve_timeout(2).value().high_qc == (commit ? decision : qc));
                     CHECK(other_script.send_all(frame(2, 0, publication(topic, left_timeout))));
+                    // Connections that come again and again must not throw away the shares that have been collected.
+                    partial.front().get().interrupted = [] { return true; };
                     auto rotation = reopen().timeout_peers(partial, id + 4, 2, sign);
+                    CHECK(std::exchange(partial.front().get().interrupted, {}));
                     CHECK(rotation && rotation->view == 10 && rotation->tc.size() > 114 && rotation->tc[114] == 0x0b);
                     CHECK(reopen().enter_commit(10, decision, block) == 10);
                     CHECK(reopen().recover().value().block == h.hash);

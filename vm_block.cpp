@@ -631,6 +631,13 @@ static bool publishing(PeerSocket& peer) {
     return !peer.disconnected && peer.can_publish();
 }
 
+// A new connection has to wait for the end of this scope.
+struct Uninterrupted {
+    PeerSocket& peer;
+    std::function<bool()> kept = std::exchange(peer.interrupted, {});
+    ~Uninterrupted() { peer.interrupted = std::move(kept); }
+};
+
 static ptrdiff_t connected(std::span<const std::reference_wrapper<PeerSocket>> peers) {
     return std::ranges::count_if(peers, [](PeerSocket& peer) { return !peer.disconnected; });
 }
@@ -662,6 +669,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         !std::ranges::any_of(peers, publishing)) return {};
     auto reserved = reserve_timeout(current);
     if (!reserved) return {};
+    const Uninterrupted whole{peers.front()}; // The others don't send again the Timeouts that are collected here.
     Data start(52);
     start[8] = 32;
     auto high = reserved->high_qc.empty() ? start : reserved->high_qc;
@@ -1454,6 +1462,7 @@ static bool wait_until_slot(std::chrono::sys_time<std::chrono::milliseconds> bou
     auto& timer = peers.front().get();
     const auto deadline = timer.deadline;
     auto links = connected(peers);
+    const Uninterrupted whole{timer}; // The proposal at hand would be lost with the wait.
     while (system_clock::now() < boundary) {
         auto left = ceil<steady_clock::duration>(boundary - system_clock::now());
         auto now = steady_clock::now();

@@ -136,6 +136,7 @@ public:
     // Runs while no message waits and a peer has transactions left, until it returns false. Set on the first socket.
     std::function<bool()> background;
     std::function<void()> local_transactions;
+    std::function<bool()> interrupted; // Asked ten times a second. Ends a wait for messages without one.
     bool has_transactions() const { return !tx_in.empty() || !tx_left.empty(); }
     // Encode once for all subscribed peers with room in their queues.
     static void publish_transactions(std::span<const std::reference_wrapper<PeerSocket>> peers,

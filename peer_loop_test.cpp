@@ -383,6 +383,18 @@ static int lost_route() {
 }
 
 // The idle loop sends a local batch on its topic. The queue is bounded and closed without a subscription.
+// A caller that has something else to do, such as a new connection to take in, needn't wait for a message or the deadline.
+static int interruption() {
+    Link link;
+    int asked = 0;
+    link.node->interrupted = [&] { return ++asked == 3; };
+    const auto start = steady_clock::now();
+    link.node->deadline = start + 5s;
+    CHECK(!link.node->next_publication(genesis) && asked == 3);
+    CHECK(!link.node->expired && !link.node->disconnected && steady_clock::now() - start < 3s);
+    return 0;
+}
+
 static int publication_order() {
     Link link(true);
     auto& node = *link.node;
@@ -757,7 +769,7 @@ int main() {
     }
     CHECK(BlockSpace::take(BlockSpace::limit));
     std::vector<std::future<int>> all;
-    for (auto* one : {publication_order, late_answer, statuses, slow_answers, slow_frame, split_frame, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {publication_order, interruption, late_answer, statuses, slow_answers, slow_frame, split_frame, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;
