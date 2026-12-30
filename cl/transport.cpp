@@ -154,11 +154,16 @@ void n42::cl::dial(std::string_view addr, const Choice& store) {
         result.on_inbound = inbound;
         return result;
     };
-    auto request = [&](uint32_t id, std::string_view protocol, Bytes body, size_t size) {
-        auto rpc = stream(id);
+    uint32_t next = 3;
+    auto open = [&](std::string_view protocol, Bytes body) {
+        auto rpc = stream(next);
+        next += 2;
         if (!rpc.negotiate(protocol) || !rpc.write(body.empty() ? Data{} : PeerStream::rpc_frame(body), true))
             throw std::runtime_error("request failed: " + std::string(protocol));
-        if (!size) return Data{};
+        return rpc;
+    };
+    auto request = [&](std::string_view protocol, Bytes body, size_t size) {
+        auto rpc = open(protocol, body);
         unsigned char code;
         if (!rpc.read({&code, 1}) || code) throw std::runtime_error("request refused: " + std::string(protocol));
         auto result = rpc.rpc_chunk(size);
@@ -168,14 +173,61 @@ void n42::cl::dial(std::string_view addr, const Choice& store) {
     if (!peer.noise(pin, identity)) throw std::runtime_error("Noise handshake failed");
     if (!n42::PeerStream(peer).negotiate("/yamux/1.0.0")) throw std::runtime_error("yamux negotiation failed");
     if (!stream(1).identify()) throw std::runtime_error("peer identification failed");
-    auto remote = request(3, status, local, 92);
+    auto remote = request(status, local, 92);
     check(remote);
     std::cout << "remote head=" << load_little_u64(remote.data() + 76)
               << " finalized=" << load_little_u64(remote.data() + 36) << '\n';
-    auto pong = request(5, ping, Data(8), 8);
-    auto meta = request(7, metadata, {}, 25);
+    auto pong = request(ping, Data(8), 8);
+    auto meta = request(metadata, {}, 25);
     auto custody = load_little_u64(meta.data() + 17);
     if (custody < 4 || custody > custody_group_count || (meta[16] & 0xf0)) throw std::runtime_error("invalid metadata");
     std::cout << "pong=" << load_little_u64(pong.data()) << " custody=" << custody << '\n';
-    request(9, goodbye, Data{1,0,0,0,0,0,0,0}, 0);
+    auto at = store.blocks.at(store.anchor).slot;
+    auto head = load_little_u64(remote.data() + 76);
+    if (head < at) throw std::runtime_error("peer behind checkpoint");
+    auto start = head == at ? at : std::max(at + 1, load_little_u64(remote.data() + 84));
+    auto count = std::min<uint64_t>(128, head - start + 1);
+    Data range(24);
+    store_little_u64(range.data(), start);
+    store_little_u64(range.data() + 8, count);
+    range[16] = 1;
+    auto blocks = open("/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy", range);
+    auto id = store.anchor;
+    std::array<unsigned char, 4> context;
+    auto chunk = [&](PeerStream& rpc) {
+        if (rpc.finished()) return Data{};
+        unsigned char code;
+        if (!rpc.read({&code, 1}) || code || !rpc.read(context)) throw std::runtime_error("invalid response code or context");
+        auto data = rpc.rpc_chunk(10 << 20);
+        if (data.empty()) throw std::runtime_error("invalid SSZ-Snappy chunk");
+        return data;
+    };
+    size_t received = 0;
+    while (!blocks.finished()) {
+        if (++received > count) throw std::runtime_error("extra block");
+        auto signed_block = decode(store.types.at("SignedBeaconBlock"), chunk(blocks));
+        const auto& block = signed_block.children[0];
+        auto slot = get(block.children[0]);
+        if (slot < start || slot - start >= count || context != store.fork_digest(slot / store.slots) ||
+            (head > store.slot() && (slot <= at || !std::ranges::equal(block.children[2].bytes, id))))
+            throw std::runtime_error("inconsistent block range");
+        at = slot;
+        id = root(store.types.at("BeaconBlock"), block);
+    }
+    if (!received || (start == store.slot() && id != store.anchor) ||
+        (head == at && !std::ranges::equal(Bytes(remote).subspan(44, 32), id)))
+        throw std::runtime_error("missing or conflicting block");
+    auto fetch = [&](std::string_view protocol, Bytes body) {
+        auto rpc = open(protocol, body);
+        auto result = chunk(rpc);
+        if (!rpc.finished() || (!result.empty() && context != store.fork_digest(at / store.slots)))
+            throw std::runtime_error("extra response or wrong fork context");
+        return result;
+    };
+    auto by_root = fetch("/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy", id);
+    auto signed_block = decode(store.types.at("SignedBeaconBlock"), by_root);
+    if (root(store.types.at("BeaconBlock"), signed_block.children[0]) != id)
+        throw std::runtime_error("wrong block root");
+    std::cout << "blocks verified by range and root count=" << received << " last=" << at << '\n';
+    open(goodbye, Data{1,0,0,0,0,0,0,0});
 }
