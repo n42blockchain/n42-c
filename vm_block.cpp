@@ -320,6 +320,8 @@ void ProfileVoter::vote_unexecuted(unsigned threads, bool frames) {
         throw std::invalid_argument("votes without execution are for load tests on chain 1220 only");
     share_executions(threads, frames);
     unexecuted = true;
+    const auto* enabled = std::getenv("N42_EARLY_BODY");
+    early_body = enabled && std::string_view(enabled) == "1";
 }
 
 void ProfileVoter::vote_header(unsigned threads, bool frames) {
@@ -2036,7 +2038,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             }
             return ConsensusResult{*next, {}, 0, false, learn ? 0 : view};
         }
-        if (!sign) return {};
+        if (!sign || !body_ready(view)) return {};
         auto voter = local;
         auto check = round_check.lock();
         if (check && check->import && check->matches(view, requested, block)) {
@@ -2777,6 +2779,14 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
         !live_time_ok(h.time, now)) return {};
     auto voter = local;
     Certificate lock{};
+    if (early_body && !header_vote && signature && view > writing_view) {
+        const auto message = vote_message(VotePhase::proposal, local.chain_id, local.genesis, view, h.hash);
+        if (!verify_bls_signature(keys[*leader(keys.size(), tenure, view)], message, *signature)) return {};
+        writing_body = std::async(std::launch::async, [voter](Data bytes) {
+            return voter.sync_body(bytes);
+        }, Data(block.begin(), block.end()));
+        writing_view = view;
+    }
     auto check = signature ? nullptr : round_check.lock();
     if (check) check->pin(voter);
     vote_failure = "proposal replay failed";
@@ -2789,7 +2799,7 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
 
 std::optional<Data> ProfileVoter::reserve_commit(uint64_t current, Bytes prepare, Bytes block) const {
     auto voter = local;
-    if (block.empty() || !replay(voter, block)) return {};
+    if (block.empty() || !body_ready(current) || !replay(voter, block)) return {};
     return voter.reserve_commit(current, prepare, block, keys);
 }
 

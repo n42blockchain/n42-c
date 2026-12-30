@@ -1057,6 +1057,26 @@ int main(int, char** argv) {
             // The child carries the roots, gas and bloom of the payment block.
             const auto prepare = certificate(VotePhase::prepare, id, 1);
             const auto commit = certificate(VotePhase::commit, id, 1);
+            CHECK(!setenv("N42_EARLY_BODY", "1", 1));
+            for (bool fail : {false, true}) {
+                RoundOne node{root / (fail ? "write-failed" : "body-refused"), chain, zero.hash, own};
+                CHECK(fs::create_directory(node.directory) && node.initialize({}));
+                ProfileVoter voter(node, genesis);
+                voter.vote_unexecuted(2, true);
+                const auto file = node.directory / ("body-" + hex(keccak(*expected)).substr(2));
+                if (fail) {
+                    CHECK(fs::create_directory(file));
+                    CHECK(voter.reserve(*expected, 1, 1, {}, proposal(*expected, 1), zero.time + 8));
+                    CHECK(!voter.reserve_commit(1, prepare, *expected));
+                    CHECK(fs::remove(file) && !voter.reserve_commit(1, prepare, *expected));
+                } else {
+                    CHECK(!voter.reserve(changed, 1, 1, {}, proposal(changed, 1), zero.time + 8));
+                    CHECK(voter.reserve(*expected, 2, 2, {}, proposal(*expected, 2), zero.time + 8));
+                    for (int i = 0; i < 2000 && !fs::exists(file); ++i) usleep(1000);
+                    CHECK(fs::exists(file) && voter.reserve_commit(2, certificate(VotePhase::prepare, id, 2), *expected));
+                }
+            }
+            CHECK(!unsetenv("N42_EARLY_BODY"));
             auto bad_seal = *expected;
             auto sealed = block_header(bad_seal).value();
             auto sig = std::ranges::search(bad_seal, Bytes(sealed.extra).last(96));

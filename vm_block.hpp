@@ -81,7 +81,10 @@ class ProfileVoter {
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct Executions;
     std::shared_ptr<Executions> executions; // Empty unless share_executions was called.
-    bool unexecuted{}, header_vote{};
+    bool unexecuted{}, header_vote{}, early_body{};
+    mutable uint64_t writing_view{};
+    mutable std::shared_future<bool> writing_body;
+    bool body_ready(uint64_t view) const { return view != writing_view || !writing_body.valid() || writing_body.get(); }
     unsigned frame_threads{};
     std::shared_ptr<Feed> feed;
     struct RoundCheck;
