@@ -788,37 +788,73 @@ int main(int argc, char** argv) {
                     append(tc, high);
                     return tc;
                 };
+                // The next block may lawfully name no CommitQC.
+                Data bare;
+                {
+                    Bytes whole_child = child;
+                    auto rest = take(whole_child, true).value();
+                    auto header = take(rest, true).value();
+                    Data fields;
+                    for (int at = 0; !header.empty(); ++at) {
+                        const auto whole = header;
+                        const bool nested = header.front() >= 0xc0;
+                        auto item = take(header, nested).value();
+                        if (at == 12) {
+                            Data extra(item.begin(), item.begin() + 12);
+                            append(extra, item.last(96));
+                            append(fields, rlp(extra));
+                        } else append(fields, whole.first(whole.size() - header.size()));
+                    }
+                    auto plain = list(fields);
+                    append(plain, rest);
+                    bare = list(plain);
+                }
+                const auto silent = block_header(bare);
+                CHECK(silent && !silent->qc && silent->parent == h.hash);
+                auto silent_qc = quorum(vote_message(VotePhase::prepare, vm.chain_id, genesis, 40, silent->hash), silent->hash);
+                silent_qc[0] = 40;
+                struct Answer { unsigned char kind; Data proof, next; };
+                const Answer own{3, timeout(qc), {}}, above{1, prepared, child}, none{1, silent_qc, bare};
                 unsigned missed = 0, number = 0;
-                for (auto [kind, answer] : {std::pair{1, prepared}, std::pair{3, timeout(prepared)}, std::pair{3, timeout(decision)}, std::pair{3, timeout(qc)}}) {
-                    // A TC over the PrepareQC of the missing block itself. The member can't decide it, but it can join the
-                    // views, take that lock and learn the decision there.
-                    const bool joins = answer == timeout(qc);
+                // Whether the member then has the block. If not, it has to join the views with what it has.
+                for (const auto& [answers, has] : {std::pair{std::vector{above}, true}, {{Answer{3, timeout(prepared), child}}, true},
+                         {{Answer{3, timeout(decision), {}}}, true}, {{own}, false}, {{own, above}, true}, {{none}, false}}) {
                     auto behind = local;
-                    behind.directory = dir / ("behind-" + std::to_string(number++));
+                    behind.directory = dir / ("behind-" + std::to_string(number));
                     CHECK(fs::create_directory(behind.directory));
                     for (auto name : {"round1", "decision-2", "confirmed.chk"})
                         CHECK(fs::copy_file(name == std::string_view("confirmed.chk") ? joining.directory / name : dir / name,
                                             behind.directory / name));
-                    int ends[2];
-                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+                    std::vector<int> ends;
                     {
-                        PeerSocket client(ends[0], genesis), server(ends[1]);
-                        CHECK(range_reply(server, 7, block, answer, kind));
-                        Data body{0};
-                        append(body, Bytes(genesis).first(4));
-                        chunk(body, child);
-                        CHECK(server.send_all(frame(11, 2, hello)) &&
-                              server.send_all(frame(11, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
-                              server.send_all(frame(11, 4, body)));
+                        std::deque<PeerSocket> clients;
+                        std::vector<ProfileVoter::Source> sources;
+                        unsigned char at = 5;
+                        for (const auto& answer : answers) {
+                            int pair[2];
+                            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+                            ends.insert(ends.end(), {pair[0], pair[1]});
+                            sources.push_back({&clients.emplace_back(pair[0], genesis), h.number});
+                            PeerSocket server(pair[1]);
+                            CHECK(range_reply(server, at += 2, block, answer.proof, answer.kind));
+                            at += 2;
+                            if (answer.next.empty()) continue;
+                            Data body{0};
+                            append(body, Bytes(genesis).first(4));
+                            chunk(body, answer.next);
+                            at += 2;
+                            CHECK(server.send_all(frame(at, 2, hello)) &&
+                                  server.send_all(frame(at, 0, line("/rpc/block_by_hash/1/ssz_snappy"))) &&
+                                  server.send_all(frame(at, 4, body)));
+                        }
                         id = 5;
-                        const bool caught = ProfileVoter(behind, g).catch_up(client, id, h.number);
-                        auto at = ProfileVoter(behind, g).recover();
-                        std::cerr << "one block behind, answer kind=" << kind << " caught up=" << caught
+                        const bool caught = ProfileVoter(behind, g).catch_up(sources, id);
+                        auto tip = ProfileVoter(behind, g).recover();
+                        std::cerr << "one block behind, case " << number++ << " caught up=" << caught
                                   << " height=" << behind.height().value_or(0) << " of " << h.number << '\n';
-                        if (!caught || !at || (at->block == h.hash) == joins) ++missed;
+                        if (!caught || !tip || (tip->block == h.hash) != has) ++missed;
                     }
-                    close(ends[0]);
-                    close(ends[1]);
+                    for (int end : ends) close(end);
                 }
                 CHECK(!missed);
                 secret = secrets[proposer];

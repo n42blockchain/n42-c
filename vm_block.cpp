@@ -2215,17 +2215,22 @@ bool ProfileVoter::decide(Bytes commit) const {
 
 bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
     std::ranges::sort(sources, std::greater{}, &Source::height);
+    const auto height_before = local.height();
+    bool ahead = false;
     for (auto [peer, height] : sources) {
         bool failed = false;
-        if (catch_up(*peer, stream, height, &failed)) return true;
+        if (catch_up(*peer, stream, height, &failed, &ahead)) return true;
         // It said that it is ahead, but did not deliver. The bearers of the certificates are not to pay for that.
         if (failed && behind_) peer->drop("catch-up");
-        if (void_views && void_views->wrong) break;
+        if (void_views && void_views->wrong) return false;
     }
-    return false;
+    // Nobody could prove the decision of the next block, but the chain is certified above it. The others may wait for this
+    // member, so it joins the views. There it takes a lock under the rules of every message, and a later block can bring
+    // the CommitQC.
+    return ahead && local.height() == height_before;
 }
 
-bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed) const {
+bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed, bool* ahead) const {
     auto height = local.height();
     if (!height) return false;
     if (*height >= head) return true;
@@ -2274,13 +2279,11 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     VotePhase phase;
     auto cert = verify_high(proof, phase);
     auto last = block_header(blocks.back());
-    // With a PrepareQC of the missing block itself nobody can prove its decision now. The member joins the views, where
-    // it takes this lock under the rules of every timeout, and a later block brings the CommitQC.
-    if (cert && phase == VotePhase::prepare && last && cert->block == last->hash && count == 1) return true;
+    if (ahead && cert && cert->view > tip->view) *ahead = true;
     if (cert && phase == VotePhase::prepare) {
         // Peers that can't go on without this member have no newer decision. The block that they
         // prepared carries the CommitQC of its parent. It is read for that only, and not kept.
-        auto child = peer.proposal_block(stream += 2, cert->block);
+        auto child = last && cert->block != last->hash ? peer.proposal_block(stream += 2, cert->block) : Data{};
         cert.reset();
         if (auto next = block_header(child); next && last && next->parent == last->hash) {
             blocks.push_back(std::move(child));
