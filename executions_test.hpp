@@ -169,4 +169,18 @@
         CHECK(grown && back && log.str().find("Dropped the unsaved receipts of height " + std::to_string(height + 3)) != std::string::npos);
         for (int i = 2; i <= 67; ++i) CHECK(fs::exists(receipts(height + i)) == (i > 3));
     }
+    {
+        // After a restart from a saved state the tree of the index keeps nothing for a snapshot, which it never makes.
+        ProfileVoter restart(seats[0], chain);
+        auto& restored = restart.enable_rpc({}, [] {});
+        CHECK(until([&] { return restored.ready.load(); }) && !restart.index_hashes());
+        bool grown = true;
+        for (int i = 0; i < 100; ++i) {
+            const auto body = restart.build_empty_block(at, high, now(), sign).value();
+            high = cert(VotePhase::commit, block_header(body)->hash);
+            grown = restart.enter_commit(at, high, body) == at + 1u && grown;
+            ++at;
+        }
+        CHECK(grown && restored.newest == seats[0].height().value() && !restart.index_hashes());
+    }
 }

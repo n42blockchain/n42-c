@@ -73,6 +73,9 @@ public:
     codec::Hash root() const;
     size_t slots() const { return next; }
     size_t live() const { return active.size(); }
+    // The hashes kept for snapshot(). They grow with each write until one is made, so a tree without snapshots drops them.
+    size_t hashes() const { return proof ? proof->size() : 0; }
+    void drop_hashes() { proof.reset(); }
 
 private:
     std::optional<Total> written;

@@ -372,12 +372,15 @@ Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> sto
         queries->height = cached->height - 1;
         queries->vm.accounts = cached->accounts;
         queries->vm.state = cached->tree;
+        queries->vm.state.drop_hashes();
         queries->worker = std::jthread([q = queries.get(), voter = local, zero = std::move(zero)](std::stop_token stop) mutable {
             on_deep_stack([&] { q->rebuild(voter, std::move(zero), stop); });
         });
     } else if (!queries->rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
     return queries->rpc;
 }
+
+size_t ProfileVoter::index_hashes() const { return queries ? queries->vm.state.hashes() : 0; }
 
 bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!confirmed.height) return false;
