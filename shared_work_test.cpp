@@ -541,6 +541,7 @@ int main(int, char** argv) {
             CHECK(fs::create_directory(seat.directory) && seat.initialize({}));
             ProfileVoter late(seat, genesis);
             late.vote_unexecuted(2);
+            if (fault < 2) late.range_limit = 1; // The peers wait until blocks are saved.
             const auto number = block_header(block)->number;
             CHECK(number >= 4);
             std::atomic<unsigned> asked{}, faults{};

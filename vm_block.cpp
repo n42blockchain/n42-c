@@ -2901,30 +2901,18 @@ bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
             frames.inbox->newest_first = true;
             ahead.emplace(sources.back().peer);
         }
-    auto height = [&] {
-        std::lock_guard guard(*answering);
-        return local.height();
-    };
     // A seat that executes nothing waits for the bodies most of the time. Ask up to four peers that are equally far.
     if (unexecuted) {
         std::vector<Source> able(sources.begin(), sources.end() - bool(ahead));
-        bool moved = false;
-        for (auto before = height(); before;) {
+        for (auto before = height_beside(); before;) {
             size_t n = 0;
             while (n < able.size() && n < 4 && able[n].height + 8 >= able[0].height) ++n;
             if (n < 2 || able[n - 1].height < *before + 2) break;
-            auto blocks = fetch(std::span(able).first(n), stream, *before);
-            // Ask others for what a peer did not bring.
-            if (std::erase_if(able, [](const Source& source) { return !source.height; }) && blocks.size() < 2) continue;
-            if (blocks.size() < 2) break;
-            catch_up(*sources[0].peer, stream, sources[0].height, nullptr, &blocks);
-            const auto after = height();
-            if (after <= before) break; // One of them sent a wrong block. Ask them one by one below.
-            before = after;
-            moved = true;
+            // The peers have moved on as well and prove a newer block now. Their heights are asked before the rest.
+            if (catch_up_beside(std::span(able).first(n), stream, *before)) return true;
+            // Ask others for what a peer did not bring. After a wrong block they are asked one by one below.
+            if (!std::erase_if(able, [](const Source& source) { return !source.height; })) break;
         }
-        // The peers have moved on as well and prove a newer block now. Their heights are asked before the rest.
-        if (moved) return true;
     }
     for (auto [peer, head] : sources) {
         if (peer == sources.back().peer) ahead.reset();
@@ -2937,35 +2925,88 @@ bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
     return false;
 }
 
-// Each peer brings the next block that nobody has been asked for. Up to the first one that did not come. Their number
-// is bounded by memory: `range_limit`, and one more block for each peer.
-std::vector<Data> ProfileVoter::fetch(std::span<Source> sources, uint32_t& stream, uint64_t height) const {
-    std::vector<Data> blocks(std::min<uint64_t>({sources.back().height - height, 256, (UINT32_MAX - stream) / 2}));
-    std::atomic_size_t next{}, bytes{};
-    std::atomic_bool failed{};
-    std::vector<std::future<void>> tasks;
-    for (auto& source : sources) tasks.push_back(std::async(std::launch::async, [&, first = stream + 2] {
-        while (!failed && bytes < range_limit) {
-            const auto i = next++;
-            if (i >= blocks.size()) return;
-            PeerStream range(*source.peer, first + 2 * i);
+std::optional<uint64_t> ProfileVoter::height_beside() const {
+    std::lock_guard guard(*answering);
+    return local.height();
+}
+
+// Each peer brings the next block that nobody has been asked for, while this thread checks and saves those before, in order
+// of height. True if it saved any. All that is fetched and not saved yet is bounded by twice `range_limit`.
+bool ProfileVoter::catch_up_beside(std::span<Source> sources, uint32_t& stream, uint64_t saved) const {
+    const auto target = sources.back().height, before = saved;
+    auto next = saved;
+    size_t largest = 0, running = sources.size();
+    bool stop = false;
+    std::map<uint64_t, Data> ready;
+    std::vector<uint64_t> missed; // Heights that a peer did not bring.
+    std::mutex lock;
+    std::condition_variable changed;
+    auto work = [&](Source& source) {
+        std::unique_lock guard(lock);
+        for (;;) {
+            changed.wait(guard, [&] {
+                const auto room = std::max<uint64_t>(sources.size() + 1, 2 * range_limit / (largest ? largest : 64 << 20));
+                return stop || !missed.empty() || next >= target || next < saved + room;
+            });
+            if (stop || (missed.empty() && next >= target) || stream > UINT32_MAX - 4) break;
+            const auto height = missed.empty() ? ++next : missed.back();
+            if (!missed.empty()) missed.pop_back();
+            const auto id = stream += 2;
+            guard.unlock();
             Data block;
-            if (range.request_range(height + i + 1, 1, std::chrono::steady_clock::now() + std::chrono::seconds(10)))
-                block = range.read_body(local.genesis);
-            if (block.empty() || !range.finished()) {
-                if (range.was_silent()) range.abandon();
-                failed = true;
+            try {
+                PeerStream range(*source.peer, id);
+                if (range.request_range(height, 1, std::chrono::steady_clock::now() + std::chrono::seconds(10)))
+                    block = range.read_body(local.genesis);
+                if (block.empty() || !range.finished()) {
+                    if (range.was_silent()) range.abandon();
+                    block.clear();
+                }
+            } catch (const std::exception&) { block.clear(); } // No memory for it.
+            guard.lock();
+            if (block.empty()) {
+                missed.push_back(height);
                 source.height = 0;
-                return;
+                break;
             }
-            bytes += block.size();
-            blocks[i] = std::move(block);
+            largest = std::max(largest, block.size());
+            ready.emplace(height, std::move(block));
+            changed.notify_all();
         }
-    }));
+        --running;
+        changed.notify_all();
+    };
+    std::vector<std::future<void>> tasks;
+    struct Stop {
+        std::function<void()> end;
+        ~Stop() { end(); }
+    } end{[&] {
+        std::lock_guard guard(lock);
+        stop = true;
+        changed.notify_all();
+    }};
+    std::vector<Data> blocks; // The last one is certified by its child and stays for the next round.
+    for (auto& source : sources) tasks.push_back(std::async(std::launch::async, work, std::ref(source)));
+    for (;;) {
+        {
+            std::unique_lock guard(lock);
+            changed.wait(guard, [&] {
+                return !running || (ready.contains(saved + blocks.size() + 1) && (!blocks.empty() || ready.contains(saved + 2)));
+            });
+            while (auto item = ready.extract(saved + blocks.size() + 1)) blocks.push_back(std::move(item.mapped()));
+        }
+        if (blocks.size() < 2) break;
+        uint32_t unused = 1;
+        catch_up(*sources[0].peer, unused, target, nullptr, &blocks);
+        const auto after = height_beside();
+        if (!after || *after <= saved) break;
+        std::lock_guard guard(lock);
+        saved = *after;
+        changed.notify_all();
+    }
+    end.end();
     for (auto& task : tasks) task.get();
-    stream += 2 * blocks.size();
-    blocks.erase(std::ranges::find_if(blocks, &Data::empty), blocks.end());
-    return blocks;
+    return saved > before;
 }
 
 bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed, std::vector<Data>* fetched) const {
@@ -3021,6 +3062,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
         if (!last || count < 2 || !last->qc || last->qc->block != last->parent || last->extra.size() < 108) return false;
         proof.assign(last->extra.begin() + 12, last->extra.end() - 96);
         cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
+        if (fetched) fetched->assign(1, std::move(blocks.back()));
         blocks.pop_back();
         last = block_header(blocks.back());
     }

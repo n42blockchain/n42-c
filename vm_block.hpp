@@ -240,7 +240,8 @@ public:
     std::optional<Certificate> recover() const;
 private:
     std::shared_ptr<std::mutex> answering = std::make_shared<std::mutex>();
-    std::vector<codec::Data> fetch(std::span<Source> sources, uint32_t& stream, uint64_t height) const;
+    std::optional<uint64_t> height_beside() const;
+    bool catch_up_beside(std::span<Source> sources, uint32_t& stream, uint64_t saved) const;
     struct RoundResult {
         codec::Data packet;
         uint64_t view;
