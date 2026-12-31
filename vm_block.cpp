@@ -2931,7 +2931,8 @@ std::optional<uint64_t> ProfileVoter::height_beside() const {
 }
 
 // Each peer brings the next block that nobody has been asked for, while this thread checks and saves those before, in order
-// of height. True if it saved any. All that is fetched and not saved yet is bounded by twice `range_limit`.
+// of height. True if it saved any. A height that fails when the other peers are done is left to the next call. All that is
+// fetched and not saved yet is bounded by twice `range_limit`.
 bool ProfileVoter::catch_up_beside(std::span<Source> sources, uint32_t& stream, uint64_t saved) const {
     const auto target = sources.back().height, before = saved;
     auto next = saved;
@@ -2941,8 +2942,17 @@ bool ProfileVoter::catch_up_beside(std::span<Source> sources, uint32_t& stream, 
     std::vector<uint64_t> missed; // Heights that a peer did not bring.
     std::mutex lock;
     std::condition_variable changed;
+    struct AtEnd {
+        std::function<void()> end;
+        ~AtEnd() { end(); }
+    };
     auto work = [&](Source& source) {
         std::unique_lock guard(lock);
+        // Also after an exception, which is thrown only with the lock held: the saving thread waits for this count.
+        const AtEnd leave{[&] {
+            --running;
+            changed.notify_all();
+        }};
         for (;;) {
             changed.wait(guard, [&] {
                 const auto room = std::max<uint64_t>(sources.size() + 1, 2 * range_limit / (largest ? largest : 64 << 20));
@@ -2973,14 +2983,9 @@ bool ProfileVoter::catch_up_beside(std::span<Source> sources, uint32_t& stream, 
             ready.emplace(height, std::move(block));
             changed.notify_all();
         }
-        --running;
-        changed.notify_all();
     };
     std::vector<std::future<void>> tasks;
-    struct Stop {
-        std::function<void()> end;
-        ~Stop() { end(); }
-    } end{[&] {
+    const AtEnd end{[&] {
         std::lock_guard guard(lock);
         stop = true;
         changed.notify_all();
@@ -3001,6 +3006,7 @@ bool ProfileVoter::catch_up_beside(std::span<Source> sources, uint32_t& stream, 
         const auto after = height_beside();
         if (!after || *after <= saved) break;
         std::lock_guard guard(lock);
+        if (round_timing()) node_log() << "RoundTiming piece blocks=" << *after - saved << " ready=" << ready.size() << '\n';
         saved = *after;
         changed.notify_all();
     }
