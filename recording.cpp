@@ -113,17 +113,14 @@ static bool check_batch(std::span<const Bytes> batch, const auto& check) {
 }
 
 static std::optional<RecordingStats> verify_blocks(const boost::json::object& genesis, std::istream* input,
-                                                Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
-                                                std::istream* history, uint64_t* failed_row,
-                                                std::optional<uint64_t>* unexpected_height,
+                                                Bytes expected_head, const BlockVisitor& visit,
                                                 std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
                                                 std::vector<Data>* headers = nullptr, std::span<const Data> local = {},
                                                 uint64_t anchor = 0, const Hash* saved = nullptr, const Header* trusted_zero = nullptr,
                                                 const OlderAncestor& older = {},
                                                 const std::function<bool(const Hash&)>& executed = {}) try {
-    if (unexpected_height) unexpected_height->reset();
-    if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
+    uint64_t headers_only = 0; // Up to this height the headers come without bodies.
     std::vector<Header> chain;
     if (trusted_zero) chain.push_back(*trusted_zero);
     else {
@@ -170,8 +167,6 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         };
         const bool empty = parent.number && (parent.number <= headers_only
             ? parent.tx_root == transaction_root({}) : raw.empty());
-        if (unexpected_height && history && stats.blocks < headers_only && h.number != stats.blocks + 1)
-            *unexpected_height = h.number;
         if (h.time < forks.osaka) {
             node_log() << "Refused block at height " << h.number << ", its time is before osakaTime " << forks.osaka << '\n';
             return false;
@@ -301,14 +296,13 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         }
     }
     if (!input && stats.blocks != count) return {};
-    for (std::string line; input && std::getline(history && stats.blocks < headers_only ? *history : *input, line);) {
-        if (failed_row && history && stats.blocks < headers_only) *failed_row = stats.blocks + 1;
+    for (std::string line; input && std::getline(*input, line);) {
         std::istringstream row(line);
         std::string tag;
         row >> tag;
         if (tag == "block") {
             if (!accept_header(recorded_header(row))) return {};
-        } else if (stats.blocks <= headers_only) return {};
+        } else if (!stats.blocks) return {};
         else if (tag == "reward") {
             std::string recipient, amount;
             if (!(row >> recipient >> amount)) return {};
@@ -317,7 +311,6 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
             if (!accept_tx(recorded_tx(row))) return {};
         } else return {};
         if (row >> tag) return {};
-        if (failed_row) *failed_row = 0;
     }
     if ((input && (input->bad() || !input->eof())) || !stats.blocks) return {};
     if (!std::ranges::equal(chain[anchor ? anchor : stats.blocks].hash, expected_head) || !body_ok(nullptr)) return {};
@@ -329,22 +322,19 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
 bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const Data> blocks,
                         const Hash& head, const BlockVisitor& visit, const Hash* saved, const OlderAncestor& older,
                         const std::function<bool(const Hash&)>& executed) {
-    return visit && verify_blocks(genesis, nullptr, head, visit, 0, nullptr, nullptr, nullptr,
+    return visit && verify_blocks(genesis, nullptr, head, visit,
                                   {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved, &zero, older, executed).has_value();
 }
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
-                                                Bytes expected_head, const BlockVisitor& visit, uint64_t headers_only,
-                                                std::istream* history, uint64_t* failed_row,
-                                                std::optional<uint64_t>* unexpected_height) {
-    return verify_blocks(genesis, &input, expected_head, visit, headers_only, history, failed_row,
-                         unexpected_height, {}, 0, nullptr, 0);
+                                                Bytes expected_head, const BlockVisitor& visit) {
+    return verify_blocks(genesis, &input, expected_head, visit, {}, 0, nullptr, 0);
 }
 
 std::optional<RecordingStats> verify_range(const boost::json::object& genesis, std::span<const int> ranges, uint64_t count,
                                            Bytes expected_head, const BlockVisitor& visit, PeerSocket* yamux, uint64_t available,
                                            std::vector<Data>* headers, uint64_t anchor) {
     if ((!yamux && ranges.empty()) || !visit) return {};
-    return verify_blocks(genesis, nullptr, expected_head, visit, 0, nullptr, nullptr, nullptr, ranges, count, yamux, available, headers, {}, anchor);
+    return verify_blocks(genesis, nullptr, expected_head, visit, ranges, count, yamux, available, headers, {}, anchor);
 }
 }

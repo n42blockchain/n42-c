@@ -613,7 +613,6 @@ static int run(int argc, char** argv) try {
     const std::string_view command = argc > 1 ? argv[1] : "";
     bool sync = false, voting = false, importing = false;
     bool recording = argc == 5 && command == "verify-recording";
-    bool from_stdin = false;
 #ifdef N42_WITH_VM
     std::optional<std::string_view> range, silent;
     for (int i = 2; i < argc; ++i) {
@@ -645,15 +644,8 @@ static int run(int argc, char** argv) try {
             std::cerr << "void views " << v->after + 1 << " to " << v->through << " after head "
                       << v->number << ":" << hex(v->hash) << '\n';
     }
-    const bool execute = (argc == 5 || argc == 6) && command == "execute-recording";
-    const bool repair = argc == 7 && command == "checkpoint-recording" && std::string_view(argv[6]) == "auto";
-    const bool extend = argc == 7 && command == "checkpoint-suffix";
-    const bool suffix = extend || ((argc == 7 || argc == 8) && command == "resume-suffix");
-    const bool resume = suffix || repair || ((argc == 7 || argc == 8) && command == "resume-recording");
-    const bool incremental = extend || repair || (argc == 6 && command == "checkpoint-recording");
-    const bool export_checkpoint = (execute && argc == 6) || (resume && argc == 8);
-    from_stdin = (resume || incremental) && std::string_view(argv[3]) == "-";
-    recording |= execute || resume || incremental;
+    const bool execute = argc == 5 && command == "execute-recording";
+    recording |= execute;
 #endif
     if (!voting && !sync && !importing && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
         std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
@@ -663,14 +655,7 @@ static int run(int argc, char** argv) try {
                      "       n42-c run GENESIS DIRECTORY --follow forever [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c run GENESIS DIRECTORY BLS_KEY_FILE (STOP_VIEW | forever) [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F | --silent-until VIEW]\n"
                      "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) [--noise-key FILE] (yamux:FD | tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
-                     "       n42-c execute-recording GENESIS RECORDING HEAD_HASH [CHECKPOINT]\n"
-                     "       n42-c checkpoint-recording GENESIS RECORDING HEAD_HASH DIRECTORY [auto]\n"
-                     "       n42-c checkpoint-suffix GENESIS RECORDING HEAD_HASH DIRECTORY HEIGHT|auto\n"
-                     "       n42-c resume-recording GENESIS RECORDING HEAD_HASH CHECKPOINT HEIGHT [OUTPUT]\n"
-                     "       n42-c resume-recording GENESIS RECORDING HEAD_HASH DIRECTORY auto [OUTPUT]\n"
-                     "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH CHECKPOINT_OR_DIRECTORY HEIGHT [OUTPUT]\n"
-                     "       n42-c resume-suffix GENESIS RECORDING HEAD_HASH DIRECTORY auto [OUTPUT]\n"
-                     "       Use - for RECORDING in checkpoint-recording, resume-recording, resume-suffix or checkpoint-suffix.\n";
+                     "       n42-c execute-recording GENESIS RECORDING HEAD_HASH\n";
 #endif
         return 2;
     }
@@ -693,221 +678,25 @@ static int run(int argc, char** argv) try {
     }
 #endif
     if (recording) {
-        std::ifstream recording_file;
-        if (!from_stdin) recording_file.open(argv[3]);
-        std::istream* blocks = from_stdin ? &std::cin : &recording_file;
-        if (!genesis || !*blocks) return 1;
-        auto read_error = [&] {
-            std::cerr << "Cannot read recording from standard input\n";
-            if (command == "resume-recording") std::cerr << "Retry the full recording from block 1\n";
-            return 1;
-        };
-        auto head = n42::codec::unhex(argv[4]);
-        std::string failure = "Invalid recording, genesis or expected head\n";
+        std::ifstream blocks(argv[3]);
+        if (!genesis || !blocks) return 1;
         n42::BlockVisitor visit;
-        uint64_t headers_only{};
-        std::istream* cached_headers = nullptr;
-        uint64_t failed_row{};
-        std::optional<uint64_t> unexpected_height;
 #ifdef N42_WITH_VM
         std::optional<n42::ReplayVM> vm;
-        std::vector<n42::codec::Hash> roots;
-        n42::Accounts confirmed;
-        uint64_t height{};
-        const bool automatic = resume && !suffix && std::string_view(argv[6]) == "auto";
-        const bool infer_height = suffix && std::string_view(argv[6]) == "auto";
-        std::optional<n42::Checkpoint> saved;
-        if (resume && !automatic && !infer_height) {
-            std::string_view arg(argv[6]);
-            auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), height);
-            if (ec != std::errc{} || end != arg.data() + arg.size()) return 2;
-        }
-        std::istringstream snapshot;
-        const std::filesystem::path directory(argc > 5 ? argv[5] : "");
-        auto checkpoint = directory;
-        const auto retry_full = incremental ? "Retry with checkpoint-recording from block 1 using auto\n"
-                                            : "Retry with resume-recording from block 1 using auto\n";
-        auto header_error = [&] {
-            std::cerr << "Cannot verify headers.txt at height " << failed_row;
-            if (unexpected_height) std::cerr << ": found block " << *unexpected_height;
-            std::cerr << '\n' << retry_full;
-            return 1;
-        };
-        const bool full_history = extend || infer_height;
-        if (full_history || (suffix && std::filesystem::is_directory(directory))) {
-            std::ifstream history(checkpoint / "headers.txt");
-            const bool read_only = !extend && !export_checkpoint;
-            if (!history && (full_history || height)) {
-                std::cerr << "Cannot open headers.txt\n";
-                if (!export_checkpoint) std::cerr << retry_full;
-                return 1;
-            }
-            std::string combined, line;
-            uint64_t count{};
-            while ((infer_height || count < height) && std::getline(history, line)) {
-                combined += line + '\n';
-                ++count;
-            }
-            if (infer_height) height = count;
-            if (count != height || (infer_height && !height)) {
-                std::cerr << "Missing checkpoint headers\n";
-                if (!export_checkpoint) std::cerr << retry_full;
-                return 1;
-            }
-            if (full_history && (history.peek() != std::char_traits<char>::eof() || history.bad())) {
-                std::cerr << "Checkpoint history must end at the supplied height\n";
-                return 1;
-            }
-            if (extend) {
-                combined.append(std::istreambuf_iterator<char>{*blocks}, {});
-                blocks = &snapshot;
-            } else {
-                cached_headers = &snapshot;
-                if (infer_height) failure += "Suffix must start at block " + std::to_string(height + 1) + "\n";
-                if (read_only && height) failure += retry_full;
-            }
-            snapshot.str(std::move(combined));
-            checkpoint /= std::to_string(height) + ".chk";
-        }
-        if (suffix) headers_only = height;
-        if (incremental || automatic) {
-            // Authenticate the exact input before selecting or publishing checkpoints.
-            if (automatic) {
-                visit = [&](const auto& h, const auto*, auto, auto) {
-                    roots.push_back(h.state_root);
-                    return true;
-                };
-            }
-            if (!extend) snapshot.str(std::string(std::istreambuf_iterator<char>{*blocks}, {}));
-            if (from_stdin && std::ferror(stdin)) return read_error();
-            // For extension the first H rows of the same stream are cached headers.
-            if (!n42::verify_recording(*genesis, snapshot, head, visit, headers_only,
-                                       extend ? &snapshot : nullptr, &failed_row, &unexpected_height)) {
-                if (failed_row) return header_error();
-                std::cerr << failure;
-                if (extend) std::cerr << "Suffix must start at block " << height + 1 << "\n";
-                return 1;
-            }
-            if (automatic) {
-                // Header H + 1 confirms height H. Never load the speculative tip.
-                while (roots.size() > 1) {
-                    height = roots.size() - 1;
-                    auto path = directory / (std::to_string(height) + ".chk");
-                    if (std::filesystem::is_regular_file(std::filesystem::symlink_status(path)))
-                        saved = n42::load_checkpoint(path, roots);
-                    if (saved) break;
-                    roots.pop_back();
-                }
-                if (!saved) {
-                    std::cerr << "No valid confirmed execution checkpoint\n";
-                    if (repair)
-                        std::cerr << "Retry checkpoint-recording from block 1 without auto to rebuild from genesis\n";
-                    else if (height && !export_checkpoint)
-                        std::cerr << "Restore a verified checkpoint and retry the full recording from block 1\n";
-                    return 1;
-                }
-                roots.clear();
-            }
-            snapshot.clear();
-            snapshot.seekg(0);
-            blocks = &snapshot;
-        }
-        if (execute || resume || incremental) {
-            vm.emplace(*genesis, export_checkpoint || incremental || resume);
-            visit = [&](const auto& h, const auto* child, auto raw, auto paid) {
-                if (vm->journal) {
-                    // Each header commits its parent, including genesis. Keep the tip speculative.
-                    // Incremental saves already included the next header's root.
-                    if (roots.size() < h.number) roots.push_back(h.state_root);
-                    if (resume && h.number <= height) return child != nullptr;
-                    if (resume && h.number - 1 == height) {
-                        if (!automatic) saved = n42::load_checkpoint(checkpoint, roots);
-                        if (!saved) {
-                            if (full_history || (!incremental && !export_checkpoint))
-                                failure = "Cannot verify execution checkpoint at height " + std::to_string(height) + "\n";
-                            if (extend || (cached_headers && !export_checkpoint))
-                                failure += retry_full;
-                            return false;
-                        }
-                        vm->accounts = std::move(saved->accounts);
-                        vm->state = std::move(saved->tree);
-                        vm->journal = std::move(saved->journal);
-                    }
-                    if (!child && export_checkpoint) confirmed = vm->accounts;
-                }
-                if (!vm->apply(h, child, raw, paid)) return false;
-                if (!incremental || !child) return true;
-                roots.push_back(child->state_root);
-                auto path = directory / (std::to_string(h.number) + ".chk");
-                auto publication = n42::publish_checkpoint(path, *vm->journal, roots, vm->accounts);
-                if (publication == n42::PublishResult::synced) return true;
-                if (publication == n42::PublishResult::renamed_unsynced)
-                    failure = "Replaced execution checkpoint at height " + std::to_string(h.number) +
-                              " but directory sync failed\n";
-                else
-                    failure = "Cannot save execution checkpoint at height " + std::to_string(h.number) + "\n";
-                if (extend) failure += "Retry the entire suffix from block " + std::to_string(height + 1) + "\n";
-                else if (h.number > 1 || publication == n42::PublishResult::renamed_unsynced) failure += retry_full;
-                return false;
-            };
+        if (execute) {
+            vm.emplace(*genesis);
+            visit = [&](const auto& h, const auto* child, auto raw, auto paid) { return vm->apply(h, child, raw, paid); };
         }
 #endif
-        auto result = n42::verify_recording(*genesis, *blocks, head, visit, headers_only, cached_headers,
-                                            &failed_row, &unexpected_height);
-        if (from_stdin && std::ferror(stdin)) return read_error();
+        auto result = n42::verify_recording(*genesis, blocks, n42::codec::unhex(argv[4]), visit);
         if (!result) {
-#ifdef N42_WITH_VM
-            if (failed_row && !export_checkpoint) return header_error();
-#endif
-            std::cerr << failure;
+            std::cerr << "Invalid recording, genesis or expected head\n";
             return 1;
         }
-#ifdef N42_WITH_VM
-        if (incremental) {
-            // Keep only confirmed headers from the same authenticated input.
-            snapshot.clear();
-            snapshot.seekg(0);
-            std::string headers, line, tag;
-            for (size_t i = 1; i < result->blocks;) {
-                if (!std::getline(snapshot, line)) return 1;
-                std::istringstream(line) >> tag;
-                if (tag == "block") {
-                    headers += line + '\n';
-                    ++i;
-                }
-            }
-            auto publication = n42::save_headers(directory / "headers.txt", headers);
-            if (publication == n42::PublishResult::renamed_unsynced) {
-                std::cerr << "Replaced headers.txt but directory sync failed\n";
-                if (extend)
-                    std::cerr << "If headers.txt ends at height " << result->blocks - 1
-                              << ", retry from block " << result->blocks << " with auto\n";
-                else if (result->blocks > 1) std::cerr << retry_full;
-                if (extend && height != result->blocks - 1)
-                    std::cerr << "If headers.txt ends at height " << height
-                              << ", retry from block " << height + 1 << " with auto\n";
-                return 1;
-            }
-            if (publication == n42::PublishResult::failed) {
-                std::cerr << "Cannot save checkpoint headers\n";
-                if (extend)
-                    std::cerr << "If headers.txt still ends at height " << height
-                              << ", retry the entire suffix from block " << height + 1 << "\n";
-                else if (result->blocks > 1) std::cerr << retry_full;
-                return 1;
-            }
-        }
-        if (export_checkpoint &&
-            !n42::save_checkpoint(argv[argc - 1], *vm->journal, roots, confirmed)) {
-            std::cerr << "Cannot save execution checkpoint\n";
-            return 1;
-        }
-#endif
         std::cout << "{\"blocks\":" << result->blocks << ",\"certificates\":" << result->certificates
                   << ",\"transactions\":" << result->transactions;
 #ifdef N42_WITH_VM
         if (vm) {
-            if (resume) std::cout << ",\"resumedHeight\":" << height;
             std::cout << ",\"checkedBlocks\":" << vm->checked_blocks << ",\"checkedTransactions\":" << vm->checked_txs
                       << ",\"unconfirmedTipTransactions\":" << vm->tip_txs;
         } else
