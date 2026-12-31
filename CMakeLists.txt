@@ -8,8 +8,8 @@ FetchContent_Declare(blake3
   URL_HASH SHA256=e5c4e4cc0cf38530aa34ed9db3579e0bcfb8a130029f724196a7e8ec9be69748
   SOURCE_SUBDIR c)
 FetchContent_Declare(blst
-  URL https://codeload.github.com/supranational/blst/tar.gz/refs/tags/v0.3.16
-  URL_HASH SHA256=e04805b7d6ef9e1d89b7f511a5b86136c57b455d97924d7324da2305a864673f)
+  URL https://codeload.github.com/supranational/blst/tar.gz/refs/tags/v0.3.17
+  URL_HASH SHA256=c3fef37b566b67419703b2bbb648e15176276af9a880c22aa8f5f2e8cecc2e4d)
 FetchContent_Declare(secp256k1
   URL https://codeload.github.com/bitcoin-core/secp256k1/tar.gz/refs/tags/v0.8.0
   URL_HASH SHA256=eb52b0e9239dff7dc26be5f9623567141b8720ec47da29eb3c1e0a660d17c8bb)
