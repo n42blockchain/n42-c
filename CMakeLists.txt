@@ -4,8 +4,8 @@ find_package(Boost CONFIG REQUIRED COMPONENTS json)
 find_package(OpenSSL 3.2 REQUIRED COMPONENTS Crypto)
 include(FetchContent)
 FetchContent_Declare(blake3
-  URL https://codeload.github.com/BLAKE3-team/BLAKE3/tar.gz/refs/tags/1.8.2
-  URL_HASH SHA256=6b51aefe515969785da02e87befafc7fdc7a065cd3458cf1141f29267749e81f
+  URL https://codeload.github.com/BLAKE3-team/BLAKE3/tar.gz/refs/tags/1.8.9
+  URL_HASH SHA256=e5c4e4cc0cf38530aa34ed9db3579e0bcfb8a130029f724196a7e8ec9be69748
   SOURCE_SUBDIR c)
 FetchContent_Declare(blst
   URL https://codeload.github.com/supranational/blst/tar.gz/refs/tags/v0.3.16
