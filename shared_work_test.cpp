@@ -499,6 +499,41 @@ int main(int, char** argv) {
         again.vote_unexecuted(1);
         CHECK(again.recover()->block == block_header(last)->hash && !votes(again, block));
         CHECK(ProfileVoter(trusting_seat, genesis).recover()->block == block_header(last)->hash);
+        // Its catch-up makes the checks of its votes: no senders, but the transactions root. A seat that executes wants the senders.
+        auto unsigned_list = list;
+        std::fill_n(unsigned_list.back().end() - 65, 32, 0xff); // No signature has this value.
+        auto unsigned_block = block;
+        std::ranges::copy(unsigned_list.back(), std::ranges::search(unsigned_block, list.back()).begin());
+        const auto rootless = seal(unsigned_block);
+        std::ranges::copy(transaction_root(unsigned_list), unsigned_block.begin() + (fields[4].data() - block.data()) + 1);
+        unsigned_block = seal(unsigned_block);
+        unsigned trial = 0;
+        for (const auto& [head, trusted, taken] : {std::tuple{block, true, true}, {block, false, true}, {unsigned_block, true, true},
+                                                   {unsigned_block, false, false}, {rootless, true, false}}) {
+            RoundOne seat{root / ("late-" + std::to_string(++trial)), chain, zero.hash, own};
+            CHECK(fs::create_directory(seat.directory) && seat.initialize({}));
+            ProfileVoter late(seat, genesis);
+            if (trusted) late.vote_unexecuted(2);
+            int fd[2];
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+            PeerSocket source(fd[0], zero.hash), target(fd[1], zero.hash);
+            NoiseIdentity caller, receiver;
+            plain.serve(source);
+            const auto id = block_header(head)->hash;
+            const auto number = block_header(head)->number;
+            source.lookup = [&, lookup = source.lookup](uint64_t n, const Hash* hash) { return n == number ? head : lookup(n, hash); };
+            source.view_proof = [&](uint64_t) { return ViewProof{2, certificate(VotePhase::commit, id, view)}; };
+            std::thread serving([&] {
+                std::array one{std::ref(source)};
+                if (source.noise(caller.public_key(), receiver, true) && source.subscribe(1)) PeerSocket::next_from(one, zero.hash, {});
+            });
+            uint32_t stream = 5;
+            const bool caught = target.noise(receiver.public_key(), caller) && late.catch_up(target, stream, number);
+            shutdown(fd[1], SHUT_RDWR);
+            serving.join();
+            for (int s : fd) close(s);
+            CHECK(caught == taken && seat.height() == (taken ? number : 0));
+        }
         now -= 8;
     }
 

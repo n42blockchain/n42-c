@@ -2931,7 +2931,9 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     Confirmed confirmed;
     fault = true;
     SharedWork work{};
-    work.header_vote = work.unexecuted = header_vote;
+    work.header_vote = header_vote;
+    work.unexecuted = unexecuted; // The same checks as for a vote of this seat.
+    work.checked = [&](Bytes block) { return executions->find(block) != nullptr; };
     std::vector<Bytes> views;
     for (const auto& body : recovered) views.emplace_back(*body);
     for (const auto& body : blocks) views.emplace_back(body);
@@ -2948,7 +2950,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
             }
             return true;
         }, anchor ? &*anchor : nullptr,
-            [&](const Certificate& qc) { return names_older(qc, *block_header(views.front())); }, header_vote ? &work : nullptr, frame_threads)) return false;
+            [&](const Certificate& qc) { return names_older(qc, *block_header(views.front())); }, unexecuted ? &work : nullptr, frame_threads)) return false;
     fault = false;
     confirmed.height = last->number;
     confirmed.block = last->hash;
