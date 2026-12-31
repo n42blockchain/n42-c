@@ -44,7 +44,7 @@
     for (int fd : {slow[0], slow[1], fast[0], fast[1]}) close(fd);
 }
 // No relay has the body. A proposer that is slow is asked a second time, until the round ends. One that refuses is not.
-for (int fault : {0, 1, 2}) { // The body takes 1.5 seconds, a refusal, and a body that never ends.
+for (int fault : {0, 1, 2, 3}) { // The body takes 1.5 seconds, a refusal, a body that never ends, and one with a wrong byte.
     auto node = wire;
     node.directory = dir / ("slow-body-" + std::to_string(fault));
     CHECK(fs::create_directory(node.directory) && node.initialize({}));
@@ -69,6 +69,9 @@ for (int fault : {0, 1, 2}) { // The body takes 1.5 seconds, a refusal, and a bo
         return arrives(frame(stream, 1, {}, 1)) && arrives(frame(stream, 0, hello)) &&
                arrives(frame(stream, 0, protocol)) && arrives(frame(stream, 4, h.hash));
     };
+    auto wrong = block;
+    wrong.back() ^= 1;
+    CHECK(block_header(wrong) && block_header(wrong)->hash == h.hash);
     CHECK(offered() && accept(3));
     CHECK(relay.send_all(frame(3, 2, hello)) && relay.send_all(frame(3, 0, protocol)) && relay.send_all(frame(3, 4, no)));
     CHECK(leader.send_all(frame(3, fault == 1 ? 4 : 0, fault == 1 ? no : Data(answer.begin(), answer.begin() + 9))));
@@ -79,14 +82,21 @@ for (int fault : {0, 1, 2}) { // The body takes 1.5 seconds, a refusal, and a bo
         if (fault == 2) return true;
         // The end of the first answer comes in the middle of the second one.
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-        const Data end(answer.begin() + 9, answer.end());
-        return leader.send_all(frame(3, 4, end)) && leader.send_all(frame(5, 4, end));
+        Data end(answer.begin() + 9, answer.end());
+        if (!leader.send_all(frame(3, 4, end))) return false;
+        if (fault == 3) {
+            Data other{0};
+            append(other, Bytes(genesis).first(4));
+            chunk(other, wrong);
+            end.assign(other.begin() + 9, other.end());
+        }
+        return leader.send_all(frame(5, 4, end));
     });
     const auto start_time = std::chrono::steady_clock::now();
     first.deadline = start_time + std::chrono::milliseconds(fault == 2 ? 2000 : 4000);
     auto result = ProfileVoter(node, g).vote_peers(routes, 3, view, h.time, sign);
     const auto took = std::chrono::steady_clock::now() - start_time;
-    CHECK(serving.get() && (result && !result->vote.empty()) == !fault && !first.disconnected && !second.disconnected);
+    CHECK(serving.get() && (result && !result->vote.empty()) == !fault && first.disconnected == (fault == 3) && !second.disconnected);
     if (!fault) CHECK(took > std::chrono::milliseconds(2400) && took < std::chrono::milliseconds(3500));
     if (fault == 1) {
         int unread = -1;
