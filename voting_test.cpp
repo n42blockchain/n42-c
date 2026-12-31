@@ -2108,38 +2108,60 @@ int main(int argc, char** argv) {
                 CHECK(balance(restored, "0x1") == balance(rpc, "0x1") && balance(rpc, "0x1") != initial_balance);
             }
             if (h.number == 5) {
-                // Two windows of two blocks. A valid checkpoint skips the first window.
-                auto first = a.directory / "decision-1";
-                auto backup = a.directory / "saved-first";
-                for (int pass = 0; pass < 3; ++pass) {
-                    if (pass == 1) fs::rename(first, backup);
-                    if (pass == 2) {
-                        fs::rename(backup, first);
-                        std::ofstream(a.directory / "rpc-1.chk") << "invalid";
-                    }
-                    {
-                        ProfileVoter restart(a, g);
-                        auto& restored = restart.enable_rpc({2, 1}, [] {});
-                        CHECK(ready(restored));
-                        CHECK(query(restored, "eth_blockNumber", "[]") == "0x5");
-                        CHECK(balance(restored, "latest") == balance(rpc, "latest"));
-                        auto pruned = restored.answer(R"({"id":1,"method":"eth_getBlockByNumber","params":["0x3",false]})");
-                        CHECK(boost::json::parse(pruned).at("error").at("code") == 4444);
-                    } // RPC readiness precedes the last asynchronous save. Destruction waits for it.
-                    CHECK(fs::exists(a.directory / "rpc-0.chk") && fs::exists(a.directory / "rpc-1.chk"));
+                // A restart reads the receipts of the kept blocks. One that doesn't match ends the history above it.
+                const auto file = a.directory / "receipts-4", kept = a.directory / "kept-4";
+                fs::copy_file(file, kept);
+                for (bool lost : {false, true}) {
+                    if (lost) std::ofstream(file) << "invalid";
+                    ProfileVoter restart(a, g);
+                    auto& restored = restart.enable_rpc({2, 1}, [] {});
+                    CHECK(ready(restored));
+                    CHECK(query(restored, "eth_blockNumber", "[]") == "0x5");
+                    CHECK(balance(restored, "latest") == balance(rpc, "latest"));
+                    for (std::string method : {"eth_getBlockByNumber", "eth_getBlockReceipts", "eth_getLogs"})
+                        for (std::string height : {"0x3", "0x4"}) {
+                            const auto params = method == "eth_getLogs" ? "[{\"fromBlock\":\"" + height + "\"}]" :
+                                "[\"" + height + (method == "eth_getBlockByNumber" ? "\",false]" : "\"]");
+                            const auto answer = boost::json::parse(restored.answer(
+                                R"({"jsonrpc":"2.0","id":1,"method":")" + method + R"(","params":)" + params + "}")).as_object();
+                            if (height == "0x4" && !lost) CHECK(answer.at("result") == query(rpc, method, params));
+                            else CHECK(answer.at("error").at("code") == 4444);
+                        }
+                }
+                // Two blocks are kept, and so are their files.
+                for (int n = 1; n <= 5; ++n) CHECK(fs::exists(a.directory / ("receipts-" + std::to_string(n))) == (n > 3));
+                fs::rename(kept, file);
+                // The folder of an earlier version: two saves of the index and no receipts.
+                auto old = a;
+                old.directory = dir / "a-before-receipts";
+                fs::copy(a.directory, old.directory);
+                for (int n = 1; n <= 5; ++n) fs::remove(old.directory / ("receipts-" + std::to_string(n)));
+                for (auto name : {"rpc-0.chk", "rpc-1.chk"}) fs::copy_file(old.directory / "confirmed.chk", old.directory / name);
+                CHECK(fs::create_directory(old.directory / "receipts-5")); // A write that fails stops nothing.
+                for (int start = 0; start < 2; ++start) {
+                    ProfileVoter upgraded(old, g);
+                    auto& restored = upgraded.enable_rpc({}, [] {});
+                    CHECK(ready(restored) && query(restored, "eth_blockNumber", "[]") == "0x5");
+                    CHECK(query(restored, "eth_getBlockReceipts", "[\"0x5\"]") == query(rpc, "eth_getBlockReceipts", "[\"0x5\"]"));
+                    CHECK(boost::json::parse(restored.answer(R"({"id":1,"method":"eth_getBlockByNumber","params":["0x4",false]})")).at("error").at("code") == 4444);
+                    CHECK(!fs::exists(old.directory / "rpc-0.chk") && !fs::exists(old.directory / "rpc-1.chk"));
                 }
             }
             if (h.number == 9) {
-                // RPC stopped at height 5. Only the newer of the saved heights (2 and 4) skips block 3.
+                // The state is the voter's. Nothing is executed before the last block.
                 auto third = a.directory / "decision-3";
                 auto backup = a.directory / "saved-third";
                 ProfileVoter restart(a, g);
-                CHECK(restart.recover()); // Prime the voter independently of the RPC replay.
+                CHECK(restart.recover());
                 fs::rename(third, backup);
-                auto& restored = restart.enable_rpc({2, 1}, [] {});
+                auto& restored = restart.enable_rpc({6, 1}, [] {});
                 CHECK(ready(restored));
                 CHECK(query(restored, "eth_blockNumber", "[]") == "0x9");
                 CHECK(balance(restored, "latest") == balance(rpc, "latest"));
+                for (char height = '4'; height <= '9'; ++height) {
+                    const auto number = "[\"0x" + std::string(1, height) + "\"]";
+                    CHECK(query(restored, "eth_getBlockReceipts", number) == query(rpc, "eth_getBlockReceipts", number));
+                }
                 fs::rename(backup, third);
             }
             CHECK(ProfileVoter(b, g).handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));

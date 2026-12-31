@@ -89,29 +89,4 @@
         CHECK(!fresh(one, 102, 102) && !unsetenv("N42_TEST_FAIL_DIR_SYNC"));
         CHECK(ProfileVoter(one, chain).recover()->block == hashes[101]);
     }
-    {
-        // The second save, for RPC, goes the same way.
-        const auto one = begin("save-rpc");
-        const auto file = one.directory / "rpc-1.chk", hold = one.directory / "rpc-1.chk.hold";
-        std::ofstream(hold).put('1');
-        CHECK(!setenv("N42_TEST_HOLD_WRITE", "rpc-1.chk", 1));
-        std::ostringstream log;
-        const auto previous = std::cerr.rdbuf(log.rdbuf());
-        bool ok = true;
-        {
-            ProfileVoter voter(one, chain);
-            auto& rpc = voter.enable_rpc({2, 1}, [] {});
-            ok = enter(voter, 1, 5) && !saved_in(file) && rpc.ready &&
-                rpc.answer(R"({"id":1,"method":"eth_blockNumber","params":[]})").find("\"0x5\"") != std::string::npos;
-            fs::remove(hold);
-        }
-        std::cerr.rdbuf(previous);
-        CHECK(!unsetenv("N42_TEST_HOLD_WRITE"));
-        CHECK(ok && saved_in(file) == 2 && log.str().find("No RPC checkpoint at height 4") != std::string::npos);
-        ProfileVoter again(one, chain);
-        auto& rpc = again.enable_rpc({2, 1}, [] {});
-        for (int i = 0; i < 5000 && !rpc.ready; ++i) usleep(1000);
-        CHECK(rpc.ready && enter(again, 6, 6) &&
-              rpc.answer(R"({"id":1,"method":"eth_blockNumber","params":[]})").find("\"0x6\"") != std::string::npos);
-    }
 }

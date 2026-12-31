@@ -49,6 +49,9 @@ std::vector<Reward> block_rewards(Address maker, Address faucet, Fee wei);
 codec::Data encode_rewards(std::span<const Reward> rewards);
 codec::Hash rewards_root(std::span<const Reward> rewards);
 bool check_rewards(const Header& h, std::span<const Reward> paid, std::span<const Reward> body);
+// The receipts root is the hash of this list.
+codec::Data encode_receipts(std::span<const Receipt> receipts);
+std::vector<Receipt> decode_receipts(codec::Bytes encoded); // Of bytes that match a receipts root.
 codec::Hash receipts_root(std::span<const Receipt> receipts);
 std::array<unsigned char, 256> logs_bloom(std::span<const Receipt> receipts);
 }

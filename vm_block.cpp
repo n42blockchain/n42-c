@@ -19,7 +19,10 @@
 #include <algorithm>
 #include <boost/algorithm/hex.hpp>
 #include <iostream>
+#include <charconv>
 #include <chrono>
+#include <condition_variable>
+#include <fstream>
 #include <future>
 #include <set>
 #include <thread>
@@ -203,54 +206,82 @@ struct ProfileVoter::Queries {
     uint64_t height{}, target{};
     const size_t window;
     std::exception_ptr failure;
-    StateSaver saving;
-    std::jthread worker;
+    // Written beside the voting, which goes on without them. Last, so that they end first.
+    std::mutex pending;
+    std::condition_variable_any more;
+    std::map<uint64_t, Data> unwritten;
+    std::jthread writer, worker;
 
     Queries(const boost::json::object& genesis, Pool* pool, const RpcLimits& limits)
-        : vm(genesis, false, true), rpc(vm.chain_id, vm.accounts, pool, limits), window(limits.blocks) {
+        : vm(genesis), rpc(vm.chain_id, vm.accounts, pool, limits), window(limits.blocks) {
         rpc.amsterdam_from = vm.forks.amsterdam;
         rpc.falcon_from = falcon_from(genesis.at("config").as_object());
         rpc.lock = &lock;
     }
 
-    auto snapshot(const RoundOne& local, uint64_t generation) const {
-        return local.directory / (generation % 2 ? "rpc-1.chk" : "rpc-0.chk");
+    static std::filesystem::path receipts_file(const RoundOne& local, uint64_t number) {
+        return local.directory / ("receipts-" + std::to_string(number));
+    }
+
+    // Without its file a block and those before it are missing after a restart, nothing else.
+    void write(const RoundOne& local, std::stop_token cancel) {
+        for (std::unique_lock guard(pending); more.wait(guard, cancel, [&] { return !unwritten.empty(); }) || !unwritten.empty();) {
+            const auto [number, encoded] = std::move(*unwritten.begin());
+            unwritten.erase(unwritten.begin());
+            guard.unlock();
+            std::ofstream out(receipts_file(local, number), std::ios::binary);
+            if (!out.write(reinterpret_cast<const char*>(encoded.data()), encoded.size()).flush())
+                node_log() << "Cannot save the receipts of height " << number << '\n';
+            std::error_code error;
+            if (number > window) std::filesystem::remove(receipts_file(local, number - window), error);
+            guard.lock();
+        }
+    }
+
+    // The saves of earlier versions, and the receipts below the kept blocks.
+    void clean(const RoundOne& local) const {
+        std::error_code error;
+        for (const auto& entry : std::filesystem::directory_iterator(local.directory, error)) {
+            const auto name = entry.path().filename().string();
+            uint64_t number{};
+            const auto end = name.data() + name.size();
+            const bool old = name.starts_with("receipts-") && std::from_chars(name.data() + 9, end, number).ptr == end && number + window <= height;
+            if (old || name == "rpc-0.chk" || name == "rpc-1.chk") std::filesystem::remove(entry.path(), error);
+        }
+    }
+
+    // The kept blocks up to `height`, as far as their receipts are on the disk and match the header that follows each.
+    void fill(const RoundOne& local, RpcBlock zero, std::stop_token cancel) {
+        auto load = [&](uint64_t number, const Hash& root) -> std::optional<Data> {
+            std::ifstream in(receipts_file(local, number), std::ios::binary);
+            Data raw{std::istreambuf_iterator<char>(in), {}};
+            return in && keccak(raw) == root ? std::optional(std::move(raw)) : std::nullopt;
+        };
+        std::vector<Hash> roots; // Newest first.
+        auto next = block_header(local.decision_block(height + 1));
+        while (next && next->number > 1 && roots.size() < window && !cancel.stop_requested()) {
+            const auto root = next->receipts_root;
+            if (!load(next->number - 1, root)) break;
+            roots.push_back(root);
+            next = block_header(local.decision_block(next->number - 1));
+        }
+        auto number = height - roots.size();
+        if (!number && !rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
+        for (; !roots.empty() && !cancel.stop_requested(); roots.pop_back()) {
+            auto block = rpc_block(local.decision_block(++number));
+            const auto raw = load(number, roots.back());
+            if (!block || !raw) throw std::runtime_error("Cannot load the history for RPC");
+            block->receipts = decode_receipts(*raw);
+            if (!rpc.add(std::move(*block))) throw std::runtime_error("Cannot index the history for RPC");
+        }
     }
 
     void rebuild(const RoundOne& local, RpcBlock zero, std::stop_token cancel) {
         try {
             Confirmed tip;
+            clean(local);
+            fill(local, std::move(zero), cancel);
             { std::lock_guard guard(lock); tip.height = target; }
-            // Keep at least one full window after the checkpoint. The next header binds its root.
-            if (window && tip.height / window >= 2) {
-                const auto generation = tip.height / window - 1;
-                const auto limit = generation * window;
-                for (auto slot : {generation, generation - 1}) {
-                    if (cancel.stop_requested()) return;
-                    uint64_t saved{};
-                    bool compact{};
-                    auto state = read_validator_state(snapshot(local, slot), saved, compact);
-                    if (!state || !compact || saved <= height || saved > limit) continue;
-                    auto next = block_header(local.decision_block(saved + 1));
-                    if (!next || next->number != saved + 1 || next->state_root != state->tree.root()) continue;
-                    height = saved;
-                    vm.accounts = std::move(state->accounts);
-                    vm.state = std::move(state->tree);
-                    if (height == limit) break;
-                }
-            }
-            // A node that started from a bundle has no first block. Its index begins at its confirmed state.
-            if (!height && target && local.decision_block(1).empty()) {
-                uint64_t start{};
-                bool compact{};
-                auto state = read_validator_state(local.directory / "confirmed.chk", start, compact);
-                const auto next = state && compact ? block_header(local.decision_block(start)) : std::nullopt;
-                if (!next || next->number != start || next->state_root != state->tree.root()) throw std::runtime_error("No state to index from");
-                height = start - 1;
-                vm.accounts = std::move(state->accounts);
-                vm.state = std::move(state->tree);
-            }
-            if (!height && !rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
             while (!cancel.stop_requested()) {
                 advance(local, tip, nullptr, cancel);
                 std::lock_guard guard(lock);
@@ -285,6 +316,11 @@ struct ProfileVoter::Queries {
                 block->receipts = std::move(result->receipts);
             }
             block->undo = undo(vm.accounts, after);
+            {
+                std::lock_guard guard(pending);
+                unwritten.emplace(height + 1, encode_receipts(block->receipts));
+            }
+            more.notify_one();
             std::unique_lock guard(lock, std::defer_lock);
             if (rpc.ready) guard.lock();
             if (pool) {
@@ -296,11 +332,6 @@ struct ProfileVoter::Queries {
             if (!rpc.add(std::move(*block))) throw std::runtime_error("Cannot index final RPC block");
             ++height;
             if (guard.owns_lock()) guard.unlock();
-            if (window && height % window == 0) {
-                if (!rpc.ready && saving.running.valid()) saving.running.wait(); // No vote waits for the rebuild.
-                if (!saving.begin(snapshot(local, height / window), height, vm.accounts, vm.state))
-                    node_log() << "No RPC checkpoint at height " << height << ", the last one is still being written\n";
-            }
         }
     }
 
@@ -325,9 +356,14 @@ Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> sto
     queries->rpc.genesis_time = timing.genesis;
     queries->rpc.interval = timing.interval;
     RpcBlock zero{genesis_header, block_zero(genesis)->size(), {}, {}, {}};
+    queries->writer = std::jthread([q = queries.get(), voter = local](std::stop_token stop) { q->write(voter, stop); });
     if (cached && cached->height) {
         queries->rpc.ready = false;
         queries->target = cached->height;
+        // The confirmed state is the one before the last decided block.
+        queries->height = cached->height - 1;
+        queries->vm.accounts = cached->accounts;
+        queries->vm.state = cached->tree;
         queries->worker = std::jthread([q = queries.get(), voter = local, zero = std::move(zero)](std::stop_token stop) mutable {
             on_deep_stack([&] { q->rebuild(voter, std::move(zero), stop); });
         });

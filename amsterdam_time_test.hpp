@@ -166,6 +166,41 @@
         CHECK((one.add(transfer(known, 0, 70'000, 0, 0, full), rich, 0, 1, time) == PoolResult::added) == (time < at));
         CHECK((one.add(transfer(known, 0, 20'000, 0, 0), rich, 0, 1, time) == PoolResult::added) == (time >= at));
     }
+    auto asked = [](Rpc& server, std::string_view method, const std::string& params) {
+        return boost::json::parse(server.answer(R"({"jsonrpc":"2.0","id":1,"method":")" + std::string(method) + R"(","params":)" + params + "}")).as_object();
+    };
+    // The rules of a query go by the block that it names. The state of a block is known from `first` on.
+    auto rules = [&](Rpc& server, unsigned first) {
+        auto ask = [&](std::string_view method, const std::string& params) { return asked(server, method, params); };
+        const auto payment = "{\"from\":\"" + hex(sender) + "\",\"to\":\"" + hex(fresh) + "\",\"value\":\"0x1\"}", call = "{\"to\":\"" + hex(telling) + "\"}";
+        const auto burn = "{\"from\":\"" + hex(sender) + "\",\"to\":\"" + hex(burner) + "\"}";
+        for (unsigned i = 1; i <= 3; ++i) {
+            const auto name = ",\"0x" + std::to_string(i) + "\"]";
+            if (i < first) {
+                for (const auto& [method, what] : {std::pair{"eth_estimateGas", payment}, {"eth_call", call}})
+                    CHECK(ask(method, "[" + what + name).at("error").at("code") == 4444);
+                continue;
+            }
+            const auto estimate = std::stoull(std::string(ask("eth_estimateGas", "[" + payment + name).at("result").as_string()), nullptr, 16);
+            CHECK(i == 1 ? estimate == 21'000 : estimate > 183'600);
+            CHECK(!ask("eth_estimateGas", "[" + burn + name).contains("result")); // It needs more than 2^24.
+            const auto told = ask("eth_call", "[" + call + name);
+            CHECK(told.contains("result") == (i > 1) && (i == 1 || told.at("result").as_string().back() == char('0' + i)));
+        }
+        return 0;
+    };
+    // What every kept block tells, with or without its state.
+    auto history = [&](Rpc& server) {
+        boost::json::array out;
+        for (std::string at : {"\"0x1\"", "\"0x2\"", "\"0x3\""}) {
+            out.push_back(asked(server, "eth_getBlockReceipts", "[" + at + "]"));
+            out.push_back(asked(server, "eth_getBlockByNumber", "[" + at + ",true]"));
+            out.push_back(asked(server, "eth_getLogs", "[{\"fromBlock\":" + at + ",\"toBlock\":" + at + "}]"));
+        }
+        return out;
+    };
+    boost::json::array kept;
+    Data high;
     {
         ProfileVoter lead(seats[0], later, &pending), other(seats[1], later);
         auto& server = lead.enable_rpc({}, [] {});
@@ -176,7 +211,6 @@
         using Batch = ProfileVoter::Batch;
         CHECK(send(transfer(known, 0, 20'000, 0, 0)).at("error").at("message") == "intrinsic gas too low");
         const std::vector<Data> sent{transfer(telling, 0, 100'000, 0, 0), transfer(known, 1, 100'000, 0, 1), transfer(known, 2, 70'000, 0, 0, full)};
-        Data high;
         for (unsigned i = 1; i <= 3; ++i) {
             const auto time = at - 16 + 8 * i;
             secret = secrets[0];
@@ -205,6 +239,8 @@
             high[0] = i;
             CHECK(lead.enter_commit(i, high, *body) && other.enter_commit(i, high, *body));
         }
+        CHECK(!rules(server, 1));
+        kept = history(server);
     }
     // The vote of a block goes by its own time. Only Amsterdam takes this transaction.
     for (uint64_t time : {at - 8, at}) {
@@ -265,37 +301,36 @@
             }
         }
     }
+    secret = secrets[0];
+    const auto next = transfer(known, 3, 100'000, 0, 1);
+    const auto body = ProfileVoter(seats[0], later).build_block(4, high, at + 16, std::span(&next, 1), sign, ProfileVoter::Batch::exact);
+    CHECK(body);
+    auto last = quorum(vote_message(VotePhase::commit, 7742, zero.hash, 4, block_header(*body)->hash), block_header(*body)->hash);
+    last[0] = 4;
     for (auto& seat : seats) {
-        // After a restart the same, for the block that a query names.
+        // After a restart the first node has the blocks and receipts as before, and the states from before its last block on. The
+        // other one never served queries, so its history begins with that block.
+        const bool served = &seat == &seats[0];
         ProfileVoter again(seat, later);
         auto& server = again.enable_rpc({}, [] {});
         for (int i = 0; i < 5000 && !server.ready; ++i) usleep(1000);
-        CHECK(server.ready);
-        auto ask = [&](std::string_view method, const std::string& params) {
-            return boost::json::parse(server.answer(R"({"jsonrpc":"2.0","id":1,"method":")" + std::string(method) + R"(","params":)" + params + "}")).as_object();
+        CHECK(server.ready && !rules(server, served ? 2 : 3));
+        const auto now = history(server);
+        for (size_t i = 0; i < now.size(); ++i) {
+            if (served || i >= 6) CHECK(now[i] == kept[i] && now[i].at("result").is_structured());
+            else CHECK(now[i].at("error").at("code") == 4444);
+        }
+        auto ask = [&](std::string_view method, const std::string& params) { return asked(server, method, params); };
+        auto traced = [&](const Data& raw) {
+            return ask("debug_traceTransaction", "[\"" + hex(keccak(raw)) + "\",{\"tracer\":\"callTracer\"}]");
         };
-        auto receipt = [&](const Data& raw) { return ask("eth_getTransactionReceipt", "[\"" + hex(keccak(raw)) + "\"]").at("result"); };
-        const auto first = receipt(transfer(telling, 0, 100'000, 0, 0)), second = receipt(transfer(known, 1, 100'000, 0, 1));
-        CHECK(first.at("status") == "0x0" && first.at("blockNumber") == "0x1" && second.at("status") == "0x1" && second.at("blockNumber") == "0x2");
-        CHECK(second.at("logs").as_array().size() == 1);
-        for (const auto& one : {first, second})
-            CHECK(ask("debug_traceTransaction", "[" + boost::json::serialize(one.at("transactionHash")) + ",{\"tracer\":\"callTracer\"}]").at("result").at("gasUsed") == one.at("gasUsed"));
-        {
-            const auto told = receipt(unpaid);
-            CHECK(told.at("status") == "0x0" && told.at("logs").as_array().empty());
-            CHECK(ask("debug_traceTransaction", "[" + boost::json::serialize(told.at("transactionHash")) + ",{\"tracer\":\"callTracer\"}]").at("result") ==
-                  boost::json::value({{"type", "CALL"}, {"from", hex(sender)}, {"to", hex(fresh)}, {"value", "0x1"}, {"gas", "0x5208"},
-                                      {"gasUsed", "0x5208"}, {"input", "0x"}, {"error", "execution failed"}}));
-        }
-        const auto payment = "{\"from\":\"" + hex(sender) + "\",\"to\":\"" + hex(fresh) + "\",\"value\":\"0x1\"}", call = "{\"to\":\"" + hex(telling) + "\"}";
-        const auto burn = "{\"from\":\"" + hex(sender) + "\",\"to\":\"" + hex(burner) + "\"}";
-        for (unsigned i = 1; i <= 3; ++i) {
-            const auto name = ",\"0x" + std::to_string(i) + "\"]";
-            const auto estimate = std::stoull(std::string(ask("eth_estimateGas", "[" + payment + name).at("result").as_string()), nullptr, 16);
-            CHECK(i == 1 ? estimate == 21'000 : estimate > 183'600);
-            CHECK(!ask("eth_estimateGas", "[" + burn + name).contains("result")); // It needs more than 2^24.
-            const auto told = ask("eth_call", "[" + call + name);
-            CHECK(told.contains("result") == (i > 1) && (i == 1 || told.at("result").as_string().back() == char('0' + i)));
-        }
+        const boost::json::value failed{{"type", "CALL"}, {"from", hex(sender)}, {"to", hex(fresh)}, {"value", "0x1"}, {"gas", "0x5208"},
+                                        {"gasUsed", "0x5208"}, {"input", "0x"}, {"error", "execution failed"}};
+        if (served) CHECK(traced(unpaid).at("result") == failed);
+        else CHECK(traced(unpaid).at("error").at("code") == 4444);
+        if (served) CHECK(traced(transfer(known, 1, 100'000, 0, 1)).at("error").at("code") == 4444);
+        // Each block after the start is whole again.
+        CHECK(again.enter_commit(4, last, *body) && ask("eth_blockNumber", "[]").at("result") == "0x4" && !rules(server, served ? 2 : 3));
+        CHECK(traced(next).at("result").at("gasUsed") == ask("eth_getTransactionReceipt", "[\"" + hex(keccak(next)) + "\"]").at("result").at("gasUsed"));
     }
 }

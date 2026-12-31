@@ -30,7 +30,7 @@ bool check_rewards(const Header& h, std::span<const Reward> paid, std::span<cons
     return std::ranges::equal(paid, body) && rewards_root(paid) == h.rewards_root;
 }
 
-Hash receipts_root(std::span<const Receipt> receipts) {
+Data encode_receipts(std::span<const Receipt> receipts) {
     Data encoded;
     for (const auto& receipt : receipts) {
         Data logs;
@@ -47,7 +47,32 @@ Hash receipts_root(std::span<const Receipt> receipts) {
         append(fields, list(logs));
         append(encoded, list(fields));
     }
-    return keccak(encoded);
+    return encoded;
+}
+
+std::vector<Receipt> decode_receipts(Bytes encoded) {
+    std::vector<Receipt> out;
+    while (!encoded.empty()) {
+        auto fields = take(encoded, true).value();
+        auto& receipt = out.emplace_back();
+        receipt.success = !take(fields).value().empty();
+        const auto gas = take(fields).value();
+        for (auto byte : gas) receipt.cumulative_gas = receipt.cumulative_gas << 8 | byte;
+        for (auto logs = take(fields, true).value(); !logs.empty();) {
+            auto entry = take(logs, true).value();
+            auto& log = receipt.logs.emplace_back();
+            std::ranges::copy(take(entry).value(), log.address.begin());
+            for (auto topics = take(entry, true).value(); !topics.empty();)
+                std::ranges::copy(take(topics).value(), log.topics.emplace_back().begin());
+            const auto data = take(entry).value();
+            log.data.assign(data.begin(), data.end());
+        }
+    }
+    return out;
+}
+
+Hash receipts_root(std::span<const Receipt> receipts) {
+    return keccak(encode_receipts(receipts));
 }
 
 std::array<unsigned char, 256> logs_bloom(std::span<const Receipt> receipts) {
