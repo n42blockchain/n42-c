@@ -177,7 +177,7 @@ public:
     // end by `last`.
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* refused = nullptr,
                                Clock::time_point until = Clock::time_point::max(), Clock::time_point last = {});
-    bool lookup_refused{}; // The last proposal_block brought no answer, or a refusal.
+    bool lookup_refused{}, lookup_silent{}; // The last proposal_block brought no answer, or a refusal. Only no answer in time.
     size_t route{}; // For the log.
     bool subscribed_to(const codec::Hash& genesis) const {
         return gossip_out && gossip_genesis == genesis;

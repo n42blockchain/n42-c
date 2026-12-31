@@ -21,6 +21,7 @@
 #include "falcon_data_test.hpp"
 #include "rpc.hpp"
 #include "peer_test_chunk.hpp"
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <poll.h>

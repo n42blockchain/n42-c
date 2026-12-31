@@ -1657,7 +1657,7 @@ Data PeerStream::commit_proof() {
 
 Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused, Clock::time_point until,
                                 Clock::time_point last) {
-    lookup_refused = false;
+    lookup_refused = lookup_silent = false;
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
     PeerStream request(*this, stream);
@@ -1666,6 +1666,7 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
     request.limit(until, last);
     auto body = request.block_by_hash(*gossip_genesis, hash);
     lookup_refused = request.refused;
+    lookup_silent = request.silent;
     if (refused) *refused = request.refused;
     return body;
 }
