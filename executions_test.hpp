@@ -1,0 +1,105 @@
+// A running voter executes a block once for its vote, its commit vote and its decision, and never takes one result for another.
+{
+    auto chain = g;
+    auto& cfg = chain.at("config").as_object();
+    cfg["chainId"] = 7742;
+    cfg["pqTxBlock"] = 1;
+    cfg.at("hotstuff").as_object()["gasLimit"] = 150'000;
+    chain["gasLimit"] = "0x249f0";
+    chain.at("alloc").as_object()["0x2222222222222222222222222222222222222222"] = {{"balance", "0x1"}};
+    chain.at("alloc").as_object()[falcon_sender] = {{"balance", "0xde0b6b3a7640000"}};
+    chain["extraData"] = hex(config_digest(cfg).value());
+    const auto zero = decode_header(block_zero(chain).value()).value();
+    // Both have the key of the leader. The second is opened again for each step, so it remembers no execution.
+    std::array<RoundOne, 2> seats;
+    for (unsigned i = 0; i < seats.size(); ++i) {
+        seats[i] = {dir / ("once-" + std::to_string(i)), 7742, zero.hash, unhex(members[0].at("blsKey").as_string())};
+        CHECK(fs::create_directory(seats[i].directory) && seats[i].initialize({}));
+    }
+    ProfileVoter voter(seats[0], chain);
+    auto& server = voter.enable_rpc({}, [] {});
+    auto fresh = [&] { return ProfileVoter(seats[1], chain); };
+    const std::array payments{falcon_transaction(0), falcon_transaction(1)};
+    const std::span<const Data> none, first(payments.data(), 1), second(payments.data() + 1, 1);
+    secret = secrets[0];
+    Data high;
+    unsigned char at = 1;
+    auto now = [&] { return zero.time + 8 * at; };
+    auto cert = [&](VotePhase phase, const Hash& id) {
+        auto out = quorum(vote_message(phase, 7742, zero.hash, at, id), id);
+        out[0] = at;
+        return out;
+    };
+    auto build = [&](std::span<const Data> with) {
+        auto body = voter.build_block(at, high, now(), with, sign, ProfileVoter::Batch::exact);
+        // The header names the state before it.
+        return body == fresh().build_block(at, high, now(), with, sign, ProfileVoter::Batch::exact) ? body.value() : throw std::runtime_error("another state");
+    };
+    auto reserve = [&](const ProfileVoter& node, const Data& body) {
+        return node.reserve(body, at, at, high, sign(vote_message(VotePhase::proposal, 7742, zero.hash, at, block_header(body)->hash)), now()).has_value();
+    };
+    auto decide = [&](const Data& body) {
+        const auto qc = cert(VotePhase::commit, block_header(body)->hash);
+        const bool both = voter.enter_commit(at, qc, body) == at + 1u && fresh().enter_commit(at, qc, body) == at + 1u;
+        high = qc;
+        ++at;
+        return both;
+    };
+    for (auto with : {none, first, none, second, none}) {
+        const auto body = build(with);
+        const auto before = voter.executions();
+        CHECK(reserve(voter, body) && reserve(fresh(), body));
+        const auto prepare = cert(VotePhase::prepare, block_header(body)->hash);
+        CHECK(voter.reserve_commit(at, prepare, body) && fresh().reserve_commit(at, prepare, body));
+        CHECK(decide(body));
+        CHECK(at <= 3 || voter.executions() == before + 1);
+        if (!with.empty()) {
+            const auto receipt = query(server, "eth_getTransactionReceipt", "[\"" + hex(keccak(with[0])) + "\"]");
+            CHECK(receipt.at("status") == "0x1" && receipt.at("blockHash").as_string() == hex(block_header(body)->hash));
+        }
+    }
+    {
+        // The parent is answered from memory. A child that names other results of it is refused all the same.
+        const auto good = build(none);
+        const auto before = voter.executions();
+        for (auto [index, reason] : {std::pair{3, "state root"}, {5, "receipts root"}, {6, "logs bloom"}, {10, "gas used"}, {20, "requests hash"}}) {
+            Bytes bytes = good;
+            auto body = take(bytes, true).value();
+            auto header = take(body, true).value();
+            std::array<Bytes, 24> fields;
+            for (auto& f : fields) f = take(header).value();
+            Data wrong(fields[index].begin(), fields[index].end()), extra(fields[12].begin(), fields[12].end());
+            if (wrong.empty()) wrong = {1};
+            else wrong[0] ^= 1;
+            fields[index] = wrong;
+            std::ranges::copy(sign(seal_hash(fields)), extra.end() - 96);
+            fields[12] = extra;
+            Data encoded;
+            for (auto f : fields) append(encoded, rlp(f));
+            auto bad = list(encoded);
+            append(bad, body);
+            std::ostringstream log;
+            auto previous = std::cerr.rdbuf(log.rdbuf());
+            const bool voted = reserve(voter, list(bad));
+            std::cerr.rdbuf(previous);
+            CHECK(!voted && log.str().find(std::string("reason=") + reason + " mismatch") != std::string::npos);
+        }
+        CHECK(voter.executions() == before);
+    }
+    {
+        // It votes for one block, and the others decide its rival on the same parent. The state is that of the rival.
+        const auto rival = build(none);
+        ++at;
+        const auto voted = build(none);
+        CHECK(block_header(voted)->parent == block_header(rival)->parent && voted != rival && reserve(voter, voted));
+        const auto before = voter.executions();
+        CHECK(decide(rival));
+        CHECK(voter.executions() == before + 1);
+        // What the voted block left behind is for a parent that is gone.
+        CHECK(!reserve(voter, voted));
+        const auto next = build(none);
+        CHECK(reserve(voter, next));
+        CHECK(decide(next));
+        CHECK(build(none) == ProfileVoter(seats[0], chain).build_empty_block(at, high, now(), sign));
+    }
+}

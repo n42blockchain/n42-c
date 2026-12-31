@@ -596,6 +596,7 @@ int main(int argc, char** argv) {
 #include "old_certificate_test.hpp"
 #include "branch_test.hpp"
 #include "falcon_blocks_test.hpp"
+#include "executions_test.hpp"
 #include "falcon_gaps_test.hpp"
 #include "replace_branch_test.hpp"
 #include "transfer_limits_test.hpp"

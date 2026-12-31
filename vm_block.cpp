@@ -50,16 +50,28 @@ bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec
     return true;
 }
 
+static void log_failure(const Header& offending, std::string_view reason, std::string_view tx = "none") {
+    std::string hash = "0x";
+    boost::algorithm::hex_lower(offending.hash.begin(), offending.hash.end(), std::back_inserter(hash));
+    node_log() << "Execution failed height=" << offending.number << " hash=" << hash << " tx=" << tx
+              << " reason=" << reason << '\n';
+}
+
+// What the next header says wrongly about this block's results, if anything. The state root is not among them.
+static const char* mismatch(const Header& child, const BlockResult& result) {
+    if (child.used != result.used) return "gas used mismatch";
+    if (child.requests_hash != result.requests) return "requests hash mismatch";
+    if (child.receipts_root != receipts_root(result.receipts)) return "receipts root mismatch";
+    if (child.bloom != logs_bloom(result.receipts)) return "logs bloom mismatch";
+    return nullptr;
+}
+
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, const ForkTimes& forks, std::span<const codec::Data> raw, std::span<const Reward> rewards,
     const Header* child, codec::Data* journal, std::vector<size_t>* refused) {
     BlockResult result;
     auto fail = [&](const Header& offending, std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
-        std::string hash = "0x";
-        boost::algorithm::hex_lower(offending.hash.begin(), offending.hash.end(), std::back_inserter(hash));
-        node_log() << "Execution failed height=" << offending.number << " hash=" << hash
-                  << " tx=" << (transaction ? std::to_string(result.receipts.size()) : "none")
-                  << " reason=" << reason << '\n';
+        log_failure(offending, reason, transaction ? std::to_string(result.receipts.size()) : "none");
         return {};
     };
     const BlockRules rules{.osaka = h.time < forks.amsterdam, .falcon = true};
@@ -84,12 +96,8 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
     if (!run_system_calls(staged, h, chain, &result.requests, result.receipts, rules)) return fail(h, "post-transaction system call or deposit event");
     for (const auto& reward : rewards) credit(staged[reward.address], reward.wei);
     result.used = std::max(gas.regular, gas.state);
-    if (child) {
-        if (child->used != result.used) return fail(*child, "gas used mismatch");
-        if (child->requests_hash != result.requests) return fail(*child, "requests hash mismatch");
-        if (child->receipts_root != receipts_root(result.receipts)) return fail(*child, "receipts root mismatch");
-        if (child->bloom != logs_bloom(result.receipts)) return fail(*child, "logs bloom mismatch");
-    }
+    if (child)
+        if (const auto* reason = mismatch(*child, result)) return fail(*child, reason);
     auto writes = changes(accounts, staged);
     if (child) {
         auto undo = state.apply_reversible(writes);
@@ -146,6 +154,37 @@ struct ProfileVoter::Confirmed {
     };
     std::optional<Applied> applied{};
     std::optional<Accounts> changed{}; // Since the last save began.
+    // What followed the last blocks on top of this state. The hash of a block names its parent, its transactions and the
+    // state root before it, so it stands for all that an execution depends on. The states borrow this one.
+    struct Executed {
+        Hash block;
+        Accounts accounts;
+        StateTree state;
+        BlockResult result;
+    };
+    std::vector<std::shared_ptr<const Executed>> executed{};
+    Hash block{}; // The one that follows this state, if known.
+
+    std::shared_ptr<const Executed> find(const Hash& hash) const {
+        for (const auto& one : executed) if (one->block == hash) return one;
+        return {};
+    }
+
+    void keep(std::shared_ptr<const Executed> one) {
+        if (executed.size() == 4) executed.erase(executed.begin());
+        executed.push_back(std::move(one));
+    }
+
+    // This state has moved to the one before `next`. Keep what follows that block, as changes of the new state.
+    void moved(const Hash& next) {
+        const auto old = find(next);
+        executed.clear();
+        if (!old) return;
+        Executed one{next, accounts.fork(), tree.fork(), old->result};
+        for (const auto& [key, before] : undo(accounts, old->accounts)) one.accounts.insert_or_assign(key, Account(old->accounts.at(key)));
+        one.state.apply(changes(accounts.fork(), one.accounts));
+        if (one.state.root() == old->state.root()) keep(std::make_shared<const Executed>(std::move(one)));
+    }
 
     void after_execution(const Accounts& accounts, const Pool* pool) {
         if (!pool || !pool->size()) return;
@@ -317,6 +356,7 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
             for (const auto& [address, account] : std::as_const(confirmed.accounts)) (*cached->changed)[address] = account;
         confirmed.accounts.commit_to(cached->accounts);
         cached->height = confirmed.height;
+        cached->moved(confirmed.block);
     } else cached = std::make_shared<Confirmed>(std::move(confirmed));
     auto& current = *cached;
     // Scale the interval with live state, bounded to limit restart work.
@@ -432,10 +472,33 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     if (!verify_local_chain(genesis, genesis_header, blocks, head, [&](const Header& h, const Header* child,
                 std::span<const Data> raw, std::span<const Reward> paid) {
             // Each header certifies the state before its own execution.
-            if (confirmed && h.hash == target) *confirmed = {h.number, 0, vm.accounts, vm.state};
+            if (confirmed && h.hash == target) {
+                *confirmed = {h.number, 0, vm.accounts, vm.state};
+                confirmed->block = h.hash;
+            }
+            auto known = cached ? cached->find(h.hash) : nullptr;
+            std::optional<BlockResult> fresh;
+            bool good = true;
+            if (known) {
+                const auto* reason = child ? mismatch(*child, known->result) : nullptr;
+                if (!reason && child && child->state_root != known->state.root()) reason = "state root mismatch";
+                if (reason) log_failure(*child, reason);
+                good = !reason;
+                vm.accounts = known->accounts;
+                vm.state = known->state;
+            } else {
+                ++executions_;
+                fresh = execute_block(vm.accounts, vm.state, h, vm.chain_id, vm.forks, raw, paid, child);
+                good = bool(fresh);
+                // Only the candidate and its parent come again.
+                if (good && cached && (!child || child->hash == head)) {
+                    known = std::make_shared<const Confirmed::Executed>(h.hash, vm.accounts, vm.state, std::move(*fresh));
+                    cached->keep(known);
+                }
+            }
+            const auto* result = known ? &known->result : good ? &*fresh : nullptr;
             if (build && !child) {
-                auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, vm.forks, raw, paid);
-                if (!result) return false;
+                if (!good) return false;
                 build->parent = h;
                 auto& next = build->child;
                 next.state_root = vm.state.root();
@@ -448,12 +511,11 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             // Keep the validated working fork until the journal publishes this decision.
             if (queries && queries->rpc.ready && confirmed && h.hash == target && !child && vm.accounts.is_fork() &&
                 h.number == queries->height + 1) {
-                auto result = execute_block(vm.accounts, vm.state, h, vm.chain_id, vm.forks, raw, paid);
-                if (!result) return false;
-                confirmed->applied.emplace(std::move(vm.accounts), std::move(result->receipts));
+                if (!good) return false;
+                confirmed->applied.emplace(std::move(vm.accounts), result->receipts);
                 return true;
             }
-            if (vm.apply(h, child, raw, paid)) {
+            if (good) {
                 if (confirmed && h.hash == target && (!queries || !queries->rpc.ready)) {
                     std::unique_lock<StateLock> guard;
                     if (queries) guard = std::unique_lock(queries->lock);

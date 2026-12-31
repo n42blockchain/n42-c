@@ -299,6 +299,8 @@ Both entry paths sync the lock, body and vote floor through the last skipped vie
 
 For a Decide that arrives before the local CommitVote, call `enter_commit(current, commit_qc, block)`. It verifies the commit-domain quorum and replays the complete direct successor, including the deferred parent results. Under AM48 §1.2 it returns the greater of the current view and the certificate view plus one. It releases no vote. The caller supplies the trusted current view and tracks the returned view.
 
+A running voter keeps the results of the last blocks that it executed on its confirmed state, by block hash. The hash names the parent, the transactions and the state root before the block. The vote, the CommitVote and the decision of a block take them from there. Each of them still checks the bodies, the certificates and what the next header says about the results. A decision for another block discards them. After a restart the blocks are executed again.
+
 The voter syncs `decision-H` first, then publishes the tip, lock, block and vote floor through the preceding view together in `round1`. It retains a matching PrepareQC if available. Otherwise an empty PrepareQC field precedes the genuine CommitQC in both files. Recovery verifies the lock in its original domain. After a storage error, recover and retry the same certificate and body before advancing the lock.
 
 ### Handle consensus messages with the VM

@@ -57,6 +57,7 @@ private:
         codec::Bytes block, VotePhase phase, uint64_t carrier = 0, bool allow_locked_parent = false) const;
     struct Confirmed;
     mutable std::shared_ptr<Confirmed> cached;
+    mutable uint64_t executions_{};
     mutable std::shared_ptr<StateSaver> saving; // Of the confirmed state.
     // A relay of the same proposal or its PrepareQC may not serve the body.
     mutable codec::Hash proposal_hash{};
@@ -133,6 +134,7 @@ public:
     };
     // The last run_views ended at a verified certificate for blocks that are missing here. Catch up before the next.
     bool behind() const { return behind_; }
+    uint64_t executions() const { return executions_; } // Blocks run by replays, those answered from memory not counted.
     // Pass zero to resume from disk. Stop at the current view when next(view, leading) returns no work.
     std::optional<uint64_t> run_views(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint64_t current, const std::function<std::optional<Tick>(uint64_t, bool)>& next,
