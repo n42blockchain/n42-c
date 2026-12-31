@@ -2526,11 +2526,15 @@ std::optional<uint64_t> ProfileVoter::run_views(
         auto before = finalized;
         if (tick->timeout || (automatic && timer.expired)) {
             if (automatic) arm(timing.base);
-            auto result = timeout_peers(peers, tick->stream, current, sign, automatic);
+            const bool leave = automatic && pace.left != current;
+            auto result = timeout_peers(peers, tick->stream, current, sign, leave);
             if (!result) {
                 // A link ended, maybe for this member's own silence. See how far the others are, then go on at once.
-                if (automatic && !timer.expired && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; }))
+                // Once a view: a peer that comes and goes must not keep this member from the Timeouts of the others.
+                if (leave && !timer.expired && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) {
                     pace.deadline = steady_clock::now();
+                    pace.left = current;
+                }
                 if (!automatic || !timer.expired) return {};
                 // One more timeout passed without a certificate. Ask before signing again.
                 if (tick->stream <= UINT32_MAX - 4) {

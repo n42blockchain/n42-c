@@ -163,6 +163,7 @@ public:
     struct ViewClock {
         uint64_t view{}, finalized{}, timeouts{};
         std::chrono::steady_clock::time_point deadline{};
+        uint64_t left{}; // The view that was left early for a dropped link.
     };
     // The last run_views ended at a verified certificate for blocks that are missing here. Catch up before the next.
     bool behind() const { return behind_; }

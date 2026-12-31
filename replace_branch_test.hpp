@@ -623,6 +623,40 @@
         CHECK(signatures == 1 && lookup == 13 && !client.disconnected);
         close(link[0]);
         close(link[1]);
+        {
+            // A dropped link ends the wait for Timeouts, so that the heights of the others are asked. Only once a view.
+            auto member = seat(2, "flapping");
+            CHECK(fs::create_directory(member.directory) && member.initialize({}));
+            ProfileVoter voter(member, chain);
+            secret = keys[2];
+            ProfileVoter::ViewClock clock;
+            for (bool again : {false, true}) {
+                int links[2][2];
+                std::vector<std::unique_ptr<PeerSocket>> open;
+                for (auto& link : links) {
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                    PeerSocket remote(link[1]);
+                    for (const auto& part : {frame(2, 1, hello), frame(2, 0, mesh), frame(2, 0, field(0, field(10, join))),
+                                             frame(1, 2, hello), frame(1, 0, mesh)}) CHECK(remote.send_all(part));
+                    CHECK(open.emplace_back(std::make_unique<PeerSocket>(link[0], zero.hash))->subscribe(1));
+                }
+                close(links[1][1]);
+                std::array peers{std::ref(*open[0]), std::ref(*open[1])};
+                unsigned ticks = 0;
+                auto next = [&](uint64_t, bool) -> std::optional<ProfileVoter::Tick> {
+                    if (ticks++) return {};
+                    return ProfileVoter::Tick{zero.time + 8, {}, 7, true};
+                };
+                // The second time it waits for the whole timer, and wants to go on after it.
+                const auto stopped = voter.run_views(peers, 0, next, sign, true, &clock);
+                CHECK(stopped == (again ? std::optional<uint64_t>(1) : std::nullopt) && ticks == 1u + again);
+                CHECK(open[1]->disconnected && !open[0]->disconnected && clock.view == 1);
+                CHECK(again || clock.deadline <= std::chrono::steady_clock::now());
+                close(links[0][0]);
+                close(links[0][1]);
+                close(links[1][0]);
+            }
+        }
     }
     for (unsigned mode = 0; mode < 9; ++mode) {
         auto member = seat(5 + mode % 2, std::to_string(mode));
