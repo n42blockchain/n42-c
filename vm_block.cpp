@@ -323,6 +323,10 @@ struct ProfileVoter::Queries {
             {
                 std::lock_guard guard(pending);
                 unwritten.emplace(height + 1, encode_receipts(block->receipts));
+                if (unwritten.size() > 64) { // The disk hangs. After a restart the history begins above it.
+                    node_log() << "Dropped the unsaved receipts of height " << unwritten.begin()->first << '\n';
+                    unwritten.erase(unwritten.begin());
+                }
             }
             more.notify_one();
             std::unique_lock guard(lock, std::defer_lock);

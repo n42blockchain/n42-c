@@ -754,7 +754,7 @@ The verdict on malformed keys and signatures is that of PQClean's `falcon-padded
 
 The listener binds to `127.0.0.1`. Voting or following can start while RPC loads its index beside a separate copy of the state. Until the index is loaded, requests return JSON-RPC error `-32000` with the message `not ready`. Retry after a delay.
 
-The index starts from the voter's confirmed state and executes only the last block. The receipts of the newest 4,096 blocks are in `receipts-HEIGHT` files, written beside the voting. A start reads them back as far as each matches the receipts root in the next committed header, so a missing or damaged file ends the history there. A node that serves queries for the first time, or comes from a version without these files, begins with its last block and removes the old `rpc-0.chk` and `rpc-1.chk`.
+The index starts from the voter's confirmed state and executes only the last block. The receipts of the newest 4,096 blocks are in `receipts-HEIGHT` files, written beside the voting. A start reads them back as far as each matches the receipts root in the next committed header, so a missing or damaged file ends the history there. While the disk hangs, at most 64 of them wait and the oldest are dropped. A node that serves queries for the first time, or comes from a version without these files, begins with its last block and removes the old `rpc-0.chk` and `rpc-1.chk`.
 
 After a restart blocks, receipts and logs are there again, but not the states before the start. Until 128 new blocks, or the number after `--rpc-states`, have followed, `eth_call`, `eth_getBalance` and the traces of older blocks return error 4444. An explorer that needs these after each restart needs another node beside this one.
 

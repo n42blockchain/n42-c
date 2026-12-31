@@ -153,4 +153,20 @@
         }
         CHECK(grow() && until([&] { return fs::is_regular_file(receipts(height + 2)); }));
     }
+    {
+        // A disk that hangs. The newest receipts wait for it, up to a bound, and are written when it is back.
+        const auto height = seats[0].height().value();
+        CHECK(!mkfifo(receipts(height + 1).c_str(), 0600));
+        std::ostringstream log;
+        auto* before = std::cerr.rdbuf(log.rdbuf());
+        bool grown = grow();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // The writer has taken the first.
+        for (int i = 0; i < 66; ++i) grown = grow() && grown;
+        std::cerr.rdbuf(before);
+        const int reader = open(receipts(height + 1).c_str(), O_RDONLY | O_NONBLOCK);
+        const bool back = until([&] { return fs::exists(receipts(height + 67)); });
+        close(reader);
+        CHECK(grown && back && log.str().find("Dropped the unsaved receipts of height " + std::to_string(height + 3)) != std::string::npos);
+        for (int i = 2; i <= 67; ++i) CHECK(fs::exists(receipts(height + i)) == (i > 3));
+    }
 }
