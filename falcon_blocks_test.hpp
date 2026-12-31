@@ -54,6 +54,26 @@
     }
     std::ranges::reverse(batch);
     CHECK(accepts());
+    // The same for the ordinary signatures. Any r that is the x of a point has a sender: 1 is one, 5 is not.
+    auto payment = [&](uint64_t nonce, unsigned r) {
+        Data fields;
+        for (uint64_t n : {uint64_t(7742), nonce, uint64_t(1), uint64_t(2'000'000'000), uint64_t(21'000)}) append(fields, rlp(n));
+        append(fields, rlp(Address{42}));
+        for (uint64_t n : {1, 0}) append(fields, rlp(n)); // The value, and no input.
+        append(fields, list(Bytes{}));
+        for (uint64_t n : {0u, r, 1u}) append(fields, rlp(n));
+        Data raw{2};
+        append(raw, list(fields));
+        return raw;
+    };
+    batch.clear();
+    for (unsigned i = 0; i < 20; ++i) batch.push_back(payment(i, 1));
+    CHECK(accepts());
+    for (unsigned i = 0; i < 20; ++i) {
+        batch[i] = payment(i, 5);
+        CHECK(!accepts());
+        batch[i] = payment(i, 1);
+    }
 }
 // Falcon transactions from block 2 on, through RPC, pool, proposal, vote, decision and restart.
 {

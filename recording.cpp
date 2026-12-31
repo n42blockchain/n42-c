@@ -208,12 +208,10 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     auto accept_tx = [&](Data bytes, std::vector<Bytes>* batch = nullptr) {
         raw.push_back(std::move(bytes));
         ++stats.transactions;
-        if (!raw.back().empty() && raw.back().front() == 5) {
-            if (++falcons > chain.back().limit / falcon_share) return false;
-            if (batch) {
-                batch->push_back(raw.back());
-                return true;
-            }
+        if (!raw.back().empty() && raw.back().front() == 5 && ++falcons > chain.back().limit / falcon_share) return false;
+        if (batch) {
+            batch->push_back(raw.back());
+            return true;
         }
         return check_tx(raw.back());
     };
