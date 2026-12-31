@@ -9,7 +9,6 @@
 #include <ranges>
 #include <set>
 #include <stdexcept>
-#include <boost/algorithm/hex.hpp>
 #include <boost/crc.hpp>
 #include <test/state/requests.hpp>
 #include <test/state/state_view.hpp>
@@ -23,13 +22,8 @@ struct EngineError {
     int code;
     std::string text;
 };
+static constexpr auto& hex = hex_text;
 [[noreturn]] static void invalid(std::string_view text) { throw EngineError{-32602, std::string(text)}; }
-
-static std::string hex(Bytes bytes) {
-    std::string out = "0x";
-    boost::algorithm::hex_lower(bytes.begin(), bytes.end(), std::back_inserter(out));
-    return out;
-}
 
 static const json::value& member(const json::object& from, std::string_view name) {
     const auto* value = from.if_contains(name);

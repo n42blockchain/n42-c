@@ -1,18 +1,11 @@
 #include "void_views.hpp"
 #include "checkpoint.hpp"
-#include <boost/algorithm/hex.hpp>
 #include <charconv>
 #include <fstream>
 #include <iostream>
 #include <algorithm>
 
 namespace n42 {
-static std::string hex_hash(const codec::Hash& hash) {
-    std::string out = "0x";
-    boost::algorithm::hex_lower(hash.begin(), hash.end(), std::back_inserter(out));
-    return out;
-}
-
 std::optional<VoidViews> VoidViews::parse(std::string_view text) {
     auto part = [&] {
         auto field = text.substr(0, text.find(':'));
@@ -39,7 +32,7 @@ std::optional<VoidViews> VoidViews::parse(std::string_view text) {
 }
 
 std::string VoidViews::value() const {
-    return std::to_string(number) + ":" + hex_hash(hash) + ":" + std::to_string(after) + ":" + std::to_string(through);
+    return std::to_string(number) + ":" + codec::hex_text(hash) + ":" + std::to_string(after) + ":" + std::to_string(through);
 }
 
 bool VoidViews::refuse(uint64_t view) const {
@@ -75,7 +68,7 @@ bool VoidViews::accepts(const Certificate& commit) const {
 static std::string file_text(const VoidViews& range) {
     auto text = range.value();
     auto digest = codec::keccak({reinterpret_cast<const unsigned char*>(text.data()), text.size()});
-    return text + "\n" + hex_hash(digest) + "\n";
+    return text + "\n" + codec::hex_text(digest) + "\n";
 }
 
 bool load_void_views(const std::filesystem::path& dir, std::optional<std::string_view> flag) {

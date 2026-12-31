@@ -45,6 +45,12 @@ Hash keccak(Bytes bytes) {
     return hash;
 }
 
+std::string hex_text(Bytes bytes) {
+    std::string out = "0x";
+    boost::algorithm::hex_lower(bytes.begin(), bytes.end(), std::back_inserter(out));
+    return out;
+}
+
 Data unhex(std::string_view text) {
     if (!text.starts_with("0x") || text.size() % 2)
         throw std::invalid_argument("expected 0x-prefixed bytes");

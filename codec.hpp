@@ -14,6 +14,7 @@ using Data = std::vector<unsigned char>;
 using Hash = std::array<unsigned char, 32>;
 Hash keccak(std::span<const unsigned char> bytes);
 Data unhex(std::string_view text);
+std::string hex_text(Bytes bytes); // With 0x.
 void append(Data& out, std::span<const unsigned char> bytes);
 Data rlp(std::span<const unsigned char> bytes);
 Data rlp(uint64_t value);

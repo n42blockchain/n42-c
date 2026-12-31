@@ -37,17 +37,12 @@
 #include <vector>
 #include <sstream>
 #endif
-#include <boost/algorithm/hex.hpp>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 
-static std::string hex(std::span<const unsigned char> bytes) {
-    std::string out = "0x";
-    boost::algorithm::hex_lower(bytes.begin(), bytes.end(), std::back_inserter(out));
-    return out;
-}
+static constexpr auto& hex = n42::codec::hex_text;
 
 static bool deadlines(int fd) {
     timeval timeout{5, 0};

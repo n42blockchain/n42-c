@@ -17,7 +17,6 @@
 #include "journal.hpp"
 #include "system_calls.hpp"
 #include <algorithm>
-#include <boost/algorithm/hex.hpp>
 #include <iostream>
 #include <charconv>
 #include <chrono>
@@ -54,9 +53,7 @@ bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec
 }
 
 static void log_failure(const Header& offending, std::string_view reason, std::string_view tx = "none") {
-    std::string hash = "0x";
-    boost::algorithm::hex_lower(offending.hash.begin(), offending.hash.end(), std::back_inserter(hash));
-    node_log() << "Execution failed height=" << offending.number << " hash=" << hash << " tx=" << tx
+    node_log() << "Execution failed height=" << offending.number << " hash=" << hex_text(offending.hash) << " tx=" << tx
               << " reason=" << reason << '\n';
 }
 
@@ -1780,11 +1777,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
                 if (kind != 7) return {};
                 if (auto h = block_header(block)) {
                     if (auto rival = local.rival_of(h->number, *cert); rival != Hash{}) {
-                        std::string hashes = " block=0x";
-                        boost::algorithm::hex_lower(h->hash, std::back_inserter(hashes));
-                        hashes += " ours=0x";
-                        boost::algorithm::hex_lower(rival, std::back_inserter(hashes));
-                        node_log() << "CONFLICTING DECIDE view=" << view << " height=" << h->number << hashes << '\n';
+                        node_log() << "CONFLICTING DECIDE view=" << view << " height=" << h->number << " block=" << hex_text(h->hash)
+                                   << " ours=" << hex_text(rival) << '\n';
                     }
                 }
                 // A true Decide below our lock costs no route, even if it cannot be published on this branch.

@@ -1,26 +1,20 @@
 #include "accounts.hpp"
 #include <algorithm>
-#include <boost/algorithm/hex.hpp>
 
 namespace n42 {
 using namespace codec;
 
 boost::json::object write_accounts(const Accounts& accounts) {
-    auto hex = [](Bytes bytes) {
-        std::string text = "0x";
-        boost::algorithm::hex_lower(bytes.begin(), bytes.end(), std::back_inserter(text));
-        return text;
-    };
     boost::json::object alloc;
     for (const auto& [address, a] : accounts) {
         if (a.empty()) continue;
-        auto& account = alloc[hex(address)].emplace_object();
+        auto& account = alloc[hex_text(address)].emplace_object();
         if (a.nonce) account["nonce"] = "0x" + Fee(a.nonce).str(0, std::ios_base::hex);
         if (a.balance) account["balance"] = "0x" + a.balance.str(0, std::ios_base::hex);
-        if (!a.code.empty()) account["code"] = hex(a.code);
+        if (!a.code.empty()) account["code"] = hex_text(a.code);
         boost::json::object storage;
         for (const auto& [key, value] : a.storage)
-            if (value != Hash{}) storage[hex(key)] = hex(value);
+            if (value != Hash{}) storage[hex_text(key)] = hex_text(value);
         if (!storage.empty()) account["storage"] = std::move(storage);
     }
     return alloc;
