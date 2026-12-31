@@ -235,6 +235,16 @@ public:
     bool was_refused() const { return refused; }
     bool was_silent() const { return silent; } // Only the deadline.
     std::function<bool(uint32_t, unsigned, codec::Bytes, uint32_t)> on_inbound;
+    // Stream zero dispatches complete inbound frames without waiting for the next one.
+    bool dispatch_ready() {
+        if (id) return false;
+        while (socket.take_frame()) {
+            PeerStream frame(socket);
+            frame.on_inbound = on_inbound;
+            if (!frame.next_frame()) return false;
+        }
+        return !socket.disconnected;
+    }
     static codec::Data rpc_frame(codec::Bytes data);
     static codec::Data rpc_chunk(codec::Bytes data, size_t limit);
     codec::Data rpc_chunk(size_t limit);

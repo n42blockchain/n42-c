@@ -747,6 +747,22 @@ static int transfer_budget() {
 }
 
 int main() {
+    {
+        Link link;
+        PeerStream idle(*link.node);
+        unsigned calls = 0;
+        idle.on_inbound = [&](uint32_t id, unsigned, Bytes data, uint32_t) {
+            return id == 4 && data.size() == 1 && data.front() == ++calls;
+        };
+        auto packet = frame(4, 1, Data{1});
+        CHECK(link.remote->send_all(Bytes(packet).first(5)));
+        CHECK(idle.dispatch_ready() && !calls);
+        add(packet, frame(4, 4, Data{2}));
+        CHECK(link.remote->send_all(Bytes(packet).subspan(5)));
+        CHECK(idle.dispatch_ready() && calls == 2);
+        link.hang_up();
+        CHECK(!idle.dispatch_ready());
+    }
     for (bool intercept : {false, true}) {
         Link link;
         PeerStream stream(*link.node, 3);
