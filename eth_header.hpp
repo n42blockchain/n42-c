@@ -22,7 +22,4 @@ std::optional<EthHeader> read_eth_header(codec::Bytes raw, EthFork fork, bool ge
 codec::Data write_eth_header(const EthHeader& h, EthFork fork);
 // Ancestry, time and gas, without the base fee.
 bool eth_header_follows(const EthHeader& parent, const EthHeader& child);
-std::optional<codec::Hash> eth_header_hash(codec::Bytes raw, EthFork fork);
-// Same-fork Shanghai and later: ancestry, time, gas and EIP-1559 base fee.
-bool eth_header_link(codec::Bytes parent, codec::Bytes child, EthFork fork);
 }

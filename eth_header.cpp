@@ -33,11 +33,6 @@ static bool parse(codec::Bytes raw, EthFork fork, EthFields* out = nullptr, bool
     return fields->empty();
 }
 
-std::optional<codec::Hash> eth_header_hash(codec::Bytes raw, EthFork fork) {
-    if (!parse(raw, fork)) return {};
-    return codec::keccak(raw);
-}
-
 codec::Data write_eth_header(const EthHeader& h, EthFork fork) {
     codec::Data out;
     auto field = [&](const auto& value) { codec::append(out, codec::rlp(value)); };
@@ -106,11 +101,5 @@ bool eth_header_follows(const EthHeader& p, const EthHeader& c) {
     return p.number != UINT64_MAX && c.number == p.number + 1 && c.time > p.time &&
            p.limit >= 5000 && p.limit <= INT64_MAX && c.limit >= 5000 && c.limit <= INT64_MAX &&
            delta < p.limit / 1024 && c.used <= c.limit && c.parent == p.hash;
-}
-
-bool eth_header_link(codec::Bytes parent, codec::Bytes child, EthFork fork) {
-    if (fork < EthFork::Shanghai) return false;
-    const auto p = read_eth_header(parent, fork), c = read_eth_header(child, fork);
-    return p && c && eth_header_follows(*p, *c) && next_fee(p->fee, p->used, p->limit) == c->fee;
 }
 }

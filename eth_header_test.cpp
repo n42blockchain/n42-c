@@ -10,6 +10,11 @@
 using namespace n42;
 using namespace n42::codec;
 
+static std::optional<Hash> hash_of(Bytes raw, EthFork fork) {
+    const auto h = read_eth_header(raw, fork);
+    return h ? std::optional(h->hash) : std::nullopt;
+}
+
 static bool check(const std::filesystem::path& path, EthFork fork, std::string_view expected) {
     std::ifstream in(path);
     auto g = boost::json::parse(in);
@@ -32,19 +37,22 @@ static bool check(const std::filesystem::path& path, EthFork fork, std::string_v
     if (fork != EthFork::Frontier) field(1'000'000'000);
 
     auto raw = list(fields);
-    auto hash = eth_header_hash(raw, fork);
+    auto hash = hash_of(raw, fork);
     if (!hash || !std::ranges::equal(*hash, unhex(expected))) return false;
     raw.push_back(0);
-    if (eth_header_hash(raw, fork)) return false;
+    if (hash_of(raw, fork)) return false;
     fields[height] = 0; // A zero integer requires the empty RLP string.
-    if (eth_header_hash(list(fields), fork)) return false;
+    if (hash_of(list(fields), fork)) return false;
     fields[height] = 0x80;
     field(Hash{});
-    return !eth_header_hash(list(fields), fork);
+    return !hash_of(list(fields), fork);
 }
 
 static bool link(Bytes parent, Bytes child) {
-    auto valid = [&](Bytes raw) { return eth_header_link(parent, raw, EthFork::Prague); };
+    auto valid = [&](Bytes raw) {
+        const auto p = read_eth_header(parent, EthFork::Prague), c = read_eth_header(raw, EthFork::Prague);
+        return p && c && eth_header_follows(*p, *c) && next_fee(p->fee, p->used, p->limit) == c->fee;
+    };
     if (!valid(child)) return false;
     auto body = take(child, true).value();
     std::array<Bytes, 21> fields;
@@ -109,7 +117,7 @@ static bool payload(const std::filesystem::path& path, EthFork fork, Data* previ
         field(unhex("0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
     }
     auto raw = list(fields);
-    auto hash = eth_header_hash(raw, fork);
+    auto hash = hash_of(raw, fork);
     if (!hash || !std::ranges::equal(*hash, bytes("block_hash", "blockHash"))) return false;
     if (previous) {
         if (!previous->empty() && !link(*previous, raw)) return false;
@@ -118,7 +126,7 @@ static bool payload(const std::filesystem::path& path, EthFork fork, Data* previ
     for (auto pos : {ommers + 1, difficulty, nonce}) {
         auto changed = fields;
         changed[pos] = 1;
-        if (eth_header_hash(list(changed), fork)) return false;
+        if (hash_of(list(changed), fork)) return false;
     }
     return true;
 }
