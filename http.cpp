@@ -281,7 +281,7 @@ asio::awaitable<void> HttpServer::State::listen() {
             co_await pause.async_wait(asio::use_awaitable);
         } else if (connections < limits.connections) {
             // Memory can run out for one connection alone.
-            asio::co_spawn(io, serve(std::move(socket)), [](std::exception_ptr) {});
+            try { asio::co_spawn(io, serve(std::move(socket)), [](std::exception_ptr) {}); } catch (const std::bad_alloc&) {}
         }
     }
 }
