@@ -619,6 +619,7 @@ static int turns() {
 }
 
 namespace n42 {
+uint32_t checksum(codec::Bytes data);
 struct TransferTest {
     static int lookup_during_push() {
         Link link;
@@ -747,6 +748,23 @@ static int transfer_budget() {
 }
 
 int main() {
+    {
+        // The checksum by the CPU's instruction is the one of Boost, also for data that does not begin at a word.
+        Data bytes(65536 + 8);
+        for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = i * 7 + (i >> 8);
+        auto compare = [&](size_t size) {
+            for (size_t at = 0; at < 8; ++at) {
+                const auto part = Bytes(bytes).subspan(at, size);
+                boost::crc_optimal<32, 0x1edc6f41, 0xffffffff, 0xffffffff, true, true> crc;
+                crc.process_bytes(part.data(), part.size());
+                if (checksum(part) != std::rotr(uint32_t(crc.checksum()), 15) + 0xa282ead8u) return false;
+            }
+            return true;
+        };
+        for (size_t size = 0; size <= 64; ++size) if (!compare(size)) return 1;
+        for (size_t size : {1000, 4095, 65535, 65536}) if (!compare(size)) return 1;
+        CHECK(checksum(Bytes(reinterpret_cast<const unsigned char*>("123456789"), 9)) == std::rotr(0xe3069283u, 15) + 0xa282ead8u);
+    }
     for (bool intercept : {false, true}) {
         Link link;
         PeerStream stream(*link.node, 3);
