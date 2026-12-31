@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <openssl/evp.h>
@@ -131,7 +132,11 @@ class PeerSocket {
         std::shared_ptr<BlockSpace> space;
         bool waiting{}, finished{};
         std::shared_ptr<BodyWrite> timing{};
+        std::shared_ptr<std::future<codec::Data>> built{}; // The next body of a range, encoded by a worker.
         Clock::time_point queued{}, granted{};
+        bool building() const { return built && built->wait_for(std::chrono::seconds(0)) != std::future_status::ready; }
+        // It has bytes, or can get some, and may send them.
+        bool can_send() const { return progress != Clock::time_point{} && credit && !waiting && !building(); }
     } inbound[6]; // Four inbound streams, then block gossip and a local push.
     Inbound& gossip_writer() { return inbound[4]; }
     Inbound& push_writer() { return inbound[5]; }
@@ -139,7 +144,9 @@ class PeerSocket {
     Clock::time_point refill{}, proof_refill{};
     unsigned requests{};
     bool respond(uint32_t stream, unsigned flags, codec::Bytes bytes, uint32_t increase, bool shared);
-    void next_body(Inbound& slot);
+    void next_body(Inbound& slot, bool shared);
+    // Waits for this socket. Meanwhile the others get the ranges that they asked for.
+    bool wait_and_serve(std::span<const std::reference_wrapper<PeerSocket>> others, int milliseconds);
     bool flush_blocks(Inbound& slot, bool shared, size_t fragment = 16384);
     bool reserve(Inbound& slot, bool shared);
     static bool schedule(std::span<const std::reference_wrapper<PeerSocket>> peers,
@@ -157,6 +164,8 @@ public:
     std::string drop_details() const;
     using Lookup = std::function<codec::Data(uint64_t, const codec::Hash*)>;
     Lookup lookup, lookup_header;
+    // A decided block. Runs on a worker, so it must not take the lock of the directory: a vote that finds it taken fails.
+    std::function<codec::Data(uint64_t)> decided;
     bool header_vote{};
     std::function<ViewProof(uint64_t)> view_proof;
     std::function<std::optional<uint64_t>()> committed_height;
@@ -206,7 +215,8 @@ public:
     // Past `until` it resets the stream and sets refused. The connection stays, unless a frame that has begun does not
     // end by `last`.
     codec::Data proposal_block(uint32_t stream, const codec::Hash& hash, bool* refused = nullptr,
-                               Clock::time_point until = Clock::time_point::max(), Clock::time_point last = {}, bool repair = false);
+                               Clock::time_point until = Clock::time_point::max(), Clock::time_point last = {}, bool repair = false,
+                               std::span<const std::reference_wrapper<PeerSocket>> others = {});
     bool lookup_refused{}; // The last proposal_block brought no answer, or a refusal.
     size_t route{};
     std::shared_ptr<Feed> frame_feed;

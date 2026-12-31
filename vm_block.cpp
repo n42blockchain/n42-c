@@ -1427,7 +1427,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
             auto until = relay ? std::min(end, steady_clock::now() + seconds(1)) : steady_clock::time_point::max();
             bool refused = false;
             // Frames that have begun by then share one half second for the whole round.
-            auto body = peer.proposal_block(lookup_stream, hash, &refused, until, relay ? std::min(end, until + grace) : until, vote_kind == 1 && &peer == &source);
+            auto body = peer.proposal_block(lookup_stream, hash, &refused, until, relay ? std::min(end, until + grace) : until, vote_kind == 1 && &peer == &source, peers);
             if (const auto now = steady_clock::now(); now > until) grace -= std::min(grace, now - until);
             lookup_refused = body.empty() && (lookup_refused || refused);
             return body;
@@ -2703,6 +2703,7 @@ void ProfileVoter::serve(PeerSocket& peer) const {
         if (hash && *hash == proposal_hash) return header(proposal_body);
         return header(local.recent(number, hash, proposal_body));
     };
+    peer.decided = [this](uint64_t number) { return local.decision_block(number); };
     peer.lookup = [this](uint64_t number, const Hash* hash) {
         return local.recent(number, hash, proposal_body);
     };

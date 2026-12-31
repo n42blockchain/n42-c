@@ -1069,6 +1069,61 @@ int main(int, char** argv) {
                 CHECK(ack && ack->packet == Data{4} && listening.get() && lookups == 1);
                 for (int s : fd) close(s);
             }
+            {
+                // A voter that waits for the frames of a block goes on serving a range to another peer.
+                using namespace std::chrono_literals;
+                int near[2], far[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, near) && !socketpair(AF_UNIX, SOCK_STREAM, 0, far));
+                timeval timeout{3, 0};
+                for (int s : {near[0], near[1], far[0], far[1]}) {
+                    CHECK(!setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout));
+                    CHECK(!setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout));
+                }
+                PeerSocket leading(near[0], zero.hash), voter(near[1], zero.hash), serving(far[0], zero.hash), late(far[1], zero.hash);
+                NoiseIdentity keys[4];
+                voter.frame_inbox = std::make_shared<FrameInbox>(2);
+                serving.route = 1;
+                Data body(300'000, 7);
+                std::atomic<int> decided{};
+                serving.committed_height = [] { return 3; };
+                serving.lookup = [&](uint64_t, const Hash*) { return body; };
+                serving.decided = [&](uint64_t n) { ++decided; return n < 3 ? body : Data{}; }; // The last one comes by lookup.
+                std::atomic_bool caught{}, before{};
+                auto leader = std::async(std::launch::async, [&] {
+                    if (!leading.noise(keys[1].public_key(), keys[0]) || !leading.subscribe(1)) return false;
+                    leading.frame_feed = door;
+                    leading.publish_manifest(*expected, hashes);
+                    if (!leading.publish_vote(Data{1})) return false;
+                    // Other messages keep the voter waiting for the frames, until the range has arrived.
+                    for (int i = 0; i < 40 && !caught; ++i) {
+                        std::this_thread::sleep_for(10ms);
+                        if (!leading.publish_vote(Data{2})) return false;
+                    }
+                    before = caught.load();
+                    leading.deadline = std::chrono::steady_clock::now() + 3s;
+                    return leading.next_publication(zero.hash).has_value();
+                });
+                auto reader = std::async(std::launch::async, [&] {
+                    if (!late.noise(keys[2].public_key(), keys[3]) || !late.subscribe(1)) return false;
+                    PeerStream range(late, 5);
+                    if (!range.request_range(1, 3)) return false;
+                    for (int i = 0; i < 3; ++i) if (range.read_body(zero.hash) != body) return false;
+                    caught = true;
+                    return true;
+                });
+                CHECK(voter.noise(keys[0].public_key(), keys[1], true) && voter.subscribe(1));
+                CHECK(serving.noise(keys[3].public_key(), keys[2], true) && serving.subscribe(1));
+                std::array both{std::ref(voter), std::ref(serving)};
+                voter.deadline = std::chrono::steady_clock::now() + 3s;
+                CHECK(PeerSocket::next_from(both, zero.hash, {}));
+                CHECK(voter.proposal_block(3, id, nullptr, voter.deadline, {}, false, both) == *expected);
+                CHECK(voter.publish_vote(Data{3}));
+                CHECK(before && !serving.disconnected);
+                CHECK(decided == 2); // The first one is looked up with the request.
+                shutdown(far[0], SHUT_RDWR);
+                CHECK(leader.get() && reader.get());
+                for (int s : {near[0], near[1], far[0], far[1]}) close(s);
+            }
             FrameInbox inbox{2};
             std::vector<Hash> missing;
             auto assemble = [&] { return inbox.assemble(id, header, hashes, paid, missing); };
