@@ -4,7 +4,7 @@
 #include <boost/endian/conversion.hpp>
 #include <csignal>
 #include <ctime>
-#include <thread>
+#include <poll.h>
 #include <boost/asio/ip/tcp.hpp>
 #include <charconv>
 #include <iostream>
@@ -413,8 +413,13 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
         });
         if (!follow || stopping) break;
         std::cout << "downloaded slot=" << at << " pending=" << targets.size() << std::endl;
-        for (unsigned i = 0; !stopping && i < store.duration * 10; ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        auto idle = stream(0);
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(store.duration);
+        pollfd input{fd, POLLIN, 0};
+        while (!stopping && std::chrono::steady_clock::now() < until) {
+            if (!idle.dispatch_ready()) throw std::runtime_error("inbound stream closed");
+            if (poll(&input, 1, 100) < 0 && errno != EINTR) throw std::runtime_error("peer poll failed");
+        }
         if (stopping) break;
         remote = request(status, local, 92);
         check(remote);

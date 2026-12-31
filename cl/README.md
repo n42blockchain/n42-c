@@ -121,7 +121,8 @@ Missing data leaves the Fulu block or Gloas payload pending.
 
 By default the probe sends Goodbye after one pass. Append `--follow` after
 the multiaddr and optional node ID to poll Status on the same connection
-once per slot and retry missing data. It tracks up to 128 pending blocks.
+once per slot and retry missing data. The follower handles inbound RPCs
+and gossip between polls. It tracks up to 128 pending blocks.
 SIGINT or SIGTERM stops polling. A disconnect or conflicting head ends the
 run. The downloaded slot is local to this run. The follower does not execute
 blocks or advance fork choice. Use an isolated test network. The minimal
