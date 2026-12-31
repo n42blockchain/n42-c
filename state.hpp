@@ -57,6 +57,8 @@ public:
     bool saved(const Total& leaves) const { return written == leaves; }
     // False when this tree no longer begins with what the copy took. It then keeps its own list.
     bool shorten(StateTree&& copy);
+    // The list alone, for the one who frees it.
+    auto take_hashes() { return std::exchange(proof, {}); }
     static std::optional<StateTree> restore(codec::Bytes bytes, const Batch& live);
     class Undo {
         friend class StateTree;

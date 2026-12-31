@@ -37,7 +37,12 @@ struct StateSaver {
         bool good{};
     };
     std::future<Kept> running{};
+    Kept kept{};
+    std::future<void> freeing{};
 
+    // Once a save has ended, the tree takes over the short list that it left, and the long one goes. False while it runs.
+    // An undo of the tree from before is void after it.
+    bool collect(StateTree& tree);
     // False while another one runs. `changed` holds each account that a commit has changed since the last begin(), or
     // nothing if that isn't known. Without the pointer every save copies the whole state and nothing is kept.
     bool begin(const std::filesystem::path& path, uint64_t height, const Accounts& accounts, StateTree& tree,

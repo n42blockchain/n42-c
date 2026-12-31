@@ -42,6 +42,7 @@ struct Seat {
         if (changed) for (const auto& [address, account] : std::as_const(staged)) (*changed)[address] = account;
         staged.commit_to(accounts);
         ++height;
+        saver.collect(tree);
     }
     // Between the start of the save and its end comes what `beside` does.
     bool save(const fs::path& name = "seat", const std::function<void()>& beside = {}) {
@@ -77,6 +78,28 @@ static bool saves(const fs::path& dir) {
     CHECK(seat.save("seat", [&] { for (auto nonce : {8, 0, 9}) seat.block({{one, account(nonce, nonce)}, {other, {}}}); }));
     CHECK(seat.save()); // With what came beside the last one.
     CHECK(seat.save()); // With nothing new.
+    // The next block takes over the short list of a save. It doesn't wait for the next save, nor for one that runs.
+    for (int i = 0; i < 40; ++i) seat.block({{one, account(i + 10, i + 1)}});
+    CHECK(seat.save()); // This one begins with a long list and leaves a short one.
+    const auto all = seat.tree.hashes();
+    seat.block({{one, account(60, 1)}});
+    const auto left = seat.tree.hashes();
+    CHECK(left < all - 30 && seat.saver.kept.good && !seat.saver.kept.tree.hashes());
+    for (bool good : {true, false}) { // One that fails without its accounts leaves a list all the same.
+        std::promise<StateSaver::Kept> held;
+        seat.saver.running = held.get_future();
+        StateSaver::Kept made{seat.tree.lend(), {}, good};
+        (void)made.tree.snapshot();
+        for (int i = 0; i < 40; ++i) seat.block({{one, account(i + 70, i + 1)}});
+        const auto grown = seat.tree.hashes();
+        CHECK(!seat.saver.collect(seat.tree) && grown >= left + 40);
+        held.set_value(std::move(made));
+        seat.block({{one, account(61, 1)}});
+        CHECK(seat.saver.kept.good == good && seat.tree.hashes() <= grown + 1);
+        seat.saver.kept.good = false; // It has no accounts to go on from.
+        CHECK(seat.save());
+    }
+    CHECK(seat.save());
     // A state that has changed on another way than by a block must not be saved as if nothing were wrong.
     const auto before = text(dir / "seat");
     auto kept = seat.accounts;

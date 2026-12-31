@@ -432,6 +432,7 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
         cached->moved(confirmed.block);
     } else cached = std::make_shared<Confirmed>(std::move(confirmed));
     auto& current = *cached;
+    if (saving) saving->collect(current.tree);
     // Scale the interval with live state, bounded to limit restart work.
     const auto interval = std::clamp<size_t>(current.tree.live() / 96, 32, 256);
     if (!current.snapshot || (current.snapshot == 1 && current.height > 1) ||
