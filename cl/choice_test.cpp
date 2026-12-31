@@ -482,6 +482,18 @@ bool choice_regressions(const fs::path& tests) {
         std::cout << "late sampled columns passed\n";
     }
 
+    {
+        auto dir = tests / "mainnet/fulu/fork_choice/on_block/pyspec_tests/basic";
+        auto chain = schema(false, false);
+        Choice store(chain, decode(chain.at("BeaconState"), unpack(dir / "anchor_state.ssz_snappy")),
+                     decode(chain.at("BeaconBlock"), unpack(dir / "anchor_block.ssz_snappy")), 501248);
+        auto fork = store.genesis + 505600 * store.slots * store.duration;
+        auto before = store.local_status(fork - 1), after = store.local_status(fork);
+        if (store.compatible(before, after) || !store.compatible(after, after) ||
+            !std::ranges::equal(Bytes(after).first(4), store.fork_digest(505600))) return false;
+        std::cout << "status fork change passed\n";
+    }
+
     // Restart at slot 9 after an empty epoch boundary. The next signed
     // block votes for a root older than the checkpoint.
     auto dir = tests / "minimal/fulu/fork_choice/on_block/pyspec_tests/new_finalized_slot_is_justified_checkpoint_ancestor";
@@ -499,7 +511,7 @@ bool choice_regressions(const fs::path& tests) {
             continue;
         }
         Choice store(types, std::move(state), anchor, UINT64_MAX);
-        auto local = store.anchor_status(store.genesis);
+        auto local = store.local_status(store.genesis);
         if (!store.compatible(local, local) ||
             !std::ranges::equal(Bytes(local).subspan(4, 32), store.blocks.at(store.anchor).state.children[5].children[8].bytes))
             return false;
@@ -519,6 +531,9 @@ bool choice_regressions(const fs::path& tests) {
         store.tick(store.genesis + 10 * store.duration);
         if (store.finalized.epoch != 1 || !store.block(block, engine) ||
             store.head().id != root(types.at("BeaconBlock"), block.children[0])) return false;
+        auto current = store.local_status(store.time);
+        if (!std::ranges::equal(Bytes(current).subspan(44, 32), store.head().id) ||
+            current[76] != 10 || current[84] != 9) return false;
         std::cout << "mid-epoch anchor passed\n";
         if (!store.votes.latest.empty()) throw std::runtime_error("unknown block vote counted");
         std::cout << "unknown block votes skipped\n";

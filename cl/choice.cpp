@@ -51,7 +51,7 @@ std::array<unsigned char, 4> Choice::fork_digest(uint64_t epoch) const {
     return result;
 }
 
-Data Choice::anchor_status(uint64_t now) const {
+Data Choice::local_status(uint64_t now) {
     using boost::endian::store_little_u64;
     const auto& state = blocks.at(anchor).state.children;
     auto at = get(state[2]);
@@ -60,12 +60,13 @@ Data Choice::anchor_status(uint64_t now) const {
     if (finalized.epoch) {
         auto& roots = state[5].children;
         auto boundary = finalized.epoch * slots;
-        auto id = boundary < at ? hash(roots[boundary % roots.size()]) : anchor;
+        auto id = finalized.id == anchor && boundary < at ? hash(roots[boundary % roots.size()]) : finalized.id;
         std::ranges::copy(id, msg.begin() + 4);
     }
     store_little_u64(msg.data() + 36, finalized.epoch);
-    std::ranges::copy(anchor, msg.begin() + 44);
-    store_little_u64(msg.data() + 76, at);
+    auto current = head().id;
+    std::ranges::copy(current, msg.begin() + 44);
+    store_little_u64(msg.data() + 76, blocks.at(current).slot);
     store_little_u64(msg.data() + 84, at);
     return msg;
 }

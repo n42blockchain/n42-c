@@ -144,11 +144,11 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
     constexpr std::string_view ping = "/eth2/beacon_chain/req/ping/1/ssz_snappy";
     constexpr std::string_view metadata = "/eth2/beacon_chain/req/metadata/3/ssz_snappy";
     constexpr std::string_view goodbye = "/eth2/beacon_chain/req/goodbye/1/ssz_snappy";
-    auto local = store.anchor_status(std::time(nullptr));
+    auto local_status = [&] { return store.local_status(std::time(nullptr)); };
     std::array<unsigned char, 4> digest;
-    std::copy_n(local.begin(), digest.size(), digest.begin());
+    std::copy_n(local_status().begin(), digest.size(), digest.begin());
     Gossip gossip(store, digest);
-    auto check = [&](Bytes msg) {
+    auto check = [&](Bytes local, Bytes msg) {
         if (!store.compatible(local, msg)) throw std::runtime_error("incompatible peer status");
     };
     struct Rpc {
@@ -160,7 +160,7 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
     constexpr std::string_view identify = "/ipfs/id/1.0.0", mesh = "/meshsub/1.2.0";
     const Rpc rpcs[]{
         {identify, 0, {}}, {mesh, 0, {}},
-        {status, 92, [&](Bytes msg) { check(msg); return local; }},
+        {status, 92, [&](Bytes msg) { auto local = local_status(); check(local, msg); return local; }},
         {ping, 8, [](Bytes) { return Data(8); }},
         {metadata, 0, [](Bytes) { Data meta(25); meta[17] = 4; return meta; }},
         {goodbye, 8, [](Bytes) { return Data{}; }},
@@ -265,8 +265,13 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
     if (!peer.noise(pin, identity)) throw std::runtime_error("Noise handshake failed");
     if (!n42::PeerStream(peer).negotiate("/yamux/1.0.0")) throw std::runtime_error("yamux negotiation failed");
     if (!stream(1).identify()) throw std::runtime_error("peer identification failed");
-    auto remote = request(status, local, 92);
-    check(remote);
+    auto exchange_status = [&] {
+        auto local = local_status();
+        auto remote = request(status, local, 92);
+        check(local, remote);
+        return remote;
+    };
+    auto remote = exchange_status();
     std::cout << "remote head=" << load_little_u64(remote.data() + 76)
               << " finalized=" << load_little_u64(remote.data() + 36) << '\n';
     auto sub = stream(next);
@@ -420,8 +425,7 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
         while (!stopping && steady_clock::now() < until)
             wait_peer(peer, next, inbound, std::min(until, steady_clock::now() + seconds(4)));
         if (stopping) break;
-        remote = request(status, local, 92);
-        check(remote);
+        remote = exchange_status();
     }
     open(goodbye, Data{1,0,0,0,0,0,0,0});
 }
