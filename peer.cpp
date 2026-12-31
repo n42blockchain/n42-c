@@ -1113,14 +1113,19 @@ bool PeerSocket::scan_controls() {
         if (pos + n > incoming.size()) break;
         Bytes rpc = Bytes(incoming).subspan(pos, n);
         // The relay sends one frame per RPC. Drain it into the bounded route cache even
-        // while another stream owns the reader. Leave manifests and votes in wire order.
+        // while another stream owns the reader. Leave manifests and votes in wire order. During a catch-up a manifest
+        // outlives its frames, and many of them would fill the link: hold the newest ones, as many as blocks have room.
         if (frame_inbox) {
             Bytes rest = rpc, message, packet, topic;
             unsigned char tag;
             if (take_field(rest, tag, message) && tag == 18 && rest.empty() &&
-                take_field(message, tag, packet) && tag == 18 && !packet.empty() && packet.front() < 0xc0 &&
+                take_field(message, tag, packet) && tag == 18 && !packet.empty() &&
                 take_field(message, tag, topic) && tag == 34 && message.empty() && std::ranges::equal(topic, frame_topic) &&
-                frame_inbox->accept(route, packet)) {
+                (packet.front() < 0xc0 ? frame_inbox->accept(route, packet) : frame_inbox->newest_first.load())) {
+                if (packet.front() >= 0xc0 && packet.size() <= 65536) {
+                    if (manifests.size() == 4) manifests.pop_front();
+                    manifests.emplace_back(packet.begin(), packet.end());
+                }
                 incoming.erase(incoming.begin() + scanned, incoming.begin() + pos + n);
                 continue;
             }
@@ -1883,6 +1888,12 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
     lookup_refused = false;
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
+    for (auto& held : manifests) {
+        Bytes input = held;
+        auto fields = take(input, true);
+        auto header = fields ? take(*fields, true) : std::nullopt;
+        if (header && keccak(list(*header)) == hash) manifest = held;
+    }
     if (frame_inbox && !manifest.empty()) {
         Bytes input = manifest;
         auto fields = take(input, true);

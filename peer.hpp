@@ -91,6 +91,7 @@ class PeerSocket {
     codec::Data consensus_topic, block_topic, tx_topic, incoming, pushed;
     codec::Hash pushed_hash{};
     codec::Data frame_topic, manifest;
+    std::deque<codec::Data> manifests; // Of the newest blocks, taken out during a catch-up.
     uint64_t frame_cursor{};
     std::shared_ptr<BlockSpace> cached;
     std::optional<codec::Hash> pending_push;

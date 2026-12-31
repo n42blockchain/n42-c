@@ -1225,11 +1225,22 @@ int main(int, char** argv) {
                     early = working.load();
                     return ViewProof{2, certificate(VotePhase::commit, id, 7)};
                 };
+                // The frame lists of a long catch-up are more than the link may hold. All votes among them stay.
+                sender.frame_feed = std::make_shared<Feed>(0, chain, zero.limit, 1, 1);
+                worker.frame_inbox = std::make_shared<FrameInbox>(1);
+                worker.frame_inbox->newest_first = true;
+                CHECK(worker.frame_inbox->accept(0, first_part) && worker.frame_inbox->accept(0, second_part));
                 std::promise<void> sent;
                 auto other = std::async(std::launch::async, [&] {
                     if (!sender.noise(keys[1].public_key(), keys[0]) || !sender.subscribe(1)) return false;
                     bool good = true;
-                    for (int i = 0; i < 20; ++i) good = good && sender.publish_vote(Data(1000, i + 1));
+                    for (int i = 0; i < 80; ++i) {
+                        if (i == 78) sender.publish_manifest(*expected, hashes);
+                        else sender.publish_manifest(list(Data{0xc0, 0xc0, 0xc0, 0xc0}), Data(1024 * 32));
+                        if (i % 4 == 0) good = good && sender.publish_vote(Data(1000, i + 1));
+                        const PeerSocket::ReadAhead credit(&sender);
+                        std::this_thread::sleep_for(3ms);
+                    }
                     sent.set_value();
                     return good && !PeerStream(sender, 3).commit_proof().empty();
                 });
@@ -1247,6 +1258,7 @@ int main(int, char** argv) {
                 worker.deadline = std::chrono::steady_clock::now() + 1s;
                 while (PeerSocket::next_from(one, zero.hash, {})) ++votes;
                 CHECK(votes == 20 && !early && other.get());
+                CHECK(worker.proposal_block(3, id) == *expected); // Nobody answers a request for it.
                 // A peer that sends half a frame is dropped before the socket's own three seconds are over.
                 CHECK(!worker.disconnected && send(link[0], "\1", 2, 0) == 2);
                 const auto start = std::chrono::steady_clock::now();
