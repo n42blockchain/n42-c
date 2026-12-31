@@ -2445,6 +2445,7 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
                         pack, offset, tail = 1 + payments.size(), frame_threads = frame_threads, old = std::move(old),
                         threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
                     Feed::Batch retired;
+                    const auto begun = round_timing() ? round_ns() : 0;
                     next.batch = door->take(most, (64 << 20) - 16384, true, &retired);
                     if (next.batch.raw.empty()) return std::move(next);
                     auto root = std::async(std::launch::async, [&] {
@@ -2465,9 +2466,13 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
                         }
                         return frame_threads ? frame_root(next.batch.raw, frame_threads) : transaction_root(next.batch.raw);
                     });
+                    const auto taken = begun ? round_ns() : 0;
                     next.done = execute_block(next.accounts, next.state, next.header, chain, forks, next.batch.raw, rewards, nullptr, nullptr,
                                               &next.refused, next.batch.senders, &next.after, threads);
+                    const auto executed = begun ? round_ns() : 0;
                     next.root = root.get();
+                    if (begun) node_log() << "RoundTiming ahead height=" << next.header.number << " take_us=" << (taken - begun) / 1000
+                                          << " execute_us=" << (executed - taken) / 1000 << " root_us=" << (round_ns() - executed) / 1000 << '\n';
                     return std::move(next);
                 });
             }
@@ -2825,6 +2830,7 @@ std::optional<Data> ProfileVoter::reserve(Bytes block, uint64_t current, uint64_
 
 std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, uint64_t view,
     Bytes justify, std::optional<Bytes> signature, uint64_t now, bool allow_repeat) const {
+    const auto start = signature && round_timing() ? round_ns() : 0;
     Certificate parent{0, local.genesis, 0};
     if (!justify.empty()) {
         VotePhase phase;
@@ -2836,6 +2842,7 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
         !live_time_ok(h.time, now)) return {};
     auto voter = local;
     Certificate lock{};
+    const auto justified = start ? round_ns() : 0;
     if (early_body && !header_vote && signature && view > writing_view) {
         const auto message = vote_message(VotePhase::proposal, local.chain_id, local.genesis, view, h.hash);
         if (!verify_bls_signature(keys[*leader(keys.size(), tenure, view)], message, *signature)) return {};
@@ -2844,6 +2851,8 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
         }, Data(block.begin(), block.end()));
         writing_view = view;
     }
+    if (start) node_log() << "RoundTiming proposal check view=" << view << " justify_us=" << (justified - start) / 1000
+                          << " body_us=" << (round_ns() - justified) / 1000 << '\n';
     auto check = signature ? nullptr : round_check.lock();
     if (signature && unexecuted && !header_vote && reuses_replay(local)) round_check = check = std::make_shared<RoundCheck>();
     if (check) check->pin(voter);

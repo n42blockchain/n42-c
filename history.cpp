@@ -1,4 +1,5 @@
 #include "history.hpp"
+#include "peer.hpp"
 #include "voting.hpp"
 #include <boost/endian/conversion.hpp>
 #include <fcntl.h>
@@ -31,7 +32,9 @@ History::History(const std::filesystem::path& path)
             auto [height, changes] = std::move(waiting.front());
             waiting.pop_front();
             changed.notify_all();
+            const auto behind = waiting.size();
             lock.unlock();
+            const auto start = round_timing() ? round_ns() : 0;
             codec::Data bytes(16);
             bytes.reserve(16 + changes->size() * row);
             auto hint = current.begin();
@@ -49,6 +52,7 @@ History::History(const std::filesystem::path& path)
             }
             store_little_u64(bytes.data(), height);
             store_little_u64(bytes.data() + 8, (bytes.size() - 16) / row);
+            const auto indexed = start ? round_ns() : 0;
             const bool saved = write_all(fd, bytes) &&
 #ifdef __APPLE__
                                !fsync(fd);
@@ -57,6 +61,8 @@ History::History(const std::filesystem::path& path)
 #endif
             node_log() << (saved ? "History height=" : "History failed height=") << height
                        << " accounts=" << (bytes.size() - 16) / row << '\n';
+            if (start) node_log() << "RoundTiming index height=" << height << " work_us=" << (indexed - start) / 1000
+                                  << " write_us=" << (round_ns() - indexed) / 1000 << " waiting=" << behind << '\n';
             lock.lock();
             if (!saved) {
                 failed = true;
