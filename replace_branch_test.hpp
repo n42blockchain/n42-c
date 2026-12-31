@@ -301,22 +301,24 @@
             const auto committed = cert(VotePhase::commit, 12, tip_id);
             secret = keys[1];
             const auto proposal = sign(vote_message(VotePhase::proposal, 7742, zero.hash, 12, tip_id));
-            auto publish = [&](const RoundOne& member, bool range, Bytes cut = {}) {
+            auto publish = [&](const RoundOne& member, bool range, std::vector<Data> blocks = {}, Data decision = {}, bool cut = false) {
                 ProfileVoter voter(member, chain);
-                if (!cut.empty()) voter.range_limit = 1;
+                if (cut) voter.range_limit = 1;
+                if (blocks.empty()) blocks = {first, old, tip};
+                if (decision.empty()) decision = committed;
                 if (!range) return voter.enter_commit(15, late, first) == 15;
                 int link[2];
                 if (socketpair(AF_UNIX, SOCK_STREAM, 0, link)) return false;
                 PeerSocket client(link[0], zero.hash), remote(link[1]);
                 Data bodies, answer{0}, proof(37);
-                for (Bytes block : {Bytes(first), cut.empty() ? Bytes(old) : cut, Bytes(tip)}) {
+                for (Bytes block : blocks) {
                     bodies.push_back(0);
                     append(bodies, Bytes(zero.hash).first(4));
                     chunk(bodies, block);
                 }
                 proof[0] = 2;
-                proof[33] = committed.size();
-                append(proof, committed);
+                proof[33] = decision.size();
+                append(proof, decision);
                 chunk(answer, proof);
                 auto reply = [&](unsigned char stream, std::string_view method, Bytes data) {
                     return remote.send_all(frame(stream, 2, hello)) && remote.send_all(frame(stream, 0, line(method))) &&
@@ -325,7 +327,7 @@
                 uint32_t stream = 5;
                 bool ok = reply(7, "/rpc/bodies_by_range/1/ssz_snappy", bodies) &&
                           reply(9, "/rpc/view_cert/1/ssz_snappy", answer) && voter.catch_up(client, stream, 3);
-                if (client.disconnected) ok = !cut.empty(); // A cut keeps the connection.
+                if (client.disconnected) ok = cut; // A cut keeps the connection.
                 close(link[0]);
                 close(link[1]);
                 return ok;
@@ -338,9 +340,26 @@
                 secret = keys[1];
                 const auto child = ProfileVoter(maker, chain).build_empty_block(10, late, zero.time + 16, sign);
                 CHECK(child);
+                const auto child_id = block_header(*child)->hash;
+                const auto decided = cert(VotePhase::commit, 10, child_id);
+                CHECK(ProfileVoter(maker, chain).enter_commit(12, decided, *child) == 12);
+                secret = keys[1];
+                const auto last = ProfileVoter(maker, chain).build_empty_block(12, decided, zero.time + 24, sign);
+                CHECK(last);
+                const auto last_id = block_header(*last)->hash;
+                const auto proof = cert(VotePhase::commit, 12, last_id);
                 CHECK(fs::create_directory(member.directory) && member.initialize({}));
-                CHECK(!publish(member, true, *child) && member.height() == 1);
-                CHECK(ProfileVoter(member, chain).recover().value().block == first_hash);
+                // Killed between the first answer and the second one.
+                const auto pid = fork();
+                if (pid == 0) {
+                    if (!publish(member, true, {first, *child, *last}, proof, true)) raise(SIGKILL);
+                    _exit(1);
+                }
+                int status{};
+                CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
+                CHECK(member.height() == 1 && ProfileVoter(member, chain).recover().value().block == first_hash);
+                CHECK(publish(member, true, {*child, *last}, proof) && member.height() == 3);
+                CHECK(ProfileVoter(member, chain).recover().value().block == last_id);
             }
             // Late Decide writes 2, 1, 2, 1 and round1. Range writes 1, 2, 3 and round1.
             unsigned trial = 0;
