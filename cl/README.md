@@ -119,6 +119,8 @@ The follower advertises four custody groups and serves no columns.
 All eight sampled columns must be distinct and pass proof checks.
 Missing data leaves the Fulu block or Gloas payload pending.
 
+Each round checks data for at most four target blocks, earliest due first.
+Missing data is retried after 2, 4, 8 and then 16 rounds between attempts.
 By default the probe sends Goodbye after one pass. Append `--follow` after
 the multiaddr and optional node ID to poll Status on the same connection
 once per slot and retry missing data. It tracks up to 128 pending blocks.

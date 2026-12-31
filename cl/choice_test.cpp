@@ -1,4 +1,5 @@
 #include "choice.hpp"
+#include "transport.hpp"
 #include <algorithm>
 #include <boost/multiprecision/cpp_int.hpp>
 #include <filesystem>
@@ -292,6 +293,20 @@ bool networking(const Schema& types, const fs::path& dir) {
 }
 
 bool choice_regressions(const fs::path& tests) {
+    {
+        std::map<uint64_t, Target> pending;
+        for (unsigned i = 0; i < 6; ++i) pending[i] = {};
+        std::vector<uint64_t> calls;
+        for (auto round : {0, 1, 2, 3, 4, 5, 6}) {
+            retry_targets(pending, round, [&](uint64_t slot, const Hash&) {
+                calls.push_back(slot);
+                return slot != 0 || round == 6;
+            });
+            if (round == 0 && calls.size() != 4) return false;
+        }
+        if (!pending.empty() || calls != std::vector<uint64_t>{0,1,2,3,4,5,0,0}) return false;
+        std::cout << "bounded retries passed\n";
+    }
     Value envelope;
     for (std::string name : {"execution_payload_envelope", "data_column_sidecar"}) {
         bool payload = name == "execution_payload_envelope";

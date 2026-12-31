@@ -296,7 +296,8 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
     };
     auto at = store.blocks.at(store.anchor).slot;
     auto id = store.anchor;
-    std::map<uint64_t, Hash> targets;
+    std::map<uint64_t, Target> targets;
+    uint64_t round = 0;
     auto start = at;
     auto fetch_range = [&](uint64_t head) {
         if (head > at) start = std::max({start, at + 1, load_little_u64(remote.data() + 84)});
@@ -324,17 +325,18 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
                 throw std::runtime_error("inconsistent block range");
             at = slot;
             id = root(store.types.at("BeaconBlock"), block);
-            if (store.gloas || !block.children[4].children[11].children.empty()) targets[at] = id;
+            if (store.gloas || !block.children[4].children[11].children.empty()) targets[at] = {id, round};
         }
         if (!received && follow) return;
         if (!received || (start == store.slot() && id != store.anchor) ||
             (head == at && !std::ranges::equal(Bytes(remote).subspan(44, 32), id)))
             throw std::runtime_error("missing or conflicting block");
-        targets[at] = id;
+        targets[at] = {id, round};
         start = at + 1;
         std::cout << "blocks checked by range count=" << received << " last=" << at << '\n';
     };
     auto fetch_data = [&](uint64_t at, const Hash& id) {
+        if (stopping) return false;
         auto fetch = [&](std::string_view protocol, Bytes body) {
             auto rpc = open(protocol, body);
             auto result = chunk(rpc);
@@ -408,9 +410,7 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
         if (head < at || (head == at && !std::ranges::equal(Bytes(remote).subspan(44, 32), id)))
             throw std::runtime_error("peer head behind or conflicting with downloaded chain");
         if (start <= head && targets.size() < 128) fetch_range(head);
-        std::erase_if(targets, [&](auto& target) {
-            return !stopping && fetch_data(target.first, target.second);
-        });
+        retry_targets(targets, round++, fetch_data);
         if (!follow || stopping) break;
         std::cout << "downloaded slot=" << at << " pending=" << targets.size() << std::endl;
         for (unsigned i = 0; !stopping && i < store.duration * 10; ++i)
