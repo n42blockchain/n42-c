@@ -1869,6 +1869,8 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
                 auto body = assemble();
                 if (!body.empty() || !missing.empty()) frame_inbox->follow(route);
                 size_t requested = 0;
+                // A full room that holds none of them refuses them when they come.
+                if (missing.size() * 32 == hashes->size()) frame_inbox->used(*hashes);
                 // The rest can follow the proposal in order. Wait while the route sends frames of this block.
                 if (!missing.empty()) {
                     const auto end = std::min(until, Clock::now() + std::chrono::milliseconds(500));

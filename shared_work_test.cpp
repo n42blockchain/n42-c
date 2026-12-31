@@ -1141,6 +1141,12 @@ int main(int, char** argv) {
                 PeerSocket leading(near[0], zero.hash), voter(near[1], zero.hash), serving(far[0], zero.hash), late(far[1], zero.hash);
                 NoiseIdentity keys[4];
                 voter.frame_inbox = std::make_shared<FrameInbox>(2);
+                Data old(frame_size, 1); // Its room is still full of older frames.
+                for (size_t i = 0; i < 3072; ++i) {
+                    old[0] = i % 64 + 1;
+                    old[1] = i / 64 + 1;
+                    CHECK(voter.frame_inbox->accept(0, old));
+                }
                 serving.route = 1;
                 Data body(300'000, 7);
                 std::atomic<int> decided{};
