@@ -184,6 +184,12 @@ void StateTree::Total::add(const Hash& leaf) {
 }
 
 Data StateTree::snapshot() {
+    Data all;
+    snapshot([&](Bytes piece) { append(all, piece); return true; });
+    return all;
+}
+
+bool StateTree::snapshot(const std::function<bool(Bytes)>& write, size_t size) {
     version.reset();
     lent.reset();
     std::vector<Node> nodes;
@@ -197,7 +203,8 @@ Data StateTree::snapshot() {
     auto key = leaves.begin();
     Total total;
     Data out;
-    out.reserve(proof.value().size() * 33);
+    bool ok = true;
+    nodes.reserve(proof.value().size());
     size_t slot = 0, barrier = 0;
     proof->each([&](Node node) {
         slot += size_t{1} << node.level;
@@ -218,7 +225,13 @@ Data StateTree::snapshot() {
             append(out, node.hash);
         }
         nodes.push_back(node);
+        // The nodes since the last key can still be joined.
+        if (const auto open = (nodes.size() - barrier) * 33; out.size() - open >= size) {
+            ok = ok && write(Bytes(out).first(out.size() - open));
+            out.erase(out.begin(), out.end() - open);
+        }
     });
+    ok = ok && write(out);
     // The nodes and the bits of the keys must give the root again.
     StateTree again;
     key = leaves.begin();
@@ -232,7 +245,7 @@ Data StateTree::snapshot() {
     if (key == leaves.end() && again.next == next && again.root() == root()) written = total;
     if (!taken) leaves = {};
     proof = PieceList(std::move(nodes));
-    return out;
+    return ok;
 }
 
 std::optional<StateTree> StateTree::restore(Bytes bytes, const Batch& live) {

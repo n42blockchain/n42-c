@@ -2,6 +2,7 @@
 #include "codec.hpp"
 #include "piece_list.hpp"
 #include <bit>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -41,6 +42,8 @@ public:
     StateTree fork() const &;
     void commit_to(StateTree& target);
     codec::Data snapshot();
+    // The same in pieces of about `size` bytes. What is written counts only once saved() has agreed. False if `write` was.
+    bool snapshot(const std::function<bool(codec::Bytes)>& write, size_t size = 1 << 20);
     // A copy only for one snapshot(), which may run on another thread. shorten() then takes over the list that it left.
     // With `last`, the copy before, after its snapshot() and shorten(), only what has changed since is handed over.
     StateTree lend(StateTree* last = nullptr);

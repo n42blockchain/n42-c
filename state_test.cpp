@@ -227,8 +227,34 @@ static bool written_beside() {
     return true;
 }
 
+// A large tree is written in pieces, though dead runs are joined across them. A write that fails still leaves a short list.
+static bool in_pieces(size_t size) {
+    StateTree state(true);
+    StateTree::Batch live;
+    auto apply = [&](int from, int count, int step, int value) {
+        StateTree::Batch batch;
+        for (int i = from; i < from + count; i += step) live[key(i)] = batch[key(i)] = little(value);
+        state.apply(batch);
+    };
+    apply(0, 120'000, 1, 0);
+    apply(20'000, 40'000, 1, 1); // Whole twigs die, and single leaves.
+    apply(0, 120'000, 2, 2); // Every other key, so half of the older leaves, in the order of their hashes.
+    auto again = state, failing = state;
+    std::vector<Data> parts;
+    if (!state.snapshot([&](Bytes piece) { parts.emplace_back(piece.begin(), piece.end()); return true; }, size)) return false;
+    Data all;
+    for (const auto& part : parts) {
+        if (part.size() > size + (1 << 20) || part.size() % 33) return false;
+        append(all, part);
+    }
+    const auto back = StateTree::restore(all, live);
+    if (parts.size() < 4 || all != again.snapshot() || !back || back->root() != state.root()) return false;
+    int written = 0;
+    return !failing.snapshot([&](Bytes) { return ++written < 2; }, size) && written == 2 && failing.hashes() == state.hashes();
+}
+
 int main(int argc, char** argv) {
-    if (argc != 2 || !pieces() || !written_beside() || !reversible_batches() || !snapshots() || !lending()) return 1;
+    if (argc != 2 || !in_pieces(1 << 20) || !in_pieces(1) || !pieces() || !written_beside() || !reversible_batches() || !snapshots() || !lending()) return 1;
     std::string dir(argv[1]);
     std::ifstream tree_cases(dir + "/profile-tree.txt");
     std::string first, updated, removed;

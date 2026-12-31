@@ -118,9 +118,8 @@ bool save_validator_state(const fs::path& path, uint64_t height, const Accounts&
     boost::endian::store_little_u64(header + 1, height);
     return publish(path, [&](int fd) { return write_accounts(fd, accounts) && write_all(fd, Bytes(header)); },
                    [&](int fd) {
-                       const auto bytes = state.snapshot();
                        // The accounts and the tree come here by two ways. A start must not be the first to see them part.
-                       return state.saved(leaves(accounts)) && write_all(fd, bytes);
+                       return state.snapshot([&](Bytes piece) { return write_all(fd, piece); }) && state.saved(leaves(accounts));
                    }) == PublishResult::synced;
 }
 
