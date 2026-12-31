@@ -657,7 +657,19 @@ bool PeerStream::negotiate(std::string_view protocol) {
 }
 
 namespace {
+#ifdef __x86_64__
+__attribute__((target("sse4.2"))) uint32_t fast_crc(Bytes data) {
+    uint64_t crc = 0xffffffff;
+    for (; data.size() >= 8; data = data.subspan(8)) crc = __builtin_ia32_crc32di(crc, boost::endian::load_little_u64(data.data()));
+    for (auto byte : data) crc = __builtin_ia32_crc32qi(crc, byte);
+    return ~uint32_t(crc);
+}
+#endif
+
 uint32_t checksum(Bytes data) {
+#ifdef __x86_64__
+    if (__builtin_cpu_supports("sse4.2")) return std::rotr(fast_crc(data), 15) + 0xa282ead8u;
+#endif
     boost::crc_optimal<32, 0x1edc6f41, 0xffffffff, 0xffffffff, true, true> crc;
     crc.process_bytes(data.data(), data.size());
     return std::rotr(uint32_t(crc.checksum()), 15) + 0xa282ead8u;
