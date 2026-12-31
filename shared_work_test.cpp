@@ -24,6 +24,7 @@
 #include <iostream>
 #include <random>
 #include <secp256k1_recovery.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1198,6 +1199,47 @@ int main(int, char** argv) {
                 shutdown(far[0], SHUT_RDWR);
                 CHECK(leader.get() && reader.get());
                 for (int s : {near[0], near[1], far[0], far[1]}) close(s);
+            }
+            {
+                // The link is read while its owner works. A request that comes meanwhile is answered after the work.
+                using namespace std::chrono_literals;
+                int link[2];
+                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+                timeval timeout{3, 0};
+                for (int s : link) CHECK(!setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout));
+                PeerSocket sender(link[0], zero.hash), worker(link[1], zero.hash);
+                NoiseIdentity keys[2];
+                std::mutex answering;
+                std::atomic_bool working{true}, early{};
+                worker.lookup = [](uint64_t, const Hash*) { return Data{}; };
+                worker.view_proof = [&](uint64_t) {
+                    std::lock_guard guard(answering);
+                    early = working.load();
+                    return ViewProof{2, certificate(VotePhase::commit, id, 7)};
+                };
+                std::promise<void> sent;
+                auto other = std::async(std::launch::async, [&] {
+                    if (!sender.noise(keys[1].public_key(), keys[0]) || !sender.subscribe(1)) return false;
+                    bool good = true;
+                    for (int i = 0; i < 20; ++i) good = good && sender.publish_vote(Data(1000, i + 1));
+                    sent.set_value();
+                    return good && !PeerStream(sender, 3).commit_proof().empty();
+                });
+                CHECK(worker.noise(keys[0].public_key(), keys[1], true) && worker.subscribe(1));
+                {
+                    const PeerSocket::ReadAhead ahead(&worker, answering);
+                    sent.get_future().wait();
+                    std::this_thread::sleep_for(200ms);
+                    int unread = -1;
+                    CHECK(!ioctl(link[1], FIONREAD, &unread) && !unread);
+                    working = false;
+                }
+                std::array one{std::ref(worker)};
+                unsigned votes = 0;
+                worker.deadline = std::chrono::steady_clock::now() + 1s;
+                while (PeerSocket::next_from(one, zero.hash, {})) ++votes;
+                CHECK(votes == 20 && !early && other.get());
+                for (int s : link) close(s);
             }
             {
                 // The file of a decided block with one wrong byte is no block, and no exception either.

@@ -1364,6 +1364,27 @@ std::optional<PeerSocket::Publication> PeerSocket::next_publication(const Hash& 
     return next_from({&peer, 1}, genesis, accept);
 }
 
+PeerSocket::ReadAhead::ReadAhead(PeerSocket* peer, std::mutex& answering) {
+    if (!peer || peer->disconnected) return;
+    work = std::unique_lock(answering);
+    reading = std::async(std::launch::async, [this, peer] {
+        try {
+            // The gossip that comes along waits for its reader. Read no more than it can hold.
+            while (!stop && !peer->disconnected && peer->incoming.size() <= 1 << 20) {
+                pollfd input{peer->fd, POLLIN, 0};
+                if (peer->offset == peer->pending.size() && poll(&input, 1, 1) <= 0) continue;
+                if (!PeerStream(*peer).next_frame()) peer->drop("yamux");
+            }
+        } catch (const std::exception&) { peer->drop("read-ahead"); }
+    });
+}
+
+PeerSocket::ReadAhead::~ReadAhead() {
+    stop = true;
+    if (work) work.unlock();
+    if (reading.valid()) reading.get();
+}
+
 std::optional<PeerSocket::Publication> PeerSocket::next_from(
     std::span<const std::reference_wrapper<PeerSocket>> peers, const Hash& genesis,
     const std::function<bool(const Publication&)>& accept) {

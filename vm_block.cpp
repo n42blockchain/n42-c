@@ -1402,6 +1402,11 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
     refused_child = false;
     gap = unfetched = 0;
     bool lookup_refused = false, used_stream = false, retry_child = false;
+    struct Link {
+        PeerSocket*& link;
+        ~Link() { link = nullptr; }
+    } link{proposer_link};
+    if (unexecuted) proposer_link = &message->source.get();
     auto result = handle_gossip(message->packet, [&](const Hash& hash) {
         // Only verified Timeout shares may stay queued for their own view.
         if (retain_share) {
@@ -2004,6 +2009,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             now = wall_seconds();
         }
         vote_failure = "proposal header or time rejected";
+        const PeerSocket::ReadAhead ahead(proposer_link, *answering);
         reserved = reserve_round(*h, block, view, qc, signature, now, true);
     } else {
         if ((kind != 4 && kind != 7) || !input.empty()) return {};
@@ -2024,6 +2030,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         }
         if (kind == 7 || learn) {
             // A late Prepared can repeat the unpublished lock while we wait for Decide.
+            const PeerSocket::ReadAhead ahead(proposer_link, *answering);
             auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare, 0, view < current)
                               : enter_commit(current, qc, block);
             if (!next) {
@@ -2044,6 +2051,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             return ConsensusResult{*next, {}, 0, false, learn ? 0 : view};
         }
         if (!sign || !body_ready(view)) return {};
+        const PeerSocket::ReadAhead ahead(proposer_link, *answering);
         auto voter = local;
         auto check = round_check.lock();
         if (check && check->import && check->matches(view, requested, block)) {

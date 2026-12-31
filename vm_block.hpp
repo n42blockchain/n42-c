@@ -72,6 +72,7 @@ private:
     mutable bool refused_child{}; // Scoped to one serialized gossip delivery.
     mutable bool missing{}; // The last replay lacked ancestors of its block.
     mutable uint64_t gap{}; // View of a verified certificate that names such a block.
+    mutable PeerSocket* proposer_link{}; // Of the message that is handled. Read while this seat works on it.
     mutable uint64_t unfetched{}; // View of a verified certificate whose block didn't come.
     mutable bool behind_{};
     mutable std::optional<uint64_t> gap_height; // Where the last gap sent us to catch up.

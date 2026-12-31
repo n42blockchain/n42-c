@@ -211,6 +211,16 @@ public:
         const std::function<bool(const Publication&)>& accept = {});
     static std::optional<Publication> next_from(std::span<const std::reference_wrapper<PeerSocket>> peers,
         const codec::Hash& genesis, const std::function<bool(const Publication&)>& accept);
+    // Reads this link beside the work of its owner, mostly the frames of the next block. Nobody else may use the link until
+    // the end of this object. Requests of the peer are answered after the work, which holds the lock.
+    class ReadAhead {
+        std::unique_lock<std::mutex> work;
+        std::atomic_bool stop{};
+        std::future<void> reading;
+    public:
+        ReadAhead(PeerSocket* peer, std::mutex& answering);
+        ~ReadAhead();
+    };
     // With repair, reserve the next odd stream as well for full-body fallback.
     // Past `until` it resets the stream and sets refused. The connection stays, unless a frame that has begun does not
     // end by `last`.
