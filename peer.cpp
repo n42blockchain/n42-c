@@ -1885,7 +1885,7 @@ bool PeerSocket::wait_and_serve(std::span<const std::reference_wrapper<PeerSocke
 
 Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused, Clock::time_point until,
                                 Clock::time_point last, bool repair, std::span<const std::reference_wrapper<PeerSocket>> others) {
-    lookup_refused = false;
+    lookup_refused = lookup_silent = false;
     if (!gossip_genesis || !(stream & 1)) return {};
     if (!pushed.empty() && pushed_hash == hash) return pushed;
     for (auto& held : manifests) {
@@ -1958,6 +1958,7 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
     const PeerStream::Until limit(request, until, last);
     auto body = request.block_by_hash(*gossip_genesis, hash);
     lookup_refused = request.refused;
+    lookup_silent = request.silent;
     if (refused) *refused = request.refused;
     return body;
 }

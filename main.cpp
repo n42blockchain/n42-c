@@ -539,7 +539,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             relay();
             // A timeout may also request a view proof and its block.
             auto first = stream + 2;
-            stream += std::min(!stop && peers.front().get().expired ? 6u : 4u, UINT32_MAX - stream);
+            // With frames, a lookup takes up to three numbers: missing frames, the body, and the body once more.
+            stream += std::min(relay_frames || (!stop && peers.front().get().expired) ? 6u : 4u, UINT32_MAX - stream);
             return ProfileVoter::Tick{std::nullopt, {}, first};
         };
         if (follow) {

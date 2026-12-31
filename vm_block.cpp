@@ -1439,6 +1439,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
             return body;
         };
         auto block = lookup(source);
+        const bool slow = source.lookup_silent;
         if (relay && block.empty()) {
             // A stream number is local to the connection. Ask each route at most once.
             for (PeerSocket& peer : peers) {
@@ -1447,6 +1448,12 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::vote_peers(
                 block = lookup(peer);
                 if (!block.empty()) break;
             }
+            // Nobody else has it. A proposer that was only slow gets the rest of the round. Its first stream can't stay
+            // open for that: while others are asked it is not read, and its window ends after 256 KiB.
+            const auto end = peers.front().get().deadline;
+            const auto id = lookup_stream + (source.frame_inbox ? 4 : 2); // Missing frames had a stream too.
+            if (block.empty() && slow && !source.disconnected && id > lookup_stream && std::chrono::steady_clock::now() < end)
+                block = source.proposal_block(id, hash, nullptr, end, end);
         }
         // A PRUNE can arrive during lookup. Do not consume a vote without a route.
         if (needs_vote && !routed()) return Data{};
