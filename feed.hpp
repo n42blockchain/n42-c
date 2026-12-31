@@ -19,9 +19,15 @@ class FrameInbox {
         std::deque<codec::Hash> order;
     };
     std::vector<Route> routes;
+    size_t leader{}; // The route of the last proposal. It has a room of its own, and all others share a second one.
+    bool full(size_t source, size_t more) const;
 public:
     explicit FrameInbox(size_t count) : routes(count) {}
     bool accept(size_t source, codec::Bytes part);
+    // This route proposes the block that is built now.
+    void follow(size_t source);
+    // The block with these frames has its body. Drops them and all that came before them.
+    void used(codec::Bytes hashes);
     // The hash of the last new frame of a route.
     codec::Hash newest(size_t source) const {
         return source < routes.size() && !routes[source].order.empty() ? routes[source].order.back() : codec::Hash{};
@@ -79,7 +85,8 @@ private:
     bool prepare, relay, batch_frames;
     std::chrono::milliseconds spacing; // Between two proposals.
     uint64_t oldest{};
-    size_t queued{}, latest{}; // The frames of the batch taken last.
+    size_t queued{}; // Bytes in `ready`.
+    std::deque<size_t> batches; // The number of frames in `ready` of each batch.
     Batch spare;
     std::deque<std::pair<codec::Hash, std::shared_ptr<const codec::Data>>> ready;
     std::chrono::steady_clock::time_point next{}; // Earliest next proposal.

@@ -17,6 +17,17 @@
 namespace n42 {
 using boost::endian::load_little_u16, boost::endian::load_little_u32, boost::endian::store_little_u32;
 static constexpr size_t head = 36, tail = 65, longest = 1 << 20;
+static constexpr size_t most_frames = 3072, most_bytes = 192 << 20; // Four full blocks.
+
+bool FrameInbox::full(size_t source, size_t more) const {
+    size_t count = 0;
+    for (size_t i = 0; i < routes.size(); ++i)
+        if ((i == leader) == (source == leader)) {
+            count += routes[i].order.size();
+            more += routes[i].held;
+        }
+    return count >= most_frames || more > most_bytes;
+}
 
 bool FrameInbox::accept(size_t source, codec::Bytes part) {
     if (source >= routes.size() || part.size() > longest + 5 * frame_size) return false;
@@ -29,14 +40,37 @@ bool FrameInbox::accept(size_t source, codec::Bytes part) {
     const auto hash = codec::keccak(part);
     auto& [held, frames, order] = routes[source];
     if (frames.contains(hash)) return true;
-    while (order.size() >= 1024 || part.size() > (64 << 20) - held) {
-        held -= frames.extract(order.front()).mapped().size();
-        order.pop_front();
-    }
+    // Room for four full blocks: a reader two blocks late and the one sent ahead. A route keeps the order of its leader,
+    // so refusing the newest frame keeps the block that is needed first.
+    if (full(source, part.size())) return true;
     order.push_back(hash);
     frames.try_emplace(hash, part.begin(), part.end());
     held += part.size();
     return true;
+}
+
+void FrameInbox::follow(size_t source) {
+    if (source != leader && leader < routes.size()) routes[leader] = {}; // What a former leader sent ahead is never proposed.
+    leader = source;
+}
+
+void FrameInbox::used(codec::Bytes hashes) {
+    for (size_t i = 0; i < routes.size(); ++i) {
+        auto& [held, frames, order] = routes[i];
+        // A full room without any of these frames holds nothing of use.
+        size_t drop = full(i, longest) ? order.size() : 0;
+        for (auto rest = hashes; !rest.empty(); rest = rest.first(rest.size() - 32)) {
+            codec::Hash hash;
+            std::ranges::copy(rest.last(32), hash.begin());
+            if (!frames.contains(hash)) continue;
+            drop = std::ranges::find(order, hash) - order.begin() + 1;
+            break;
+        }
+        for (; drop; --drop) {
+            held -= frames.extract(order.front()).mapped().size();
+            order.pop_front();
+        }
+    }
 }
 
 codec::Data FrameInbox::assemble(const codec::Hash& id, codec::Bytes header, codec::Bytes hashes,
@@ -324,7 +358,8 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead, Batch* retired) {
     if (start) node_log() << "RoundTiming take ahead=" << ahead << " had=" << had << " unrecovered_frames=" << queue << " open_frames=" << working
                           << " count=" << limit - count
                           << " wait_us=" << (round_ns() - start) / 1000 << '\n';
-    // Send the batch that starts executing after the previous one, which is proposed now. Slow routes skip older frames.
+    // Send the batch that starts executing after the previous one, which is proposed now. A slow route still gets the
+    // three batches before it, and skips older frames.
     if (batch_frames && ahead && !taken.empty()) {
         decltype(ready) parts;
         for (const auto& frame : taken) {
@@ -338,10 +373,16 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead, Batch* retired) {
             }
         }
         std::lock_guard lock(mutex);
-        const auto old = ready.size() - std::exchange(latest, parts.size());
-        oldest += old;
-        ready.erase(ready.begin(), ready.begin() + old);
+        batches.push_back(parts.size());
+        for (const auto& [id, part] : parts) queued += part->size();
         std::ranges::move(parts, std::back_inserter(ready));
+        while (batches.size() > 4 || (batches.size() > 1 && queued > most_bytes)) {
+            for (; batches.front(); --batches.front(), ++oldest) {
+                queued -= ready.front().second->size();
+                ready.pop_front();
+            }
+            batches.pop_front();
+        }
     }
     if (taken.size() == 1) return std::move(taken.front()->batch);
     {

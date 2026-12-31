@@ -1420,7 +1420,11 @@ std::optional<PeerSocket::Publication> PeerSocket::next_from(
             if (peer.pending_push) wake = std::min(wake, now + std::chrono::milliseconds(20));
             auto& writer = peer.gossip_writer();
             if (!writer.id && peer.frame_feed && writer.credit && peer.unsent.empty()) {
-                if (auto part = peer.frame_feed->next_frame(peer.frame_cursor)) {
+                const auto from = peer.frame_cursor;
+                auto part = peer.frame_feed->next_frame(peer.frame_cursor);
+                if (const auto skipped = peer.frame_cursor - from - bool(part); skipped && from) // A new route starts at the oldest.
+                    node_log() << "Skipped " << skipped << " frames for a slow route fd=" << peer.fd << '\n';
+                if (part) {
                     writer.id = peer.gossip_out;
                     writer.outgoing = std::make_shared<Data>(publication(peer.frame_topic, *part));
                     writer.progress = now;
@@ -1791,6 +1795,7 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
                 std::vector<Hash> missing;
                 auto assemble = [&] { return frame_inbox->assemble(hash, list(*header), *hashes, *paid, missing); };
                 auto body = assemble();
+                if (!body.empty() || !missing.empty()) frame_inbox->follow(route);
                 size_t requested = 0;
                 // The rest can follow the proposal in order. Wait while the route sends frames of this block.
                 if (!missing.empty()) {
@@ -1832,6 +1837,8 @@ Data PeerSocket::proposal_block(uint32_t stream, const Hash& hash, bool* refused
                 }
                 if (round_timing()) node_log() << "RoundTiming frames fd=" << fd << " bytes=" << body.size()
                                                << " requested=" << requested << " missing=" << missing.size() << '\n';
+                // Only a frame list that belongs to this block gets here with a body or with missing frames.
+                if (!body.empty() || !missing.empty()) frame_inbox->used(*hashes);
                 if (!body.empty()) return body;
             }
         }

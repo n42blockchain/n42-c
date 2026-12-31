@@ -900,7 +900,7 @@ int main(int, char** argv) {
                 CHECK(sent && *sent == part);
             }
             CHECK(!door->next_frame(cursor));
-            // A slow route still gets the rest of the batch that is proposed when the next one starts, but nothing older.
+            // A slow route still gets the rest of the batches before the newest, but only three of them.
             uint64_t behind = cursor - 1, stopped = 0;
             auto next_frame = [&](uint64_t& at) { // The feed's own threads can hold its lock for a moment.
                 auto sent = door->next_frame(at);
@@ -918,6 +918,12 @@ int main(int, char** argv) {
                 CHECK(sent && *sent == recovered.parts[i]);
             }
             CHECK(!door->next_frame(behind));
+            // A route that is two blocks late still gets every frame of them.
+            for (int i = 0; i < 2; ++i) {
+                door->give_back(std::move(recovered));
+                recovered = door->take(1000, 1 << 20, true);
+            }
+            for (uint64_t late = 0, was = 0; late < 8; was = late) CHECK(next_frame(late) && late == was + 1);
             door->give_back(std::move(recovered));
             recovered = door->take(1000, 1 << 20, true);
             CHECK(next_frame(stopped) && stopped == cursor + 1);
@@ -1009,8 +1015,8 @@ int main(int, char** argv) {
                     target.frame_inbox = std::make_shared<FrameInbox>(1);
                     if (!target.frame_inbox->accept(0, first_part) ||
                         target.proposal_block(5, id, nullptr, target.deadline, {}, true) != *expected) return false;
-                    target.frame_inbox = std::make_shared<FrameInbox>(1);
                     if (!target.publish_vote(Data{2}) || !target.next_publication(zero.hash)) return false;
+                    target.frame_inbox = std::make_shared<FrameInbox>(1); // Without the frames that were still on their way.
                     return target.proposal_block(9, id, nullptr, target.deadline, {}, true) == *expected &&
                            target.publish_vote(Data{4});
                 });
@@ -1048,26 +1054,99 @@ int main(int, char** argv) {
             std::rotate(hashes.begin(), hashes.begin() + 32, hashes.end());
             CHECK(inbox.assemble(Hash{}, header, hashes, paid, missing).empty());
             CHECK(inbox.assemble(id, header, hashes, {}, missing).empty());
-            // Eviction is FIFO within one route. A late retransmission restores the block.
+            // A full room refuses new frames and keeps the older ones.
             Data filler(frame_size, 1);
-            for (size_t i = 0; i < 1024; ++i) {
+            auto fill = [&](size_t i) {
                 filler[0] = i % 64 + 1;
                 filler[1] = i / 64 + 1;
-                CHECK(inbox.accept(0, filler));
-                if (i == 1022) CHECK(assemble() == *expected);
-            }
-            CHECK(assemble().empty() && missing == std::vector<Hash>{keccak(first_part)});
-            CHECK(inbox.accept(0, first_part) && assemble() == *expected);
-            // The byte quota can evict before the count quota does.
+                return inbox.accept(0, filler);
+            };
+            for (size_t i = 0; i < 3072; ++i) CHECK(fill(i));
+            CHECK(inbox.newest(0) != keccak(filler) && assemble() == *expected);
+            inbox.used(hashes); // Only the fillers are left.
+            CHECK(assemble().empty() && missing.size() == 2 && fill(3072) && inbox.newest(0) == keccak(filler));
+            CHECK(inbox.accept(0, first_part) && inbox.newest(0) == keccak(filler)); // Full again.
+            inbox.used(hashes); // None of these frames is in the full room, so it is emptied.
+            CHECK(inbox.newest(0) == Hash{});
+            // The bytes can fill the room before the count does.
             Data large;
             const auto item = rlp(Data(2094, 1));
             for (size_t i = 0; i < frame_size; ++i) append(large, item);
-            for (size_t i = 0; i < 64; ++i) {
-                large.back() = i;
+            for (size_t i = 0; i < 192; ++i) {
+                large.back() = i % 64;
+                large[large.size() - 2] = i / 64;
                 CHECK(inbox.accept(0, large));
             }
-            CHECK(assemble().empty() && missing == std::vector<Hash>{keccak(first_part)});
-            CHECK(inbox.accept(1, first_part) && assemble() == *expected);
+            CHECK(inbox.accept(0, first_part) && inbox.newest(0) != keccak(first_part));
+            CHECK(inbox.accept(1, first_part) && inbox.accept(1, second_part) && assemble() == *expected);
+            // Other routes share one room and cannot take that of the leader. A new leader gets it with its first block.
+            FrameInbox shared{4};
+            for (size_t i = 0; i < 2 * 192; ++i) {
+                large.back() = i % 64;
+                large[large.size() - 2] = i / 64;
+                CHECK(shared.accept(i < 100 ? 1 : 2, large));
+            }
+            CHECK(shared.accept(3, first_part) && shared.newest(3) == Hash{});
+            CHECK(shared.accept(0, first_part) && shared.accept(0, second_part));
+            CHECK(shared.assemble(id, header, hashes, paid, missing) == *expected);
+            shared.follow(3);
+            shared.used(hashes);
+            CHECK(shared.newest(0) == Hash{} && shared.newest(1) == Hash{});
+            CHECK(shared.accept(3, first_part) && shared.newest(3) == keccak(first_part));
+            // Full blocks have 652 frames, and the leader sends the frames of one more ahead. A reader that is held back
+            // by one or two blocks builds each block from frames, and so does one that comes back to the head.
+            struct Sent { Hash id; Data header, hashes; std::vector<Data> frames; };
+            std::vector<Sent> sent;
+            for (size_t n = 0; n < 9; ++n) {
+                auto& block = sent.emplace_back();
+                for (size_t i = 0; i < 652; ++i) {
+                    Data part(frame_size, 1);
+                    part[0] = n + 1;
+                    part[1] = i % 64 + 1;
+                    part[2] = i / 64 + 1;
+                    append(block.hashes, keccak(part));
+                    block.frames.push_back(std::move(part));
+                }
+                block.header = header;
+                auto root = std::ranges::search(block.header, block_header(*expected)->tx_root);
+                CHECK(!root.empty());
+                std::ranges::copy(keccak(block.hashes), root.begin());
+                block.id = decode_header(block.header).value().hash;
+            }
+            // Rubbish fills the shared room when the leader changes. The first block of the new one needs its whole body,
+            // and the second is built from frames.
+            {
+                FrameInbox room{4};
+                for (size_t i = 0; i < 192; ++i) {
+                    large.back() = i % 64;
+                    large[large.size() - 2] = i / 64;
+                    CHECK(room.accept(1, large));
+                }
+                for (auto part : sent[8].frames) { // The small ones take the rest.
+                    part[3] = 2;
+                    CHECK(room.accept(1, part));
+                }
+                auto build = [&](const Sent& block) { return room.assemble(block.id, block.header, block.hashes, paid, missing); };
+                for (const auto& part : sent[0].frames) CHECK(room.accept(3, part));
+                CHECK(build(sent[0]).empty() && missing.size() == 652);
+                room.follow(3);
+                room.used(sent[0].hashes);
+                for (const auto& part : sent[1].frames) CHECK(room.accept(3, part));
+                CHECK(!build(sent[1]).empty());
+            }
+            for (size_t late : {1, 2}) {
+                FrameInbox room{1};
+                size_t head = 0;
+                for (size_t n = 0; n < sent.size(); ++n) {
+                    // The last three blocks find the reader in time again.
+                    const auto to = std::min(sent.size(), std::max(head, n + (n < 6 ? late : 0) + 2));
+                    for (; head < to; ++head)
+                        for (const auto& part : sent[head].frames) CHECK(room.accept(0, part));
+                    CHECK(!room.assemble(sent[n].id, sent[n].header, sent[n].hashes, paid, missing).empty() && missing.empty());
+                    room.used(sent[n].hashes);
+                }
+                CHECK(room.newest(0) == Hash{});
+            }
 
             auto changed = *expected;
             auto match = std::ranges::search(changed, full.back());
