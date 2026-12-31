@@ -545,8 +545,12 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             while (PeerSocket::next_from(peers, hash, {})) {}
             timer.deadline = steady_clock::time_point::max();
             if (timer.expired && std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
-        } else if (!retry || voter.catch_up(sources, stream)) {
-            refresh_heads = false;
+        } else if (const auto before = local.height(); !retry || voter.catch_up(sources, stream)) {
+            // The others went on during a long catch-up. Ask them again, before a view times out.
+            if (retry && before && local.height() > *before + 2) {
+                refresh_heads = true;
+                if (std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
+            } else refresh_heads = false;
             if (relay_lock) peers.front().get().local_transactions = relay;
             auto stopped = voter.run_views(peers, 0, next, sign, !stop, &clock);
             peers.front().get().local_transactions = {};
@@ -562,7 +566,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
                 node_log() << "Peer disconnected route=" << (&route - routes.data()) << " peer=" << route.address << route.link->peer.drop_details() << '\n';
                 route.link.reset();
                 route.retry_at = steady_clock::now() + seconds(3);
-                dropped = true;
+                dropped = refresh_heads = true; // Others can be ahead of this member, if it was dropped for its silence.
             }
         }
         if (stream == UINT32_MAX) {

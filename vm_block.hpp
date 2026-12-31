@@ -196,8 +196,9 @@ public:
         codec::Data tc; // Empty without a TC. A late Decide returns the current view.
         uint64_t finalized{}; // Only set after accepting Decide.
     };
+    // With `leave` it returns after its own timeout is sent, if a link has ended by then.
     std::optional<TimeoutResult> timeout_peers(std::span<const std::reference_wrapper<PeerSocket>> peers,
-        uint32_t lookup_stream, uint64_t current, const std::function<codec::Data(codec::Bytes)>& sign) const;
+        uint32_t lookup_stream, uint64_t current, const std::function<codec::Data(codec::Bytes)>& sign, bool leave = false) const;
     // Supply the proposal body to accept Decide while still collecting prepare votes.
     // Both peer collectors persist a matching decision before publishing it.
     std::optional<codec::Data> collect_peer(PeerSocket& socket, codec::Bytes local_vote, codec::Bytes block = {}) const;

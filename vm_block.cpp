@@ -1051,7 +1051,7 @@ static bool publish_to_peers(std::span<const std::reference_wrapper<PeerSocket>>
 
 std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
     std::span<const std::reference_wrapper<PeerSocket>> peers, uint32_t lookup_stream,
-    uint64_t current, const std::function<Data(Bytes)>& sign) const {
+    uint64_t current, const std::function<Data(Bytes)>& sign, bool leave) const {
     using namespace boost::endian;
     if (!sign || !(lookup_stream & 1) ||
         !std::ranges::all_of(peers, [&](PeerSocket& p) { return p.subscribed_to(local.genesis); }) ||
@@ -1084,6 +1084,7 @@ std::optional<ProfileVoter::TimeoutResult> ProfileVoter::timeout_peers(
         return publish_to_peers(peers, packet);
     };
     if (!broadcast(5, current, high, signature)) return {};
+    if (leave && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
 
     // E11 TC: view, joined signatures and bitmap, then the highest verified QC.
     Data tc(114 + (keys.size() + 7) / 8);
@@ -2517,8 +2518,11 @@ std::optional<uint64_t> ProfileVoter::run_views(
         auto before = finalized;
         if (tick->timeout || (automatic && timer.expired)) {
             if (automatic) arm(timing.base);
-            auto result = timeout_peers(peers, tick->stream, current, sign);
+            auto result = timeout_peers(peers, tick->stream, current, sign, automatic);
             if (!result) {
+                // A link ended, maybe for this member's own silence. See how far the others are, then go on at once.
+                if (automatic && !timer.expired && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; }))
+                    pace.deadline = steady_clock::now();
                 if (!automatic || !timer.expired) return {};
                 // One more timeout passed without a certificate. Ask before signing again.
                 if (tick->stream <= UINT32_MAX - 4) {
@@ -2677,6 +2681,7 @@ std::optional<uint64_t> ProfileVoter::recover_view(std::span<const std::referenc
             next = adopt_high(current, *cert, proof.bytes, block, phase, cert->view + 1);
         }
         if (next && *next > current) return next;
+        if (gap) break; // This member is behind. The others would bring the same block, which it can't use yet.
     }
     return {};
 }
