@@ -1069,8 +1069,9 @@ int main(int, char** argv) {
                 CHECK(ack && ack->packet == Data{4} && listening.get() && lookups == 1);
                 for (int s : fd) close(s);
             }
-            {
-                // A voter that waits for the frames of a block goes on serving a range to another peer.
+            // A voter that waits for the frames of a block goes on serving a range to another peer. A decided block that is
+            // damaged ends the range of that peer, and the voter gets its block all the same.
+            for (int damage : {0, 1, 2}) {
                 using namespace std::chrono_literals;
                 int near[2], far[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, near) && !socketpair(AF_UNIX, SOCK_STREAM, 0, far));
@@ -1086,8 +1087,12 @@ int main(int, char** argv) {
                 Data body(300'000, 7);
                 std::atomic<int> decided{};
                 serving.committed_height = [] { return 3; };
-                serving.lookup = [&](uint64_t, const Hash*) { return body; };
-                serving.decided = [&](uint64_t n) { ++decided; return n < 3 ? body : Data{}; }; // The last one comes by lookup.
+                serving.lookup = [&](uint64_t n, const Hash*) { return damage && n == 2 ? Data{} : body; };
+                serving.decided = [&](uint64_t n) { // The last one comes by lookup.
+                    ++decided;
+                    if (damage == 2) throw std::runtime_error("damaged");
+                    return n < 3 && !damage ? body : Data{};
+                };
                 std::atomic_bool caught{}, before{};
                 auto leader = std::async(std::launch::async, [&] {
                     if (!leading.noise(keys[1].public_key(), keys[0]) || !leading.subscribe(1)) return false;
@@ -1107,9 +1112,11 @@ int main(int, char** argv) {
                     if (!late.noise(keys[2].public_key(), keys[3]) || !late.subscribe(1)) return false;
                     PeerStream range(late, 5);
                     if (!range.request_range(1, 3)) return false;
-                    for (int i = 0; i < 3; ++i) if (range.read_body(zero.hash) != body) return false;
+                    bool good = range.read_body(zero.hash) == body;
+                    if (damage) good = good && range.read_body(zero.hash).empty() && range.was_refused();
+                    else for (int i = 0; i < 2; ++i) good = good && range.read_body(zero.hash) == body;
                     caught = true;
-                    return true;
+                    return good;
                 });
                 CHECK(voter.noise(keys[0].public_key(), keys[1], true) && voter.subscribe(1));
                 CHECK(serving.noise(keys[3].public_key(), keys[2], true) && serving.subscribe(1));
@@ -1119,10 +1126,29 @@ int main(int, char** argv) {
                 CHECK(voter.proposal_block(3, id, nullptr, voter.deadline, {}, false, both) == *expected);
                 CHECK(voter.publish_vote(Data{3}));
                 CHECK(before && !serving.disconnected);
-                CHECK(decided == 2); // The first one is looked up with the request.
+                CHECK(decided == (damage ? 1 : 2)); // The first one is looked up with the request.
                 shutdown(far[0], SHUT_RDWR);
                 CHECK(leader.get() && reader.get());
                 for (int s : {near[0], near[1], far[0], far[1]}) close(s);
+            }
+            {
+                // The file of a decided block with one wrong byte is no block, and no exception either.
+                RoundOne damaged{root / "damaged", chain, zero.hash, own};
+                fs::copy(plain_seat.directory, damaged.directory, fs::copy_options::recursive);
+                ProfileVoter keeper(damaged, genesis);
+                PeerSocket link(-1, zero.hash);
+                keeper.serve(link);
+                CHECK(!link.decided(2).empty());
+                std::fstream file(damaged.directory / "decision-2", std::ios::in | std::ios::out | std::ios::binary);
+                file.seekg(40);
+                const char wrong = file.get() ^ 1;
+                file.seekp(40);
+                file.put(wrong);
+                file.close();
+                CHECK(link.decided(2).empty());
+                fs::resize_file(damaged.directory / "decision-3", 10);
+                fs::remove(damaged.directory / "decision-4");
+                CHECK(link.decided(3).empty() && link.decided(4).empty() && !link.decided(1).empty());
             }
             FrameInbox inbox{2};
             std::vector<Hash> missing;

@@ -174,9 +174,14 @@ void PeerSocket::next_body(Inbound& slot, bool shared) {
     if (!slot.built && slot.range && decided && committed_height && slot.next_block <= committed_height().value_or(0))
         slot.built = std::make_shared<std::future<Data>>(std::async(std::launch::async,
             [read = decided, genesis = *gossip_genesis, number = slot.next_block] {
-                const auto block = read(number);
                 Data body;
-                if (!block.empty() && block.size() <= 64 << 20) append_body(body, genesis, block);
+                try {
+                    const auto block = read(number);
+                    if (!block.empty() && block.size() <= 64 << 20) append_body(body, genesis, block);
+                } catch (const std::exception& e) { // It costs the peer its answer, and never the voter its round.
+                    node_log() << "Cannot read block " << number << " for a peer: " << e.what() << '\n';
+                    body.clear();
+                }
                 return body;
             }));
     if (slot.built) {
