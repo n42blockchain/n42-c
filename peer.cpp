@@ -736,6 +736,8 @@ size_t read_length(auto next, size_t limit) {
     return 0;
 }
 
+}
+
 bool decompress(Bytes in, Data& out, size_t limit) {
     auto size = read_length([&](unsigned char& byte) {
         if (in.empty()) return false;
@@ -772,6 +774,7 @@ bool decompress(Bytes in, Data& out, size_t limit) {
     return out.size() == size;
 }
 
+namespace {
 constexpr size_t status_size = 72;
 constexpr unsigned char offsets[] = {8, 0, 0, 0, 40, 0, 0, 0};
 

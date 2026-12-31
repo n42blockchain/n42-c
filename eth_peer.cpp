@@ -1,4 +1,5 @@
 #include "eth_peer.hpp"
+#include "peer.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -223,44 +224,8 @@ Data pack(Bytes plain) {
 }
 
 Data unpack(Bytes in) {
-    auto next = [&](size_t count) {
-        require(in.size() >= count, "compression");
-        const auto out = in.first(count);
-        in = in.subspan(count);
-        return out;
-    };
-    auto little = [&](size_t count) {
-        size_t out = 0, shift = 0;
-        for (auto byte : next(count)) out |= size_t(byte) << shift, shift += 8;
-        return out;
-    };
-    size_t size = 0;
-    for (unsigned shift = 0;; shift += 7) {
-        const auto byte = next(1)[0];
-        size |= size_t(byte & 127) << shift;
-        if (!(byte & 128)) break;
-        require(shift < 28, "compression");
-    }
-    require(size <= most_message, "message size");
     Data out;
-    while (!in.empty()) {
-        const unsigned tag = next(1)[0], kind = tag & 3;
-        size_t length = (tag >> 2) + 1;
-        if (!kind) {
-            if (length > 60) length = little(length - 60) + 1;
-            require(length <= size - out.size(), "compression");
-            append(out, next(length));
-            continue;
-        }
-        size_t distance = little(kind == 3 ? 4 : kind);
-        if (kind == 1) {
-            distance |= (tag & 0xe0) << 3;
-            length = 4 + ((tag >> 2) & 7);
-        }
-        require(distance && distance <= out.size() && length <= size - out.size(), "compression");
-        while (length--) out.push_back(out[out.size() - distance]);
-    }
-    require(out.size() == size, "compression");
+    require((in.size() == 1 && !in[0]) || decompress(in, out, most_message), "compression"); // A message may be empty.
     return out;
 }
 
