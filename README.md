@@ -151,7 +151,7 @@ Range sync also executes the last block before publishing the range. Execution e
 
 A decision at height H confirms execution through H−1. Block 1 confirms genesis. An outstanding lock alone cannot advance the snapshot. The voter keeps the confirmed state in memory. It writes `confirmed.chk` at the first two decisions and then every 32–256 decisions depending on the number of live keys. A thread beside the voting writes the file from a copy of the state, one save at a time, so a vote waits only for the copy. A save that is due while another runs waits for a later decision. A clean stop waits for the running save. Existing decision files form the suffix. A verified range can advance the snapshot in one step. The first save after a start copies the whole state. Later ones hand over only what has changed since the last. The log shows which: `accounts whole=N` or `accounts changed=N`.
 
-The snapshot stores accounts, height and a compact tree proof. Active leaves are derived from the accounts. Inactive sibling subtrees within a twig share one hash. On restart, the voter checks the reconstructed root against the certified header, verifies the body, replays the suffix and checks any pending lock. It upgrades a valid legacy journal on recovery. Recording checkpoints retain their original format. Vote watermarks always come from `round1`.
+The snapshot stores accounts, height and a compact tree proof. Active leaves are derived from the accounts. Inactive sibling subtrees within a twig share one hash. On restart, the voter checks the reconstructed root against the certified header, verifies the body, replays the suffix and checks any pending lock. Vote watermarks always come from `round1`.
 
 The decision and snapshot are separate writes. If the decision cannot be written, stop and call `recover()` before continuing. A failed snapshot is logged and tried again at its next turn. The older one stays until a new file is complete and synced. A start removes the temporary files of saves that a kill cut short. Keep the decisions for full replay if the snapshot is missing or invalid. When the snapshot is above a void-view anchor, keep the anchor and its child. A fresh voter checks the anchor hash and the commit certificate in the child before resuming.
 
@@ -689,13 +689,11 @@ Run `ctest --test-dir build -R '^rpc$' -V`. The test replays 40 recorded blocks,
 
 ### Restore the QMDB tree
 
-Append the bytes from `encode_batch` for each final write set, starting with genesis. Each RLP batch holds sorted entries of the form `[key, value]` for a write or `[key]` for a deletion. Keep an empty batch for a block with no writes.
+`confirmed.chk` holds one line of account JSON, a zero byte, the height as eight little-endian bytes and the records of the tree from `StateTree::snapshot`. `save_validator_state` writes it to a temporary file in the destination directory, syncs it, renames it and syncs the directory. `read_validator_state` rebuilds the tree from the records and the accounts. The caller compares its root with a certified header.
 
-Pass the concatenated bytes and one trusted root per batch to `restore_tree`. It verifies every intermediate root and rejects incomplete batches, duplicate or unordered keys, and trailing data. The account test restores after four batches and continues through all eight reference roots.
+Before commit `38a6ddd` the file held one RLP list per block instead. `run` refuses such a file and leaves it unchanged. Import a state bundle into a new directory. A member with a key starts that directory once with `--silent-until VIEW`, as described above.
 
-For an execution checkpoint, use `save_checkpoint(path, journal, roots, accounts)` with one writer per path. It validates the snapshot, writes the account JSON and binary journal to one temporary file in the destination directory, syncs it, renames it and syncs the directory. If the directory sync fails, the new file may already be visible. Use `load_checkpoint(path, roots)` with independently trusted roots to recover the tree, accounts and journal.
-
-The six VM suites reload from disk and continue where blocks remain. A separate test forces a short write in a child process and verifies that the previous checkpoint survives. These are whole-file checkpoints. They do not persist consensus votes or test power loss.
+The account test and the VM suites save, reload and continue in the middle of their chains. A separate test forces a short write in a child process and verifies that the previous file survives. None of them tests power loss.
 
 ## Ethereum header checks
 

@@ -1,5 +1,4 @@
 #include "accounts.hpp"
-#include "journal.hpp"
 #include "allocation.hpp"
 #include <fstream>
 #include <iostream>
@@ -25,24 +24,20 @@ int main(int argc, char** argv) {
     if (!accounts || !changes(*accounts, *accounts).empty()) return 1;
 
     Accounts before;
-    StateTree tree;
+    StateTree tree(true);
     std::string root;
     int count = 0;
-    Data journal;
-    std::vector<Hash> roots;
     auto verify = [&] {
         auto snapshot = write_accounts(*accounts);
         auto decoded = read_accounts(boost::json::parse(boost::json::serialize(snapshot)).as_object());
         if (!decoded || changes({}, *decoded) != changes({}, *accounts)) return false;
         auto batch = changes(before, *accounts);
-        append(journal, encode_batch(batch));
-        roots.push_back(fixed<32>(root));
         tree.apply(batch);
         before = *accounts;
         ++count;
-        if (tree.root() != roots.back()) return false;
+        if (tree.root() != fixed<32>(root)) return false;
         if (count == 4) {
-            auto restored = restore_tree(journal, roots);
+            auto restored = StateTree::restore(tree.snapshot(), changes({}, *accounts));
             if (!restored) return false;
             tree = std::move(*restored);
         }
@@ -73,7 +68,7 @@ int main(int argc, char** argv) {
             if (keccak(account.code) != fixed<32>(code_hash)) return 1;
         }
     }
-    if (!verify() || count != 8 || !restore_tree(journal, roots)) return 1;
+    if (!verify() || count != 8) return 1;
 
     Accounts old;
     old[{}].nonce = 1;

@@ -24,7 +24,7 @@ FetchContent_MakeAvailable(blake3 blst secp256k1)
 add_library(blst STATIC ${blst_SOURCE_DIR}/src/server.c ${blst_SOURCE_DIR}/build/assembly.S)
 target_include_directories(blst PUBLIC ${blst_SOURCE_DIR}/bindings)
 
-add_library(profile1 void_views.cpp void_message.cpp noise.cpp peer.cpp voting.cpp profile1.cpp beacon.cpp eth_header.cpp header.cpp codec.cpp genesis.cpp allocation.cpp accounts.cpp state.cpp journal.cpp checkpoint.cpp
+add_library(profile1 void_views.cpp void_message.cpp noise.cpp peer.cpp voting.cpp profile1.cpp beacon.cpp eth_header.cpp header.cpp codec.cpp genesis.cpp allocation.cpp accounts.cpp state.cpp checkpoint.cpp
                      block_zero.cpp json_input.cpp recording.cpp execution.cpp seal.cpp transaction.cpp falcon.cpp trie.cpp gas.cpp inclusion.cpp transfer.cpp pool.cpp)
 target_compile_features(profile1 PUBLIC cxx_std_20)
 target_link_libraries(profile1 PUBLIC Boost::json PRIVATE OpenSSL::Crypto BLAKE3::blake3 blst secp256k1)
@@ -109,7 +109,6 @@ protocol_test(codec codec)
 protocol_test(pool pool)
 target_link_libraries(pool_test PRIVATE secp256k1)
 protocol_test(beacon beacon)
-protocol_test(journal journal)
 protocol_test(checkpoint checkpoint)
 set(eth_genesis "${CMAKE_CURRENT_SOURCE_DIR}/../N42-rs/crates/chainspec/res/genesis")
 if(EXISTS "${eth_genesis}/mainnet.json")

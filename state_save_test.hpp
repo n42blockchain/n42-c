@@ -15,8 +15,7 @@
     auto fresh = [&](const RoundOne& one, unsigned from, unsigned to) { return enter(ProfileVoter(one, chain), from, to); };
     auto saved_in = [&](const fs::path& file) -> uint64_t {
         uint64_t height{};
-        bool compact{};
-        return read_validator_state(file, height, compact) && compact ? height : 0;
+        return read_validator_state(file, height) ? height : 0;
     };
     auto parts = [&](const RoundOne& one) { // Files that a cut write left.
         return std::ranges::count_if(fs::directory_iterator(one.directory), [](const auto& entry) {

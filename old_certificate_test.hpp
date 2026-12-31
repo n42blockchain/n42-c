@@ -46,8 +46,7 @@
         }
     }
     uint64_t start{};
-    bool compact{};
-    CHECK(read_validator_state(seat.directory / "confirmed.chk", start, compact) && start == saved);
+    CHECK(read_validator_state(seat.directory / "confirmed.chk", start) && start == saved);
     // The same block with another certificate in its header.
     auto with = [&](const Data& cert, const Data* other = nullptr) {
         Bytes bytes = other ? *other : candidate;
@@ -143,7 +142,7 @@
         CHECK(h && !h->qc && h->number == length + 1);
         CHECK(ProfileVoter(one, chain).enter_commit(h->view - 1, certify(h->view, h->hash), child));
         CHECK(fs::remove(one.directory / "confirmed.chk") && ProfileVoter(one, chain).recover());
-        CHECK(read_validator_state(one.directory / "confirmed.chk", start, compact) && start == length + 1);
+        CHECK(read_validator_state(one.directory / "confirmed.chk", start) && start == length + 1);
         CHECK(fs::remove(one.directory / "decision-1")); // It started from a later state and has no way around.
         const auto starts = [&](uint64_t after) {
             void_views = VoidViews{length, hashes[length], after, h->view - 1};

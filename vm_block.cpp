@@ -14,7 +14,6 @@
 #include "recording.hpp"
 #include "seal.hpp"
 #include "contract.hpp"
-#include "journal.hpp"
 #include "system_calls.hpp"
 #include <algorithm>
 #include <iostream>
@@ -32,18 +31,16 @@
 namespace n42 {
 using namespace codec;
 
-ReplayVM::ReplayVM(const boost::json::object& genesis, bool record, bool snapshots)
+ReplayVM::ReplayVM(const boost::json::object& genesis, bool snapshots)
   : chain_id(genesis.at("config").at("chainId").to_number<uint64_t>()),
     forks(fork_times(genesis.at("config").as_object())),
     accounts(read_accounts(genesis.at("alloc").as_object()).value()), state(snapshots) {
-    auto initial = changes({}, accounts);
-    state.apply(initial);
-    if (record) journal = encode_batch(initial);
+    state.apply(changes({}, accounts));
 }
 
 bool ReplayVM::apply(const Header& h, const Header* child, std::span<const codec::Data> raw,
                      std::span<const Reward> paid) {
-    auto result = execute_block(accounts, state, h, chain_id, forks, raw, paid, child, journal ? &*journal : nullptr);
+    auto result = execute_block(accounts, state, h, chain_id, forks, raw, paid, child);
     if (!result || result->receipts.size() != raw.size()) return false;
     if (child) {
         ++checked_blocks;
@@ -68,7 +65,7 @@ static const char* mismatch(const Header& child, const BlockResult& result) {
 
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, const ForkTimes& forks, std::span<const codec::Data> raw, std::span<const Reward> rewards,
-    const Header* child, codec::Data* journal, std::vector<size_t>* refused) {
+    const Header* child, std::vector<size_t>* refused) {
     BlockResult result;
     auto fail = [&](const Header& offending, std::string_view reason, bool transaction = false) -> std::optional<BlockResult> {
         log_failure(offending, reason, transaction ? std::to_string(result.receipts.size()) : "none");
@@ -105,7 +102,6 @@ std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, c
             if (!state.rollback(std::move(undo))) throw std::logic_error("state rollback failed");
             return fail(*child, "state root mismatch");
         }
-        if (journal) codec::append(*journal, encode_batch(writes));
     } else state.apply(writes);
     accounts = std::move(staged);
     return result;
@@ -462,9 +458,8 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
     // The checkpoint stores state before its header. Only a certified decision can anchor it.
     if (!cached) {
         uint64_t start{};
-        bool compact{};
-        if (auto state = read_validator_state(voter.directory / "confirmed.chk", start, compact))
-            cached = std::make_shared<Confirmed>(Confirmed{start, compact ? start : 0,
+        if (auto state = read_validator_state(voter.directory / "confirmed.chk", start))
+            cached = std::make_shared<Confirmed>(Confirmed{start, start,
                 std::move(state->accounts), std::move(state->tree)});
     }
     if (cached) {
@@ -482,7 +477,7 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
         cached.reset();
         blocks.clear();
     }
-    vm = ReplayVM(genesis, false, true);
+    vm = ReplayVM(genesis, true);
     auto tip = voter.recover(keys, proof, persisted_view, 1, high);
     voter.import_block = {};
     return tip;
@@ -1970,7 +1965,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
         if (!build.vm) build.vm.emplace(genesis);
         std::vector<size_t> refused;
         const bool valid = bool(execute_block(build.vm->accounts, build.vm->state, *header, local.chain_id, forks, transactions,
-                                              rewards, nullptr, nullptr, &refused));
+                                              rewards, nullptr, &refused));
         if (!valid || !refused.empty()) {
             if (picked.empty()) return {};
             std::vector<Data> rest;

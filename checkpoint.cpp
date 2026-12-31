@@ -104,16 +104,8 @@ PublishResult save_headers(const fs::path& path, std::string_view headers) {
     return publish(path, [&](int fd) { return write_all(fd, headers); }, [](int) { return true; });
 }
 
-PublishResult publish_checkpoint(const fs::path& path, Bytes journal, std::span<const Hash> roots,
-                                 const Accounts& accounts) {
-    if (roots.empty() || !restore_tree(journal, roots, &accounts)) return PublishResult::failed;
-    // One compact JSON line, then the binary journal. Publish both with a single rename.
-    return publish(path, [&](int fd) { return write_accounts(fd, accounts); },
-                   [&](int fd) { return write_all(fd, journal); });
-}
-
 bool save_validator_state(const fs::path& path, uint64_t height, const Accounts& accounts, StateTree& state) {
-    // A zero byte distinguishes the snapshot from the old RLP batch journal.
+    // A zero byte tells this form from the old one, which had RLP lists here.
     unsigned char header[9]{};
     boost::endian::store_little_u64(header + 1, height);
     return publish(path, [&](int fd) { return write_accounts(fd, accounts) && write_all(fd, Bytes(header)); },
@@ -205,34 +197,20 @@ static std::optional<Accounts> snapshot(std::istream& file) {
     return accounts;
 }
 
-std::optional<Checkpoint> read_validator_state(const fs::path& path, uint64_t& height, bool& compact) {
+std::optional<Checkpoint> read_validator_state(const fs::path& path, uint64_t& height) {
     std::ifstream file(path, std::ios::binary);
     auto accounts = snapshot(file);
     if (!accounts) return {};
-    compact = file.peek() == 0;
-    std::optional<StateTree> tree;
-    if (compact) {
-        unsigned char header[9];
-        if (!file.read(reinterpret_cast<char*>(header), sizeof header)) return {};
-        height = boost::endian::load_little_u64(header + 1);
-        Data proof{std::istreambuf_iterator<char>(file), {}};
-        if (!height || file.bad()) return {};
-        tree = StateTree::restore(proof, changes({}, *accounts));
-    } else tree = read_tree(file, height, *accounts);
+    if (file.peek() >= 0xc0)
+        throw std::runtime_error(path.filename().string() + " has the old form with batches, which this version doesn't read. It is unchanged. "
+                                 "Import a state bundle into a new directory. With a key, start that one once with --silent-until VIEW");
+    unsigned char header[9];
+    if (!file.read(reinterpret_cast<char*>(header), sizeof header) || header[0]) return {};
+    height = boost::endian::load_little_u64(header + 1);
+    Data proof{std::istreambuf_iterator<char>(file), {}};
+    if (!height || file.bad()) return {};
+    auto tree = StateTree::restore(proof, changes({}, *accounts));
     if (!tree) return {};
-    return Checkpoint{std::move(*accounts), std::move(*tree), {}};
-}
-
-std::optional<Checkpoint> load_checkpoint(const fs::path& path, std::span<const Hash> roots) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    const auto end = file.tellg();
-    auto accounts = snapshot(file.seekg(0));
-    const auto start = file.tellg();
-    if (roots.empty() || !accounts || start < 0 || start >= end) return {};
-    Data journal(end - start);
-    if (!file.read(reinterpret_cast<char*>(journal.data()), journal.size())) return {};
-    auto tree = restore_tree(journal, roots, &*accounts);
-    if (!tree) return {};
-    return Checkpoint{std::move(*accounts), std::move(*tree), std::move(journal)};
+    return Checkpoint{std::move(*accounts), std::move(*tree)};
 }
 }

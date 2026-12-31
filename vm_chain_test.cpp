@@ -31,11 +31,8 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
     const auto chain = config.at("chainId").to_number<uint64_t>();
     const auto faucet = fixed<20>(std::string(hs.at("devFaucetAddress").as_string()).substr(2));
     auto accounts = read_accounts(json.at("alloc").as_object()).value();
-    StateTree state;
-    auto initial = changes({}, accounts);
-    state.apply(initial);
-    auto journal = encode_batch(initial);
-    std::vector<Hash> roots{state.root()};
+    StateTree state(true);
+    state.apply(changes({}, accounts));
     std::string line;
     while (std::getline(blocks, line) && line != "genesis " + network) {}
     unsigned executed = 0;
@@ -69,7 +66,6 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
             if (execute_block(accounts, state, h, chain, {}, invalid, rewards) || hash != state.root() ||
                 !changes(old, accounts).empty()) return false;
         }
-        auto previous = accounts;
         auto result = execute_block(accounts, state, h, chain, {}, raw, rewards);
         if (!result || result->receipts.size() != raw.size()) {
             std::cerr << "Cannot execute " << name << '\n';
@@ -95,23 +91,19 @@ static bool replay(const std::string& dir, const std::string& network, unsigned 
                           receipts_root(result->receipts) == fixed<32>(receipts)) << '\n';
             return false;
         }
-        append(journal, encode_batch(changes(previous, accounts)));
-        roots.push_back(fixed<32>(root));
         if (i == (count + 1) / 2) {
             namespace fs = std::filesystem;
             auto dir = fs::temp_directory_path() / ("n42-" + network + "-" + std::to_string(getpid()));
             if (!fs::create_directory(dir)) return false;
             auto path = dir / "state";
-            if (!save_checkpoint(path, journal, roots, accounts)) return false;
-            auto restored = load_checkpoint(path, roots);
+            if (!save_validator_state(path, i, accounts, state)) return false;
+            uint64_t height;
+            auto restored = read_validator_state(path, height);
             fs::remove(path);
             fs::remove(dir);
-            if (!restored) return false;
-            ++accounts.begin()->second.nonce;
-            if (restore_tree(journal, roots, &accounts)) return false;
+            if (!restored || height != i || restored->tree.root() != state.root()) return false;
             accounts = std::move(restored->accounts);
             state = std::move(restored->tree);
-            journal = std::move(restored->journal);
         }
     }
     std::cout << network << ": " << count << " blocks, " << executed << " transactions\n";

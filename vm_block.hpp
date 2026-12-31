@@ -21,7 +21,7 @@ inline uint64_t wall_seconds() {
 
 struct ReplayVM {
     ReplayVM(uint64_t chain, const ForkTimes& forks) : chain_id(chain), forks(forks) {}
-    explicit ReplayVM(const boost::json::object& genesis, bool record = false, bool snapshots = false);
+    explicit ReplayVM(const boost::json::object& genesis, bool snapshots = false);
     bool apply(const Header& h, const Header* child, std::span<const codec::Data> raw,
                std::span<const Reward> paid);
 
@@ -29,7 +29,6 @@ struct ReplayVM {
     ForkTimes forks;
     Accounts accounts;
     StateTree state;
-    std::optional<codec::Data> journal;
     size_t checked_blocks{}, checked_txs{}, tip_txs{};
 };
 
@@ -236,5 +235,5 @@ struct BlockResult {
 // cannot be in the block are left out and named there, instead of failing it.
 std::optional<BlockResult> execute_block(Accounts& accounts, StateTree& state, const Header& h,
     uint64_t chain, const ForkTimes& forks, std::span<const codec::Data> raw, std::span<const Reward> rewards,
-    const Header* child = nullptr, codec::Data* journal = nullptr, std::vector<size_t>* refused = nullptr);
+    const Header* child = nullptr, std::vector<size_t>* refused = nullptr);
 }

@@ -287,9 +287,8 @@ void import_bundle(const std::filesystem::path& directory, const json::object& g
     bundle.accounts = {};
     bundle.tree = {};
     uint64_t height{};
-    bool compact{};
-    const auto saved = read_validator_state(path, height, compact);
-    require(saved && compact && height == expected && saved->tree.root() == root && saved->tree.slots() == slots, "the state on the disk differs");
+    const auto saved = read_validator_state(path, height);
+    require(saved && height == expected && saved->tree.root() == root && saved->tree.slots() == slots, "the state on the disk differs");
     std::vector<Data> keys;
     for (const auto& v : genesis.at("config").at("hotstuff").at("validators").as_array()) keys.push_back(unhex(v.at("blsKey").as_string()));
     const RoundOne local{target, genesis.at("config").at("chainId").to_number<uint64_t>(), decode_header(block_zero(genesis).value()).value().hash, {}};

@@ -222,9 +222,8 @@ int main(int argc, char** argv) {
         auto confirmed = wire.directory / "confirmed.chk";
         auto snapshot_ok = [&](const fs::path& file, bool current = true) {
             uint64_t height{};
-            bool compact{};
-            auto saved = read_validator_state(file, height, compact);
-            return saved && compact && height && height <= roots.size() &&
+            auto saved = read_validator_state(file, height);
+            return saved && height && height <= roots.size() &&
                 saved->tree.root() == roots[height - 1] &&
                 (!current || height != roots.size() || write_accounts(saved->accounts) == write_accounts(vm.accounts));
         };
