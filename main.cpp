@@ -372,8 +372,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
                     if (oldest == listener.pending.end()) { close(fd); continue; }
                     listener.pending.erase(oldest);
                 }
-                auto& attempt = listener.pending.emplace_back();
+                std::list<Attempt> added; // Only a set-up that has started joins the others.
                 try {
+                    auto& attempt = added.emplace_back();
                     attempt.connection.reset(new Connection{fd, PeerSocket(fd, hash)});
                     attempt.ready = std::async(std::launch::async, [&, fd, range, committed = listener.height,
                         pins = std::span(listener.pins), link = attempt.connection.get(), &authenticated = attempt.authenticated] {
@@ -385,9 +386,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
                             return negotiate(*link, *committed);
                         } catch (const std::exception&) { return false; }
                     });
+                    listener.pending.splice(listener.pending.end(), added);
                 } catch (const std::exception& e) { // Such as no thread left for it.
                     node_log() << "Cannot answer a connection: " << e.what() << '\n';
-                    listener.pending.pop_back();
                 }
             }
         });
