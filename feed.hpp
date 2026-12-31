@@ -27,6 +27,9 @@ public:
     bool accept(size_t source, codec::Bytes part);
     // This route proposes the block that is built now.
     void follow(size_t source);
+    size_t proposer() const { return leader; }
+    // During a catch-up the newest frames are the ones that are needed after it. The oldest go.
+    std::atomic_bool newest_first{};
     // The block with these frames has its body. Drops them and all that came before them.
     void used(codec::Bytes hashes);
     // The hash of the last new frame of a route.

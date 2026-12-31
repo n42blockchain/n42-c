@@ -536,7 +536,7 @@ int main(int, char** argv) {
             CHECK(caught == taken && seat.height() == (taken ? number : 0));
         }
         // It asks several peers at once. What one of them refuses comes from another, and a wrong block costs only time.
-        for (int fault : {0, 1, 2}) { // Nothing, a refusal, another block.
+        for (int fault : {0, 1, 2, 3}) { // Nothing, a refusal, another block, and a proposer that is read and not asked.
             RoundOne seat{root / ("several-" + std::to_string(fault)), chain, zero.hash, own};
             CHECK(fs::create_directory(seat.directory) && seat.initialize({}));
             ProfileVoter late(seat, genesis);
@@ -544,6 +544,8 @@ int main(int, char** argv) {
             const auto number = block_header(block)->number;
             CHECK(number >= 4);
             std::atomic<unsigned> asked{}, faults{};
+            const unsigned able = fault == 3 ? 2 : 3;
+            auto frames = fault == 3 ? std::make_shared<FrameInbox>(3) : nullptr;
             std::vector<std::unique_ptr<PeerSocket>> sources, targets;
             std::vector<std::thread> serving;
             std::array<NoiseIdentity, 3> callers;
@@ -562,14 +564,16 @@ int main(int, char** argv) {
                 }
                 auto& source = *sources.emplace_back(std::make_unique<PeerSocket>(fd[0], zero.hash));
                 auto& target = *targets.emplace_back(std::make_unique<PeerSocket>(fd[1], zero.hash));
+                target.route = i;
+                target.frame_inbox = frames;
                 plain.serve(source);
                 source.committed_height = {}; // Everything comes by lookup.
                 source.view_proof = [&](uint64_t) { return ViewProof{2, certificate(VotePhase::commit, block_header(block)->hash, view)}; };
                 source.lookup = [&, i, lookup = source.lookup](uint64_t n, const Hash* hash) {
-                    // Nobody answers before three have been asked.
+                    // Nobody answers before all have been asked.
                     ++asked;
-                    for (int wait = 0; wait < 200 && asked < 3; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                    if (!hash && i == 1 && fault) {
+                    for (int wait = 0; wait < 200 && asked < able; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    if (!hash && i == (fault == 3 ? 0 : 1) && fault) {
                         ++faults;
                         return fault == 1 ? Data{} : lookup(n == 1 ? 2 : 1, hash);
                     }
@@ -577,7 +581,9 @@ int main(int, char** argv) {
                 };
                 serving.emplace_back([&, i] {
                     std::array one{std::ref(source)};
-                    if (source.noise(receiver.public_key(), callers[i], true) && source.subscribe(1)) PeerSocket::next_from(one, zero.hash, {});
+                    if (!source.noise(receiver.public_key(), callers[i], true) || !source.subscribe(1)) return;
+                    for (int n = 0; n < 20 && fault == 3 && !i; ++n) source.publish_vote(Data(1000, n + 1));
+                    PeerSocket::next_from(one, zero.hash, {});
                 });
                 linked &= target.noise(callers[i].public_key(), receiver);
                 heights.push_back({&target, number});
@@ -587,11 +593,13 @@ int main(int, char** argv) {
             // The last block comes with the proof of the head, once the heights have been asked again.
             const bool caught = linked && late.catch_up(heights, stream) && late.catch_up(heights, stream);
             const auto took = std::chrono::steady_clock::now() - start;
+            int unread = -1;
+            CHECK(fault != 3 || (!ioctl(open[1], FIONREAD, &unread) && !unread && !frames->newest_first));
             for (int s : open) shutdown(s, SHUT_RDWR);
             for (auto& t : serving) t.join();
             for (int s : open) close(s);
             CHECK(caught && seat.height() == number && took < std::chrono::milliseconds(1500));
-            CHECK(bool(faults) == bool(fault));
+            CHECK(bool(faults) == (fault == 1 || fault == 2));
         }
         now -= 8;
     }
@@ -1227,7 +1235,7 @@ int main(int, char** argv) {
                 });
                 CHECK(worker.noise(keys[0].public_key(), keys[1], true) && worker.subscribe(1));
                 {
-                    const PeerSocket::ReadAhead ahead(&worker, answering);
+                    const PeerSocket::ReadAhead ahead(&worker, &answering);
                     sent.get_future().wait();
                     std::this_thread::sleep_for(200ms);
                     int unread = -1;
@@ -1359,6 +1367,15 @@ int main(int, char** argv) {
                 room.used(sent[0].hashes);
                 for (const auto& part : sent[1].frames) CHECK(room.accept(3, part));
                 CHECK(!build(sent[1]).empty());
+            }
+            // Nothing is taken out during a catch-up. The newest four blocks are held after it.
+            {
+                FrameInbox room{1};
+                room.newest_first = true;
+                for (const auto& block : sent)
+                    for (const auto& part : block.frames) CHECK(room.accept(0, part));
+                for (size_t n = 0; n < sent.size(); ++n)
+                    CHECK(room.assemble(sent[n].id, sent[n].header, sent[n].hashes, paid, missing).empty() == (n < 5));
             }
             for (size_t late : {1, 2}) {
                 FrameInbox room{1};

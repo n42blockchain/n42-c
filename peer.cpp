@@ -1364,9 +1364,9 @@ std::optional<PeerSocket::Publication> PeerSocket::next_publication(const Hash& 
     return next_from({&peer, 1}, genesis, accept);
 }
 
-PeerSocket::ReadAhead::ReadAhead(PeerSocket* peer, std::mutex& answering) {
+PeerSocket::ReadAhead::ReadAhead(PeerSocket* peer, std::mutex* answering) {
     if (!peer || peer->disconnected) return;
-    work = std::unique_lock(answering);
+    if (answering) work = std::unique_lock(*answering);
     reading = std::async(std::launch::async, [this, peer] {
         try {
             // The gossip that comes along waits for its reader. Read no more than it can hold.

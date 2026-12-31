@@ -2009,7 +2009,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             now = wall_seconds();
         }
         vote_failure = "proposal header or time rejected";
-        const PeerSocket::ReadAhead ahead(proposer_link, *answering);
+        const PeerSocket::ReadAhead ahead(proposer_link, answering.get());
         reserved = reserve_round(*h, block, view, qc, signature, now, true);
     } else {
         if ((kind != 4 && kind != 7) || !input.empty()) return {};
@@ -2030,7 +2030,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         }
         if (kind == 7 || learn) {
             // A late Prepared can repeat the unpublished lock while we wait for Decide.
-            const PeerSocket::ReadAhead ahead(proposer_link, *answering);
+            const PeerSocket::ReadAhead ahead(proposer_link, answering.get());
             auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare, 0, view < current)
                               : enter_commit(current, qc, block);
             if (!next) {
@@ -2051,7 +2051,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             return ConsensusResult{*next, {}, 0, false, learn ? 0 : view};
         }
         if (!sign || !body_ready(view)) return {};
-        const PeerSocket::ReadAhead ahead(proposer_link, *answering);
+        const PeerSocket::ReadAhead ahead(proposer_link, answering.get());
         auto voter = local;
         auto check = round_check.lock();
         if (check && check->import && check->matches(view, requested, block)) {
@@ -2884,11 +2884,28 @@ bool ProfileVoter::decide(Bytes commit, RoundCheck* check) const {
 
 bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
     std::ranges::sort(sources, std::greater{}, &Source::height);
+    // The proposer sends the frames of the blocks that it builds meanwhile. Its link is read all the time, so that this
+    // seat has them when it is back, and is asked for old blocks only after the others.
+    struct Newest {
+        std::shared_ptr<FrameInbox> inbox;
+        ~Newest() { if (inbox) inbox->newest_first = false; }
+    } frames{unexecuted && sources.size() > 1 ? sources[0].peer->frame_inbox : nullptr};
+    std::optional<PeerSocket::ReadAhead> ahead;
+    if (frames.inbox)
+        if (auto own = std::ranges::find(sources, frames.inbox->proposer(), [](const Source& s) { return s.peer->route; }); own != sources.end()) {
+            std::rotate(own, own + 1, sources.end());
+            frames.inbox->newest_first = true;
+            ahead.emplace(sources.back().peer);
+        }
+    auto height = [&] {
+        std::lock_guard guard(*answering);
+        return local.height();
+    };
     // A seat that executes nothing waits for the bodies most of the time. Ask up to four peers that are equally far.
     if (unexecuted) {
-        std::vector<Source> able(sources.begin(), sources.end());
+        std::vector<Source> able(sources.begin(), sources.end() - bool(ahead));
         bool moved = false;
-        for (auto before = local.height(); before;) {
+        for (auto before = height(); before;) {
             size_t n = 0;
             while (n < able.size() && n < 4 && able[n].height + 8 >= able[0].height) ++n;
             if (n < 2 || able[n - 1].height < *before + 2) break;
@@ -2897,7 +2914,7 @@ bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
             if (std::erase_if(able, [](const Source& source) { return !source.height; }) && blocks.size() < 2) continue;
             if (blocks.size() < 2) break;
             catch_up(*sources[0].peer, stream, sources[0].height, nullptr, &blocks);
-            const auto after = local.height();
+            const auto after = height();
             if (after <= before) break; // One of them sent a wrong block. Ask them one by one below.
             before = after;
             moved = true;
@@ -2905,9 +2922,10 @@ bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
         // The peers have moved on as well and prove a newer block now. Their heights are asked before the rest.
         if (moved) return true;
     }
-    for (auto [peer, height] : sources) {
+    for (auto [peer, head] : sources) {
+        if (peer == sources.back().peer) ahead.reset();
         bool failed = false;
-        if (catch_up(*peer, stream, height, &failed)) return true;
+        if (catch_up(*peer, stream, head, &failed)) return true;
         // It said that it is ahead, but did not deliver. The bearers of the certificates are not to pay for that.
         if (failed && behind_) peer->drop("catch-up");
         if (void_views && void_views->wrong) break;
@@ -2947,6 +2965,8 @@ std::vector<Data> ProfileVoter::fetch(std::span<Source> sources, uint32_t& strea
 }
 
 bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed, std::vector<Data>* fetched) const {
+    // Links are read without this lock, and only then.
+    std::unique_lock guard(*answering);
     auto height = local.height();
     if (!height) return false;
     if (*height >= head) return true;
@@ -2960,7 +2980,9 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
         return false;
     };
     // One answer has bounds in time and memory. The next question asks for the blocks beyond them.
+    guard.unlock();
     if (!fetched && !range.request_range(*height + 1, count, std::chrono::steady_clock::now() + std::chrono::seconds(30))) return stopped();
+    guard.lock();
     std::vector<Data> blocks;
     auto voter = local;
     ReplayVM vm(local.chain_id, forks);
@@ -2969,6 +2991,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     auto tip = history(voter, vm, recovered, anchor, nullptr, nullptr);
     if (!tip) return false;
     while (!recovered.empty() && block_header(*recovered.back())->hash != tip->block) recovered.pop_back();
+    guard.unlock();
     size_t bytes = 0;
     bool cut = false;
     for (uint64_t i = 0; i < count; ++i) {
@@ -2998,6 +3021,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
         last = block_header(blocks.back());
     }
     if (!cert || !last || cert->block != last->hash || cert->view < last->view) return false;
+    guard.lock();
     Confirmed confirmed;
     fault = true;
     SharedWork work{};

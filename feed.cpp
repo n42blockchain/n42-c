@@ -43,7 +43,11 @@ bool FrameInbox::accept(size_t source, codec::Bytes part) {
     if (frames.contains(hash)) return true;
     // Room for four full blocks: a reader two blocks late and the one sent ahead. A route keeps the order of its leader,
     // so refusing the newest frame keeps the block that is needed first.
-    if (full(source, part.size())) return true;
+    while (full(source, part.size())) {
+        if (!newest_first || order.empty()) return true;
+        held -= frames.extract(order.front()).mapped().size();
+        order.pop_front();
+    }
     order.push_back(hash);
     frames.try_emplace(hash, part.begin(), part.end());
     held += part.size();
