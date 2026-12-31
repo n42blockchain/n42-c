@@ -152,7 +152,7 @@ struct ProfileVoter::Confirmed {
     StateTree tree;
     std::vector<std::pair<Address, SenderState>> senders{};
     struct Applied {
-        Accounts after;
+        Accounts after; // Only the entries count, its base moves on.
         std::vector<Receipt> receipts;
     };
     std::optional<Applied> applied{};
@@ -200,23 +200,29 @@ struct ProfileVoter::Confirmed {
 // RPC reads the state after the last decision. The voter checkpoint precedes that block.
 struct ProfileVoter::Queries {
     ReplayVM vm;
-    StateLock lock;
+    StateLock lock; // Of the index and its state. The voter never takes it.
+    StateLock pool_lock; // Of the pool, only held for single operations.
     Rpc rpc;
+    Pool* pool;
     std::function<void()> stop;
-    uint64_t height{}, target{};
+    uint64_t height{}; // Of the index, which its worker moves.
     const size_t window;
-    std::exception_ptr failure;
-    // Written beside the voting, which goes on without them. Last, so that they end first.
+    // All below is under this mutex, which no query takes. The threads are last, so that they end first.
     std::mutex pending;
     std::condition_variable_any more;
+    std::exception_ptr failure;
+    uint64_t target{};
+    // What the vote has executed already. A worker that is further behind executes those blocks itself.
+    std::map<uint64_t, Confirmed::Applied> results;
     std::map<uint64_t, Data> unwritten;
     std::jthread writer, worker;
 
     Queries(const boost::json::object& genesis, Pool* pool, const RpcLimits& limits)
-        : vm(genesis), rpc(vm.chain_id, vm.accounts, pool, limits), window(limits.blocks) {
+        : vm(genesis), rpc(vm.chain_id, vm.accounts, pool, limits), pool(pool), window(limits.blocks) {
         rpc.amsterdam_from = vm.forks.amsterdam;
         rpc.falcon_from = falcon_from(genesis.at("config").as_object());
         rpc.lock = &lock;
+        rpc.pool_lock = &pool_lock;
     }
 
     static std::filesystem::path receipts_file(const RoundOne& local, uint64_t number) {
@@ -280,80 +286,82 @@ struct ProfileVoter::Queries {
         }
     }
 
-    void rebuild(const RoundOne& local, RpcBlock zero, std::stop_token cancel) {
+    // Fills the index, then follows the decisions until the end.
+    void follow(const RoundOne& local, std::optional<RpcBlock> zero, std::stop_token cancel) {
         try {
-            Confirmed tip;
-            clean(local);
-            fill(local, std::move(zero), cancel);
-            { std::lock_guard guard(lock); tip.height = target; }
+            if (zero) {
+                clean(local);
+                fill(local, std::move(*zero), cancel);
+            }
             while (!cancel.stop_requested()) {
-                advance(local, tip, nullptr, cancel);
-                std::lock_guard guard(lock);
-                if (height == target) {
-                    rpc.ready = true;
-                    return;
+                std::optional<Confirmed::Applied> known;
+                {
+                    std::unique_lock guard(pending);
+                    if (height == target) rpc.ready = true;
+                    if (!more.wait(guard, cancel, [&] { return height < target; })) return;
+                    results.erase(results.begin(), results.lower_bound(height + 1));
+                    if (auto one = results.extract(height + 1)) known = std::move(one.mapped());
                 }
-                tip.height = target;
+                advance(local, std::move(known));
             }
         } catch (...) {
-            std::lock_guard guard(lock);
+            rpc.ready = false;
+            std::lock_guard guard(pending);
             failure = std::current_exception();
         }
     }
 
-    void advance(const RoundOne& local, Confirmed& tip, Pool* pool, std::stop_token cancel = {}) {
-        while (height < tip.height && !cancel.stop_requested()) {
-            auto block = rpc_block(local.decision_block(height + 1));
-            if (!block || block->header.number != height + 1 || block->header.state_root != vm.state.root())
-                throw std::runtime_error("Cannot load final RPC block");
-            auto after = vm.accounts.fork();
-            if (tip.applied && height + 1 == tip.height) {
-                after = std::move(tip.applied->after);
-                vm.state.apply(changes(vm.accounts.fork(), after));
-                block->receipts = std::move(tip.applied->receipts);
-                tip.applied.reset();
-            } else {
-                // Startup and range imports must also fill the history before the tip.
-                auto result = execute_block(after, vm.state, block->header, vm.chain_id, vm.forks,
-                                            block->transactions, block->rewards);
-                if (!result) throw std::runtime_error("Cannot execute final RPC block");
-                block->receipts = std::move(result->receipts);
-            }
-            block->undo = undo(vm.accounts, after);
-            {
-                std::lock_guard guard(pending);
-                unwritten.emplace(height + 1, encode_receipts(block->receipts));
-                if (unwritten.size() > 64) { // The disk hangs. After a restart the history begins above it.
-                    node_log() << "Dropped the unsaved receipts of height " << unwritten.begin()->first << '\n';
-                    unwritten.erase(unwritten.begin());
-                }
-            }
-            more.notify_one();
-            std::unique_lock guard(lock, std::defer_lock);
-            if (rpc.ready) guard.lock();
-            if (pool) {
-                Confirmed changed;
-                changed.after_execution(after, pool);
-                pool->advance(changed.senders);
-            }
-            after.commit_to(vm.accounts);
-            if (!rpc.add(std::move(*block))) throw std::runtime_error("Cannot index final RPC block");
-            ++height;
-            if (guard.owns_lock()) guard.unlock();
+    void advance(const RoundOne& local, std::optional<Confirmed::Applied> known) {
+        auto block = rpc_block(local.decision_block(height + 1));
+        if (!block || block->header.number != height + 1 || block->header.state_root != vm.state.root())
+            throw std::runtime_error("Cannot load final RPC block");
+        auto after = vm.accounts.fork();
+        if (known) {
+            after = std::move(known->after);
+            vm.state.apply(changes(vm.accounts.fork(), after));
+            block->receipts = std::move(known->receipts);
+        } else {
+            auto result = execute_block(after, vm.state, block->header, vm.chain_id, vm.forks,
+                                        block->transactions, block->rewards);
+            if (!result) throw std::runtime_error("Cannot execute final RPC block");
+            block->receipts = std::move(result->receipts);
         }
+        block->undo = undo(vm.accounts, after);
+        {
+            std::lock_guard guard(pending);
+            unwritten.emplace(height + 1, encode_receipts(block->receipts));
+            if (unwritten.size() > 64) { // The disk hangs. After a restart the history begins above it.
+                node_log() << "Dropped the unsaved receipts of height " << unwritten.begin()->first << '\n';
+                unwritten.erase(unwritten.begin());
+            }
+        }
+        more.notify_all();
+        std::lock_guard guard(lock);
+        Confirmed changed;
+        auto with_pool = [&](auto work) {
+            if (!pool) return;
+            std::lock_guard one(pool_lock);
+            work();
+        };
+        with_pool([&] { changed.after_execution(after, pool); });
+        after.commit_to(vm.accounts);
+        if (!rpc.add(std::move(*block))) throw std::runtime_error("Cannot index final RPC block");
+        ++height;
+        // The voter did this at the decision. A query may have added a transaction by the older state since then.
+        with_pool([&] { pool->advance(changed.senders); });
     }
 
-    void publish(const RoundOne& local, Confirmed& tip, Pool* pool) {
-        if (!rpc.ready) {
-            std::lock_guard guard(lock);
+    // Leaves a decision to the worker and doesn't wait for it.
+    void publish(Confirmed& tip) {
+        {
+            std::lock_guard guard(pending);
             if (failure) std::rethrow_exception(failure);
-            if (!rpc.ready) {
-                target = tip.height;
-                if (pool) pool->advance(tip.senders);
-                return;
-            }
+            rpc.decided = target = tip.height;
+            if (tip.applied) results.insert_or_assign(tip.height, std::move(*tip.applied));
+            if (results.size() > 16) results.erase(results.begin());
         }
-        advance(local, tip, pool);
+        tip.applied.reset();
+        more.notify_all();
     }
 };
 
@@ -365,18 +373,22 @@ Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> sto
     queries->rpc.interval = timing.interval;
     RpcBlock zero{genesis_header, block_zero(genesis)->size(), {}, {}, {}};
     queries->writer = std::jthread([q = queries.get(), voter = local](std::stop_token stop) { q->write(voter, stop); });
-    if (cached && cached->height) {
+    const bool filled = !cached || !cached->height;
+    if (filled) {
+        if (!queries->rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
+    } else {
         queries->rpc.ready = false;
-        queries->target = cached->height;
+        queries->rpc.decided = queries->target = cached->height;
         // The confirmed state is the one before the last decided block.
         queries->height = cached->height - 1;
         queries->vm.accounts = cached->accounts;
         queries->vm.state = cached->tree;
         queries->vm.state.drop_hashes();
-        queries->worker = std::jthread([q = queries.get(), voter = local, zero = std::move(zero)](std::stop_token stop) mutable {
-            on_deep_stack([&] { q->rebuild(voter, std::move(zero), stop); });
-        });
-    } else if (!queries->rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
+    }
+    queries->worker = std::jthread([q = queries.get(), voter = local, zero = filled ? std::nullopt : std::optional(std::move(zero))]
+                                   (std::stop_token stop) mutable {
+        on_deep_stack([&] { q->follow(voter, std::move(zero), stop); });
+    });
     return queries->rpc;
 }
 
@@ -386,14 +398,18 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!confirmed.height) return false;
     if (queries) {
         try {
-            queries->publish(local, confirmed, pending_pool);
+            queries->publish(confirmed);
         } catch (const std::exception& error) {
             if (!queries->stop) throw; // Startup has not exposed the server yet.
             node_log() << "Stopping RPC at height " << confirmed.height << " reason=" << error.what() << '\n';
             queries->stop();
             queries.reset();
         }
-    } else if (pending_pool) pending_pool->advance(confirmed.senders);
+    }
+    if (pending_pool) {
+        const auto guard = lock_pool();
+        pending_pool->advance(confirmed.senders);
+    }
     confirmed.senders.clear();
     // Decision files are the durable suffix. A failed or cut save leaves the previous one usable.
     if (cached) {
@@ -416,6 +432,10 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
             current.snapshot = current.height;
     }
     return true;
+}
+
+std::unique_lock<StateLock> ProfileVoter::lock_pool() const {
+    return queries ? std::unique_lock(queries->pool_lock) : std::unique_lock<StateLock>();
 }
 
 struct ProfileVoter::BuildContext {
@@ -556,18 +576,14 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
                 next.bloom = logs_bloom(result->receipts);
                 return true;
             }
-            // Keep the validated working fork until the journal publishes this decision.
-            if (queries && queries->rpc.ready && confirmed && h.hash == target && !child && vm.accounts.is_fork() &&
-                h.number == queries->height + 1) {
-                if (!good) return false;
-                confirmed->applied.emplace(std::move(vm.accounts), result->receipts);
-                return true;
-            }
             if (good) {
-                if (confirmed && h.hash == target && (!queries || !queries->rpc.ready)) {
-                    std::unique_lock<StateLock> guard;
-                    if (queries) guard = std::unique_lock(queries->lock);
-                    confirmed->after_execution(vm.accounts, pending_pool);
+                if (confirmed && h.hash == target) {
+                    {
+                        const auto guard = lock_pool();
+                        confirmed->after_execution(vm.accounts, pending_pool);
+                    }
+                    // The index takes the validated working fork once the journal has published this decision.
+                    if (queries && !child && vm.accounts.is_fork()) confirmed->applied.emplace(std::move(vm.accounts), result->receipts);
                 }
                 return true;
             }
@@ -1864,8 +1880,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
     if (pending_pool && batch == Batch::contract_pool && transactions.empty()) {
         if (!build.vm) build.vm.emplace(genesis);
         auto state = [&](const Address& address) { return sender_state(build.vm->accounts, address); };
-        std::unique_lock<StateLock> guard;
-        if (queries) guard = std::unique_lock(queries->lock);
+        const auto guard = lock_pool();
         for (int step = 0; step < 4; ++step)
             PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, h.fee, h.number, h.time); });
         picked = pending_pool->pick(state, h.number, h.fee, h.limit, (64 << 20) - 16384);
@@ -1892,8 +1907,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             if (!sender || !check_gas(*tx, *sender, h.fee, h.time < forks.amsterdam)) {
                 if (!picked.empty() && h.time >= forks.amsterdam && (!sender || !check_gas(*tx, *sender, 0))) {
                     // It came before the Amsterdam time and can't run any more.
-                    std::unique_lock<StateLock> guard;
-                    if (queries) guard = std::unique_lock(queries->lock);
+                    const auto guard = lock_pool();
                     pending_pool->erase(keccak(raw));
                 }
                 continue;
@@ -1949,8 +1963,7 @@ std::optional<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_qc,
             if (picked.empty()) return {};
             std::vector<Data> rest;
             std::set<Address> senders; // With a refused transaction. Those after it only lack its nonce.
-            std::unique_lock<StateLock> guard;
-            if (queries) guard = std::unique_lock(queries->lock);
+            auto guard = lock_pool();
             for (size_t i = 0; valid && i < transactions.size(); ++i) {
                 if (!std::ranges::binary_search(refused, i)) {
                     rest.push_back(transactions[i]);
@@ -2045,8 +2058,7 @@ std::optional<uint64_t> ProfileVoter::run_views(
             auto fee = next_fee(parent->parent.fee, parent->parent.used, parent->parent.limit);
             if (!fee) return false;
             auto state = [&](const Address& address) { return sender_state(parent->vm->accounts, address); };
-            std::unique_lock<StateLock> guard;
-            if (queries) guard = std::unique_lock(queries->lock);
+            const auto guard = lock_pool();
             PeerSocket::relay_transactions(peers, [&](Bytes raw) { return pending_pool->add(raw, state, *fee, parent->parent.number + 1, next_slot(genesis_header.time, parent->parent.time, timing.interval).value_or(UINT64_MAX) / 1000); });
             return true;
         };
@@ -2441,11 +2453,8 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
             if (child) return vm.apply(h, child, raw, paid);
             auto probe = vm;
             if (!probe.apply(h, nullptr, raw, paid)) return false;
-            if (!queries || !queries->rpc.ready) {
-                std::unique_lock<StateLock> guard;
-                if (queries) guard = std::unique_lock(queries->lock);
-                confirmed.after_execution(probe.accounts, pending_pool);
-            }
+            const auto guard = lock_pool();
+            confirmed.after_execution(probe.accounts, pending_pool);
             return true;
         }, anchor ? &*anchor : nullptr,
             [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); })) return false;

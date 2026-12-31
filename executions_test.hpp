@@ -162,12 +162,59 @@
         bool grown = grow();
         std::this_thread::sleep_for(std::chrono::milliseconds(100)); // The writer has taken the first.
         for (int i = 0; i < 66; ++i) grown = grow() && grown;
+        grown = until([&] { return server.newest == height + 67; }) && grown;
         std::cerr.rdbuf(before);
         const int reader = open(receipts(height + 1).c_str(), O_RDONLY | O_NONBLOCK);
         const bool back = until([&] { return fs::exists(receipts(height + 67)); });
         close(reader);
         CHECK(grown && back && log.str().find("Dropped the unsaved receipts of height " + std::to_string(height + 3)) != std::string::npos);
         for (int i = 2; i <= 67; ++i) CHECK(fs::exists(receipts(height + i)) == (i > 3));
+    }
+    {
+        // A reader that holds the state for long delays no vote. The index is behind then, says so everywhere, and catches up.
+        const auto height = seats[0].height().value();
+        CHECK(until([&] { return server.newest == height; }));
+        std::atomic<bool> held{}, done{};
+        std::jthread reader([&] {
+            server.lock->lock_query();
+            held = true;
+            for (int i = 0; i < 3000 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            held = false;
+            server.lock->unlock();
+        });
+        CHECK(until([&] { return held.load(); }));
+        bool grown = true;
+        Hash tip;
+        for (int i = 0; i < 20; ++i) { // More than wait for the index, which executes the others itself.
+            const auto body = voter.build_block(at, high, now(), {}, sign, ProfileVoter::Batch::contract_pool).value();
+            grown = reserve(voter, body) && voter.reserve_commit(at, cert(VotePhase::prepare, block_header(body)->hash), body) && grown;
+            high = cert(VotePhase::commit, tip = block_header(body)->hash);
+            grown = voter.enter_commit(at, high, body) == at + 1u && grown;
+            ++at;
+        }
+        CHECK(grown && held && server.newest == height && server.decided == height + 20);
+        done = true;
+        CHECK(until([&] { return server.newest == height + 20; }));
+        const auto last = query(server, "eth_getBlockByNumber", R"(["latest",false])");
+        CHECK(last.at("number") == query(server, "eth_blockNumber", "[]") && last.at("hash").as_string() == hex(tip));
+    }
+    {
+        // It ends while the index still has decisions to take. The next one takes them from the files.
+        const auto height = seats[0].height().value();
+        bool grown = true;
+        {
+            ProfileVoter brief(seats[0], chain);
+            brief.enable_rpc({}, [] {});
+            for (int i = 0; i < 20; ++i) {
+                const auto body = brief.build_empty_block(at, high, now(), sign).value();
+                high = cert(VotePhase::commit, block_header(body)->hash);
+                grown = brief.enter_commit(at, high, body) == at + 1u && grown;
+                ++at;
+            }
+        }
+        ProfileVoter restart(seats[0], chain);
+        auto& restored = restart.enable_rpc({}, [] {});
+        CHECK(grown && until([&] { return restored.ready.load(); }) && restored.newest == height + 20);
     }
     {
         // After a restart from a saved state the tree of the index keeps nothing for a snapshot, which it never makes.
@@ -181,6 +228,6 @@
             grown = restart.enter_commit(at, high, body) == at + 1u && grown;
             ++at;
         }
-        CHECK(grown && restored.newest == seats[0].height().value() && !restart.index_hashes());
+        CHECK(grown && until([&] { return restored.newest == seats[0].height().value(); }) && !restart.index_hashes());
     }
 }

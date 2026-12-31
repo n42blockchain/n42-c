@@ -847,6 +847,7 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
     if (method == "eth_getTransactionCount") {
         const auto nonce = account(1).nonce;
         const auto* block = optional(params, 1);
+        const Turn turn(pool_lock);
         const auto next = pool && block && block->is_string() && text(*block) == "pending" ? pool->next_nonce(fixed<20>(params[0])) : std::nullopt;
         return number(std::max(nonce, next.value_or(0)));
     }
@@ -897,7 +898,12 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         const auto* block = it == places.end() ? nullptr : &blocks[it->second.number - blocks.front().header.number];
         if (method == "eth_getTransactionReceipt")
             return block ? json::value(receipt_json(*block, chain, it->second.index)) : json::value();
-        const auto* raw = block ? &block->transactions[it->second.index] : pool ? pool->find(hash) : nullptr;
+        std::optional<Data> waiting; // A copy, as the pool goes on.
+        if (!block && pool) {
+            const Turn turn(pool_lock);
+            if (const auto* found = pool->find(hash)) waiting = *found;
+        }
+        const auto* raw = block ? &block->transactions[it->second.index] : waiting ? &*waiting : nullptr;
         if (!raw) return nullptr;
         if (method == "eth_getRawTransactionByHash") return hex(*raw);
         return transaction_json(*raw, chain, block, block ? it->second.index : 0);
@@ -956,16 +962,22 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         return hex(result.output);
     }
     if (method == "txpool_status") {
+        const Turn turn(pool_lock);
         const auto queued = pool ? pool->behind_gaps() : 0;
         return {{"pending", number(pool ? pool->size() - queued : 0)}, {"queued", number(queued)}};
     }
     if (method == "txpool_content") {
         json::object pending, queued;
-        if (pool) for (const auto& [raw, sender, nonce, ready] : pool->list(limits.pooled, limits.pooled_bytes)) {
+        std::vector<std::pair<Data, Pool::Listed>> all; // Copies, as the pool goes on.
+        if (pool) {
+            const Turn turn(pool_lock);
+            for (const auto& one : pool->list(limits.pooled, limits.pooled_bytes)) all.emplace_back(*one.raw, one);
+        }
+        for (const auto& [raw, one] : all) {
             left.look(100); // Recovers the signer.
-            auto& own = (ready ? pending : queued)[hex(sender)];
+            auto& own = (one.ready ? pending : queued)[hex(one.sender)];
             if (own.is_null()) own.emplace_object();
-            own.get_object()[std::to_string(nonce)] = transaction_json(*raw, chain, nullptr, 0);
+            own.get_object()[std::to_string(one.nonce)] = transaction_json(raw, chain, nullptr, 0);
         }
         return {{"pending", std::move(pending)}, {"queued", std::move(queued)}};
     }
@@ -975,13 +987,15 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         const auto fee = next_fee(head.fee, head.used, head.limit);
         if (!fee) failed("base fee overflow");
         const auto time = amsterdam_from ? next_slot(genesis_time, head.time, interval).value_or(UINT64_MAX) / 1000 : UINT64_MAX;
+        std::optional<Turn> turn(std::in_place, pool_lock);
         const auto result = pool->add(raw, [&](const Address& address) {
             const auto it = accounts.find(address);
             return it == accounts.end() ? SenderState{} : SenderState{it->second.nonce, it->second.balance, !it->second.code.empty()};
         }, *fee, head.number + 1, time);
+        if (result == PoolResult::added && publish) publish(raw);
+        turn.reset();
         if (result == PoolResult::invalid) failed(std::string(fault(raw, chain, time < amsterdam_from)));
         if (result != PoolResult::added) failed(pool_reasons[static_cast<size_t>(result)]);
-        if (publish) publish(raw);
         return hex(keccak(raw));
     }
     if (more) {

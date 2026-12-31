@@ -3,12 +3,14 @@
 #include "transfer.hpp"
 #include "voting.hpp"
 #include <chrono>
+#include <mutex>
 
 namespace n42 {
 struct StateSaver;
 class PeerSocket;
 class Pool;
 class Rpc;
+class StateLock;
 struct RpcLimits;
 
 // Read the same clock as the slot wait, including immediately after a second boundary.
@@ -83,6 +85,7 @@ private:
     bool skip_gap(const PeerSocket* bearer) const;
     std::nullopt_t drop_route(PeerSocket* peer) const;
     bool remember(Confirmed&& confirmed) const;
+    std::unique_lock<StateLock> lock_pool() const; // Without RPC nobody else uses the pool.
     std::optional<Certificate> recover_tip(uint64_t& persisted_view) const;
     struct BuildContext;
     std::optional<Certificate> history(RoundOne& voter, ReplayVM& vm, std::vector<codec::Data>& blocks,

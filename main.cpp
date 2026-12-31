@@ -317,7 +317,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     std::optional<HttpServer> server;
     if (port) {
         auto& rpc = voter.enable_rpc(limits, [&] { server.reset(); relay_lock = nullptr; });
-        relay_lock = rpc.lock;
+        relay_lock = rpc.pool_lock;
         if (!follow) rpc.publish = [&](codec::Bytes raw) {
             // Called under the pool lock. The pool already owns the bytes.
             if (submitted.size() + retries.size() == PoolLimits{zero.limit}.count) {
@@ -330,7 +330,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         http.metrics = [&] {
             std::string out;
             auto gauge = [&](std::string name, uint64_t value) { out += "# TYPE " + name + " gauge\n" + name + ' ' + std::to_string(value) + '\n'; };
-            if (rpc.ready) gauge("n42_final_block", rpc.newest);
+            if (rpc.ready) gauge("n42_final_block", rpc.decided);
             if (shown_view) gauge("n42_view", shown_view); // A follower has none.
             gauge("n42_peers", shown_peers);
             return out;

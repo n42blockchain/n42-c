@@ -746,7 +746,7 @@ The verdict on malformed keys and signatures is that of PQClean's `falcon-padded
 
 ### Answer JSON-RPC queries
 
-`Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. The VM build of `run` can serve HTTP and WebSocket requests on the same loopback port. The server is off by default. Put `--rpc-port PORT` before the Noise key and peer addresses. Use `--rpc-states N` directly after the port to keep up to N earlier states (1–4096, default 128). For an explorer, start with 1024.
+`Rpc` in `rpc.hpp` answers JSON-RPC 2.0 text, single or batched, over final blocks. Its index follows the decisions on a thread of its own, so a long query never delays a vote. When it is behind, every method answers for the last block in the index. It takes the results of up to 16 blocks from the voter and executes older ones again from the decision files. The VM build of `run` can serve HTTP and WebSocket requests on the same loopback port. The server is off by default. Put `--rpc-port PORT` before the Noise key and peer addresses. Use `--rpc-states N` directly after the port to keep up to N earlier states (1–4096, default 128). For an explorer, start with 1024.
 
 ```sh
 ./build/vm/n42-c run GENESIS DIRECTORY --follow forever --rpc-port 8545 --rpc-states 1024 --noise-key NOISE_PEM tcp:PORT noise:PUBLIC_KEY
@@ -799,7 +799,7 @@ On an Apple M1 Max, an `eth_getLogs` over 4,096 blocks that examined one million
 - The defaults are 64 connections, 4 threads that answer, 8 KiB of header and 2 MiB of body. A whole request, with the wait for it, has 10 seconds and an answer 30. A slow caller loses its own connection and does not hold up the others. Connections above the bound are closed at once.
 - With a function that makes an `HttpSession` as the last argument, it also takes WebSockets on the same port, and `eth_subscribe` works on them: `[&] { auto s = std::make_shared<RpcSession>(rpc); return HttpSession{[s](std::string_view text) { return s->answer(text); }, [s] { return s->news(); }}; }`. The `Rpc` must outlive the server.
 - A WebSocket request that names an `Origin` is refused, so no web page can open one. A connection counts towards the 64. It is pinged when nothing was sent on it for 30 seconds, since the client of Blockscout 9.0.2 fails at any ping. It is dropped when it gives no sign of life for 30 seconds after a ping, takes longer to read a message or falls behind the kept blocks. It looks for new blocks five times a second.
-- `run` also answers `GET /metrics` on this port, for Prometheus: `n42_final_block`, `n42_view` and `n42_peers`. The first is missing while the index is rebuilt after a start, the second at a follower and before the first view. It takes no lock and the same `Host` rule holds.
+- `run` also answers `GET /metrics` on this port, for Prometheus: `n42_final_block`, `n42_view` and `n42_peers`. The first is missing while the index is rebuilt after a start, the second at a follower and before the first view. `n42_final_block` is the voter's height, which the index may still have to reach. It takes no lock and the same `Host` rule holds.
 - It has no authentication and no TLS. Put a proxy in front to serve other machines.
 
 Run `ctest --test-dir build -R '^rpc$' -V`. The test replays 40 recorded blocks, sends their transactions through the pool before each block and checks every block, receipt and log query. The `http` and `trace` tests need no sibling repository.

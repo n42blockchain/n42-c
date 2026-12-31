@@ -50,6 +50,15 @@ using namespace n42::codec;
 namespace fs = std::filesystem;
 #define CHECK(x) do { if (!(x)) { std::cerr << "Failed line " << __LINE__ << '\n'; return 1; } } while (0)
 
+#ifdef N42_WITH_VM
+// The index follows the decisions on a thread of its own. Asks when it has reached them.
+static std::string ask_rpc(Rpc& server, std::string_view request) {
+    for (int i = 0; i < 5000 && server.ready && server.newest < server.decided; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return server.answer(request);
+}
+#endif
+
 int main(int argc, char** argv) {
 #ifdef N42_WITH_VM
     {
@@ -193,7 +202,7 @@ int main(int argc, char** argv) {
         unsigned stops = 0;
         auto& ahead = faulty.enable_rpc({}, [&] { ++stops; });
         auto query = [](Rpc& server, std::string method, std::string params) {
-            return boost::json::parse(server.answer(R"({"jsonrpc":"2.0","id":1,"method":")" + method +
+            return boost::json::parse(ask_rpc(server, R"({"jsonrpc":"2.0","id":1,"method":")" + method +
                 R"(","params":)" + params + "}")).at("result");
         };
         auto balance = [&](Rpc& server, std::string height) {
@@ -2108,7 +2117,9 @@ int main(int argc, char** argv) {
             // A conflicting RPC index entry cannot undo or interrupt durable decisions.
             if (view == 1) CHECK(ahead.add({h, 0, {}, {}, {}}));
             CHECK(indexed.handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
-            CHECK(faulty.recover().value().block == h.hash && stops == 1);
+            CHECK(faulty.recover().value().block == h.hash);
+            for (int i = 0; view == 1 && i < 5000 && ahead.ready; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(stops == (view > 1)); // The next decision stops it.
             CHECK(query(rpc, "eth_getBlockByNumber", R"(["latest",false])").at("hash") == boost::json::value(hex(h.hash)));
             CHECK(!rpc_pool.size() && balance(rpc, "0x0") == initial_balance);
             if (view == 2) {
@@ -2134,7 +2145,7 @@ int main(int argc, char** argv) {
                         for (std::string height : {"0x3", "0x4"}) {
                             const auto params = method == "eth_getLogs" ? "[{\"fromBlock\":\"" + height + "\"}]" :
                                 "[\"" + height + (method == "eth_getBlockByNumber" ? "\",false]" : "\"]");
-                            const auto answer = boost::json::parse(restored.answer(
+                            const auto answer = boost::json::parse(ask_rpc(restored, 
                                 R"({"jsonrpc":"2.0","id":1,"method":")" + method + R"(","params":)" + params + "}")).as_object();
                             if (height == "0x4" && !lost) CHECK(answer.at("result") == query(rpc, method, params));
                             else CHECK(answer.at("error").at("code") == 4444);
@@ -2155,7 +2166,7 @@ int main(int argc, char** argv) {
                     auto& restored = upgraded.enable_rpc({}, [] {});
                     CHECK(ready(restored) && query(restored, "eth_blockNumber", "[]") == "0x5");
                     CHECK(query(restored, "eth_getBlockReceipts", "[\"0x5\"]") == query(rpc, "eth_getBlockReceipts", "[\"0x5\"]"));
-                    CHECK(boost::json::parse(restored.answer(R"({"id":1,"method":"eth_getBlockByNumber","params":["0x4",false]})")).at("error").at("code") == 4444);
+                    CHECK(boost::json::parse(ask_rpc(restored, R"({"id":1,"method":"eth_getBlockByNumber","params":["0x4",false]})")).at("error").at("code") == 4444);
                     CHECK(!fs::exists(old.directory / "rpc-0.chk") && !fs::exists(old.directory / "rpc-1.chk"));
                 }
             }

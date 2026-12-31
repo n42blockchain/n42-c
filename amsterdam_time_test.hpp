@@ -167,7 +167,7 @@
         CHECK((one.add(transfer(known, 0, 20'000, 0, 0), rich, 0, 1, time) == PoolResult::added) == (time >= at));
     }
     auto asked = [](Rpc& server, std::string_view method, const std::string& params) {
-        return boost::json::parse(server.answer(R"({"jsonrpc":"2.0","id":1,"method":")" + std::string(method) + R"(","params":)" + params + "}")).as_object();
+        return boost::json::parse(ask_rpc(server, R"({"jsonrpc":"2.0","id":1,"method":")" + std::string(method) + R"(","params":)" + params + "}")).as_object();
     };
     // The rules of a query go by the block that it names. The state of a block is known from `first` on.
     auto rules = [&](Rpc& server, unsigned first) {
@@ -205,7 +205,7 @@
         ProfileVoter lead(seats[0], later, &pending), other(seats[1], later);
         auto& server = lead.enable_rpc({}, [] {});
         auto ask = [&](std::string_view method, const std::string& params) {
-            return boost::json::parse(server.answer(R"({"jsonrpc":"2.0","id":1,"method":")" + std::string(method) + R"(","params":)" + params + "}")).as_object();
+            return boost::json::parse(ask_rpc(server, R"({"jsonrpc":"2.0","id":1,"method":")" + std::string(method) + R"(","params":)" + params + "}")).as_object();
         };
         auto send = [&](const Data& raw) { return ask("eth_sendRawTransaction", "[\"" + hex(raw) + "\"]"); };
         using Batch = ProfileVoter::Batch;

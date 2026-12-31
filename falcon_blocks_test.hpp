@@ -78,7 +78,7 @@
     const std::array payments{falcon_transaction(0), falcon_transaction(1)};
     auto enabled = [&] { return query(server, "n42_getPQCapabilities", "[]").at("enabled").as_bool(); };
     auto send = [&](Bytes raw) {
-        return boost::json::parse(server.answer(R"({"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":[")" + hex(raw) + "\"]}"));
+        return boost::json::parse(ask_rpc(server, R"({"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":[")" + hex(raw) + "\"]}"));
     };
     using Batch = ProfileVoter::Batch;
     Data high;

@@ -38,7 +38,7 @@ struct RpcLimits {
     uint64_t gas = 30'000'000, request_gas = 240'000'000;
 };
 
-// Shared by the node, which changes the accounts and the pool, and by queries. A change goes before all waiting
+// Shared by the node, which changes the accounts or the pool, and by queries. A change goes before all waiting
 // queries, so it waits for one of them at most.
 class StateLock {
     std::mutex mutex;
@@ -91,10 +91,12 @@ public:
     std::string answer(std::string_view request, RpcSession* session = {});
 
     // Held for each call of a request, but while the EVM runs a call or a trace only for each read of the state. With
-    // it, several threads may call `answer`. Hold it to change the accounts or the pool and to call `add`.
+    // it, several threads may call `answer`. Hold it to change the accounts and to call `add`.
     StateLock* lock{};
+    StateLock* pool_lock{}; // Held for single operations of the pool, always after the one above.
     std::atomic<bool> ready{true};
     std::atomic<uint64_t> newest{}; // The height of the last block added, to read without the lock.
+    std::atomic<uint64_t> decided{}; // The node's own height, which the blocks here may still have to reach.
     uint64_t falcon_from = UINT64_MAX; // The first block that may have Falcon transactions.
     uint64_t amsterdam_from = 0; // The time of the first Amsterdam block of Profile 1. The slots tell which rules the next one has.
     uint64_t genesis_time = 0, interval = 0;
@@ -104,7 +106,7 @@ public:
     // Answers debug_getRaw*, eth_baseFee and other methods of the client that this class does not know, given the block
     // that the first parameter names, if any. Without it they are unknown.
     std::function<std::optional<boost::json::value>(std::string_view method, const boost::json::array& params, const RpcBlock* block)> more;
-    // Called with each transaction that the pool took from a caller, under the lock.
+    // Called with each transaction that the pool took from a caller, under the lock of the pool.
     std::function<void(codec::Bytes)> publish;
 
 private:
