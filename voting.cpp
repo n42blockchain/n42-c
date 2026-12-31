@@ -101,11 +101,11 @@ struct Record {
             tip != cert.block && std::ranges::equal(block, raw);
     }
 
-    void set_lock(Certificate cert, Bytes qc, Bytes raw, VotePhase domain = VotePhase::prepare) {
+    void set_lock(Certificate cert, Bytes qc, std::shared_ptr<const Data> body, VotePhase domain) {
         phase = domain;
         lock = cert;
         lock_qc.assign(qc.begin(), qc.end());
-        block.kept = std::make_shared<const Data>(raw.begin(), raw.end());
+        block.kept = std::move(body);
     }
 };
 
@@ -185,6 +185,16 @@ std::shared_ptr<const Data> read_body(const RoundOne& voter, const Hash& hash, b
     if (!file.read(reinterpret_cast<char*>(bytes->data()), length) ||
         body_digest(*bytes, pieces, voter.bodies ? voter.bodies->threads : 1) != hash) return {};
     return bytes;
+}
+
+// The synced copy of a block, or a new one.
+std::shared_ptr<const Data> kept_body(const RoundOne& voter, Bytes block) {
+    if (voter.bodies) {
+        std::lock_guard guard(voter.bodies->mutex);
+        for (const auto& [hash, bytes] : voter.bodies->synced)
+            if (std::ranges::equal(*bytes, block)) return bytes;
+    }
+    return std::make_shared<const Data>(block.begin(), block.end());
 }
 
 bool persist_with(const RoundOne& voter, const std::filesystem::path& path, Data bytes, Bytes block) {
@@ -348,7 +358,7 @@ bool raise_lock(const RoundOne& voter, Record& record, const Certificate& cert, 
         !save(voter, record, record.lock_height)) return false;
     record.lock_height = h->number;
     record.lock_parent = h->parent;
-    record.set_lock(cert, qc, block, phase);
+    record.set_lock(cert, qc, kept_body(voter, block), phase);
     return true;
 }
 
@@ -666,7 +676,7 @@ bool RoundOne::publish_range(uint64_t height, std::span<const Data> blocks, cons
     }
     for (size_t i = 0; i < blocks.size(); ++i)
         if (!write_decision(*this, ++height, blocks[i], {}, i + 1 == blocks.size() ? proof : Bytes{})) return false;
-    record->set_lock(cert, proof, blocks.back(), VotePhase::commit);
+    record->set_lock(cert, proof, kept_body(*this, blocks.back()), VotePhase::commit);
     record->marks.floor = std::max(record->marks.floor, cert.view);
     return save_tip(*this, *record, height, cert.block);
 }
