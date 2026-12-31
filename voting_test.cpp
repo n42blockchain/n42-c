@@ -2280,18 +2280,15 @@ int main(int argc, char** argv) {
                 timeout0 = left_timeout;
                 timeout2 = own_timeout;
             }
-            if (argc == 3 && view <= 2) for (bool internal : {false, true}) {
+            if (argc == 3 && view <= 2) {
                 // Restart the actual CLI with fresh transport and the same seat.
                 auto node = b;
-                node.directory = dir / (internal ? "run" : "cli");
+                node.directory = dir / "run";
                 auto config_path = dir / "genesis.json";
-                if (!internal && view == 1) {
+                auto key_path = dir / "test.bls";
+                if (view == 1) {
                     CHECK(fs::create_directory(node.directory));
                     CHECK(std::ofstream(config_path) << boost::json::serialize(g));
-                }
-                auto key_path = dir / "test.bls";
-                if (internal && view == 1) {
-                    CHECK(fs::create_directory(node.directory));
                     Hash bytes;
                     blst_bendian_from_scalar(bytes.data(), &secrets[1]);
                     CHECK(std::ofstream(key_path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
@@ -2340,7 +2337,7 @@ int main(int argc, char** argv) {
                         CHECK(parallel);
                     }
                 }
-                if (internal && view == 2) {
+                if (view == 2) {
                     // The same key as text. Beside a process that holds the directory nothing starts.
                     Hash bytes;
                     blst_bendian_from_scalar(bytes.data(), &secrets[1]);
@@ -2363,9 +2360,8 @@ int main(int argc, char** argv) {
                         close(held);
                     }
                 }
-                int route[2], signer[2];
+                int route[2];
                 CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, route));
-                CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, signer));
                 PeerSocket remote(route[1]);
                 CHECK(remote.send_all(hello) && remote.send_all(line("/yamux/1.0.0")));
                 auto stream = [&](unsigned id, std::string_view protocol, Bytes reply) {
@@ -2397,25 +2393,17 @@ int main(int argc, char** argv) {
                     CHECK(remote.send_all(frame(2, 0, publication(topic, encode_consensus_gossip(*msg)))));
                     if (msg == &offer) CHECK(stream(19, "/rpc/block_by_hash/1/ssz_snappy", response));
                 }
-                secret = secrets[1];
-                auto replies = hex(sign(*prepare)) + "\n" + hex(sign(*commit)) + "\n";
-                secret = secrets[2];
-                if (!internal) CHECK(write(signer[1], replies.data(), replies.size()) == ssize_t(replies.size()));
-                CHECK(!shutdown(signer[1], SHUT_WR));
                 auto pid = fork();
                 CHECK(pid >= 0);
                 if (!pid) {
                     close(route[1]);
-                    close(signer[1]);
-                    CHECK(dup2(signer[0], 0) == 0 && dup2(signer[0], 1) == 1);
-                    if (internal) dup2(open((dir / "run.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600), 2);
-                    execl(argv[2], argv[2], internal ? "run" : "peer-vote", config_path.c_str(), node.directory.c_str(),
-                          internal ? key_path.c_str() : hex(node.voter_key).c_str(), std::to_string(view + 1).c_str(),
+                    dup2(open((dir / "run.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600), 2);
+                    execl(argv[2], argv[2], "run", config_path.c_str(), node.directory.c_str(),
+                          key_path.c_str(), std::to_string(view + 1).c_str(),
                           ("yamux:" + std::to_string(route[0])).c_str(), view == 1 ? "--new" : nullptr, nullptr);
                     _exit(127);
                 }
                 close(route[0]);
-                close(signer[0]);
                 int result;
                 CHECK(waitpid(pid, &result, 0) == pid && WIFEXITED(result) && !WEXITSTATUS(result));
                 // Snappy's checksum covers the entire first status, including the durable height.
@@ -2425,20 +2413,12 @@ int main(int argc, char** argv) {
                 unsigned char traffic[4096];
                 auto count = recv(route[1], traffic, sizeof traffic, 0);
                 CHECK(count > 0 && !std::ranges::search(Bytes(traffic, count), Bytes(encoded).subspan(15, 4)).empty());
-                auto expected = hex(*prepare) + "\n" + hex(*commit) + "\n";
-                if (internal) expected.clear();
-                std::string requests(expected.size() + 1, 0);
-                CHECK(recv(signer[1], requests.data(), requests.size(), MSG_WAITALL) == ssize_t(expected.size()));
-                CHECK(requests.substr(0, expected.size()) == expected);
-                if (internal) {
-                    std::ifstream file(dir / "run.log");
-                    std::vector<std::string> signed_lines;
-                    for (std::string text; std::getline(file, text);)
-                        if (const auto at = text.find("own signature "); at != text.npos) signed_lines.push_back(text.substr(at));
-                    const auto at = " view=" + std::to_string(view) + " block=" + hex(h.hash);
-                    CHECK(signed_lines == std::vector({"own signature kind=vote" + at, "own signature kind=commit_vote" + at}));
-                }
-                close(signer[1]);
+                std::ifstream file(dir / "run.log");
+                std::vector<std::string> signed_lines;
+                for (std::string text; std::getline(file, text);)
+                    if (const auto at = text.find("own signature "); at != text.npos) signed_lines.push_back(text.substr(at));
+                const auto at = " view=" + std::to_string(view) + " block=" + hex(h.hash);
+                CHECK(signed_lines == std::vector({"own signature kind=vote" + at, "own signature kind=commit_vote" + at}));
                 close(route[1]);
                 CHECK(ProfileVoter(node, g).recover().value().block == h.hash);
                 CHECK(!ProfileVoter(node, g).handle_consensus(rival_offer, conflict, view, other.time, sign));

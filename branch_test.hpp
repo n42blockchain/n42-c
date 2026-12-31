@@ -14,14 +14,6 @@
         }
         auto open = [&](unsigned i) { return ProfileVoter(seats[i], chain); };
         Data high, previous;
-        Data range = hello;
-        append(range, line("/rpc/bodies_by_range/1/ssz_snappy"));
-        auto add = [&](Data& reply, Bytes block) {
-            reply.push_back(0);
-            append(reply, Bytes(zero.hash).first(4));
-            chunk(reply, block);
-        };
-        Hash pin{};
         auto tip = zero;
         for (unsigned i = 0; i < length; ++i) {
             unsigned char at = i ? i * 10 : 1;
@@ -110,31 +102,6 @@
                 auto again = sign(vote_message(VotePhase::proposal, 7742, zero.hash, 40, child.hash));
                 CHECK(ProfileVoter(rival, chain).reserve(*next, 40, 40, {}, again, now) ==
                       vote_message(VotePhase::prepare, 7742, zero.hash, 40, child.hash));
-            }
-            if (i == 1) pin = child.hash;
-            add(range, *next);
-            if (i == 3) {
-                // Block 4 has no QC. Block 5 certifies 4, and with it the prefix through 3.
-                auto commit = proof(VotePhase::commit);
-                secret = secrets[0];
-                auto witness = open(0).build_empty_block(40, commit, now + 8, sign);
-                CHECK(witness);
-                Data extra = hello;
-                append(extra, line("/rpc/bodies_by_range/1/ssz_snappy"));
-                add(extra, *witness);
-                for (unsigned head : {4, 5}) {
-                    int sockets[2][2], inputs[2];
-                    for (int n : {0, 1}) {
-                        CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sockets[n]));
-                        inputs[n] = sockets[n][0];
-                        const auto& reply = n ? extra : range;
-                        CHECK(send(sockets[n][1], reply.data(), reply.size(), 0) == ssize_t(reply.size()));
-                        CHECK(!shutdown(sockets[n][1], SHUT_WR));
-                    }
-                    auto result = verify_range(chain, inputs, 4, pin, [](auto&&...) { return true; }, nullptr, head, nullptr, 2);
-                    for (auto& pair : sockets) for (int fd : pair) close(fd);
-                    CHECK(result.has_value() == (head == 5));
-                }
             }
             tip = child;
             high = prepared;

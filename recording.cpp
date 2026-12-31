@@ -5,7 +5,6 @@
 #include "block_zero.hpp"
 #include "execution.hpp"
 #include "recording.hpp"
-#include "peer.hpp"
 #include "seal.hpp"
 #include "trie.hpp"
 #include "transaction.hpp"
@@ -114,13 +113,10 @@ static bool check_batch(std::span<const Bytes> batch, const auto& check) {
 
 static std::optional<RecordingStats> verify_blocks(const boost::json::object& genesis, std::istream* input,
                                                 Bytes expected_head, const BlockVisitor& visit,
-                                                std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
-                                                std::vector<Data>* headers = nullptr, std::span<const Data> local = {},
-                                                uint64_t anchor = 0, const Hash* saved = nullptr, const Header* trusted_zero = nullptr,
-                                                const OlderAncestor& older = {},
+                                                std::span<const Data> local = {}, const Hash* saved = nullptr,
+                                                const Header* trusted_zero = nullptr, const OlderAncestor& older = {},
                                                 const std::function<bool(const Hash&)>& executed = {}) try {
     if (expected_head.size() != 32) return {};
-    uint64_t headers_only = 0; // Up to this height the headers come without bodies.
     std::vector<Header> chain;
     if (trusted_zero) chain.push_back(*trusted_zero);
     else {
@@ -155,7 +151,6 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     uint64_t falcons = 0; // In raw.
     auto body_ok = [&](const Header* child) {
         const auto& h = chain.back();
-        if (h.number && h.number <= headers_only) return child && (!visit || visit(h, child, {}, {}));
         return !h.number || (check_rewards(h, block_rewards(h.maker, faucet, reward), paid) &&
                              transaction_root(raw) == h.tx_root && (!visit || visit(h, child, raw, paid)));
     };
@@ -165,8 +160,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         auto signed_older = [&](const Certificate& qc) {
             return saved && older && verify_commit_qc(h, keys, chain_id, chain.front().hash) && older(qc);
         };
-        const bool empty = parent.number && (parent.number <= headers_only
-            ? parent.tx_root == transaction_root({}) : raw.empty());
+        const bool empty = parent.number && raw.empty();
         if (h.time < forks.osaka) {
             node_log() << "Refused block at height " << h.number << ", its time is before osakaTime " << forks.osaka << '\n';
             return false;
@@ -217,13 +211,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         auto txs = take(fields, true).value();
         auto verifiers = take(fields, true).value();
         auto rewards = take(fields, true).value();
-        auto encoded_header = list(header);
-        if (!fields.empty() || !verifiers.empty() || !accept_header(decode_header(encoded_header).value())) return false;
-        if (headers) {
-            // Fetch the old tip again with its body. Its header confirmed the saved VM.
-            if (stats.blocks > headers->size()) headers->push_back(std::move(encoded_header));
-            else if (headers->back() != encoded_header) return false;
-        }
+        if (!fields.empty() || !verifiers.empty() || !accept_header(decode_header(list(header)).value())) return false;
         std::vector<Bytes> batch;
         while (!txs.empty()) {
             auto tx = take(txs).value();
@@ -245,57 +233,6 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
     };
     for (const auto& block : local)
         if (!accept_body(block)) return {};
-    if (headers && !headers->empty()) {
-        if (headers->size() < 2 || headers->size() > count || headers->size() > available) return {};
-        headers_only = headers->size() - 1;
-        for (size_t i = 0; i < headers_only; ++i)
-            if (!accept_header(decode_header((*headers)[i]).value())) return {};
-    }
-    if (anchor && anchor >= count) return {};
-    const auto target = count - 1;
-    // Status used stream 1. Check identify before opening any range stream.
-    if (yamux && !PeerStream(*yamux, 3).identify()) return {};
-    for (uint64_t id = 5; stats.blocks < count; id += 2) {
-        if (id > UINT32_MAX || (!yamux && ranges.empty())) return {};
-        if (stats.blocks == available) {
-            if (!yamux) return {};
-            auto next = PeerStream(*yamux, id).status();
-            if (!next || *next <= available) return {};
-            available = *next;
-            continue;
-        }
-        PeerSocket direct(yamux ? -1 : ranges.front());
-        PeerStream stream(yamux ? *yamux : direct, yamux ? id : 0);
-        if (!yamux) ranges = ranges.subspan(1);
-        auto start = stats.blocks + 1;
-        auto length = std::min<uint64_t>(std::min(count, available) - stats.blocks, 1024);
-        if (!stream.request_range(start, length)) return {};
-        for (uint64_t i = 0; i < length; ++i) {
-            // Only a clean EOF between complete bodies permits continuation.
-            if (i && stream.finished()) break;
-            auto block = stream.read_body(chain.front().hash);
-            if (!accept_body(block)) return {};
-        }
-        if (!stream.finished()) return {};
-        if (anchor && stats.blocks == count) {
-            // A commit on any linked descendant proves the requested prefix too.
-            auto proves = [&](const Certificate& qc) {
-                return std::any_of(chain.begin() + target, chain.end(), [&](const Header& h) {
-                    return qc.block == h.hash && qc.view >= h.view;
-                });
-            };
-            if (chain.back().qc && proves(*chain.back().qc)) break;
-            if (count < available) {
-                ++count;
-                continue;
-            }
-            if (!yamux || id > UINT32_MAX - 2) return {};
-            auto proof = PeerStream(*yamux, id + 2).commit_proof();
-            auto qc = verify_qc(proof, keys, chain_id, chain.front().hash, VotePhase::commit);
-            if (!qc || !proves(*qc)) return {};
-        }
-    }
-    if (!input && stats.blocks != count) return {};
     for (std::string line; input && std::getline(*input, line);) {
         std::istringstream row(line);
         std::string tag;
@@ -313,7 +250,7 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         if (row >> tag) return {};
     }
     if ((input && (input->bad() || !input->eof())) || !stats.blocks) return {};
-    if (!std::ranges::equal(chain[anchor ? anchor : stats.blocks].hash, expected_head) || !body_ok(nullptr)) return {};
+    if (!std::ranges::equal(chain.back().hash, expected_head) || !body_ok(nullptr)) return {};
     return stats;
 } catch (const std::exception&) {
     return {};
@@ -323,18 +260,11 @@ bool verify_local_chain(const boost::json::object& genesis, const Header& zero, 
                         const Hash& head, const BlockVisitor& visit, const Hash* saved, const OlderAncestor& older,
                         const std::function<bool(const Hash&)>& executed) {
     return visit && verify_blocks(genesis, nullptr, head, visit,
-                                  {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved, &zero, older, executed).has_value();
+                                  blocks, saved, &zero, older, executed).has_value();
 }
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,
                                                 Bytes expected_head, const BlockVisitor& visit) {
-    return verify_blocks(genesis, &input, expected_head, visit, {}, 0, nullptr, 0);
-}
-
-std::optional<RecordingStats> verify_range(const boost::json::object& genesis, std::span<const int> ranges, uint64_t count,
-                                           Bytes expected_head, const BlockVisitor& visit, PeerSocket* yamux, uint64_t available,
-                                           std::vector<Data>* headers, uint64_t anchor) {
-    if ((!yamux && ranges.empty()) || !visit) return {};
-    return verify_blocks(genesis, nullptr, expected_head, visit, ranges, count, yamux, available, headers, {}, anchor);
+    return verify_blocks(genesis, &input, expected_head, visit);
 }
 }

@@ -3,10 +3,10 @@
 #include "genesis.hpp"
 #include "json_input.hpp"
 #include "recording.hpp"
+#ifdef N42_WITH_VM
 #include "peer.hpp"
 #include <sys/socket.h>
 #include <unistd.h>
-#ifdef N42_WITH_VM
 #include "vm_block.hpp"
 #include "bundle.hpp"
 #include "pool.hpp"
@@ -19,7 +19,6 @@
 #include <sys/stat.h>
 #include "void_views.hpp"
 #include "seal.hpp"
-#include "checkpoint.hpp"
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -44,6 +43,7 @@
 
 static constexpr auto& hex = n42::codec::hex_text;
 
+#ifdef N42_WITH_VM
 static bool deadlines(int fd) {
     timeval timeout{5, 0};
     for (int option : {SO_RCVTIMEO, SO_SNDTIMEO})
@@ -51,7 +51,6 @@ static bool deadlines(int fd) {
     return true;
 }
 
-#ifdef N42_WITH_VM
 static bool number(std::string_view text, auto& value) {
     auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
     return ec == std::errc{} && end == text.data() + text.size() && value;
@@ -170,22 +169,19 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     };
     uint64_t stop{};
     if (std::string_view(argv[5]) != "forever" && !number(argv[5], stop)) return refuse("expected a stop view or forever");
-    bool internal = std::string_view(argv[1]) == "run";
-    if (internal) {
-        auto stop_node = [](int) { stopping = true; };
-        std::signal(SIGINT, stop_node);
-        std::signal(SIGTERM, stop_node);
-    }
-    bool follow = internal && std::string_view(argv[4]) == "--follow";
+    auto stop_node = [](int) { stopping = true; };
+    std::signal(SIGINT, stop_node);
+    std::signal(SIGTERM, stop_node);
+    bool follow = std::string_view(argv[4]) == "--follow";
     if (follow && stop) return refuse("--follow runs forever");
     SigningKey key;
-    auto pub = follow ? codec::Data{} : internal ? key.load(argv[4]) : codec::unhex(argv[4]);
-    if (internal && !follow && pub.empty()) {
+    auto pub = follow ? codec::Data{} : key.load(argv[4]);
+    if (!follow && pub.empty()) {
         node_log() << "Expected an owned mode 0600 file with a BLS signing key, 32 bytes or 64 hex digits\n";
         return 1;
     }
     RoundOne local{argv[3], genesis.at("config").at("chainId").to_number<uint64_t>(), hash, std::move(pub)};
-    if (const auto silent = internal && !follow ? local.silent_until() : std::nullopt) {
+    if (const auto silent = !follow ? local.silent_until() : std::nullopt) {
         // Until then it is a follower, which has no key to sign with.
         node_log() << "Signs nothing before a commit above view " << *silent << '\n';
         std::vector<char*> args(argv, argv + argc);
@@ -203,7 +199,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     uint16_t port{};
     RpcLimits limits;
     int options = 6;
-    if (internal && options < argc && std::string_view(argv[options]) == "--rpc-port") {
+    if (options < argc && std::string_view(argv[options]) == "--rpc-port") {
         if (++options == argc || !number(argv[options++], port)) return refuse("wrong --rpc-port");
         if (options < argc && std::string_view(argv[options]) == "--rpc-states") {
             if (++options == argc || !number(argv[options++], limits.states) || limits.states > limits.blocks) return refuse("wrong --rpc-states");
@@ -228,15 +224,8 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     if (void_views && !voter.recover()) return refuse("the journal can't be recovered with these void views");
     if (void_views && !save_void_views(local.directory)) return refuse("the void views can't be saved");
     auto sign = [&](codec::Bytes message) {
-        if (internal) {
-            node_log() << "own signature " << describe_signature(message) << '\n';
-            return key.sign(message);
-        }
-        std::cout << hex(message) << std::endl;
-        std::string signature;
-        if (!std::cout || !std::getline(std::cin, signature) || signature.size() != 194)
-            throw std::runtime_error("signer disconnected");
-        return codec::unhex(signature);
+        node_log() << "own signature " << describe_signature(message) << '\n';
+        return key.sign(message);
     };
     using namespace std::chrono;
     struct Connection {
@@ -606,7 +595,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
 
 static int run(int argc, char** argv) try {
     const std::string_view command = argc > 1 ? argv[1] : "";
-    bool sync = false, voting = false, importing = false;
+    bool voting = false, importing = false;
     bool recording = argc == 5 && command == "verify-recording";
 #ifdef N42_WITH_VM
     std::optional<std::string_view> range, silent;
@@ -621,17 +610,10 @@ static int run(int argc, char** argv) try {
         --i;
     }
     importing = argc == 5 && command == "import-bundle";
-    voting = argc >= 7 && (command == "peer-vote" || command == "run");
-    sync = argc >= 5 && command == "peer-sync";
-    std::filesystem::path store;
-    if (sync && argc >= 7 && std::string_view(argv[argc - 2]) == "--store") {
-        store = argv[argc - 1];
-        if (!std::filesystem::is_directory(store)) return 1;
-        argc -= 2;
-    }
-    if ((range && !sync && !voting) || (silent && (command != "run" || !voting))) return 1;
-    if (sync || voting) {
-        if (!n42::load_void_views(voting ? std::filesystem::path(argv[3]) : store, range)) {
+    voting = argc >= 7 && command == "run";
+    if ((range || silent) && !voting) return 1;
+    if (voting) {
+        if (!n42::load_void_views(argv[3], range)) {
             std::cerr << "Invalid or conflicting void views\n";
             return 1;
         }
@@ -642,14 +624,12 @@ static int run(int argc, char** argv) try {
     const bool execute = argc == 5 && command == "execute-recording";
     recording |= execute;
 #endif
-    if (!voting && !sync && !importing && !recording && (argc != 3 || (command != "genesis" && command != "peer-status"))) {
-        std::cerr << "Usage: n42-c genesis FILE\n       n42-c peer-status GENESIS\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
+    if (!voting && !importing && !recording && (argc != 3 || command != "genesis")) {
+        std::cerr << "Usage: n42-c genesis FILE\n       n42-c verify-recording GENESIS RECORDING HEAD_HASH\n";
 #ifdef N42_WITH_VM
         std::cerr << "       n42-c import-bundle GENESIS BUNDLE_DIRECTORY NEW_DIRECTORY\n"
-                     "       n42-c peer-sync GENESIS (RANGE_FD... | yamux | [tcp:[IPv4:]PORT] noise:PUBLIC_KEY) [follow:|watch:][HEIGHT:]HEAD_HASH [--store DIRECTORY] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c run GENESIS DIRECTORY --follow forever [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c run GENESIS DIRECTORY BLS_KEY_FILE (STOP_VIEW | forever) [--rpc-port PORT [--rpc-states N]] [--noise-key FILE] (tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F | --silent-until VIEW]\n"
-                     "       n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY (STOP_VIEW | forever) [--noise-key FILE] (yamux:FD | tcp:[IPv4:]PORT noise:PUBLIC_KEY | listen:[IPv4:]PORT noise:PUBLIC_KEY)... [--new] [--consensus.void-views NUMBER:HASH:L:F]\n"
                      "       n42-c execute-recording GENESIS RECORDING HEAD_HASH\n";
 #endif
         return 2;
@@ -716,176 +696,7 @@ static int run(int argc, char** argv) try {
         }
     }
     if (voting) return vote(argc, argv, *genesis, *header);
-    std::vector<n42::codec::Data> headers;
-    auto history = store / "peer.headers";
-    if (sync && !store.empty()) {
-        if (std::filesystem::exists(history)) {
-            std::ifstream input(history);
-            std::vector<n42::codec::Data> keys;
-            const auto& config = genesis->at("config");
-            if (n42::void_views)
-                for (auto& v : config.at("hotstuff").at("validators").as_array())
-                    keys.push_back(n42::codec::unhex(v.at("blsKey").as_string()));
-            for (std::string line; std::getline(input, line);) {
-                if (input.eof()) return 1;
-                headers.push_back(n42::codec::unhex(line));
-                if (!n42::void_views) continue;
-                auto h = n42::decode_header(headers.back());
-                if (!h || h->number != headers.size()) return 1;
-                if (h->qc && h->qc->block == n42::void_views->hash &&
-                    !n42::verify_commit_qc(*h, keys, config.at("chainId").to_number<uint64_t>(), header->hash)) return 1;
-            }
-            if (!input.eof() || input.bad() || headers.empty()) return 1;
-        }
-    }
-    using Clock = std::chrono::steady_clock;
-    std::vector<Clock::time_point> retry;
-    size_t peer = 0;
-    uint64_t anchor{};
-    n42::codec::Data pin;
-    if (sync && std::string_view(argv[argc - 1]).starts_with("watch:")) {
-        std::string_view arg(argv[argc - 1]);
-        arg.remove_prefix(6);
-        auto colon = arg.find(':');
-        if (argc < 6 || argc % 2 || store.empty() || colon == arg.npos ||
-            !number(arg.substr(0, colon), anchor) || anchor < 2) return 1;
-        for (int i = 3; i < argc - 1; i += 2) {
-            sockaddr_in address{};
-            std::string_view route(argv[i]), identity(argv[i + 1]);
-            if (!route.starts_with("tcp:") || !endpoint(route, address) || !identity.starts_with("noise:")) return 1;
-            auto key = n42::codec::unhex(identity.substr(6));
-            if (key.size() != 32 && key.size() != 33) return 1;
-            retry.emplace_back();
-        }
-        pin = n42::codec::unhex(arg.substr(colon + 1));
-        if (pin.size() != 32) return 1;
-        if (headers.size() >= anchor) {
-            auto saved = n42::decode_header(headers[anchor - 1]);
-            if (!saved || !std::ranges::equal(saved->hash, pin)) return 1;
-        }
-    }
-    // An old history can end before the header carrying the configured commit. A setting that is saved already holds.
-    bool pending = n42::void_views && headers.size() >= n42::void_views->number && !n42::void_views->certified &&
-                   !std::filesystem::exists(store / "void-views");
-    if (sync && !n42::save_void_views(pending ? std::filesystem::path{} : store)) return 1;
-
 #endif
-    while (sync || command == "peer-status") {
-        int fd = STDIN_FILENO;
-        std::string_view mode = sync && argc == 5 ? argv[3] : "";
-#ifdef N42_WITH_VM
-        int route = 3;
-        if (anchor) {
-            if (peer == retry.size()) {
-                sleep(1);
-                peer = 0;
-            }
-            route += 2 * peer;
-            if (Clock::now() < retry[peer++]) continue;
-        }
-        struct Connection {
-            int& fd;
-            ~Connection() { if (fd >= 0 && fd != STDIN_FILENO) close(fd); }
-        } connection{fd};
-        if (sync && std::string_view(argv[3]).starts_with("tcp:")) {
-            if (!anchor && (argc != 6 || !std::string_view(argv[4]).starts_with("noise:"))) return 1;
-            mode = argv[route + 1];
-            fd = open_tcp(argv[route]);
-            if (fd < 0 && anchor) continue;
-            if (fd < 0) return 1;
-        }
-#endif
-        if (fd == STDIN_FILENO && !deadlines(fd)) return 1;
-        n42::PeerSocket socket(fd);
-        bool yamux = mode == "yamux" || mode.starts_with("noise:");
-        bool ready = !mode.starts_with("noise:") || socket.noise(n42::codec::unhex(mode.substr(6)));
-        auto head = ready ? n42::peer_status(socket, header->hash, 0, yamux) : std::nullopt;
-#ifdef N42_WITH_VM
-        if (anchor && (!head || *head < anchor || (headers.size() >= anchor && *head <= headers.size() + 1))) continue;
-#endif
-        if (!head) return 1;
-#ifdef N42_WITH_VM
-        if (sync) {
-            if (*head < 2) return 1;
-            std::vector<int> ranges;
-            for (int i = 3; !yamux && i < argc - 1; ++i) {
-                int fd;
-                std::string_view arg(argv[i]);
-                auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), fd);
-                if (ec != std::errc{} || end != arg.data() + arg.size() || fd < 3) return 1;
-                if (!deadlines(fd)) return 1;
-                ranges.push_back(fd);
-            }
-            auto count = yamux ? *head : std::min<uint64_t>(*head, 1024 * ranges.size());
-            std::string_view target_arg = argv[argc - 1];
-            bool follow = yamux && target_arg.starts_with("follow:");
-            if (follow) target_arg.remove_prefix(7);
-            const bool extending = anchor && headers.size() >= anchor;
-            if (anchor) count = extending ? std::min<uint64_t>(*head, headers.size() + 1024) : anchor;
-            else if (auto colon = target_arg.find(':'); colon != std::string_view::npos) {
-                uint64_t height{};
-                auto end = target_arg.data() + colon;
-                auto [ptr, ec] = std::from_chars(target_arg.data(), end, height);
-                if (ec != std::errc{} || ptr != end || height < 2 || (!follow && height > count)) return 1;
-                count = height;
-                target_arg.remove_prefix(colon + 1);
-            } else if (follow) return 1;
-            auto target = anchor ? pin : n42::codec::unhex(target_arg);
-            if (!store.empty() && !yamux) return 1;
-            std::vector<n42::codec::Hash> roots;
-            auto resumed = headers.empty() ? 0 : headers.size() - 1;
-            auto checkpoint = [&](size_t height) { return store / ("peer-" + std::to_string(height) + ".chk"); };
-            n42::ReplayVM vm(*genesis, !store.empty());
-            auto apply = [&](const auto& h, const auto* child, auto raw, auto paid) {
-                // Later witnesses prove the prefix but do not enter this checkpoint.
-                if (extending && h.number >= count) return true;
-                if (vm.journal) {
-                    roots.push_back(h.state_root);
-                    if (extending && h.number == count - 1) return true;
-                    if (h.number <= resumed) return child != nullptr;
-                    if (resumed && h.number == resumed + 1) {
-                        auto saved = n42::load_checkpoint(checkpoint(resumed), roots);
-                        if (!saved) return false;
-                        vm.accounts = std::move(saved->accounts);
-                        vm.state = std::move(saved->tree);
-                        vm.journal = std::move(saved->journal);
-                    }
-                }
-                return !child || vm.apply(h, child, raw, paid);
-            };
-            auto previous = headers.size();
-            auto refused = n42::void_views ? n42::void_views->refused : 0;
-            if (!n42::verify_range(*genesis, ranges, count, target, apply, yamux ? &socket : nullptr, *head,
-                                   store.empty() ? nullptr : &headers, extending ? anchor : 0) ||
-                (pending && !n42::void_views->certified)) {
-                if (!anchor || (n42::void_views && n42::void_views->wrong)) return 1;
-                headers.resize(previous);
-                if (n42::void_views && n42::void_views->refused != refused)
-                    retry[peer - 1] = Clock::now() + std::chrono::minutes(5);
-                std::cerr << "Peer range not verified\n";
-                continue;
-            }
-            if (pending) {
-                if (!n42::save_void_views(store)) return 1;
-                pending = false;
-            }
-            if (extending) headers.resize(--count);
-            if (vm.journal && vm.checked_blocks) {
-                // Publish the history last so a failed update leaves the old checkpoint usable.
-                if (!n42::save_checkpoint(checkpoint(count - 1), *vm.journal, roots, vm.accounts)) return 1;
-                std::string rows;
-                for (const auto& h : headers) rows += hex(h) + '\n';
-                if (n42::save_headers(history, rows) != n42::PublishResult::synced) return 1;
-            }
-            std::cout << "{\"importedHeight\":" << resumed + vm.checked_blocks
-                      << ",\"checkedTransactions\":" << vm.checked_txs << "}\n" << std::flush;
-            if (anchor && std::cout) continue;
-            return std::cout ? 0 : 1;
-        }
-#endif
-        std::cout << "{\"genesisHash\":\"" << hex(header->hash) << "\",\"peerHeight\":" << *head << "}\n";
-        return std::cout ? 0 : 1;
-    }
     std::cout << "{\"genesisHash\":\"" << hex(header->hash)
               << "\",\"stateRoot\":\"" << hex(header->state_root)
               << "\",\"configDigest\":\"" << hex(header->extra) << "\"}\n";

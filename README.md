@@ -4,7 +4,7 @@ A C++20 implementation of [N42 Profile 1](https://github.com/n42blockchain/N42-r
 
 The `genesis` command rebuilds block zero from a genesis file. Use it offline to compare a network’s genesis hash, state root and configuration digest across clients.
 
-**Development status** — The CLI checks offline data and can query a peer over a supplied stream. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can follow several pinned IPv4 peers and save confirmed state for restart. The VM library handles bare and raw Snappy Profile 1 consensus messages and reserves votes durably before calling an external signer. It can aggregate batches of signed votes into Prepared and Decide messages. It replays committed blocks and outstanding locks from disk. The VM voter can vote and collect votes across direct GossipSub connections. The VM CLI can vote with an external signer up to a view limit or until interrupted. General EVM execution, autonomous validator recovery and an RPC server are pending. Keep real keys and funds out of tests.
+**Development status** — The CLI checks offline data. The library checks individual protocol rules. It can apply basic transfers to an in-memory account map. The optional VM can follow several pinned IPv4 peers and save confirmed state for restart. The VM library handles bare and raw Snappy Profile 1 consensus messages and reserves votes durably before calling an external signer. It can aggregate batches of signed votes into Prepared and Decide messages. It replays committed blocks and outstanding locks from disk. The VM voter can vote and collect votes across direct GossipSub connections. The VM CLI can vote with a key file up to a view limit or until interrupted. General EVM execution, autonomous validator recovery and an RPC server are pending. Keep real keys and funds out of tests.
 
 ## Build
 
@@ -50,125 +50,13 @@ For a reproducible example, run `./build/n42-c genesis ../n42-ra/testdata/record
 
 Compare `genesisHash` with the first block’s parent hash from a trusted client. The command does not choose a trusted network for you.
 
-## Check a Profile 1 peer
+## Peer connections
 
-Run `./build/n42-c peer-status GENESIS` with a trusted genesis file. The parent process must supply a **duplex stream socket on standard input** bridged to a fresh libp2p substream before protocol selection. The bridge must forward the write half-close. The command sets five-second socket I/O timeouts, negotiates `/rpc/status/1/ssz_snappy` with multistream-select and advertises height zero. It checks the response code, Snappy frame checksums, 72-byte SSZ layout, full genesis hash and 64-bit height bounds. It accepts compressed and uncompressed data chunks. It rejects unsupported chunk types.
+`run` follows, votes and serves peers. The commands `peer-status`, `peer-sync` and `peer-vote` and the Go libp2p test in `tools/gov5_peer.go` are gone. Commit `4fd628e` still has them. Reports below that name an offline sync or an external signer used them.
 
-For the contracts genesis and a peer reporting height 42, stdout is
+A route is `tcp:[IPv4:]PORT` or `listen:[IPv4:]PORT`, with the peer's trusted identity key as `noise:PUBLIC_KEY` in `0x` hex, 33 bytes for compressed secp256k1 or 32 bytes for Ed25519. The node negotiates `/noise`, runs Noise XX with X25519, ChaCha20-Poly1305 and SHA-256, and verifies the pinned key and its signature on the peer's static key. It accepts canonical key and signature fields, optionally followed by the Noise extension that offers only `/yamux/1.0.0`, and rejects other extensions. A failed handshake never falls back to plaintext.
 
-```json
-{"genesisHash":"0xef288c4db1bef6ad5cdc138c95e535dada84df37860c6476a2d2430fb3fb4dc7","peerHeight":42}
-```
-
-The height is an unverified peer claim. This command does not dial a node, authenticate the transport, open multiplexed streams or import blocks.
-
-### Import consecutive ranges with the VM
-
-Run `./build/vm/n42-c peer-sync GENESIS RANGE_FD... HEAD_HASH` with a trusted local peer. Supply the status socket on standard input and one or more inherited duplex sockets (descriptors 3 or higher) as separate arguments. For example, `peer-sync GENESIS 3 4 HEAD_HASH` can make two range requests. The parent must dial and authenticate the peer and bridge each socket to a fresh substream on the same connection.
-
-To dial a trusted sibling node directly, run
-
-```sh
-./build/vm/n42-c peer-sync GENESIS tcp:PORT noise:PUBLIC_KEY HEAD_HASH
-```
-
-Use the node's libp2p port (decimal 1–65535) and the pinned identity key described below. Use `tcp:IPv4:PORT` to dial a numeric IPv4 address. The short form `tcp:PORT` still selects `127.0.0.1`. It requires Noise, ignores standard input and never retries on a different transport. It sets five-second socket send and receive timeouts.
-
-For an existing connection, pass a connected duplex socket on standard input and choose one of these modes.
-
-- `./build/vm/n42-c peer-sync GENESIS noise:PUBLIC_KEY HEAD_HASH` starts at the first byte of a raw connection. Replace `PUBLIC_KEY` with the independently trusted peer identity key in `0x` hex (33-byte compressed secp256k1 or 32-byte Ed25519). The CLI negotiates `/noise`, runs Noise XX with X25519, ChaCha20-Poly1305 and SHA-256, and verifies the pinned key and its signature on the responder's Noise static key. It generates a disposable Ed25519 identity and fresh X25519 keys for each run. It accepts canonical key and signature fields, optionally followed by the exact Noise extension that offers only `/yamux/1.0.0`. It rejects other extensions. The CLI sends no early muxer selection and negotiates yamux after Noise. Authentication failure ends the run without a plaintext retry.
-- `./build/vm/n42-c peer-sync GENESIS yamux HEAD_HASH` starts with a plaintext stream after the parent has authenticated the peer with Noise and before multiplexer selection.
-
-On both dialed and supplied single connections the CLI negotiates `/yamux/1.0.0`, checks status on stream 1, requests identify on stream 3 and opens streams 5, 7 and so on for range requests and any status refreshes. It handles one outbound RPC at a time, replenishes the receive window and answers pings. A reset of the active stream or loss of the connection before its FIN fails the run.
-
-While reading yamux frames, the CLI handles up to two inbound streams so the peer can open identify and status together. Its `/ipfs/id/1.0.0` response reports protocol version `/n42/1.0.0`, agent `n42-c` and support for identify and `/rpc/status/1/ssz_snappy`. Noise mode includes the disposable public key used in the handshake. The parent-authenticated mode omits the key. The CLI resets excess streams and unsupported protocols. It does not advertise listening addresses.
-
-Before requesting bodies, the CLI negotiates `/ipfs/id/1.0.0` and closes its write side. It expects one length-prefixed protobuf message of at most 8192 bytes with length-delimited fields and exactly one nonempty public key. In Noise mode the encoded key must match the authenticated handshake key byte for byte. In parent-authenticated mode the CLI has no pin to compare and relies on the parent for authentication. Peers that omit identify, omit the key or send several identify messages are unsupported. Separate sockets do not use identify.
-
-For inbound status, the CLI buffers up to 1024 encoded request bytes until the peer closes its write side. It resets oversized requests. A malformed completed request or a different genesis hash aborts sync. The reply reports the trusted genesis and height zero throughout the run. Staged sync blocks stay private. The voting command serves bodies as described below.
-
-After the genesis check, the CLI requests committed blocks 1 through N with stride 1 over AM30 `/rpc/bodies_by_range/1/ssz_snappy`. By default, N is the reported height on a single connection. With separate sockets N is the smaller of the reported height and 1024 times the number of range sockets. Supply the independently trusted hash of block N as `HEAD_HASH`. The peer must report at least height 2.
-
-If the peer may advance after you obtain the trusted hash, use `HEIGHT:HEAD_HASH` as the final argument in any sync mode. The decimal height sets N exactly. The CLI rejects heights below 2 or above the default N before requesting bodies. For example, with the peer at height 8, this command requests only blocks 1–7 and checks the hash of block 7.
-
-```sh
-./build/vm/n42-c peer-sync ../n42-ra/testdata/recorded/requests-genesis.json tcp:PORT noise:PUBLIC_KEY 7:0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96
-```
-
-If a sibling is catching up to an independently trusted block, use `follow:HEIGHT:HEAD_HASH` on a single Noise or yamux connection. For example, to follow a peer starting at height 6 to block 7, run
-
-```sh
-./build/vm/n42-c peer-sync ../n42-ra/testdata/recorded/requests-genesis.json tcp:PORT noise:PUBLIC_KEY follow:7:0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96
-```
-
-The CLI requests blocks through the smaller of the advertised height and the target. If it still needs blocks, it opens a fresh status stream and checks the full genesis hash again. The reported height must increase on each refresh. A stalled or regressing peer fails the run immediately. The CLI keeps the staged VM and resumes at the next missing block. It stops at the pinned height even if the peer advances further. It never waits for new blocks or reconnects.
-
-For continuous sync, create a dedicated empty directory and supply an independently trusted height (at least 2) and hash.
-
-```sh
-./build/vm/n42-c peer-sync GENESIS tcp:PORT noise:PUBLIC_KEY [tcp:PORT noise:PUBLIC_KEY ...] watch:HEIGHT:HEAD_HASH --store DIRECTORY
-```
-
-The follower polls the pinned peers in order and waits one second between rounds. It checks the pinned block first. For a batch ending at N it saves headers through N−1 and executes through N−2. It requires a verified commit on N−1 or a linked descendant. If block N carries no such proof, the follower checks later blocks or requests the peer’s stored commit at the tip. Extra witnesses stay out of the checkpoint. Each successful update prints one JSON line. A refused void view pauses that peer for five minutes. Stop with Ctrl+C and run the same command to resume. The follower rechecks saved headers on each update and retains older checkpoint files. Monitor disk use on long runs.
-
-Each request asks for up to 1024 remaining blocks. After a clean EOF following one or more complete bodies, the CLI requests the next missing height on a fresh stream until it reaches N. Each body needs a success code, the first four genesis bytes and a checksummed Snappy chunk containing at most 64 MiB of decoded block RLP. An empty reply, a truncated body, extra data beyond the requested count, too few streams, a wrong hash or a validation failure discards the entire run.
-
-The CLI checks header links, seals, committee evidence, embedded commit certificates, transactions and rewards with the recording verifier. It stages execution in a private VM and checks each result against the next header. Block N supplies the last confirmation. Its body is checked but its transactions are not executed. By default, state lasts only until the command exits. Without `follow:` or `watch:`, the command takes one status snapshot. The VM limitations below apply.
-
-For the seven-block `requests` fixture, stdout is
-
-```json
-{"importedHeight":6,"checkedTransactions":3}
-```
-
-### Resume peer sync after restart
-
-Append `--store DIRECTORY` to a single-connection Noise or yamux command. Use a dedicated, trusted directory with one writer. Start with an empty directory. For example, with the recorded chain available from a sibling peer, run these commands in sequence.
-
-```sh
-STORE=$(mktemp -d)
-GENESIS=../n42-ra/testdata/recorded/requests-genesis.json
-./build/vm/n42-c peer-sync "$GENESIS" tcp:PORT noise:PUBLIC_KEY 6:0x1bc690862bb9e7ef6662157371ecb02e951ce443301f9835a6849795f8e3924b --store "$STORE"
-./build/vm/n42-c peer-sync "$GENESIS" tcp:PORT noise:PUBLIC_KEY 7:0x83f0c9936a6ec2972ca431a34e843b215ccff7f22eb210d4b008e389c1739a96 --store "$STORE"
-```
-
-```json
-{"importedHeight":5,"checkedTransactions":2}
-{"importedHeight":6,"checkedTransactions":1}
-```
-
-The first run saves the confirmed state through block 5 and the headers through block 6. Each restart checks peer identity and genesis as before, rechecks the saved ancestry and requests the previous tip again with its body. Its header must match the saved bytes. The CLI checks the saved journal and accounts against the state roots before executing new blocks. Here it requests only blocks 6–7. The height is cumulative and the transaction count covers execution in this run. Status still advertises zero.
-
-The peer and target must both reach the saved tip. After validating the entire range and trusted target, the CLI saves `peer-H.chk` for the new confirmed height H, then replaces `peer.headers` with one hex RLP header per line. Each file uses a separate synced rename. A failed write can leave an unused checkpoint. A directory sync failure after rename can leave the replacement visible with uncertain crash durability. Older checkpoints remain on disk. No bodies are stored. There is no fork switching or automatic repair. To rebuild, start in a new empty directory with a trusted target.
-
-### Peer sync tests
-
-The Unix restart test rejects a wrong target and a damaged checkpoint without success output. Restoring the original checkpoint lets the same suffix succeed.
-
-Run `ctest --test-dir build/vm -R '^peer_sync$' -V` for the Unix socket loopback. It checks the same output for a single reply and a split after block 6. Both separate sockets and yamux also stop at the pinned height 7 when status reports 8. The follow case advances from height 6 to 8 with a target of 7 and rejects a stalled height or a changed genesis on refresh. The Noise case checks protocol selection and rejection of an invalid responder key before yamux. The yamux case splits replies across frames, checks a ping response, interleaves fragmented identify and reverse status requests, checks the height-zero response and resets a third inbound stream. It reads a fragmented identify reply. It rejects a duplicate public key before requesting bodies, a reverse request with a different genesis but the same four-byte prefix and a reset after the last body. The separate-socket cases reject an incomplete range without another socket, a wrong trusted hash, a wrong chain prefix, trailing data, truncation and a missing reward.
-
-The same test rejects an out-of-range port and plaintext TCP mode without writing to standard input. Where binding is allowed, it also listens on an ephemeral loopback port, checks the Noise opening and sends an invalid responder message. If the sandbox denies the bind, the test reports that it skipped this TCP exchange.
-
-With the height pin above, a Unix socket pair test against n42-ra protocol modules reported height 8, opened identify, gossip and reverse status, and accepted refusal of gossip. Its range decoder confirmed (1, 7) and (7, 1). The CLI imported six blocks and checked three transactions. Heights 1 and 9, malformed text and uint64 overflow stopped before any range request.
-
-A separate local harness used n42-ra's `Connection::listen` with a disposable secp256k1 identity, its RPC decoder and its response encoder over a Unix socket pair. It negotiated Noise and yamux, accepted the CLI's identify response with a public key matching the Noise identity, decoded the height-zero reply to its own status request on stream 4, served status on stream 1, answered identify on stream 3 and decoded range requests (start 1, count 7) and (start 7, count 1) on streams 5 and 7. With six recorded blocks followed by one, the CLI produced the output above. A wrong pin stopped the handshake before status. In a separate run the harness used different disposable keys for Noise and identify. The CLI rejected the mismatch after status and before any range request. A changed ciphertext byte or a missing reward in the second reply failed without success output. This tested sibling protocol modules with recorded bodies. A temporary test double for `connect` checked the destination `127.0.0.1:35001` and supplied a Unix socket for the same five cases through the dial command. The sandbox denied TCP bind and connect. A real TCP exchange, a full sibling node and a chain longer than 1024 blocks remain unverified.
-
-### Go libp2p interoperability
-
-From the n42-c root, run this optional test with the VM build, the n42-ra fixtures and a sibling N42-gov5 checkout. It uses the Go toolchain and dependencies from N42-gov5 (reference `368a569d1c6b4988314b1deafeb553bbcf1aa173` with go-libp2p v0.52.0).
-
-```sh
-cmake --build build/vm --target n42-c peer_sync_test
-go -C ../N42-gov5 run -mod=readonly "$PWD/tools/gov5_peer.go" "$PWD/build/vm"
-```
-
-The harness first runs `peer_sync_test --noise-pair` with two Unix socket pairs and distinct Go libp2p responders. Both must authenticate the same C++ sender. The test compares the reported Base58 peer ID and raw Ed25519 public key with the values obtained by Go libp2p. This checks Noise handshakes only. It does not exercise n42-ra block pushes.
-
-The test then connects the CLI to a disposable Ed25519 responder over a Unix socket pair. Go libp2p offers yamux in Noise, then negotiates it over the encrypted connection. The harness loads six recorded `requests` blocks from `peer_sync_test --emit-range` into a temporary gov5 MDBX database. It reads the full block height from gov5 rawdb, checks the genesis and height-zero request with gov5's SSZ decoder and answers identify. It serves canonical blocks 1–6 from rawdb using gov5 RLP and Go Snappy, adds block 7, then answers the second status and serves block 7 alone. It checks both AM30 requests and the JSON above. Two more runs use separate CLI processes and disposable Noise peers with a shared sync directory. The gov5 decoder checks (start 1, count 6) followed by (start 6, count 2), both with step 1. The test checks both restart reports above. The database test needs cgo and a writable temporary directory.
-
-A separate Unix socket test with n42-ra protocol modules and recorded bodies also advanced from 6 to 7. It checked reverse status, decoded requests (1, 6) and (7, 1), and produced the same six imports and three checked transactions. A wrong identity pin, missing reward or changed ciphertext failed without success output. Both tests use disposable responders. A separate live TCP run used four local n42-ra members at revision 7df2b7d with disposable keys and transfers on chain 7742. All four finalized the same block at height 9. With the final hash pinned at height 5, n42-c imported through 4 and checked 20 transactions. A fresh process using the same store and a pin at 9 imported through 8 and checked another 21. The last header confirms its parent.
-
-This local experiment used a temporary rustc build of the n42-ra Rust dialect sources with proof annotations removed and adaptations for Rust and macOS. The standard Rattle build remains unverified.
+Over `/yamux/1.0.0` the node checks status on stream 1 and Identify on stream 3. Status carries the full genesis hash, and a peer of another chain is refused. Identify must be one message of at most 8192 bytes with exactly one public key, the same as in the handshake. A body of a range needs a success code, the first four genesis bytes and a checksummed Snappy chunk of at most 64 MiB of block RLP. The `peer` and `profile_voting` tests check these rules against scripted peers.
 
 ### Local mixed network on macOS
 
@@ -227,11 +115,11 @@ A fresh `5a93ccf` follower reached 20,000 in 326.15 s (61.32 blocks/s, peak samp
 
 ## Void views
 
-Pass `--consensus.void-views NUMBER:0xHASH:L:F` to `peer-vote` or `peer-sync`. Use the same value for every member and follower. NUMBER and HASH name the last block before the range. Its commit certificate has view L. Views L+1 through F cannot certify blocks. The voter can sign proposals and votes only above F. Timeout and NewView messages can cross the range when their highest QC is outside it.
+Pass `--consensus.void-views NUMBER:0xHASH:L:F` to `run`. Use the same value for every member and follower. NUMBER and HASH name the last block before the range. Its commit certificate has view L. Views L+1 through F cannot certify blocks. The voter can sign proposals and votes only above F. Timeout and NewView messages can cross the range when their highest QC is outside it.
 
-The voter directory and sync `--store` keep the canonical value and Keccak checksum in `void-views`. The node checks the stored value and available history before dialing. If an old sync history reaches NUMBER without its certificate, the node waits for a verified commit for HASH at view L before saving the setting or advancing. A setting that is saved already needs no such wait. Restart without the flag to reuse it. Conflicting settings or inconsistent stored history stop startup. A later verified commit that contradicts the configured view exits with status 3 and `void_views_wrong`. A sync session without a store keeps its setting only in memory.
+The node directory keeps the canonical value and Keccak checksum in `void-views`. The node checks the stored value and available history before dialing. Restart without the flag to reuse it. Conflicting settings or inconsistent stored history stop startup. A later verified commit that contradicts the configured view exits with status 3 and `void_views_wrong`.
 
-Run `ctest --test-dir build/vm -R 'void_|profile_voting|peer_sync' --output-on-failure`. The shared cases use the sibling N42-rs and n42-ra test vectors. These checks cover the supported Profile 1 network paths. There is no phone packet server or snapshot import command.
+Run `ctest --test-dir build/vm -R 'void_|profile_voting' --output-on-failure`. The shared cases use the sibling N42-rs and n42-ra test vectors. These checks cover the supported Profile 1 network paths. There is no phone packet server or snapshot import command.
 
 ## Reserve HotStuff-2 votes
 
@@ -359,7 +247,7 @@ To sign inside the node, use a disposable committee and an empty voter directory
 ./build/vm/n42-c run GENESIS DIRECTORY BLS_KEY_FILE forever --noise-key NOISE_PEM listen:PORT noise:PUBLIC_KEY --new
 ```
 
-Omit `--new` to resume. The node locks its key file and the file `running` in its directory for as long as it runs. A second process with either one ends at once. A copy of the key elsewhere is not noticed. The voter saves and syncs each vote reservation before sending its signature. The same stop views, pinned routes and void views apply to both commands.
+Omit `--new` to resume. The node locks its key file and the file `running` in its directory for as long as it runs. A second process with either one ends at once. A copy of the key elsewhere is not noticed. The voter saves and syncs each vote reservation before sending its signature.
 
 The node writes UTC timestamps with microseconds to standard error. For live votes, compare the proposal, replay, vote and Prepared lines by view. Repeated deliveries can report an existing vote. `run` also logs each signature as `own signature kind=KIND view=N block=0xHASH`, where KIND is `proposal`, `vote`, `commit_vote`, `timeout` or `new_view`. The last two have `block=none`. The seal of a built block has only `kind=seal hash=0xHASH`. The same line can come again when a message is signed again, so two lines conflict only if their hashes differ for one kind and view. A reported clock step leaves the vote history and monotonic deadlines intact. Use SIGINT or SIGTERM to stop `run` at a round boundary. After SIGKILL, resume the same directory without `--new`. If the vote record can't be written or synced, the signature is not sent and the node ends with code 1. It does not try again by itself.
 
@@ -390,20 +278,13 @@ A member that has lost its directory never does that. It imports the bundle agai
 
 Omit `--new` to resume. The follower polls committed heights, verifies certificates and executes blocks before publishing them. It serves other peers on the same connections. Add `listen:PORT noise:PUBLIC_KEY` for an inbound peer. Follower and voter journals use different identities.
 
-For a trusted external signer, use `peer-vote`. Create a dedicated empty directory for a new voter. For example, run these two sessions with the signer attached to standard input and output and a fresh connection each time.
-
-```sh
-./build/vm/n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY 2 tcp:PORT noise:PUBLIC_KEY --new
-./build/vm/n42-c peer-vote GENESIS DIRECTORY BLS_PUBLIC_KEY 3 tcp:PORT noise:PUBLIC_KEY
-```
-
-Supply the committee member's 48-byte BLS public key and each peer's Noise pin as 0x-prefixed hex. Repeat the port and pin pair for more peers. The command uses one ephemeral identity per process by default. For a named member, add `--noise-key FILE` immediately after the stop view or `forever`. Supply a dedicated unencrypted Ed25519 PEM file, restrict its permissions and keep it outside the voter directory. The command prints the public peer ID on stderr. Configure that ID on each n42-ra peer to permit block push and reuse the file on restart. Alternatively, pass `yamux:FD` for a fresh trusted duplex socket (descriptor 3 or higher) before Yamux negotiation. This mode skips Noise and relies on the caller to authenticate the peer. Each route uses five-second socket deadlines, advertises the committed height from its journal, checks status and Identify, and subscribes to both gossip topics.
+Repeat the route and its key for more peers. The node uses a new identity per process by default. For a named member, add `--noise-key FILE`. Supply a dedicated unencrypted Ed25519 PEM file, restrict its permissions and keep it outside the voter directory. The command prints the public peer ID on stderr. Configure that ID on each n42-ra peer to permit block push and reuse the file on restart. Alternatively, pass `yamux:FD` for a fresh trusted duplex socket (descriptor 3 or higher) before Yamux negotiation. This mode skips Noise and relies on the caller to authenticate the peer. Each route uses five-second socket deadlines, advertises the committed height from its journal, checks status and Identify, and subscribes to both gossip topics.
 
 For voting, use `tcp:IPv4:PORT noise:PUBLIC_KEY` to dial or `listen:IPv4:PORT noise:PUBLIC_KEY` to accept a pinned peer. Both short forms default to loopback. Repeat the same listen address and port with a different Noise public key for each inbound peer. The node shares one listener and authenticates up to 32 connections concurrently per listener. Each configured inbound route has one active slot for its named peer. There is no separate fixed total for established peers. A peer needs a configured transport key even when it does not vote. In `forever` mode the port stays open for reconnections. TCP keepalive probes start after one idle second and repeat every second with a two-probe limit. Both sides verify the remote identity before exchanging status. For a stable inbound pin, the dialing voter must also use a named identity.
 
 On one Mac, four C++ voting processes used the non-loopback IPv4 interface and six pinned connections on a disposable chain. They matched all ten block hashes across a leader change. A separate Linux run used four containers with distinct network namespaces and an eight-second interval. All four matched the first five block hashes and voted in both phases at each height. Finite live runs use the view deadline so the five-second idle limit does not cut a slot short. Neither test exercised NAT traversal.
 
-Use `--new` only once. It initializes zero watermarks before connection setup. Even after a dial failure, reuse the initialized directory without that flag. Run one process per signer. The command writes one 0x-prefixed hex signing request per line to stdout and reads a 96-byte BLS signature in the same format from stdin. The signer must use the configured disposable key. The voter verifies each signature. Never supply a private key to the CLI.
+Use `--new` only once. It initializes zero watermarks before connection setup. Even after a dial failure, reuse the initialized directory without that flag. Run one process per key.
 
 Use `forever` in place of the numeric stop view to keep voting until interrupted or an error occurs. With a numeric limit the command stops before work at or above that view. Exit zero means the view bound was reached. A proof can advance the view without finality. Leader ticks use the live slot clock, the pending transaction pool and block push. The leader waits for a due slot before requesting a seal, including after a fast decision in the previous view. During the wait the leader reads peer traffic, answers control frames and queues gossip for consensus processing. In `forever` mode with TCP peers the command negotiates each connection independently. With `--new`, it waits for all configured links or four seconds, whichever comes first, before starting the first view. This allows one retry after an initial connection refusal. A restart from disk skips this wait. Each connection worker receives a copy of the current void-view range. A stalled handshake does not block voting on established connections. After a failed handshake, the next attempt starts at a voting step at least three seconds later. Only the voting thread performs catch-up and requests signatures. When a socket disconnects or delivers an unusable frame or consensus message to `vote_peers`, the validator retries that route and retains its healthy connections. The current deadline and consecutive timeout count survive changes to the connected peers. A new finalized block resets the count. The voter requests missing blocks in descending order of reported peer height. If a peer cannot serve the range, it tries the next peer in the same session. It replays the range against its durable tip. It checks the last block’s commit certificate from a view certificate response or a later header. Recovery checks every parent link up to that certified block. A higher-view commit certificate can replace an unpublished prepare lock on another block. The voter keeps its vote watermarks and never replaces a committed block. An intermediate `decision-H` can have two empty certificate fields when its descendant supplies finality. Older builds cannot recover this format. Without a valid proof it retries. Supplied yamux descriptors require caller-managed reconnection.
 
@@ -415,7 +296,7 @@ A separate macOS run on disposable chain 7742 used a one-second genesis interval
 
 A disposable seven-seat macOS run used one C++ validator and six n42-ra members. N42-gov5, n42-26 and N42-rs followed as observers. After confirmed writes at heights 2 and 4, the test sent SIGTERM and SIGKILL respectively and restarted the C++ member with the same directory. All six decided hashes matched all nine RPC endpoints. The signer saw no conflicting vote hashes in six views. This test covers restarts between rounds.
 
-The local four-seat `profile_voting` test launches two CLI processes on fresh scripted Yamux sockets. It checks both signing requests per view, recovery of each decided block and rejection of conflicting proposals. On macOS the CLI also connected over TCP and Noise to two or four n42-ra members (adapted rustc build at `9818fff`) in four- and seven-seat committees. The first proposal arrived after a wait longer than the two-second future tolerance. A disposable signer handled eight requests per run. The CLI stopped before view 3 and restarted on new connections. The C++ decision hashes matched every active n42-ra member at heights 1–4. This exercise covered follower voting only.
+The local four-seat `profile_voting` test launches two CLI processes on fresh scripted Yamux sockets. It checks both signatures per view, recovery of each decided block and rejection of conflicting proposals. On macOS the CLI also connected over TCP and Noise to two or four n42-ra members (adapted rustc build at `9818fff`) in four- and seven-seat committees. The first proposal arrived after a wait longer than the two-second future tolerance. A disposable signer handled eight requests per run. The CLI stopped before view 3 and restarted on new connections. The C++ decision hashes matched every active n42-ra member at heights 1–4. This exercise covered follower voting only.
 
 ### Vote with direct GossipSub peers
 
