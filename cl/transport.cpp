@@ -1,10 +1,8 @@
 #include "transport.hpp"
 #include "choice.hpp"
-#include "../peer.hpp"
 #include <boost/endian/conversion.hpp>
 #include <csignal>
 #include <ctime>
-#include <thread>
 #include <boost/asio/ip/tcp.hpp>
 #include <charconv>
 #include <iostream>
@@ -413,8 +411,11 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
         retry_targets(targets, round++, fetch_data);
         if (!follow || stopping) break;
         std::cout << "downloaded slot=" << at << " pending=" << targets.size() << std::endl;
-        for (unsigned i = 0; !stopping && i < store.duration * 10; ++i)
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        using namespace std::chrono;
+        auto until = steady_clock::now() + seconds(store.duration);
+        // Each wait must end before the transport's five-second frame timeout.
+        while (!stopping && steady_clock::now() < until)
+            wait_peer(peer, next, inbound, std::min(until, steady_clock::now() + seconds(4)));
         if (stopping) break;
         remote = request(status, local, 92);
         check(remote);

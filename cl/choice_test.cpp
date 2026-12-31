@@ -1,5 +1,8 @@
 #include "choice.hpp"
 #include "transport.hpp"
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <algorithm>
 #include <boost/multiprecision/cpp_int.hpp>
 #include <filesystem>
@@ -293,6 +296,34 @@ bool networking(const Schema& types, const fs::path& dir) {
 }
 
 bool choice_regressions(const fs::path& tests) {
+    {
+        using namespace std::chrono;
+        int fd[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd)) return false;
+        n42::PeerSocket peer(fd[0]), remote(fd[1]);
+        auto status = n42::PeerStream::rpc_frame(Data(92, 42));
+        Data response{0};
+        append(response, status);
+        uint32_t ping[]{htonl(0x20001), 0, htonl(7)};
+        if (!remote.send_all({reinterpret_cast<unsigned char*>(ping), sizeof ping}) ||
+            !n42::PeerStream(remote, 2).write(status, true)) return false;
+        uint32_t next = 3;
+        wait_peer(peer, next, [&](uint32_t id, unsigned flags, Bytes body, uint32_t) {
+            return id == 2 && flags == 4 && std::ranges::equal(body, status) &&
+                   n42::PeerStream(peer, id).write(response, true);
+        }, steady_clock::now() + milliseconds(30));
+        // Ping ACK, Status response and the idle stream reset. The next stream still works.
+        Data reply(36 + response.size());
+        if (recv(fd[1], reply.data(), reply.size(), MSG_DONTWAIT) != ssize_t(reply.size()) ||
+            reply[1] != 2 || reply[3] != 2 || reply[11] != 7 || reply[19] != 2 ||
+            !std::ranges::equal(Bytes(reply).subspan(24, response.size()), response) ||
+            reply[reply.size() - 9] != 8 || next != 5 || peer.disconnected ||
+            !n42::PeerStream(remote, next).write(Data{9}, true) ||
+            !n42::PeerStream(peer, next).read({reply.data(), 1}) || reply[0] != 9) return false;
+        close(fd[0]);
+        close(fd[1]);
+        std::cout << "idle ping and status passed\n";
+    }
     {
         std::map<uint64_t, Target> pending;
         for (unsigned i = 0; i < 6; ++i) pending[i] = {};

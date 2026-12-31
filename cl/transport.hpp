@@ -1,5 +1,5 @@
 #pragma once
-#include "../codec.hpp"
+#include "../peer.hpp"
 #include <algorithm>
 #include <map>
 #include <string_view>
@@ -21,6 +21,18 @@ inline void retry_targets(std::map<uint64_t, Target>& targets, uint64_t round, a
             t.delay = std::min<uint64_t>(16, t.delay * 2);
         }
     }
+}
+
+inline void wait_peer(PeerSocket& peer, uint32_t& next, const auto& inbound, std::chrono::steady_clock::time_point until) {
+    auto previous = peer.answers_until;
+    peer.answers_until = until;
+    PeerStream idle(peer, next);
+    next += 2;
+    peer.answers_until = previous;
+    idle.on_inbound = inbound;
+    unsigned char byte;
+    if (idle.read({&byte, 1}) || peer.disconnected || (idle.was_refused() && !idle.was_silent()))
+        throw std::runtime_error("unexpected idle stream response or disconnect");
 }
 
 struct Choice;
