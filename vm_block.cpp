@@ -229,11 +229,15 @@ struct ProfileVoter::Queries {
             const auto [number, encoded] = std::move(*unwritten.begin());
             unwritten.erase(unwritten.begin());
             guard.unlock();
-            std::ofstream out(receipts_file(local, number), std::ios::binary);
-            if (!out.write(reinterpret_cast<const char*>(encoded.data()), encoded.size()).flush())
-                node_log() << "Cannot save the receipts of height " << number << '\n';
-            std::error_code error;
-            if (number > window) std::filesystem::remove(receipts_file(local, number - window), error);
+            try {
+                std::ofstream out(receipts_file(local, number), std::ios::binary);
+                if (!out.write(reinterpret_cast<const char*>(encoded.data()), encoded.size()).flush())
+                    node_log() << "Cannot save the receipts of height " << number << '\n';
+                std::error_code error;
+                if (number > window) std::filesystem::remove(receipts_file(local, number - window), error);
+            } catch (...) { // Such as no memory. It must not end the voter.
+                try { node_log() << "Failed while saving the receipts of height " << number << '\n'; } catch (...) {}
+            }
             guard.lock();
         }
     }

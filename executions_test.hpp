@@ -5,6 +5,7 @@
     cfg["chainId"] = 7742;
     cfg["pqTxBlock"] = 1;
     cfg.at("hotstuff").as_object()["gasLimit"] = 150'000;
+    cfg.at("hotstuff").as_object()["leaderTenure"] = 1000;
     chain["gasLimit"] = "0x249f0";
     chain.at("alloc").as_object()["0x2222222222222222222222222222222222222222"] = {{"balance", "0x1"}};
     chain.at("alloc").as_object()[falcon_sender] = {{"balance", "0xde0b6b3a7640000"}};
@@ -110,5 +111,46 @@
         CHECK(reserve(voter, next));
         CHECK(decide(next));
         CHECK(build(none) == ProfileVoter(seats[0], chain).build_empty_block(at, high, now(), sign));
+    }
+    auto grow = [&] {
+        const auto body = voter.build_empty_block(at, high, now(), sign).value();
+        high = cert(VotePhase::commit, block_header(body)->hash);
+        const auto next = voter.enter_commit(at, high, body);
+        return next == ++at;
+    };
+    auto receipts = [&](uint64_t height) { return seats[0].directory / ("receipts-" + std::to_string(height)); };
+    auto until = [](auto done) {
+        for (int wait = 0; wait < 1000 && !done(); ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return done();
+    };
+    {
+        // Saving receipts fails, and then the log of it throws. The voter and later receipts go on.
+        struct Broken : std::streambuf {
+            std::streambuf* before = std::cerr.rdbuf(this);
+            std::atomic<bool> ready{}, used{};
+            ~Broken() {
+                ready = true;
+                std::cerr.exceptions(std::ios::goodbit);
+                std::cerr.rdbuf(before); // Clears the state too.
+            }
+            int overflow(int c) override { return before->sputc(char(c)); }
+            std::streamsize xsputn(const char* text, std::streamsize size) override {
+                if (used || std::string_view(text, size).find("Cannot save the receipts") == std::string_view::npos) return before->sputn(text, size);
+                while (!ready) std::this_thread::sleep_for(std::chrono::milliseconds(1)); // The voter logs too.
+                used = true;
+                throw std::bad_alloc();
+            }
+        };
+        const auto height = seats[0].height().value();
+        CHECK(fs::create_directory(receipts(height + 1)));
+        {
+            Broken log;
+            std::cerr.exceptions(std::ios::badbit);
+            CHECK(grow());
+            log.ready = true;
+            CHECK(until([&] { return log.used.load(); }));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(grow() && until([&] { return fs::is_regular_file(receipts(height + 2)); }));
     }
 }
