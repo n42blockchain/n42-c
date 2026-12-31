@@ -403,9 +403,10 @@ int main(int, char** argv) {
             voter->vote_unexecuted(2);
             return voter;
         };
+        // Without a body the voter asks for it, or takes the one that it got for the proposal.
         auto deliver = [&](Data message, const Data& body, bool reused = false) {
             return Step{[&, message, body](Seat& voter) {
-                const auto result = voter->handle_consensus(message, body, view, now + 8, sign);
+                const auto result = voter->handle_consensus(message, body, view, now + 8, sign, [&](const Hash& id) { return id == hash ? block : rival; });
                 return result ? std::to_string(result->view) + ' ' + hex(result->vote) : "refused";
             }, reused};
         };
@@ -429,6 +430,10 @@ int main(int, char** argv) {
         const auto first = propose(block);
         const std::vector<std::vector<Step>> cases{
             {first, prepared(true, block), decide(true, block)},
+            {deliver(bare(1, hash, proof, view, proposal(block, view)), {}),
+             deliver(bare(1, block_header(rival)->hash, proof, view, proposal(rival, view)), {}), prepared(false, {}), decide(false, {})},
+            {deliver(bare(1, hash, proof, view, proposal(block, view)), {}), prepared(true, {}), decide(true, {})},
+            {deliver(bare(1, hash, proof, view, proposal(block, view)), {}), restart, prepared(false, {}), decide(false, {})},
             {first, prepared(false, forged), prepared(false, block), decide(false, forged), decide(false, block)},
             {first, prepared(true, block), decide(false, forged), decide(false, block)},
             {first, propose(rival), prepared(false, block), decide(false, block)},
@@ -451,6 +456,26 @@ int main(int, char** argv) {
             }
             return all;
         };
+        // A leader proposes the block again in a later view, with its own copy of it and then with that of the caller.
+        {
+            const RoundOne seat{root / "again", chain, zero.hash, own};
+            fs::copy(trusting_seat.directory, seat.directory);
+            ProfileVoter leader(seat, genesis);
+            leader.share_executions(2);
+            int ends[2];
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+            PeerSocket link(ends[0], zero.hash), member(ends[1], zero.hash);
+            NoiseIdentity caller, receiver;
+            auto joined = std::async(std::launch::async, [&] { return link.noise(caller.public_key(), receiver, true) && link.subscribe(1); });
+            CHECK(member.noise(receiver.public_key(), caller) && member.subscribe(1) && joined.get());
+            for (uint64_t at : {view, view + 1}) {
+                auto copy = std::make_unique<Data>(block);
+                CHECK(leader.propose_peers(std::array{std::ref(link)}, *copy, at, proof, now + 8, sign));
+                copy.reset();
+                CHECK(leader.reserve_commit(at, certificate(VotePhase::prepare, hash, at), block));
+            }
+            for (int end : ends) close(end);
+        }
         for (size_t n = 0; n < cases.size(); ++n) {
             std::array<std::vector<std::string>, 2> answers;
             std::array<std::vector<std::map<std::string, std::string>>, 2> disks;

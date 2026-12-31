@@ -98,7 +98,7 @@ struct Record {
 
     bool matches_unpublished(const Certificate& cert, Bytes raw) const {
         return lock && lock->view == cert.view && lock->block == cert.block &&
-            tip != cert.block && std::ranges::equal(block, raw);
+            tip != cert.block && same_bytes(block, raw);
     }
 
     void set_lock(Certificate cert, Bytes qc, std::shared_ptr<const Data> body, VotePhase domain) {
@@ -142,7 +142,7 @@ auto body_path(const std::filesystem::path& directory, const Hash& hash, bool pi
 }
 
 // The block must be durable before anything names it.
-std::optional<Hash> save_body(const RoundOne& voter, Bytes block) {
+std::optional<Hash> save_body(const RoundOne& voter, Bytes block, std::shared_ptr<const Data> owner = {}) {
     auto& synced = voter.bodies->synced;
     auto lookup = [&]() -> std::optional<Hash> {
         std::lock_guard guard(voter.bodies->mutex);
@@ -164,10 +164,10 @@ std::optional<Hash> save_body(const RoundOne& voter, Bytes block) {
     if (!persist(body_path(voter.directory, hash, pieces), block, start ? &timing : nullptr)) return {};
     if (start) node_log() << "RoundTiming save_body bytes=" << block.size() << " hash_us=" << (hashed - start) / 1000
                           << " write_us=" << timing.write_ns / 1000 << " fsync_us=" << timing.fsync_ns / 1000 << '\n';
-    auto copy = std::make_shared<const Data>(block.begin(), block.end());
+    if (!owner) owner = std::make_shared<const Data>(block.begin(), block.end());
     std::lock_guard guard(voter.bodies->mutex);
     if (synced.size() == 4) synced.erase(synced.begin());
-    synced.emplace_back(hash, std::move(copy));
+    synced.emplace_back(hash, std::move(owner));
     return hash;
 }
 
@@ -192,7 +192,7 @@ std::shared_ptr<const Data> kept_body(const RoundOne& voter, Bytes block) {
     if (voter.bodies) {
         std::lock_guard guard(voter.bodies->mutex);
         for (const auto& [hash, bytes] : voter.bodies->synced)
-            if (std::ranges::equal(*bytes, block)) return bytes;
+            if (same_bytes(*bytes, block)) return bytes;
     }
     return std::make_shared<const Data>(block.begin(), block.end());
 }
@@ -485,8 +485,7 @@ void RoundOne::ReplayCheck::pin_tip(const RoundOne& voter, uint64_t height) {
 }
 
 bool RoundOne::ReplayCheck::matches(uint64_t round, const Hash& requested, Bytes candidate) const {
-    return view == round && requested == hash && body && body->size() == candidate.size() &&
-           (body->data() == candidate.data() || std::ranges::equal(*body, candidate));
+    return view == round && requested == hash && body && same_bytes(*body, candidate);
 }
 
 // Whether the record is still the one that the CommitVote left, with its lock on the checked block.
@@ -497,6 +496,10 @@ static bool still_locked(const RoundOne::ReplayCheck& check, const std::optional
 
 bool RoundOne::sync_body(Bytes block) const {
     return bodies && !block.empty() && block.size() <= max_block && save_body(*this, block).has_value();
+}
+
+bool RoundOne::sync_body(std::shared_ptr<const Data> block) const {
+    return bodies && block && !block->empty() && block->size() <= max_block && save_body(*this, *block, block).has_value();
 }
 
 std::optional<Header> block_header(Bytes raw) {
@@ -831,7 +834,7 @@ std::optional<uint64_t> RoundOne::enter_commit(uint64_t current, Bytes commit, B
 
     // Retry a published decision or finish a matching PrepareQC without losing it.
     if (record->lock && record->lock->view == cert->view) {
-        if (record->lock->block != cert->block || !std::ranges::equal(record->block, block)) return {};
+        if (record->lock->block != cert->block || !same_bytes(record->block, block)) return {};
     } else if (!raise_lock(*this, *record, *cert, commit, block, VotePhase::commit)) return {};
     record->marks.floor = target - 1;
     if (!publish(*this, *record, *h, commit, keys)) return {};

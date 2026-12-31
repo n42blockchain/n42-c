@@ -63,7 +63,9 @@ private:
     mutable std::shared_ptr<Saving> saving; // Of the confirmed state.
     // A relay of the same proposal or its PrepareQC may not serve the body.
     mutable codec::Hash proposal_hash{};
-    mutable codec::Data proposal_body;
+    mutable std::shared_ptr<const codec::Data> proposal_body;
+    mutable std::shared_ptr<const codec::Data> arrived; // The block of a proposal while reserve_round works on it, which handles no message.
+    codec::Bytes proposed() const { return proposal_body ? codec::Bytes(*proposal_body) : codec::Bytes{}; }
     mutable codec::Data latest_tc;
     std::optional<uint64_t> adopt_timeout(uint64_t current, codec::Bytes tc,
         const std::function<codec::Data(const codec::Hash&)>& lookup, uint64_t scheduled = 0) const;
