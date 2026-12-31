@@ -24,7 +24,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-For ThreadSanitizer, build with `-DCMAKE_CXX_FLAGS=-fsanitize=thread` and run the tests with `TSAN_OPTIONS="report_thread_leaks=0 die_after_fork=0 suppressions=$PWD/tsan.supp"`. The file leaves out only what the system's OpenSSL library calls itself.
+For ThreadSanitizer, build with `-DCMAKE_CXX_FLAGS=-fsanitize=thread` and set the environment variable `OPENSSL_ROOT_DIR` to the folder of an OpenSSL 3.5.5 built with `./Configure linux-x86_64 shared no-asm -fsanitize=thread` when you run CMake. With the system's OpenSSL library the `eth_peer` test reports a race inside that library now and then. Run the tests with `TSAN_OPTIONS="report_thread_leaks=0 die_after_fork=0"`.
 
 A standalone checkout runs eight local tests. For all 44 tests, add the four sibling checkouts below, enable the VM and rerun CMake.
 
