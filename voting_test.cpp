@@ -2059,6 +2059,17 @@ int main(int argc, char** argv) {
                     // The collector already has Prepared and the body. No peer echoes either.
                     const bool local = view == 1 || view == 2 || view == 14;
                     if (local) CHECK(!commit_local(conflict) && calls == 1);
+                    {
+                        // A false certificate starts neither a fetch nor a replay. A true one waits for its body.
+                        ProfileVoter node(wire, g);
+                        unsigned asked = 0;
+                        auto none = [&](const Hash&) { return ++asked, Data{}; };
+                        auto untrue = prepared;
+                        untrue[53 + 48] ^= 1;
+                        CHECK(!node.handle_consensus(untrue, {}, view, h.time, sign, none) && !asked);
+                        CHECK(!node.handle_consensus(untrue, block, view, h.time, sign) && !node.executions());
+                        CHECK(!node.handle_consensus(prepared, {}, view, h.time, sign, none) && asked == 1);
+                    }
                     auto second = local ? commit_local(block) : exchange(topic, encode_consensus_gossip(prepared));
                     CHECK(second && decode_consensus_gossip(second->vote) == packet(3, h.hash, {}, sign(*commit)));
                     if (local) {
@@ -2195,7 +2206,7 @@ int main(int argc, char** argv) {
             CHECK(!deliver(published, conflict));
             malformed = envelope;
             malformed[83 + 53 + 48] ^= 1;
-            CHECK(!deliver(encode_consensus_gossip(malformed), block));
+            CHECK(lookups == 2 && !deliver(encode_consensus_gossip(malformed), block) && lookups == 2);
             CHECK(ProfileVoter(wire, g).recover().value().block == expected_tip);
             auto final = exchange(decisions, published);
             CHECK(final && final->view == view + 1 && final->vote.empty());

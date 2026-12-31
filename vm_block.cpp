@@ -1724,8 +1724,8 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
     } else {
         if ((kind != 4 && kind != 7) || !input.empty()) return {};
         bool learn = kind == 4 && view != current;
-        auto cert = learn ? verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare)
-                          : decode_qc(qc);
+        // Before the block is looked up and replayed.
+        auto cert = verify_qc(qc, keys, local.chain_id, local.genesis, kind == 4 ? VotePhase::prepare : VotePhase::commit);
         if (!cert || cert->view != view || !std::ranges::equal(hash, cert->block)) return {};
         // Below our lock it changes nothing.
         if (learn && view < current && local.lock_view() > view) return ConsensusResult{current, {}};
@@ -1735,7 +1735,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             block = fetched;
         }
         if (!load_block(requested)) {
-            if (learn || (kind == 7 && verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::commit))) unfetched = view;
+            if (learn || kind == 7) unfetched = view;
             return {};
         }
         if (kind == 7 || learn) {
@@ -1743,7 +1743,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             auto next = learn ? adopt_high(current, *cert, qc, block, VotePhase::prepare, 0, view < current)
                               : enter_commit(current, qc, block);
             if (!next) {
-                if (kind != 7 || !verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::commit)) return {};
+                if (kind != 7) return {};
                 if (auto h = block_header(block)) {
                     if (auto rival = local.rival_of(h->number, *cert); rival != Hash{}) {
                         std::string hashes = " block=0x";
@@ -1763,7 +1763,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
         auto voter = local;
         vote_failure = "prepared block replay failed";
         if (!replay(voter, block)) {
-            gap = missing && verify_qc(qc, keys, local.chain_id, local.genesis, VotePhase::prepare) ? view : 0;
+            gap = missing ? view : 0;
             return {};
         }
         vote_failure = "prepare certificate or commit reservation rejected";
