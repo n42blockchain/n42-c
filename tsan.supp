@@ -1,0 +1,3 @@
+# OpenSSL 3.5 reads its algorithm cache without a lock. The system's library is not built for ThreadSanitizer, which then
+# reports a race inside it. Races in this repository's code are still reported.
+called_from_lib:libcrypto.so.3
