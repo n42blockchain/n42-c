@@ -7,8 +7,12 @@
 namespace n42::cl {
 struct Target {
     codec::Hash id;
-    uint64_t due{}, delay{2};
+    uint64_t born{}, due{born}, delay{2};
 };
+
+inline size_t expire_targets(std::map<uint64_t, Target>& targets, uint64_t round) {
+    return std::erase_if(targets, [&](auto& t) { return round - t.second.born >= 64; });
+}
 
 inline void retry_targets(std::map<uint64_t, Target>& targets, uint64_t round, auto fetch) {
     for (int i = 0; i < 4 && !targets.empty(); ++i) {

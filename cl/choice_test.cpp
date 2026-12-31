@@ -336,6 +336,10 @@ bool choice_regressions(const fs::path& tests) {
             if (round == 0 && calls.size() != 4) return false;
         }
         if (!pending.empty() || calls != std::vector<uint64_t>{0,1,2,3,4,5,0,0}) return false;
+        for (unsigned i = 0; i < 128; ++i) pending[i] = {{}, i / 64};
+        if (expire_targets(pending, 63) || pending.size() != 128 ||
+            expire_targets(pending, 64) != 64 || pending.begin()->first != 64 ||
+            expire_targets(pending, 65) != 64 || !pending.empty()) return false;
         std::cout << "bounded retries passed\n";
     }
     Value envelope;

@@ -407,7 +407,10 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
         auto head = load_little_u64(remote.data() + 76);
         if (head < at || (head == at && !std::ranges::equal(Bytes(remote).subspan(44, 32), id)))
             throw std::runtime_error("peer head behind or conflicting with downloaded chain");
+        if (auto expired = expire_targets(targets, round))
+            std::cout << "expired pending targets=" << expired << '\n';
         if (start <= head && targets.size() < 128) fetch_range(head);
+        if (targets.size() == 128) std::cout << "pending target limit reached (128)\n";
         retry_targets(targets, round++, fetch_data);
         if (!follow || stopping) break;
         std::cout << "downloaded slot=" << at << " pending=" << targets.size() << std::endl;
