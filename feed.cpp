@@ -266,7 +266,8 @@ std::shared_ptr<const codec::Data> Feed::find_frame(codec::Bytes hash) {
 std::shared_ptr<const codec::Data> Feed::next_frame(uint64_t& cursor) {
     std::unique_lock lock(mutex, std::try_to_lock);
     if (!lock) return {};
-    cursor = std::max(cursor, oldest);
+    // From the oldest frame on, a route that is too slow would get a few frames of each batch and none whole.
+    if (cursor < oldest) cursor = oldest + (batches.empty() ? 0 : ready.size() - batches.back());
     if (cursor - oldest >= ready.size()) return {};
     return ready[cursor++ - oldest].second;
 }
@@ -360,7 +361,7 @@ Feed::Batch Feed::take(size_t count, size_t bytes, bool ahead, Batch* retired) {
                           << " count=" << limit - count
                           << " wait_us=" << (round_ns() - start) / 1000 << '\n';
     // Send the batch that starts executing after the previous one, which is proposed now. A slow route still gets the
-    // three batches before it, and skips older frames.
+    // three batches before it. One that is later than that goes on with the newest.
     if (batch_frames && ahead && !taken.empty()) {
         decltype(ready) parts;
         for (const auto& frame : taken) {

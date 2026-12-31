@@ -1019,7 +1019,11 @@ int main(int, char** argv) {
             for (uint64_t late = 0, was = 0; late < 8; was = late) CHECK(next_frame(late) && late == was + 1);
             door->give_back(std::move(recovered));
             recovered = door->take(1000, 1 << 20, true);
-            CHECK(next_frame(stopped) && stopped == cursor + 1);
+            // A route that is later than that goes on with the newest batch, which it can still get whole.
+            for (size_t i : {0, 1}) {
+                auto sent = next_frame(stopped);
+                CHECK(sent && *sent == recovered.parts[i] && stopped == cursor + 7 + i);
+            }
             const SignedView indexed(recovered.senders);
             CHECK(recovered.raw == full && indexed.size() == 1000);
             for (size_t i = 0; i < 1000; ++i) CHECK(indexed[i].tx.nonce == i / payers && indexed[i].sender == account(i % payers));
