@@ -54,6 +54,42 @@
     header.limit = 30'000'000;
     header.fee = 1;
     auto sender = recover_sender(decode_transaction(transfer(to, 0, 21'000, 0, 1), 7742, header.limit).value()).value();
+    {
+        // Each block pays the sender. An index that is behind must not judge its transaction by the balance of an older block.
+        auto paying = g;
+        auto& cfg = paying.at("config").as_object();
+        cfg["chainId"] = 7742;
+        auto& rules = cfg.at("hotstuff").as_object();
+        rules["leaderTenure"] = 1000;
+        rules["devFaucetAddress"] = hex(sender);
+        rules["devBlockReward"] = "80000000000000";
+        paying["extraData"] = hex(config_digest(cfg).value());
+        const auto zero = decode_header(block_zero(paying).value()).value();
+        RoundOne seat{dir / "paid", 7742, zero.hash, unhex(members[0].at("blsKey").as_string())};
+        CHECK(fs::create_directory(seat.directory) && seat.initialize({}));
+        Pool pool(7742, {.gas = zero.limit, .least_tip = 0});
+        ProfileVoter lead(seat, paying, &pool);
+        auto& index = lead.enable_rpc({}, [] {});
+        secret = secrets[0];
+        Data high;
+        bool grown = true;
+        index.lock->lock_query();
+        for (unsigned char at = 1; at <= 10; ++at) {
+            const auto body = lead.build_empty_block(at, high, zero.time + 8 * at, sign).value();
+            const auto id = block_header(body)->hash;
+            high = quorum(vote_message(VotePhase::commit, 7742, zero.hash, at, id), id);
+            high[0] = at;
+            grown = lead.enter_commit(at, high, body) == at + 1u && grown;
+        }
+        // It costs 200,000 gwei at most, more than the first two blocks pay. A peer sends it now.
+        index.pool_lock->lock();
+        const auto added = pool.add(transfer(to, 0, 100'000, 0, 1), [](const Address&) { return SenderState{0, 400'000'000'000'000, false}; }, 0, 11, zero.time + 88);
+        index.pool_lock->unlock();
+        index.lock->unlock();
+        for (int i = 0; i < 5000 && index.newest < 10; ++i) usleep(1000);
+        std::lock_guard caught_up(*index.lock); // Its last step is done as well.
+        CHECK(grown && added == PoolResult::added && index.newest == 10 && pool.size() == 1);
+    }
     std::mt19937 rng(7742);
     for (int i = 0; i <= 512; ++i) {
         auto slots = i ? (i <= 32 ? 4100 + rng() % 32 : rng() % 64) : 4120;

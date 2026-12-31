@@ -206,6 +206,7 @@ struct ProfileVoter::Queries {
     Pool* pool;
     std::function<void()> stop;
     uint64_t height{}; // Of the index, which its worker moves.
+    std::map<Address, SenderState> senders; // Changed for the pool since the index last reached the voter.
     const size_t window;
     // All below is under this mutex, which no query takes. The threads are last, so that they end first.
     std::mutex pending;
@@ -337,18 +338,26 @@ struct ProfileVoter::Queries {
         }
         more.notify_all();
         std::lock_guard guard(lock);
-        Confirmed changed;
         auto with_pool = [&](auto work) {
             if (!pool) return;
             std::lock_guard one(pool_lock);
             work();
         };
-        with_pool([&] { changed.after_execution(after, pool); });
+        with_pool([&] {
+            Confirmed one;
+            one.after_execution(after, pool);
+            for (const auto& [sender, state] : one.senders) senders.insert_or_assign(sender, state);
+        });
         after.commit_to(vm.accounts);
         if (!rpc.add(std::move(*block))) throw std::runtime_error("Cannot index final RPC block");
         ++height;
         // The voter did this at the decision. A query may have added a transaction by the older state since then.
-        with_pool([&] { pool->advance(changed.senders); });
+        // Behind the voter this state is an old one for the pool. The voter counts a decision before it tells the pool.
+        with_pool([&] {
+            if (height != rpc.decided) return;
+            pool->advance(std::vector<std::pair<Address, SenderState>>(senders.begin(), senders.end()));
+            senders.clear();
+        });
     }
 
     // Leaves a decision to the worker and doesn't wait for it.
