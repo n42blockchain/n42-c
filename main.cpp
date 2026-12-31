@@ -16,6 +16,9 @@
 #include <blst.h>
 #include <openssl/crypto.h>
 #include <fcntl.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <sys/stat.h>
 #include "void_views.hpp"
 #include "seal.hpp"
@@ -192,6 +195,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         voter.vote_header(threads ? threads : 1, frames);
         node_log() << "U1-H test only: voting on headers WITHOUT bodies or execution.\n";
     } else if (trust) {
+#ifdef __GLIBC__
+        mallopt(M_ARENA_MAX, 2); // One thread takes in the frames that another gives back. More arenas only keep free memory.
+#endif
         voter.vote_unexecuted(threads, frames);
         node_log() << "This seat votes WITHOUT executing blocks. It trusts the results of the leader.\n";
     } else if (local.bodies) voter.share_executions(threads, frames);
