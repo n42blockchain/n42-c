@@ -685,6 +685,40 @@ int main(int argc, char** argv) {
                 CHECK(range_reply(remote, 7, replacement, proof));
                 uint32_t id = 5;
                 CHECK(restart().catch_up(peer, id, 1));
+                // The proof is right each time, only the answer with the body isn't.
+                enum { right, wrong_chain, damaged_chunk, extra_byte, cut_body, no_end, wrong_reward };
+                for (int fault : {right, wrong_chain, damaged_chunk, extra_byte, cut_body, no_end, wrong_reward}) {
+                    RoundOne reader{dir / ("range-" + std::to_string(fault)), vm.chain_id, genesis, {}};
+                    CHECK(fs::create_directory(reader.directory) && reader.initialize({}));
+                    auto body = replacement;
+                    if (fault == wrong_reward) body.back() ^= 1;
+                    Data bodies{0}, answer{0}, cert(37);
+                    append(bodies, Bytes(genesis).first(4));
+                    const auto at = bodies.size();
+                    chunk(bodies, body);
+                    if (fault == wrong_chain) bodies[1] ^= 1;
+                    // After the length of two bytes and the ten of the stream's name come kind and size, then the checksum.
+                    if (fault == damaged_chunk) bodies[at + 2 + 10 + 4] ^= 1;
+                    if (fault == extra_byte) bodies.push_back(0);
+                    if (fault == cut_body) bodies.pop_back();
+                    cert[0] = 2;
+                    cert[33] = proof.size();
+                    cert[34] = proof.size() >> 8;
+                    append(cert, proof);
+                    chunk(answer, cert);
+                    int ends[2];
+                    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+                    PeerSocket client(ends[0], genesis), server(ends[1]);
+                    CHECK(server.send_all(frame(7, 2, hello)) && server.send_all(frame(7, 0, line("/rpc/bodies_by_range/1/ssz_snappy"))));
+                    CHECK(server.send_all(frame(7, fault == no_end ? 0 : 4, bodies)));
+                    if (fault == no_end) CHECK(server.send_all(frame(7, 8, {}, 1)));
+                    CHECK(server.send_all(frame(9, 2, hello)) && server.send_all(frame(9, 0, line("/rpc/view_cert/1/ssz_snappy"))) &&
+                          server.send_all(frame(9, 4, answer)));
+                    uint32_t next = 5;
+                    CHECK(ProfileVoter(reader, g).catch_up(client, next, 1) == (fault == right));
+                    CHECK(ProfileVoter(reader, g).recover().value().block == (fault == right ? hash : genesis));
+                    for (int end : ends) close(end);
+                }
                 // The highest peer refuses the range. The next one has a certified block.
                 RoundOne joining{dir / "fallback", vm.chain_id, genesis, {}};
                 CHECK(fs::create_directory(joining.directory) && joining.initialize({}));
@@ -2254,36 +2288,6 @@ int main(int argc, char** argv) {
                 if (!internal && view == 1) {
                     CHECK(fs::create_directory(node.directory));
                     CHECK(std::ofstream(config_path) << boost::json::serialize(g));
-                    // Both routes must start before the first unresponsive handshake times out.
-                    int listener = socket(AF_INET, SOCK_STREAM, 0);
-                    sockaddr_in addr{};
-                    addr.sin_family = AF_INET;
-                    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-                    socklen_t size = sizeof addr;
-                    CHECK(!bind(listener, reinterpret_cast<sockaddr*>(&addr), size) && !listen(listener, 2));
-                    CHECK(!getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &size));
-                    auto route = "tcp:" + std::to_string(ntohs(addr.sin_port));
-                    auto stalled = dir / "stalled";
-                    CHECK(fs::create_directory(stalled));
-                    auto child = fork();
-                    CHECK(child >= 0);
-                    if (!child) {
-                        close(listener);
-                        auto pin = "noise:" + hex(genesis);
-                        auto second = "noise:" + hex(h.hash);
-                        execl(argv[2], argv[2], "peer-vote", config_path.c_str(), stalled.c_str(),
-                              hex(node.voter_key).c_str(), "forever", route.c_str(), pin.c_str(),
-                              route.c_str(), second.c_str(), "--new", nullptr);
-                        _exit(127);
-                    }
-                    pollfd waiting{listener, POLLIN, 0};
-                    int first = poll(&waiting, 1, 2000) == 1 ? accept(listener, nullptr, nullptr) : -1;
-                    bool parallel = first >= 0 && poll(&waiting, 1, 2000) == 1;
-                    kill(child, SIGTERM);
-                    CHECK(waitpid(child, nullptr, 0) == child);
-                    close(first);
-                    close(listener);
-                    CHECK(parallel);
                 }
                 auto key_path = dir / "test.bls";
                 if (internal && view == 1) {
@@ -2303,6 +2307,38 @@ int main(int argc, char** argv) {
                     CHECK(waitpid(child, &code, 0) == child && WIFEXITED(code) && WEXITSTATUS(code) == 1);
                     CHECK(!fs::exists(node.directory / "round1"));
                     fs::permissions(key_path, fs::perms::owner_read | fs::perms::owner_write);
+                    {
+                        // Both routes must start before the first unresponsive handshake times out.
+                        int listener = socket(AF_INET, SOCK_STREAM, 0);
+                        sockaddr_in addr{};
+                        addr.sin_family = AF_INET;
+                        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                        socklen_t size = sizeof addr;
+                        CHECK(!bind(listener, reinterpret_cast<sockaddr*>(&addr), size) && !listen(listener, 2));
+                        CHECK(!getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &size));
+                        auto route = "tcp:" + std::to_string(ntohs(addr.sin_port));
+                        auto stalled = dir / "stalled";
+                        CHECK(fs::create_directory(stalled));
+                        auto child = fork();
+                        CHECK(child >= 0);
+                        if (!child) {
+                            close(listener);
+                            auto pin = "noise:" + hex(genesis);
+                            auto second = "noise:" + hex(h.hash);
+                            execl(argv[2], argv[2], "run", config_path.c_str(), stalled.c_str(),
+                                  key_path.c_str(), "forever", route.c_str(), pin.c_str(),
+                                  route.c_str(), second.c_str(), "--new", nullptr);
+                            _exit(127);
+                        }
+                        pollfd waiting{listener, POLLIN, 0};
+                        int first = poll(&waiting, 1, 2000) == 1 ? accept(listener, nullptr, nullptr) : -1;
+                        bool parallel = first >= 0 && poll(&waiting, 1, 2000) == 1;
+                        kill(child, SIGTERM);
+                        CHECK(waitpid(child, nullptr, 0) == child);
+                        close(first);
+                        close(listener);
+                        CHECK(parallel);
+                    }
                 }
                 if (internal && view == 2) {
                     // The same key as text. Beside a process that holds the directory nothing starts.
