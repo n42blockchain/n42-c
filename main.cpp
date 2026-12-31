@@ -383,9 +383,9 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
                                 !link->peer.noise(pins, sender, true)) return false;
                             authenticated = true;
                             return negotiate(*link, *committed);
-                        } catch (const std::runtime_error&) { return false; }
+                        } catch (const std::exception&) { return false; }
                     });
-                } catch (const std::system_error& e) { // No thread is left for it.
+                } catch (const std::exception& e) { // Such as no thread left for it.
                     node_log() << "Cannot answer a connection: " << e.what() << '\n';
                     listener.pending.pop_back();
                 }
@@ -424,12 +424,16 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
         for (auto& route : routes) {
             if (route.link || route.address.starts_with("listen:")) continue;
             if (!route.pending.valid()) {
-                if (steady_clock::now() >= route.retry_at)
+                if (steady_clock::now() >= route.retry_at) try {
                     route.pending = std::async(std::launch::async, [&, range = void_views, committed = local.height()] {
                         void_views = range;
                         try { return open_peer(route, committed); }
-                        catch (const std::runtime_error&) { return Link{}; }
+                        catch (const std::exception&) { return Link{}; }
                     });
+                } catch (const std::exception& e) {
+                    node_log() << "Cannot dial a peer: " << e.what() << '\n';
+                    route.retry_at = steady_clock::now() + seconds(3);
+                }
             } else if (route.pending.wait_for(seconds(0)) == std::future_status::ready) {
                 route.link = route.pending.get();
                 if (route.link) added = true;
