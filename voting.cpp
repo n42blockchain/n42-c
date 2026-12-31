@@ -485,7 +485,14 @@ void RoundOne::ReplayCheck::pin_tip(const RoundOne& voter, uint64_t height) {
 }
 
 bool RoundOne::ReplayCheck::matches(uint64_t round, const Hash& requested, Bytes candidate) const {
-    return view == round && requested == hash && body && std::ranges::equal(*body, candidate);
+    return view == round && requested == hash && body && body->size() == candidate.size() &&
+           (body->data() == candidate.data() || std::ranges::equal(*body, candidate));
+}
+
+// Whether the record is still the one that the CommitVote left, with its lock on the checked block.
+static bool still_locked(const RoundOne::ReplayCheck& check, const std::optional<Record>& record) {
+    return !check.prepare.empty() && check.current() && record && record->lock && record->phase == VotePhase::prepare &&
+           record->lock_qc == check.prepare && check.matches(record->lock->view, record->lock->block, record->block);
 }
 
 bool RoundOne::sync_body(Bytes block) const {
@@ -785,7 +792,7 @@ std::optional<TimeoutVote> RoundOne::reserve_timeout(uint64_t current, std::span
 }
 
 std::optional<uint64_t> RoundOne::enter_commit(uint64_t current, Bytes commit, Bytes block,
-    std::span<const Data> keys) const {
+    std::span<const Data> keys, ReplayCheck* check) const {
     if (!current || current == UINT64_MAX || !import_block || block.empty() || block.size() > max_block ||
         std::ranges::find(keys, voter_key) == keys.end()) return {};
     auto cert = verify_qc(commit, keys, chain_id, genesis, VotePhase::commit);
@@ -794,6 +801,10 @@ std::optional<uint64_t> RoundOne::enter_commit(uint64_t current, Bytes commit, B
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};
     auto record = load(*this);
+    if (check && (!still_locked(*check, record) || !check->matches(cert->view, cert->block, block))) {
+        check->prepare.clear(); // The caller must replay.
+        return {};
+    }
     if (!record || (record->lock &&
         !verify_qc(record->lock_qc, keys, chain_id, genesis, record->phase))) return {};
     auto target = std::max(current, cert->view + 1);
@@ -867,8 +878,7 @@ bool RoundOne::decide(Bytes commit_qc, std::span<const Data> keys, ReplayCheck* 
     DirectoryLock guard(directory);
     if (!guard.acquire()) return false;
     auto record = load(*this);
-    if (check && (!check->current() || !record || !record->lock || record->phase != VotePhase::prepare ||
-        record->lock_qc != check->prepare || !check->matches(record->lock->view, record->lock->block, record->block))) {
+    if (check && !still_locked(*check, record)) {
         check->prepare.clear(); // The caller must replay the current lock.
         return false;
     }

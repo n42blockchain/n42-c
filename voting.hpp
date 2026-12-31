@@ -55,7 +55,7 @@ struct RoundOne {
     std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare_qc,
         codec::Bytes block, std::span<const codec::Data> keys) const;
     std::optional<uint64_t> enter_commit(uint64_t current, codec::Bytes commit, codec::Bytes block,
-        std::span<const codec::Data> keys) const;
+        std::span<const codec::Data> keys, ReplayCheck* check = nullptr) const;
     std::optional<uint64_t> enter_prepare(uint64_t current, codec::Bytes prepare_qc, codec::Bytes block,
         std::span<const codec::Data> keys) const;
     std::optional<uint64_t> enter_timeout(uint64_t current, codec::Bytes tc,
