@@ -4,6 +4,7 @@
 namespace n42::cl {
 // Both presets assign one column per custody group.
 constexpr size_t custody_group_count = 128;
+constexpr uint64_t mainnet_gloas_epoch = 505600;
 std::set<size_t> custody_groups(Hash little_endian_node_id, size_t count);
 
 bool matches_envelope(const Schema&, const Hash& id, const Value& block, const Value& envelope);
@@ -100,6 +101,7 @@ using MessageId = std::array<unsigned char, 20>;
 MessageId gossip_id(std::string_view topic, Bytes data, bool valid_snappy);
 struct Gossip {
     Choice& store;
+    std::array<unsigned char, 4> digest;
     OperationGossip operations;
     std::vector<std::string> topics;
     std::set<MessageId> seen;

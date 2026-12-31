@@ -1,5 +1,4 @@
 #include "transport.hpp"
-#include "choice.hpp"
 #include <boost/endian/conversion.hpp>
 #include <csignal>
 #include <ctime>
@@ -40,7 +39,7 @@ static void put_length(Data& out, size_t n) {
     out.push_back(n);
 }
 
-static Data subscriptions(const std::vector<std::string>& topics) {
+static Data subscriptions(const std::vector<std::string>& topics, bool subscribe) {
     auto field = [](Data& out, unsigned char tag, Bytes value) {
         out.push_back(tag);
         put_length(out, value.size());
@@ -49,11 +48,11 @@ static Data subscriptions(const std::vector<std::string>& topics) {
     Data rpc, control;
     for (auto& name : topics) {
         Bytes topic{reinterpret_cast<const unsigned char*>(name.data()), name.size()};
-        Data sub{8, 1}, join;
+        Data sub{8, subscribe}, join;
         field(sub, 18, topic);
         field(rpc, 10, sub);
         field(join, 10, topic);
-        field(control, 26, join);
+        field(control, subscribe ? 26 : 34, join);
     }
     field(rpc, 26, control);
     Data result;
@@ -144,10 +143,18 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
     constexpr std::string_view ping = "/eth2/beacon_chain/req/ping/1/ssz_snappy";
     constexpr std::string_view metadata = "/eth2/beacon_chain/req/metadata/3/ssz_snappy";
     constexpr std::string_view goodbye = "/eth2/beacon_chain/req/goodbye/1/ssz_snappy";
-    auto local_status = [&] { return store.local_status(std::time(nullptr)); };
     std::array<unsigned char, 4> digest;
-    std::copy_n(local_status().begin(), digest.size(), digest.begin());
+    std::copy_n(store.local_status(std::time(nullptr)).begin(), digest.size(), digest.begin());
     Gossip gossip(store, digest);
+    std::optional<PeerStream> sub;
+    auto send_topics = [&](const auto& topics, bool subscribe) {
+        if (!sub->write(subscriptions(topics, subscribe))) throw std::runtime_error("meshsub update failed");
+    };
+    auto local_status = [&] {
+        auto local = store.local_status(std::time(nullptr));
+        if (sub) refresh_topics(gossip, local, send_topics);
+        return local;
+    };
     auto check = [&](Bytes local, Bytes msg) {
         if (!store.compatible(local, msg)) throw std::runtime_error("incompatible peer status");
     };
@@ -274,9 +281,11 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
     auto remote = exchange_status();
     std::cout << "remote head=" << load_little_u64(remote.data() + 76)
               << " finalized=" << load_little_u64(remote.data() + 36) << '\n';
-    auto sub = stream(next);
+    auto writer = stream(next);
     next += 2;
-    if (!sub.negotiate(mesh) || !sub.write(subscriptions(gossip.topics))) throw std::runtime_error("meshsub negotiation failed");
+    if (!writer.negotiate(mesh)) throw std::runtime_error("meshsub negotiation failed");
+    sub.emplace(std::move(writer));
+    send_topics(gossip.topics, true);
     std::cout << "subscribed topics=" << gossip.topics.size() << '\n';
     auto pong = request(ping, Data(8), 8);
     auto meta = request(metadata, {}, 25);
@@ -420,7 +429,14 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
         if (!follow || stopping) break;
         std::cout << "downloaded slot=" << at << " pending=" << targets.size() << std::endl;
         using namespace std::chrono;
-        auto until = steady_clock::now() + seconds(store.duration);
+        auto now = system_clock::now();
+        auto epoch_seconds = store.slots * store.duration;
+        auto elapsed = std::max<uint64_t>(store.genesis, system_clock::to_time_t(now)) - store.genesis;
+        auto next_epoch = elapsed / epoch_seconds + 1;
+        auto wake = now + seconds(store.duration);
+        if (store.fork_digest(next_epoch) != gossip.digest)
+            wake = std::min(wake, system_clock::from_time_t(store.genesis + next_epoch * epoch_seconds));
+        auto until = steady_clock::now() + (wake - now);
         // Each wait must end before the transport's five-second frame timeout.
         while (!stopping && steady_clock::now() < until)
             wait_peer(peer, next, inbound, std::min(until, steady_clock::now() + seconds(4)));

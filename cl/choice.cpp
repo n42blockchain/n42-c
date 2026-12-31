@@ -44,7 +44,7 @@ std::array<unsigned char, 4> Choice::fork_digest(uint64_t epoch) const {
     Hash mask;
     SHA256(params, sizeof params, mask.data());
     auto version = state[3].children[1].bytes;
-    if (!minimal && epoch >= 505600) version = {7, 0, 0, 0};
+    if (!minimal && epoch >= mainnet_gloas_epoch) version = {7, 0, 0, 0};
     auto digest = pair(Hash{version[0], version[1], version[2], version[3]}, hash(state[1]));
     std::array<unsigned char, 4> result;
     for (size_t i = 0; i < 4; ++i) result[i] = digest[i] ^ mask[i];

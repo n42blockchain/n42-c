@@ -22,14 +22,14 @@ MessageId gossip_id(std::string_view topic, Bytes data, bool valid_snappy) {
 static constexpr std::string_view operation_topics[]{
     "proposer_slashing", "attester_slashing", "voluntary_exit", "bls_to_execution_change"};
 
-Gossip::Gossip(Choice& choice, std::array<unsigned char, 4> digest) : store(choice) {
+Gossip::Gossip(Choice& choice, std::array<unsigned char, 4> digest) : store(choice), digest(digest) {
     std::string prefix = "/eth2/";
     boost::algorithm::hex_lower(digest.begin(), digest.end(), std::back_inserter(prefix));
     auto add = [&](std::string name) { topics.push_back(prefix + "/" + name + "/ssz_snappy"); };
     add("beacon_block");
     add("beacon_aggregate_and_proof");
     for (auto name : operation_topics) add(std::string(name));
-    if (store.gloas) {
+    if (store.gloas || (store.slots != 8 && digest == store.fork_digest(mainnet_gloas_epoch))) {
         add("execution_payload");
         add("payload_attestation_message");
     }
@@ -58,9 +58,11 @@ Verdict Gossip::check(std::string_view topic, Bytes packet, uint64_t now) {
         if (name == "beacon_block") return store.block_gossip(load("SignedBeaconBlock"), now, skew);
         if (name == "beacon_aggregate_and_proof")
             return store.attestation_gossip(load("SignedAggregateAndProof"), now, skew, {});
+        if (!store.gloas && (name == "execution_payload" || name == "payload_attestation_message"))
+            return Verdict::ignore;
         if (name == "execution_payload") return store.envelope_gossip(load("SignedExecutionPayloadEnvelope"));
         if (name == "payload_attestation_message")
-            return store.payload_gossip(load("PayloadAttestationMessage"), now, skew, store.slots == 8 ? 0 : 505600);
+            return store.payload_gossip(load("PayloadAttestationMessage"), now, skew, store.slots == 8 ? 0 : mainnet_gloas_epoch);
         constexpr std::string_view column = "data_column_sidecar_";
         if (name.starts_with(column)) {
             auto subnet = std::stoul(std::string(name.substr(column.size())));

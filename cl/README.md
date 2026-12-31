@@ -126,6 +126,9 @@ the multiaddr and optional node ID to poll Status on the same connection
 once per slot and retry missing data. The follower handles inbound RPCs
 and gossip between polls. Each Status request and reply uses the current
 fork digest and fork-choice head, never the download cursor.
+When the digest changes the follower leaves the old topics and joins the
+new ones on the same meshsub stream. This updates subscriptions only.
+A Fulu checkpoint still needs a Gloas state and schema to process Gloas payloads.
 It logs when all 128 pending slots are occupied.
 After 64 rounds it drops unresolved targets without marking them invalid.
 An inbound frame must finish by the idle read deadline. A large gossip

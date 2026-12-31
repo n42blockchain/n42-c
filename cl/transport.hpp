@@ -1,5 +1,6 @@
 #pragma once
 #include "../peer.hpp"
+#include "choice.hpp"
 #include <algorithm>
 #include <map>
 #include <string_view>
@@ -39,6 +40,14 @@ inline void wait_peer(PeerSocket& peer, uint32_t& next, const auto& inbound, std
         throw std::runtime_error("unexpected idle stream response or disconnect");
 }
 
-struct Choice;
+inline void refresh_topics(Gossip& gossip, codec::Bytes status, auto send) {
+    auto& digest = gossip.digest;
+    if (std::ranges::equal(status.first(4), digest)) return;
+    send(gossip.topics, false);
+    std::copy_n(status.begin(), 4, digest.begin());
+    gossip.topics = Gossip(gossip.store, digest).topics;
+    send(gossip.topics, true);
+}
+
 void dial(std::string_view addr, Choice& store, bool follow);
 }

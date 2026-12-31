@@ -491,6 +491,23 @@ bool choice_regressions(const fs::path& tests) {
         auto before = store.local_status(fork - 1), after = store.local_status(fork);
         if (store.compatible(before, after) || !store.compatible(after, after) ||
             !std::ranges::equal(Bytes(after).first(4), store.fork_digest(505600))) return false;
+        store.samples = custody_groups({}, 8);
+        Gossip gossip(store, store.fork_digest(505599));
+        auto old = gossip.topics;
+        std::vector<std::string> joined, left;
+        auto send = [&](const auto& topics, bool subscribe) {
+            auto& out = subscribe ? joined : left;
+            out.insert(out.end(), topics.begin(), topics.end());
+        };
+        refresh_topics(gossip, before, send);
+        if (!joined.empty() || !left.empty()) return false;
+        refresh_topics(gossip, after, send);
+        refresh_topics(gossip, after, send);
+        if (old.size() != 14 || left != old || joined.size() != 16 || joined != gossip.topics ||
+            joined != Gossip(store, store.fork_digest(505600)).topics ||
+            gossip.check(old.front(), Data{255}, 0) != Verdict::ignore ||
+            gossip.check(joined.front(), Data{255}, 0) != Verdict::reject) return false;
+        std::cout << "fork topic handover passed\n";
         std::cout << "status fork change passed\n";
     }
 
