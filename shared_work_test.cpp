@@ -1247,6 +1247,14 @@ int main(int, char** argv) {
                 worker.deadline = std::chrono::steady_clock::now() + 1s;
                 while (PeerSocket::next_from(one, zero.hash, {})) ++votes;
                 CHECK(votes == 20 && !early && other.get());
+                // A peer that sends half a frame is dropped before the socket's own three seconds are over.
+                CHECK(!worker.disconnected && send(link[0], "\1", 2, 0) == 2);
+                const auto start = std::chrono::steady_clock::now();
+                {
+                    const PeerSocket::ReadAhead ahead(&worker, &answering);
+                    std::this_thread::sleep_for(50ms);
+                }
+                CHECK(worker.disconnected && std::chrono::steady_clock::now() - start < 1500ms);
                 for (int s : link) close(s);
             }
             {

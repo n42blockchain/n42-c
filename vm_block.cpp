@@ -2936,7 +2936,7 @@ bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
 // Each peer brings the next block that nobody has been asked for. Up to the first one that did not come. Their number
 // is bounded by memory: `range_limit`, and one more block for each peer.
 std::vector<Data> ProfileVoter::fetch(std::span<Source> sources, uint32_t& stream, uint64_t height) const {
-    std::vector<Data> blocks(std::min<uint64_t>(sources.back().height - height, 256));
+    std::vector<Data> blocks(std::min<uint64_t>({sources.back().height - height, 256, (UINT32_MAX - stream) / 2}));
     std::atomic_size_t next{}, bytes{};
     std::atomic_bool failed{};
     std::vector<std::future<void>> tasks;

@@ -1364,6 +1364,12 @@ std::optional<PeerSocket::Publication> PeerSocket::next_publication(const Hash& 
     return next_from({&peer, 1}, genesis, accept);
 }
 
+void PeerSocket::read_beside() {
+    read_until = Clock::now() + std::chrono::milliseconds(500);
+    if (!PeerStream(*this).next_frame()) drop("yamux");
+    read_until = Clock::time_point::max();
+}
+
 PeerSocket::ReadAhead::ReadAhead(PeerSocket* peer, std::mutex* answering) {
     if (!peer || peer->disconnected) return;
     if (answering) work = std::unique_lock(*answering);
@@ -1373,7 +1379,7 @@ PeerSocket::ReadAhead::ReadAhead(PeerSocket* peer, std::mutex* answering) {
             while (!stop && !peer->disconnected && peer->incoming.size() <= 1 << 20) {
                 pollfd input{peer->fd, POLLIN, 0};
                 if (peer->offset == peer->pending.size() && poll(&input, 1, 1) <= 0) continue;
-                if (!PeerStream(*peer).next_frame()) peer->drop("yamux");
+                peer->read_beside();
             }
         } catch (const std::exception&) { peer->drop("read-ahead"); }
     });
@@ -1866,7 +1872,7 @@ bool PeerSocket::wait_and_serve(std::span<const std::reference_wrapper<PeerSocke
             if (ready > 0 && (sockets[i].revents & POLLOUT)) {
                 if (!peer->flush_blocks(*slot, true)) peer->drop("body-write");
             } else if ((ready > 0 && sockets[i].revents) || peer->offset != peer->pending.size()) {
-                if (!PeerStream(*peer).next_frame()) peer->drop("yamux");
+                peer->read_beside();
             }
         }
     }

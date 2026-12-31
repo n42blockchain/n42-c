@@ -117,6 +117,8 @@ class PeerSocket {
     std::optional<BodyRead> reading;
     Clock::time_point last_write = Clock::now(), vote_wait{}, paused{}, read_until = Clock::time_point::max();
     bool drain();
+    // One frame, while a vote or other work waits. A peer that sends half a frame is dropped, and holds nothing up.
+    void read_beside();
     std::string rule = "protocol";
     bool send_gossip(codec::Bytes rpc);
     struct Inbound {
