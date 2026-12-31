@@ -50,6 +50,15 @@
         const auto before = voter.executions();
         CHECK(reserve(voter, body) && reserve(fresh(), body));
         const auto prepare = cert(VotePhase::prepare, block_header(body)->hash);
+        if (!with.empty()) {
+            // Other bytes under the hash of an executed block: one bit of the signature.
+            auto altered = body;
+            const auto end = std::ranges::search(altered, with[0]).end();
+            CHECK(end != altered.end());
+            end[-1] ^= 1;
+            CHECK(block_header(altered)->hash == block_header(body)->hash && !voter.reserve_commit(at, prepare, altered) &&
+                  !voter.enter_commit(at, cert(VotePhase::commit, block_header(body)->hash), altered));
+        }
         CHECK(voter.reserve_commit(at, prepare, body) && fresh().reserve_commit(at, prepare, body));
         CHECK(decide(body));
         CHECK(at <= 3 || voter.executions() == before + 1);

@@ -119,7 +119,8 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
                                                 std::span<const int> ranges, uint64_t count, PeerSocket* yamux, uint64_t available,
                                                 std::vector<Data>* headers = nullptr, std::span<const Data> local = {},
                                                 uint64_t anchor = 0, const Hash* saved = nullptr, const Header* trusted_zero = nullptr,
-                                                const OlderAncestor& older = {}) try {
+                                                const OlderAncestor& older = {},
+                                                const std::function<bool(const Hash&)>& executed = {}) try {
     if (unexpected_height) unexpected_height->reset();
     if (failed_row) *failed_row = 0;
     if (expected_head.size() != 32) return {};
@@ -197,6 +198,8 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
         return true;
     };
     auto check_tx = [&](Bytes bytes) {
+        // The body must still match the transaction root in the header.
+        if (executed && executed(chain.back().hash)) return true;
         auto tx = decode_transaction(bytes, chain_id, chain.back().limit, false, nullptr,
                                      {.newest = chain.back().number >= falcon ? 5 : 4});
         auto sender = tx ? recover_sender(*tx) : std::nullopt;
@@ -326,9 +329,10 @@ static std::optional<RecordingStats> verify_blocks(const boost::json::object& ge
 }
 
 bool verify_local_chain(const boost::json::object& genesis, const Header& zero, std::span<const Data> blocks,
-                        const Hash& head, const BlockVisitor& visit, const Hash* saved, const OlderAncestor& older) {
+                        const Hash& head, const BlockVisitor& visit, const Hash* saved, const OlderAncestor& older,
+                        const std::function<bool(const Hash&)>& executed) {
     return visit && verify_blocks(genesis, nullptr, head, visit, 0, nullptr, nullptr, nullptr,
-                                  {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved, &zero, older).has_value();
+                                  {}, blocks.size(), nullptr, 0, nullptr, blocks, 0, saved, &zero, older, executed).has_value();
 }
 
 std::optional<RecordingStats> verify_recording(const boost::json::object& genesis, std::istream& input,

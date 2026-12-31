@@ -162,6 +162,7 @@ struct ProfileVoter::Confirmed {
         StateTree state;
         BlockResult result;
     };
+    // On this state: clear or rebuild it wherever `accounts` or `tree` change, as `remember` does.
     std::vector<std::shared_ptr<const Executed>> executed{};
     Hash block{}; // The one that follows this state, if known.
 
@@ -529,7 +530,8 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
             }
             return false;
         }, anchor ? &*anchor : nullptr,
-            [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); })) return {};
+            [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); },
+            [&](const Hash& id) { return cached && cached->find(id); })) return {};
     if (build) build->vm.emplace(std::move(vm));
     // Under the write lock accept only the revalidated lock or the exact new body.
     if (saved && saved < blocks.size()) prior = std::move(blocks[saved - 1]);
