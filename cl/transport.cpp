@@ -329,15 +329,16 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
             auto bytes = chunk(blocks);
             if (bytes.empty()) break;
             if (++received > count) throw std::runtime_error("extra block");
-            auto signed_block = decode(store.types.at("SignedBeaconBlock"), bytes);
+            const auto& types = store.response_types(context);
+            auto signed_block = decode(types.at("SignedBeaconBlock"), bytes);
             const auto& block = signed_block.children[0];
             auto slot = get(block.children[0]);
             if (slot < start || slot - start >= count || context != store.fork_digest(slot / store.slots) ||
                 (head > store.slot() && (slot <= at || !std::ranges::equal(block.children[2].bytes, id))))
                 throw std::runtime_error("inconsistent block range");
             at = slot;
-            id = root(store.types.at("BeaconBlock"), block);
-            if (store.gloas || !block.children[4].children[11].children.empty()) targets[at] = {id, round};
+            id = root(types.at("BeaconBlock"), block);
+            if (types.at("BeaconState").progressive || !block.children[4].children[11].children.empty()) targets[at] = {id, round};
         }
         if (!received && follow) return;
         if (!received || (start == store.slot() && id != store.anchor) ||
@@ -357,22 +358,26 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
             return result;
         };
         auto by_root = fetch("/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy", id);
-        if (follow && by_root.empty()) return false;
-        auto signed_block = decode(store.types.at("SignedBeaconBlock"), by_root);
-        if (root(store.types.at("BeaconBlock"), signed_block.children[0]) != id)
+        if (by_root.empty()) {
+            if (follow) return false;
+            throw std::runtime_error("missing block by root");
+        }
+        const auto& types = store.response_types(context);
+        auto signed_block = decode(types.at("SignedBeaconBlock"), by_root);
+        if (root(types.at("BeaconBlock"), signed_block.children[0]) != id)
             throw std::runtime_error("wrong block root");
         const auto& block = signed_block.children[0].children;
         const auto& body = block[4].children;
         Data range(16);
         store_little_u64(range.data(), at);
         store_little_u64(range.data() + 8, 1);
-        auto bid = store.gloas ? &body[10].children[0] : nullptr;
+        auto bid = types.at("BeaconState").progressive ? &body[10].children[0] : nullptr;
         unsigned envelopes = 0;
         if (bid) {
             auto check_envelope = [&](const Data& bytes) {
                 if (bytes.empty()) return;
-                auto envelope = decode(store.types.at("SignedExecutionPayloadEnvelope"), bytes);
-                if (!matches_envelope(store.types, id, signed_block.children[0], envelope))
+                auto envelope = decode(types.at("SignedExecutionPayloadEnvelope"), bytes);
+                if (!matches_envelope(types, id, signed_block.children[0], envelope))
                     throw std::runtime_error("unrelated payload envelope");
                 ++envelopes;
             };
@@ -401,13 +406,13 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
             while (!rpc.finished()) {
                 auto bytes = chunk(rpc);
                 if (bytes.empty()) break;
-                auto column = decode(store.types.at("DataColumnSidecar"), bytes);
+                auto column = decode(types.at("DataColumnSidecar"), bytes);
                 if (context != store.fork_digest(at / store.slots) || !missing.erase(get(column.children[0])))
                     throw std::runtime_error("unexpected column");
                 columns.push_back(std::move(column));
             }
         }
-        auto verdict = verify_columns(store.types, id, columns, bid, store.samples);
+        auto verdict = verify_columns(types, id, columns, bid, store.samples);
         if (verdict == Verdict::reject) throw std::runtime_error("invalid column response");
         std::cout << "slot=" << at << " samples=" << columns.size()
                   << (verdict == Verdict::ignore ? " pending" : " verified") << '\n';

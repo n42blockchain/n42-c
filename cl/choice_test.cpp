@@ -507,6 +507,19 @@ bool choice_regressions(const fs::path& tests) {
             joined != Gossip(store, store.fork_digest(505600)).topics ||
             gossip.check(old.front(), Data{255}, 0) != Verdict::ignore ||
             gossip.check(joined.front(), Data{255}, 0) != Verdict::reject) return false;
+        // Replay consecutive responses around the vector's fork at slot 64.
+        auto transition = tests / "mainnet/gloas/transition/core/pyspec_tests/normal_transition";
+        Hash parent{};
+        for (int i : {62, 63, 64}) {
+            const auto& wire = store.response_types(store.fork_digest(i < 63 ? 505599 : 505600));
+            auto bytes = unpack(transition / ("blocks_" + std::to_string(i) + ".ssz_snappy"));
+            auto packet = decode(wire.at("SignedBeaconBlock"), bytes);
+            const auto& block = packet.children[0];
+            if (get(block.children[0]) != i + 1 ||
+                (i > 62 && !std::ranges::equal(block.children[2].bytes, parent))) return false;
+            parent = root(wire.at("BeaconBlock"), block);
+        }
+        std::cout << "cross-fork block responses passed\n";
         std::cout << "fork topic handover passed\n";
         std::cout << "status fork change passed\n";
     }

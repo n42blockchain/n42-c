@@ -76,6 +76,7 @@ struct Choice {
     Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings);
     uint64_t slot() const { return (time - genesis) / duration; }
     std::array<unsigned char, 4> fork_digest(uint64_t epoch) const;
+    const Schema& response_types(std::array<unsigned char, 4> digest) const;
     Data local_status(uint64_t now);
     bool compatible(Bytes local, Bytes remote) const;
     void tick(uint64_t seconds);

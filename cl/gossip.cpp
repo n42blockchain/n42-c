@@ -29,7 +29,7 @@ Gossip::Gossip(Choice& choice, std::array<unsigned char, 4> digest) : store(choi
     add("beacon_block");
     add("beacon_aggregate_and_proof");
     for (auto name : operation_topics) add(std::string(name));
-    if (store.gloas || (store.slots != 8 && digest == store.fork_digest(mainnet_gloas_epoch))) {
+    if (store.response_types(digest).at("BeaconState").progressive) {
         add("execution_payload");
         add("payload_attestation_message");
     }

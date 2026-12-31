@@ -103,7 +103,7 @@ state root and block root and initializes fork choice. Append a static
 yamux. The peer ID must embed an Ed25519 or secp256k1 key. The follower checks
 Identify against the authenticated key, exchanges Status v2, checks the fork
 digest and known finalized roots, requests Ping and Metadata v3, then fetches
-up to 128 slots in the checkpoint fork. It checks fork context, slot order and
+up to 128 slots per range. It checks fork context, slot order and
 parent roots and checks the last block by root. It requests Gloas payload
 envelopes and checks their linkage. For each block with blobs it requests
 eight sampling columns by range and retries missing indices by root. Append
@@ -127,8 +127,10 @@ once per slot and retry missing data. The follower handles inbound RPCs
 and gossip between polls. Each Status request and reply uses the current
 fork digest and fork-choice head, never the download cursor.
 When the digest changes the follower leaves the old topics and joins the
-new ones on the same meshsub stream. This updates subscriptions only.
-A Fulu checkpoint still needs a Gloas state and schema to process Gloas payloads.
+new ones on the same meshsub stream. With a mainnet Fulu checkpoint,
+the follower uses the response fork digest to decode blocks, columns and
+envelopes across the Gloas boundary. It does not upgrade the checkpoint
+state or enable stateful Gloas payload validation.
 It logs when all 128 pending slots are occupied.
 After 64 rounds it drops unresolved targets without marking them invalid.
 An inbound frame must finish by the idle read deadline. A large gossip

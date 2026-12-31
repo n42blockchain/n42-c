@@ -51,6 +51,12 @@ std::array<unsigned char, 4> Choice::fork_digest(uint64_t epoch) const {
     return result;
 }
 
+const Schema& Choice::response_types(std::array<unsigned char, 4> digest) const {
+    if (gloas || slots == 8 || digest != fork_digest(mainnet_gloas_epoch)) return types;
+    static const auto mainnet_gloas = schema(false, true);
+    return mainnet_gloas;
+}
+
 Data Choice::local_status(uint64_t now) {
     using boost::endian::store_little_u64;
     const auto& state = blocks.at(anchor).state.children;
