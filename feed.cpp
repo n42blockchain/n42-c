@@ -38,6 +38,7 @@ bool FrameInbox::accept(size_t source, codec::Bytes part) {
     }
     if (!rest.empty()) return false;
     const auto hash = codec::keccak(part);
+    std::lock_guard guard(accepting);
     auto& [held, frames, order] = routes[source];
     if (frames.contains(hash)) return true;
     // Room for four full blocks: a reader two blocks late and the one sent ahead. A route keeps the order of its leader,

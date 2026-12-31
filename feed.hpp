@@ -19,6 +19,7 @@ class FrameInbox {
         std::deque<codec::Hash> order;
     };
     std::vector<Route> routes;
+    std::mutex accepting; // A catch-up reads several links at once. Everything else happens between such reads.
     size_t leader{}; // The route of the last proposal. It has a room of its own, and all others share a second one.
     bool full(size_t source, size_t more) const;
 public:

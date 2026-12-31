@@ -2687,8 +2687,10 @@ std::optional<uint64_t> ProfileVoter::recover_view(std::span<const std::referenc
 }
 
 void ProfileVoter::serve(PeerSocket& peer) const {
-    peer.committed_height = [this] { return local.height(); };
+    // Several links are read at once in a catch-up. The lock of the directory does not wait.
+    peer.committed_height = [this] { std::lock_guard guard(*answering); return local.height(); };
     peer.view_proof = [this](uint64_t view) -> ViewProof {
+        std::lock_guard guard(*answering);
         auto qc = local.highest_qc();
         auto rank = qc.empty() ? 0 : proof_view(qc) + 1;
         if (!latest_tc.empty() && after_timeout(tenure, epoch_length, proof_view(latest_tc)) > std::max(rank, view))
@@ -2700,6 +2702,7 @@ void ProfileVoter::serve(PeerSocket& peer) const {
     };
     peer.header_vote = header_vote;
     if (local.chain_id == 1220) peer.lookup_header = [this](uint64_t number, const Hash* hash) {
+        std::lock_guard guard(*answering);
         auto header = [](Bytes raw) {
             auto fields = take(raw, true);
             auto item = fields ? take(*fields, true) : std::nullopt;
@@ -2710,6 +2713,7 @@ void ProfileVoter::serve(PeerSocket& peer) const {
     };
     peer.decided = [this](uint64_t number) { return local.decision_block(number); };
     peer.lookup = [this](uint64_t number, const Hash* hash) {
+        std::lock_guard guard(*answering);
         return local.recent(number, hash, proposal_body);
     };
 }
@@ -2872,6 +2876,27 @@ bool ProfileVoter::decide(Bytes commit, RoundCheck* check) const {
 
 bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
     std::ranges::sort(sources, std::greater{}, &Source::height);
+    // A seat that executes nothing waits for the bodies most of the time. Ask up to four peers that are equally far.
+    if (unexecuted) {
+        std::vector<Source> able(sources.begin(), sources.end());
+        bool moved = false;
+        for (auto before = local.height(); before;) {
+            size_t n = 0;
+            while (n < able.size() && n < 4 && able[n].height + 8 >= able[0].height) ++n;
+            if (n < 2 || able[n - 1].height < *before + 2) break;
+            auto blocks = fetch(std::span(able).first(n), stream, *before);
+            // Ask others for what a peer did not bring.
+            if (std::erase_if(able, [](const Source& source) { return !source.height; }) && blocks.size() < 2) continue;
+            if (blocks.size() < 2) break;
+            catch_up(*sources[0].peer, stream, sources[0].height, nullptr, &blocks);
+            const auto after = local.height();
+            if (after <= before) break; // One of them sent a wrong block. Ask them one by one below.
+            before = after;
+            moved = true;
+        }
+        // The peers have moved on as well and prove a newer block now. Their heights are asked before the rest.
+        if (moved) return true;
+    }
     for (auto [peer, height] : sources) {
         bool failed = false;
         if (catch_up(*peer, stream, height, &failed)) return true;
@@ -2882,11 +2907,42 @@ bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
     return false;
 }
 
-bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed) const {
+// Each peer brings the next block that nobody has been asked for. Up to the first one that did not come. Their number
+// is bounded by memory: `range_limit`, and one more block for each peer.
+std::vector<Data> ProfileVoter::fetch(std::span<Source> sources, uint32_t& stream, uint64_t height) const {
+    std::vector<Data> blocks(std::min<uint64_t>(sources.back().height - height, 256));
+    std::atomic_size_t next{}, bytes{};
+    std::atomic_bool failed{};
+    std::vector<std::future<void>> tasks;
+    for (auto& source : sources) tasks.push_back(std::async(std::launch::async, [&, first = stream + 2] {
+        while (!failed && bytes < range_limit) {
+            const auto i = next++;
+            if (i >= blocks.size()) return;
+            PeerStream range(*source.peer, first + 2 * i);
+            Data block;
+            if (range.request_range(height + i + 1, 1, std::chrono::steady_clock::now() + std::chrono::seconds(10)))
+                block = range.read_body(local.genesis);
+            if (block.empty() || !range.finished()) {
+                if (range.was_silent()) range.abandon();
+                failed = true;
+                source.height = 0;
+                return;
+            }
+            bytes += block.size();
+            blocks[i] = std::move(block);
+        }
+    }));
+    for (auto& task : tasks) task.get();
+    stream += 2 * blocks.size();
+    blocks.erase(std::ranges::find_if(blocks, &Data::empty), blocks.end());
+    return blocks;
+}
+
+bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed, std::vector<Data>* fetched) const {
     auto height = local.height();
     if (!height) return false;
     if (*height >= head) return true;
-    auto count = std::min<uint64_t>(head - *height, local.voter_key.empty() ? 64 : 256);
+    auto count = fetched ? fetched->size() : std::min<uint64_t>(head - *height, local.voter_key.empty() ? 64 : 256);
     bool ignored;
     auto& fault = failed ? *failed : ignored; // Of the peer, not of this node.
     PeerStream range(peer, stream += 2);
@@ -2896,7 +2952,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
         return false;
     };
     // One answer has bounds in time and memory. The next question asks for the blocks beyond them.
-    if (!range.request_range(*height + 1, count, std::chrono::steady_clock::now() + std::chrono::seconds(30))) return stopped();
+    if (!fetched && !range.request_range(*height + 1, count, std::chrono::steady_clock::now() + std::chrono::seconds(30))) return stopped();
     std::vector<Data> blocks;
     auto voter = local;
     ReplayVM vm(local.chain_id, forks);
@@ -2909,8 +2965,8 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     bool cut = false;
     for (uint64_t i = 0; i < count; ++i) {
         // The last of two blocks certifies the others.
-        if (bytes > range_limit && i >= 2) range.abandon();
-        auto block = range.was_silent() ? Data{} : range.read_body(local.genesis);
+        if (!fetched && bytes > range_limit && i >= 2) range.abandon();
+        auto block = fetched ? std::move((*fetched)[i]) : range.was_silent() ? Data{} : range.read_body(local.genesis);
         if ((cut = range.was_silent()) && i >= 2) {
             count = i;
             break;
@@ -2920,9 +2976,9 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
         if (!h || h->number != *height + i + 1 || h->view <= tip->view) return stopped();
         blocks.push_back(std::move(block));
     }
-    if (!cut && !range.finished()) return stopped();
+    if (!fetched && !cut && !range.finished()) return stopped();
     // The proof can be for a newer block, or come from another peer.
-    auto proof = count == head - *height ? PeerStream(peer, stream += 2).commit_proof() : Data{};
+    auto proof = !fetched && count == head - *height ? PeerStream(peer, stream += 2).commit_proof() : Data{};
     auto cert = verify_qc(proof, keys, local.chain_id, local.genesis, VotePhase::commit);
     auto last = block_header(blocks.back());
     if (!last || !cert || cert->block != last->hash) {

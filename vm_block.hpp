@@ -233,9 +233,12 @@ public:
     bool decide(codec::Bytes commit, RoundCheck* check = nullptr) const;
     struct Source { PeerSocket* peer; uint64_t height; };
     bool catch_up(std::span<Source> sources, uint32_t& stream) const;
-    bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed = nullptr) const;
+    bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed = nullptr,
+                  std::vector<codec::Data>* fetched = nullptr) const;
     std::optional<Certificate> recover() const;
 private:
+    std::shared_ptr<std::mutex> answering = std::make_shared<std::mutex>();
+    std::vector<codec::Data> fetch(std::span<Source> sources, uint32_t& stream, uint64_t height) const;
     struct RoundResult {
         codec::Data packet;
         uint64_t view;
