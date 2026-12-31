@@ -178,9 +178,25 @@ bool StateSaver::begin(const fs::path& path, uint64_t height, const Accounts& ac
 static std::optional<Accounts> snapshot(std::istream& file) {
     std::string json;
     if (!std::getline(file, json)) return {};
-    auto alloc = parse_genesis_json(json);
-    if (!alloc) return {};
-    return read_accounts(*alloc);
+    if (json.size() < 2 || json.front() != '{' || json.back() != '}') return {};
+    // One account at a time. The whole object would take several times the memory of the accounts.
+    Accounts accounts;
+    for (size_t at = 1, end; at < json.size() - 1; at = end + 1) {
+        bool quoted = false;
+        int depth = 0;
+        for (end = at; end < json.size() - 1 && (quoted || depth || json[end] != ','); ++end) {
+            if (json[end] == '"') quoted = !quoted;
+            else if (!quoted) depth += (json[end] == '{') - (json[end] == '}');
+        }
+        const auto row = parse_genesis_json("{" + json.substr(at, end - at) + "}");
+        auto read = row && row->size() == 1 ? read_accounts(*row) : std::nullopt;
+        if (!read) return {};
+        for (auto& [address, account] : *read) {
+            if (accounts.contains(address)) return {};
+            accounts.insert_or_assign(address, std::move(account));
+        }
+    }
+    return accounts;
 }
 
 std::optional<Checkpoint> read_validator_state(const fs::path& path, uint64_t& height, bool& compact) {

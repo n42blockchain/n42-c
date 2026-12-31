@@ -219,7 +219,7 @@ Bundle read_bundle(const std::filesystem::path& directory, const json::object& g
     // The rows. The leaves of the tree bind all their values.
     const auto& rows = files["state.jsonl"];
     std::string_view lines(reinterpret_cast<const char*>(rows.data()), rows.size());
-    json::object alloc;
+    Accounts accounts;
     std::string last;
     size_t slots = 0, count = 0;
     for (bool first = true; !lines.empty(); first = false) {
@@ -243,28 +243,28 @@ Bundle read_bundle(const std::filesystem::path& directory, const json::object& g
                 ++slots;
             }
         row->erase("address");
-        alloc[address] = std::move(*row);
+        auto read = read_accounts({{address, std::move(*row)}});
+        require(read.has_value(), "a row of state.jsonl isn't valid");
+        require(read->size() == 1, "state.jsonl has an empty account that the manifest doesn't count");
+        accounts.insert_or_assign(read->begin()->first, std::move(read->begin()->second));
         last = std::move(address);
     }
-    auto accounts = read_accounts(alloc);
-    require(accounts.has_value(), "a row of state.jsonl isn't valid");
-    require(accounts->size() == count, "state.jsonl has an empty account that the manifest doesn't count");
-    alloc.clear();
+    files.erase("state.jsonl");
     same_number("accounts", count);
     same_number("storage_slots", slots);
-    const auto live = changes({}, *accounts);
+    const auto live = changes({}, accounts);
     same_number("qmdb_live_leaves", live.size());
     const auto& position = field("qmdb_next_slot");
     require(position.is_int64() || position.is_uint64(), "qmdb_next_slot isn't a number");
     auto tree = read_tree(files["qmdb.bin"], chain, zero.hash, pivot, next.state_root, live, position.to_number<uint64_t>());
-    check_codes(files["codes.bin"], *accounts);
+    check_codes(files["codes.bin"], accounts);
 
     // The root doesn't bind the append position. The next block writes there.
-    auto after = accounts->fork();
+    auto after = accounts.fork();
     auto written = tree.fork();
     require(execute_block(after, written, next, chain, fork_times(config), child.transactions, child.rewards).has_value(), "the next block can't be executed");
     require(written.root() == after_next, "next_state_root is " + text(after_next) + ", found " + text(written.root()));
-    return {pivot.number, std::move(*accounts), std::move(tree), std::move(files["block.rlp"]), std::move(files["next-block.rlp"]),
+    return {pivot.number, std::move(accounts), std::move(tree), std::move(files["block.rlp"]), std::move(files["next-block.rlp"]),
             Data(qc.begin(), qc.end()), std::move(headers)};
 } catch (const std::runtime_error&) {
     throw;
@@ -282,10 +282,14 @@ void import_bundle(const std::filesystem::path& directory, const json::object& g
     const auto root = bundle.tree.root();
     const auto slots = bundle.tree.slots();
     require(save_validator_state(path, bundle.height + 1, bundle.accounts, bundle.tree), "cannot write the state");
+    const auto expected = bundle.height + 1;
+    // The state is read again in the place of this one.
+    bundle.accounts = {};
+    bundle.tree = {};
     uint64_t height{};
     bool compact{};
     const auto saved = read_validator_state(path, height, compact);
-    require(saved && compact && height == bundle.height + 1 && saved->tree.root() == root && saved->tree.slots() == slots, "the state on the disk differs");
+    require(saved && compact && height == expected && saved->tree.root() == root && saved->tree.slots() == slots, "the state on the disk differs");
     std::vector<Data> keys;
     for (const auto& v : genesis.at("config").at("hotstuff").at("validators").as_array()) keys.push_back(unhex(v.at("blsKey").as_string()));
     const RoundOne local{target, genesis.at("config").at("chainId").to_number<uint64_t>(), decode_header(block_zero(genesis).value()).value().hash, {}};
