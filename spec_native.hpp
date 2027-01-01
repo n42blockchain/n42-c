@@ -39,8 +39,9 @@ inline auto root(const Accounts& accounts) {
         out.nonce = a.nonce;
         out.balance = word(a.balance);
         out.code.assign(a.code.begin(), a.code.end());
-        for (auto& [k, v] : a.storage)
+        a.storage.each([&](const auto& k, const auto& v) {
             out.storage[std::bit_cast<evmc::bytes32>(k)] = std::bit_cast<evmc::bytes32>(v);
+        });
     }
     return eth::mpt_hash(result);
 }
@@ -148,6 +149,50 @@ inline void run(const test::StateTransitionTest& t) {
                 throw std::runtime_error("logs");
         }
     }
+}
+
+// State fixtures describe a single transaction, without the block's system calls and rewards.
+inline bool profile1(const test::StateTransitionTest& t, const nlohmann::json& source, std::vector<std::string>& lines) {
+    bool ok = true;
+    for (const auto& c : t.cases) {
+        const auto h = header(c.block);
+        const BlockRules rule{.osaka = c.rev == EVMC_OSAKA, .falcon = true};
+        const auto& post = source.at("post").at(rule.osaka ? "Osaka" : "Amsterdam");
+        for (size_t i = 0; i < c.expectations.size(); ++i) {
+            const auto& e = c.expectations[i];
+            const auto& raw = e.txbytes.value();
+            if (!raw.empty() && raw.front() == 3) continue;
+            auto before = load(t.pre_state);
+            StateTree tree;
+            tree.apply(changes({}, before));
+            auto accounts = before;
+            TransferGas gas;
+            auto r = rule.osaka ? execute_contract(accounts, gas, h, 1, raw, nullptr, nullptr, rule)
+                                : execute(accounts, gas, h, 1, raw, rule);
+            const auto writes = changes(before, accounts);
+            if (r) tree.apply(writes);
+            const auto key = t.name + " " + std::to_string(i);
+            const auto used = r ? r->cumulative_gas : 0;
+            lines.push_back(key + (!r ? " refused " : r->success ? " ok " : " revert ") +
+                            std::to_string(used) + " 0x" + evmc::hex(std::bit_cast<evmc::bytes32>(tree.root())));
+            const auto& expected = post.at(i);
+            std::string diff;
+            if (bool(r) != e.exception.empty()) diff += r ? " accepted" : " rejected";
+            if (!r && !writes.empty()) diff += " changed";
+            if (r && e.exception.empty()) {
+                const auto& receipt = expected.at("receipt");
+                if (r->success != receipt.at("status").get<bool>()) diff += " status";
+                if (used != test::from_json<uint64_t>(receipt.at("cumulativeGasUsed"))) diff += " gas";
+                if (test::logs_hash(logs(*r)) != e.logs_hash) diff += " logs";
+                if (!changes(load(test::from_json<test::TestState>(expected.at("state"))), accounts).empty()) diff += " state";
+            }
+            if (!diff.empty()) {
+                std::cerr << key << diff << '\n';
+                ok = false;
+            }
+        }
+    }
+    return ok;
 }
 
 inline void transaction(const nlohmann::json& t) {
