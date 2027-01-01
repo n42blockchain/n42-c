@@ -58,11 +58,19 @@ int main() {
     const auto challenge = five.receive(packet, 1, 1, 0);
     CHECK(challenge.size() == 1 && challenge.front().size() == 63);
     CHECK(five.receive(packet, 1, 1, 1) == challenge);
+    // A handshake consumes its challenge. Only a new exchange can use the endpoint again.
+    Data handshake(16);
+    append(handshake, unhex("0xbc0aa308ccf790be73a22a54ae3ec9eab87790c4318cabb476b2c02f37c047150934632cfc73dbccb9dc2e32f46744be857b02b86a0520"));
+    handshake.resize(187);
+    CHECK(five.receive(handshake, 1, 1, 1).empty());
+    CHECK(five.receive(handshake, 1, 1, 1).empty());
+    const auto fresh = five.receive(packet, 1, 1, 1);
+    CHECK(fresh.size() == 1 && fresh != challenge);
     for (unsigned ip = 1; ip <= 4; ++ip) {
         for (uint16_t port = 1; port <= 16; ++port) CHECK(five.receive(packet, ip, port, 1).size() == 1);
         CHECK(five.receive(packet, ip, 17, 1).size() == 1);
     }
-    CHECK(five.receive(packet, 1, 1, 1) != challenge);
+    CHECK(five.receive(packet, 1, 1, 1) != fresh);
     const auto next = five.receive(packet, 5, 1, 1);
     CHECK(next.size() == 1 && five.receive(packet, 5, 1, 3) != next);
     std::map<Source, unsigned> sessions;
