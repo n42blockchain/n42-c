@@ -52,6 +52,25 @@ bool fits_fork(const Transaction& tx, const Address& sender, int revision) {
     return std::holds_alternative<vmstate::TransactionProperties>(check);
 }
 
+// The library has one name for both costs of a transaction and one for both limits of its blobs.
+static std::string refusal_of(std::error_code error, const WorldView& view, vmstate::BlockInfo block, vmstate::Transaction tx,
+                              evmc_revision revision, uint64_t blob_gas_left) {
+    if (error == vmstate::make_error_code(vmstate::BLOB_GAS_LIMIT_EXCEEDED) && tx.blob_gas_used() > blob_gas_left)
+        return "TransactionException.TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED";
+    if (error == vmstate::make_error_code(vmstate::INTRINSIC_GAS_TOO_LOW)) {
+        // With gas enough for both it tells what it takes before the floor. Osaka only adds a limit to the costs of Prague.
+        if (revision == EVMC_OSAKA) revision = EVMC_PRAGUE;
+        const bool split = revision >= EVMC_AMSTERDAM;
+        const auto given = split ? std::min<int64_t>(tx.gas_limit, vmstate::MAX_TX_GAS_LIMIT) : tx.gas_limit;
+        tx.gas_limit = split ? vmstate::MAX_TX_GAS_LIMIT : int64_t{1} << 40;
+        tx.max_gas_price = tx.max_priority_gas_price = block.base_fee = 0;
+        const auto check = vmstate::validate_transaction(view, block, tx, revision, INT64_MAX, INT64_MAX, INT64_MAX);
+        if (const auto* props = std::get_if<vmstate::TransactionProperties>(&check); props && tx.gas_limit - props->execution_gas_limit <= given)
+            return "TransactionException.INTRINSIC_GAS_BELOW_FLOOR_GAS_COST";
+    }
+    return error.message();
+}
+
 std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, const Header& h, uint64_t chain, codec::Bytes raw,
                                         std::string* reason, evmc_vm* tracer, const BlockRules& rules) {
     std::string_view refusal;
@@ -75,7 +94,7 @@ std::optional<Receipt> execute_contract(Accounts& accounts, TransferGas& gas, co
                                               h.limit - gas.regular, h.limit - gas.state, rules.blob_limit - gas.blob);
     auto props = std::get_if<vmstate::TransactionProperties>(&check);
     if (!props) {
-        if (reason) *reason = std::get<std::error_code>(check).message();
+        if (reason) *reason = refusal_of(std::get<std::error_code>(check), view, block, input, revision, rules.blob_limit - gas.blob);
         return {};
     }
     evmc::VM vm{tracer ? tracer : create_vm()};

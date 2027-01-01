@@ -262,7 +262,7 @@ struct Executed {
                 it = transactions.erase(it);
                 continue;
             }
-            if (!receipt) throw Refusal(why == "malformed deposit event" ? "deposit event" : why.empty() ? "transaction" : why);
+            if (!receipt) throw Refusal(why == "malformed deposit event" ? "deposit event" : why.empty() ? "transaction encoding" : why);
             took(std::move(*receipt));
             ++it;
         }
@@ -272,7 +272,8 @@ struct Executed {
         apply_diff(staged, credits, empties);
         if (fork.layout < EthFork::Prague) return;
         access.record(credits);
-        if (!run_system_calls(staged, env, chain, &requests_hash, receipts, rules)) throw Refusal("system call");
+        bool missing = false;
+        if (!run_system_calls(staged, env, chain, &requests_hash, receipts, rules, &missing)) throw Refusal(missing ? "no system contract" : "system call");
         list = access.builder.build();
     }
 
@@ -328,7 +329,12 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
             uncles.push_back({std::bit_cast<evmc::address>(ommer->maker), uint32_t(h->number - ommer->number)});
         }
     } else if (!ommers->empty() || h->difficulty) return fail("header encoding");
-    if (!eth_header_follows(before, *h)) return fail(h->used > h->limit ? "gas used" : "header");
+    if (!eth_header_follows(before, *h)) {
+        auto other = *h;
+        other.limit = before.limit;
+        other.used = 0;
+        return fail(h->used > h->limit ? "gas used" : eth_header_follows(before, other) ? "gas limit" : "header");
+    }
     const auto fee = fork.layout < EthFork::London ? Fee(0) : !parent.fee ? Fee(1'000'000'000) : next_fee(parent.fee, parent.used, parent.limit);
     if (fee != h->fee || h->fee > UINT64_MAX) return fail("base fee");
 

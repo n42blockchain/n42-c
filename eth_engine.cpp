@@ -131,8 +131,10 @@ static Data encode_header(const json::object& p, EthFork layout, const Hash& tx_
     return list(fields);
 }
 
-// The form of EIP-7928 alone. Whether it is the list of the block, its hash tells.
-static bool is_access_list(Bytes in) {
+// The form of EIP-7928 alone, with each account once and in order. Whether it is the list of the block, its hash tells.
+static std::string_view access_list_fault(Bytes in) {
+    Bytes last;
+    bool ordered = true;
     auto each = [](Bytes& from, const auto& item) {
         auto items = take(from, true);
         while (items && !items->empty()) if (!item(*items)) return false;
@@ -147,12 +149,16 @@ static bool is_access_list(Bytes in) {
         auto one = take(from, true);
         return one && word(*one) && each(*one, change) && one->empty();
     };
-    return each(in, [&](Bytes& from) {
+    const bool formed = each(in, [&](Bytes& from) {
         auto one = take(from, true);
         const auto address = one ? take(*one) : std::nullopt;
-        return address && address->size() == 20 && each(*one, slot) && each(*one, word) && each(*one, change) && each(*one, change) &&
+        if (!address || address->size() != 20) return false;
+        if (!last.empty() && !std::ranges::lexicographical_compare(last, *address)) ordered = false;
+        last = *address;
+        return each(*one, slot) && each(*one, word) && each(*one, change) && each(*one, change) &&
                each(*one, change) && one->empty();
     }) && in.empty();
+    return !formed ? "access list form" : !ordered ? "access list order" : "";
 }
 
 static json::object status(std::string_view name, const Hash* valid = nullptr, std::string_view error = {}) {
@@ -491,7 +497,8 @@ json::object EthEngine::new_payload(const json::array& params, int version) {
     if (version > 2) for (const auto& item : params[1].get_array()) hashes.push_back(fixed(item));
 
     if (keccak(block) != hash) return status("INVALID", nullptr, "block hash");
-    if (layout >= EthFork::Amsterdam && !is_access_list(bytes(member(p, "blockAccessList")))) return status("INVALID", nullptr, "access list form");
+    if (layout >= EthFork::Amsterdam)
+        if (const auto fault = access_list_fault(bytes(member(p, "blockAccessList"))); !fault.empty()) return status("INVALID", nullptr, fault);
     std::vector<Hash> carried;
     bool readable = true;
     for (const auto& raw : transactions) {

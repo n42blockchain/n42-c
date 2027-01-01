@@ -15,7 +15,7 @@ struct SystemHost : evmone::state::Host {
 };
 
 bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
-                      codec::Hash* requests_hash, std::span<const Receipt> receipts, const BlockRules& rules) {
+                      codec::Hash* requests_hash, std::span<const Receipt> receipts, const BlockRules& rules, bool* missing) {
     using namespace evmone::state;
     evmc::VM vm{evmc_create_evmone()};
     if (!vm || !vm.is_abi_compatible()) return false;
@@ -39,7 +39,10 @@ bool run_system_calls(Accounts& accounts, const Header& h, uint64_t chain,
         auto& state = shared ? *shared : own.emplace(world);
         const auto start = state.checkpoint();
         const auto code = state.get_code(address);
-        if (code.empty()) return !requests_hash;
+        if (code.empty()) {
+            if (missing) *missing = requests_hash;
+            return !requests_hash;
+        }
         SystemHost host{revision, vm, state, block, world, tx};
         host.context.tx_origin = SYSTEM_ADDRESS;
         host.context.block_coinbase = block.coinbase;
