@@ -93,6 +93,9 @@ private:
     std::shared_ptr<Feed> feed;
     struct RoundCheck;
     mutable std::weak_ptr<RoundCheck> round_check;
+    // What a seat of vote_unexecuted has checked for its Vote, until the Decide of that view or the next full replay.
+    // It copies nothing: it holds the shared body of that one block, and of its parent for the lock from before.
+    mutable std::shared_ptr<RoundCheck> vote_check;
     mutable std::optional<RoundOne::ReplayCheck> tip_check;
     size_t feed_limit{}; // Transactions in a block.
     struct Fed;

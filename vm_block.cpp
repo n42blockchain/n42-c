@@ -736,6 +736,7 @@ std::optional<Certificate> ProfileVoter::replay(RoundOne& voter, Bytes candidate
     Confirmed* confirmed, uint64_t* persisted_view, BuildContext* build, Certificate* lock) const {
     const auto start = round_timing() ? round_ns() : 0;
     missing = false;
+    vote_check.reset();
     if (candidate.size() > 64 << 20 || (unexecuted && build)) return {};
     ReplayBlocks blocks;
     ReplayVM vm(local.chain_id, forks);
@@ -2086,6 +2087,7 @@ std::optional<ProfileVoter::ConsensusResult> ProfileVoter::handle_consensus(Byte
             voter.import_block = check->import;
             reserved = voter.process_prepare(current, qc, block, keys, true, check.get());
             if (reserved && check->import && round_timing()) node_log() << "RoundTiming replay reused view=" << view << '\n';
+            if (!reserved) vote_check.reset();
         } else check.reset();
         if (!check || !check->import) {
             vote_failure = "prepared block replay failed";
@@ -2443,6 +2445,7 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
                         pack, offset, tail = 1 + payments.size(), frame_threads = frame_threads, old = std::move(old),
                         threads = executions->threads, rewards, next = Fed::Next{cached->id, std::move(child), one->accounts, one->state}]() mutable {
                     Feed::Batch retired;
+                    const auto begun = round_timing() ? round_ns() : 0;
                     next.batch = door->take(most, (64 << 20) - 16384, true, &retired);
                     if (next.batch.raw.empty()) return std::move(next);
                     auto root = std::async(std::launch::async, [&] {
@@ -2463,9 +2466,13 @@ std::shared_ptr<Data> ProfileVoter::build_block(uint64_t current, Bytes commit_q
                         }
                         return frame_threads ? frame_root(next.batch.raw, frame_threads) : transaction_root(next.batch.raw);
                     });
+                    const auto taken = begun ? round_ns() : 0;
                     next.done = execute_block(next.accounts, next.state, next.header, chain, forks, next.batch.raw, rewards, nullptr, nullptr,
                                               &next.refused, next.batch.senders, &next.after, threads);
+                    const auto executed = begun ? round_ns() : 0;
                     next.root = root.get();
+                    if (begun) node_log() << "RoundTiming ahead height=" << next.header.number << " take_us=" << (taken - begun) / 1000
+                                          << " execute_us=" << (executed - taken) / 1000 << " root_us=" << (round_ns() - executed) / 1000 << '\n';
                     return std::move(next);
                 });
             }
@@ -2630,14 +2637,16 @@ std::optional<Data> ProfileVoter::lead_round(std::span<const std::reference_wrap
     return std::move(result->packet);
 }
 
+static bool reuses_replay(const RoundOne& voter) {
+    const auto* enabled = std::getenv("N42_REUSE_REPLAY");
+    return voter.chain_id == 1220 && enabled && std::string_view(enabled) == "1";
+}
+
 std::optional<ProfileVoter::RoundResult> ProfileVoter::drive_round(std::span<const std::reference_wrapper<PeerSocket>> peers,
     uint64_t current, std::optional<uint64_t> now, std::span<const Data> pending,
     const std::function<Data(Bytes)>& sign, uint32_t push_stream, uint64_t finalized) const {
     std::shared_ptr<RoundCheck> check;
-    if (feed && local.chain_id == 1220) {
-        const auto* enabled = std::getenv("N42_REUSE_REPLAY");
-        if (enabled && std::string_view(enabled) == "1") check = std::make_shared<RoundCheck>();
-    }
+    if (feed && reuses_replay(local)) check = std::make_shared<RoundCheck>();
     if (tip_check && (!check || tip_check->view + 1 != current)) tip_check.reset();
     if (check) round_check = check;
     auto proposal = lead_peers(peers, current, now, pending, sign, push_stream);
@@ -2828,6 +2837,7 @@ std::optional<Data> ProfileVoter::reserve(Bytes block, uint64_t current, uint64_
 
 std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, uint64_t view,
     Bytes justify, std::optional<Bytes> signature, uint64_t now, bool allow_repeat) const {
+    const auto start = signature && round_timing() ? round_ns() : 0;
     Certificate parent{0, local.genesis, 0};
     if (!justify.empty()) {
         VotePhase phase;
@@ -2839,6 +2849,7 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
         !live_time_ok(h.time, now)) return {};
     auto voter = local;
     Certificate lock{};
+    const auto justified = start ? round_ns() : 0;
     if (early_body && !header_vote && signature && view > writing_view) {
         const auto message = vote_message(VotePhase::proposal, local.chain_id, local.genesis, view, h.hash);
         if (!verify_bls_signature(keys[*leader(keys.size(), tenure, view)], message, *signature)) return {};
@@ -2847,14 +2858,19 @@ std::optional<Data> ProfileVoter::reserve_round(const Header& h, Bytes block, ui
         }, Data(block.begin(), block.end()));
         writing_view = view;
     }
+    if (start) node_log() << "RoundTiming proposal check view=" << view << " justify_us=" << (justified - start) / 1000
+                          << " body_us=" << (round_ns() - justified) / 1000 << '\n';
     auto check = signature ? nullptr : round_check.lock();
+    if (signature && unexecuted && !header_vote && reuses_replay(local)) round_check = check = std::make_shared<RoundCheck>();
     if (check) check->pin(voter);
     vote_failure = "proposal replay failed";
     if (!replay(voter, block, check ? &check->confirmed : nullptr, nullptr, nullptr, &lock)) return {};
     if (allow_repeat) node_log() << (unexecuted ? "Proposal checked without execution view=" : "Proposal executed view=") << view << " height=" << h.number << '\n';
     vote_failure = "vote reservation rejected";
-    return voter.reserve_round(h, view, view, parent, lock, {}, members, tenure,
-                               keys[*leader(keys.size(), tenure, view)], signature, now, allow_repeat, check.get());
+    auto reserved = voter.reserve_round(h, view, view, parent, lock, {}, members, tenure,
+                                        keys[*leader(keys.size(), tenure, view)], signature, now, allow_repeat, check.get());
+    if (signature && check && check->import) vote_check = std::move(check); // Only a Vote that was reserved now.
+    return reserved;
 }
 
 std::optional<Data> ProfileVoter::reserve_commit(uint64_t current, Bytes prepare, Bytes block) const {
@@ -2878,6 +2894,16 @@ std::optional<uint64_t> ProfileVoter::enter_commit(uint64_t current, Bytes commi
     auto voter = local;
     Confirmed confirmed;
     if (block.empty()) return {};
+    if (auto check = std::exchange(vote_check, {}); check && !check->prepare.empty() && check->confirmed.block == check->hash) {
+        voter.import_block = check->import;
+        const auto start = round_timing() ? round_ns() : 0;
+        const auto next = voter.enter_commit(current, commit, block, keys, check.get());
+        if (next) {
+            if (start) node_log() << "RoundTiming decide reused view=" << check->view << '\n';
+            return remember(std::move(check->confirmed), start) ? next : std::nullopt;
+        }
+        if (!check->prepare.empty()) return {}; // The refusal is not the check's.
+    }
     if (!replay(voter, block, &confirmed)) {
         if (auto cert = missing ? verify_qc(commit, keys, local.chain_id, local.genesis, VotePhase::commit) : std::nullopt)
             gap = cert->view;
