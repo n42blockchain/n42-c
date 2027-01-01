@@ -24,6 +24,8 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <poll.h>
 #include <chrono>
 #include <ctime>
@@ -2459,6 +2461,7 @@ int main(int argc, char** argv) {
                         close(listener);
                         CHECK(parallel);
                     }
+#include "hung_link_test.hpp"
                 }
                 if (view == 2) {
                     // The same key as text. Beside a process that holds the directory nothing starts.

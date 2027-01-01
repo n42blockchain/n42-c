@@ -84,6 +84,15 @@ static bool keepalive(int fd) {
     constexpr int idle = TCP_KEEPIDLE;
 #endif
     int one = 1, probes = 2;
+    // No probe goes out while data waits for the peer, so a limit for that as well. Linux then ends an idle link by this
+    // limit too, in place of the count of probes. That is wanted: all links end after the same silence.
+#ifdef TCP_USER_TIMEOUT
+    const unsigned silence = 20'000;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &silence, sizeof silence)) return false;
+#elif defined(TCP_RXT_CONNDROPTIME)
+    const int silence = 20;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &silence, sizeof silence)) return false;
+#endif
     return !setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one) &&
            !setsockopt(fd, IPPROTO_TCP, idle, &one, sizeof one) &&
            !setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &one, sizeof one) &&
