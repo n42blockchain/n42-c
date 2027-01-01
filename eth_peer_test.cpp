@@ -1,5 +1,6 @@
 #include "eth_node_test.hpp"
 #include "eth_peer.hpp"
+#include "trie.hpp"
 #include <arpa/inet.h>
 #include <chrono>
 #include <iostream>
@@ -16,7 +17,47 @@ static bool soon(const std::function<bool()>& done, int seconds = 20) {
     return true;
 }
 
+static void receipts_test() {
+    using namespace codec;
+    const auto node = small_node();
+    const auto genesis = root_of(small_genesis());
+    const auto empty = rlp(hash_of(genesis)), unknown = rlp(Hash{});
+    auto reply = [&](const Data& hashes, size_t limit = 2 << 20) { return eth_receipt_reply(*node, hashes, limit); };
+    check(reply(empty) == Data{0xc1, 0xc0}, "known empty block");
+    Data request = unknown;
+    append(request, empty);
+    check(reply(request) == Data{0xc0}, "unknown first");
+    request.insert(request.begin(), empty.begin(), empty.end());
+    check(reply(request) == Data{0xc1, 0xc0}, "unknown middle");
+    request.clear();
+    for (int i = 0; i < 4096; ++i) append(request, empty);
+    check(reply(request) == list(Data(1024, 0xc0)), "receipt block limit");
+
+    call(*node, "eth_sendRawTransaction", {text_of(creation(9))});
+    const auto hash = extend(*node, genesis, 1, "0x1");
+    request = rlp(hash_of(hash));
+    append(request, empty);
+    const auto one = reply(request, 1);
+    Bytes wire = one;
+    auto blocks = take(wire, true).value();
+    auto block = take(blocks, true).value();
+    auto fields = take(block, true).value();
+    check(wire.empty() && blocks.empty() && block.empty(), "byte limit keeps the first block whole");
+    const auto type = take(fields).value();
+    check(type.size() == 1 && type.front() == 2, "typed receipt");
+    Data payload = rlp(take(fields).value());
+    append(payload, rlp(take(fields).value()));
+    append(payload, rlp(Data(256))); // This creation emits no logs.
+    append(payload, list(take(fields, true).value()));
+    Data raw{2};
+    append(raw, list(payload));
+    const auto header = read_eth_header(node->headers(1, 1, 0, false).at(0), EthFork::Amsterdam).value();
+    check(fields.empty() && transaction_root({&raw, 1}) == header.receipts_root, "receipt root");
+    check(eth_peer_receipt({true, 21000, {}}, Data{0xc0}, nullptr) == Data{0xc6, 0x80, 1, 0x82, 0x52, 8, 0xc0}, "legacy receipt");
+}
+
 int main() try {
+    receipts_test();
     const auto full = small_node(), empty = small_node(), other = small_node(2);
     std::vector<json::value> hashes{root_of(small_genesis())};
     for (unsigned i = 1; i <= 1100; ++i) hashes.push_back(extend(*full, hashes.back(), i, "0x1")); // More than one answer holds.

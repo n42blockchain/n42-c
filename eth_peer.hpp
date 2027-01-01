@@ -4,7 +4,10 @@
 #include <string>
 
 namespace n42 {
-// Other execution clients over devp2p: RLPx with eth/69, on IPv4. It serves headers and bodies, fetches the blocks
+// RLP list of complete receipt lists, stopping at the first unavailable block.
+codec::Data eth_receipt_reply(EthEngine& node, codec::Bytes hashes, size_t limit);
+
+// Other execution clients over devp2p: RLPx with eth/69, on IPv4. It serves headers, bodies and receipts, fetches the blocks
 // that the consensus client asked for and this node lacks, and shares the transactions of the pool. It takes no blocks
 // that a peer announces.
 class EthPeers {

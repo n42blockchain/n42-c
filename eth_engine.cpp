@@ -351,6 +351,17 @@ std::vector<Data> EthEngine::headers(const Hash& from, uint64_t amount, uint64_t
     return out;
 }
 
+std::optional<Data> EthEngine::peer_receipts(const Hash& hash) {
+    std::lock_guard lock(mutex);
+    const auto it = blocks.find(hash);
+    if (it == blocks.end()) return {};
+    const auto& b = it->second.body;
+    Data items;
+    for (size_t i = 0; i < b.receipts.size(); ++i)
+        append(items, eth_peer_receipt(b.receipts[i], b.transactions[i], b.roots.empty() ? nullptr : &b.roots[i]));
+    return list(items);
+}
+
 std::optional<Data> EthEngine::body(const Hash& hash) {
     std::lock_guard lock(mutex);
     const auto it = blocks.find(hash);

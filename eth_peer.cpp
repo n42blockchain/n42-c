@@ -258,6 +258,16 @@ struct Socket {
 };
 }
 
+Data eth_receipt_reply(EthEngine& node, Bytes hashes, size_t limit) {
+    Data items;
+    for (size_t i = 0; !hashes.empty() && i < most_items && items.size() < limit; ++i) {
+        auto block = node.peer_receipts(fixed(hashes));
+        if (!block) break;
+        append(items, *block);
+    }
+    return list(items);
+}
+
 struct EthPeers::State {
     struct Peer {
         Socket socket;
@@ -533,7 +543,10 @@ struct EthPeers::State {
                 Bytes in = digits;
                 found = node.headers(number(in), amount, skip, backward);
             }
-        } else if (code != get_receipts) {
+        } else if (code == get_receipts) {
+            append(out, eth_receipt_reply(node, need(fields, true), most_answer));
+            return write(peer, receipts, list(out));
+        } else {
             auto hashes = need(fields, true);
             size_t size = 0;
             for (uint64_t i = 0; !hashes.empty() && i < most_items && size < most_answer; ++i) {
@@ -543,7 +556,7 @@ struct EthPeers::State {
                 size += one->size();
                 found.push_back(code == get_bodies || one->front() >= 0xc0 ? std::move(*one) : rlp(*one));
             }
-        } // Receipts are not served, which an empty list says.
+        }
         Data items;
         for (const auto& item : found) append(items, item);
         append(out, list(items));

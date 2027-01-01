@@ -62,6 +62,8 @@ struct EthBody {
     std::vector<Receipt> receipts;
     std::vector<codec::Hash> roots; // After each transaction, before Byzantium.
 };
+// eth/69 includes the transaction type and omits the bloom.
+codec::Data eth_peer_receipt(const Receipt& receipt, codec::Bytes transaction, const codec::Hash* root);
 // A receipt as it is under the root of the block.
 codec::Data eth_receipt(const Receipt& receipt, codec::Bytes transaction, const codec::Hash* root = nullptr);
 
