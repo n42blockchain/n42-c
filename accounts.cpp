@@ -46,6 +46,7 @@ static Hash slot_key(const Address& address, const Hash& slot) {
 static const Account none;
 
 // Visits each slot that differs, with its old and its new value.
+// Only valid if `now` is a fork of `old` or of what `old` is a fork of. Of another fork it would miss slots in silence.
 static void changed_slots(const Slots& old, const Slots& now, const auto& visit) {
     auto one = [&](const Hash& slot, const Hash& to) { if (const auto& from = old.get(slot); from != to) visit(slot, from, to); };
     if (const auto* written = now.written(); written && &old != &none.storage) {
