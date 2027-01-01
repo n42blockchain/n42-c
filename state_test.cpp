@@ -177,7 +177,7 @@ static bool pieces() {
     for (int step = 0; step < 30000; ++step) {
         auto& [list, plain] = lists[random() % lists.size()];
         const auto& [other, others] = lists[random() % lists.size()];
-        const auto some = random() % 3 ? random() % 40 : random() % 5000;
+        const size_t some = random() % 3 ? random() % 40 : random() % 5000;
         switch (random() % 8) {
         case 0: list = other; plain = others; break;
         case 1: list.drop_front(some); plain.erase(plain.begin(), plain.begin() + std::min(some, plain.size())); break;
