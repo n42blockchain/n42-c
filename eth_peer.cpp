@@ -48,7 +48,7 @@ constexpr size_t most_peers = 16, most_strangers = 12, most_message = 10 << 20, 
 constexpr uint64_t most_items = 1024;
 // Message numbers. Those of eth follow the 16 of the base protocol.
 enum : uint64_t { hello, disconnect, ping, pong, status = 16, transactions = 18, get_headers = 19, headers, get_bodies, bodies,
-                  announced = 24, get_pooled = 25, pooled, get_receipts = 31, receipts };
+                  announced = 24, get_pooled = 25, pooled, get_receipts = 31, receipts, block_range };
 
 void require(bool ok, const char* what = "devp2p") {
     if (!ok) throw std::runtime_error(what);
@@ -520,6 +520,12 @@ struct EthPeers::State {
     void answer(Peer& peer, uint64_t code, Bytes message) {
         if (code == ping) return write(peer, pong, list({}));
         require(code != disconnect, "disconnected");
+        if (code == block_range) {
+            auto fields = need(message, true);
+            const auto first = number(fields);
+            if (first > number(fields) || fixed(fields) == Hash{} || !fields.empty() || !message.empty()) refuse(peer);
+            return;
+        }
         if (code == announced) {
             auto fields = need(message, true);
             need(fields), need(fields, true); // Types and sizes.
