@@ -36,6 +36,7 @@ struct ReplayVM {
 class ProfileVoter {
 public:
     size_t range_limit = 256 << 20; // Of the blocks that one answer brings, and one more.
+    std::chrono::milliseconds answer_every{1000}; // While a range is executed.
 private:
     RoundOne local;
     Pool* pending_pool;
@@ -206,7 +207,7 @@ public:
     struct Source { PeerSocket* peer; uint64_t height; };
     bool catch_up(std::span<Source> sources, uint32_t& stream) const;
     bool catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed = nullptr,
-                  bool* ahead = nullptr) const;
+                  bool* ahead = nullptr, const std::function<void()>& between = {}) const;
     bool join() const { return local.join(keys); }
     std::optional<Certificate> recover() const;
 private:

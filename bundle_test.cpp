@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <sys/socket.h>
@@ -305,15 +306,18 @@ int main(int argc, char** argv) {
             out.push_back(10);
             return out;
         };
+        auto send = [&](unsigned char id, unsigned char flags, Bytes body) {
+            Data out{0, 0, 0, flags, 0, 0, 0, id, 0, 0, static_cast<unsigned char>(body.size() >> 8), static_cast<unsigned char>(body.size())};
+            append(out, body);
+            return remote.send_all(out);
+        };
+        auto accept = [&](unsigned char id, std::string_view method) {
+            return send(id, 2, line("/multistream/1.0.0")) && send(id, 0, line(method));
+        };
         auto reply = [&](unsigned char id, std::string_view method, Bytes data) {
-            auto send = [&](unsigned char flags, Bytes body) {
-                Data out{0, 0, 0, flags, 0, 0, 0, id, 0, 0, static_cast<unsigned char>(body.size() >> 8), static_cast<unsigned char>(body.size())};
-                append(out, body);
-                return remote.send_all(out);
-            };
-            if (!send(2, line("/multistream/1.0.0")) || !send(0, line(method))) return false;
-            for (; data.size() > 60000; data = data.subspan(60000)) if (!send(0, data.first(60000))) return false;
-            return send(4, data);
+            if (!accept(id, method)) return false;
+            for (; data.size() > 60000; data = data.subspan(60000)) if (!send(id, 0, data.first(60000))) return false;
+            return send(id, 4, data);
         };
         Data answer{0}, message(37);
         // The next block holds the certificate of the last one.
@@ -325,6 +329,7 @@ int main(int argc, char** argv) {
         chunk(answer, message);
         uint32_t id = 5;
         bool sent = false, caught = false;
+        if (last) CHECK(accept(5, "/meshsub/1.2.0") && peer.subscribe(5));
         std::jthread serving([&] {
             unsigned char stream = 5;
             for (const auto& numbers : answers) {
@@ -347,7 +352,30 @@ int main(int argc, char** argv) {
         ProfileVoter reader(follower, genesis);
         if (limited) reader.range_limit = 1;
         bool failed = false;
-        caught = reader.catch_up(peer, id, 11, &failed);
+        if (last) {
+            // Another peer asks for the status while the range is executed. It gets the height that is saved.
+            int other[2];
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, other));
+            PeerSocket waiting(other[0], follower.genesis), asking(other[1], follower.genesis);
+            const NoiseIdentity identity;
+            const auto key = identity.public_key();
+            auto greet = [&](PeerSocket& one) {
+                return one.noise(key, identity, &one == &asking) && peer_status(one, follower.genesis, 8, true) &&
+                       PeerStream(one, 3).identify() && one.subscribe(5);
+            };
+            auto far = std::async(std::launch::async, [&] { return greet(asking); });
+            CHECK(greet(waiting) && far.get());
+            reader.serve(waiting);
+            PeerStream question(asking, 7);
+            CHECK(question.ask_status());
+            reader.answer_every = {};
+            std::array sources{ProfileVoter::Source{&peer, 11}, ProfileVoter::Source{&waiting, 8}};
+            caught = reader.catch_up(sources, id);
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            const auto told = question.status(end, end);
+            for (int fd : other) close(fd);
+            CHECK(caught && told == 8u);
+        } else caught = reader.catch_up(peer, id, 11, &failed);
         if (!caught) shutdown(link[0], SHUT_RDWR);
         serving.join();
         for (int fd : link) close(fd);

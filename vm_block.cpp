@@ -2386,9 +2386,25 @@ bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
     std::ranges::sort(sources, std::greater{}, &Source::height);
     const auto height_before = local.height();
     bool ahead = false;
+    using namespace std::chrono;
+    std::vector<std::reference_wrapper<PeerSocket>> peers;
+    for (auto& source : sources) peers.emplace_back(*source.peer);
+    auto due = steady_clock::now() + answer_every;
+    // To execute a long range takes longer than a peer waits for an answer. Until the range is saved they all get the
+    // height before it, and only blocks up to there. Gossip stays in its bounded queue.
+    const auto between = [&] {
+        if (steady_clock::now() < due) return;
+        auto& timer = peers.front().get();
+        const bool expired = timer.expired;
+        const auto deadline = std::exchange(timer.deadline, steady_clock::now() + milliseconds(20));
+        PeerSocket::next_from(peers, local.genesis, [](const auto&) { return false; });
+        timer.deadline = deadline;
+        timer.expired = expired;
+        due = steady_clock::now() + answer_every;
+    };
     for (auto [peer, height] : sources) {
         bool failed = false;
-        if (catch_up(*peer, stream, height, &failed, &ahead)) return true;
+        if (catch_up(*peer, stream, height, &failed, &ahead, between)) return true;
         // It said that it is ahead, but did not deliver. The bearers of the certificates are not to pay for that.
         if (failed && behind_) peer->drop("catch-up");
         if (void_views && void_views->wrong) return false;
@@ -2399,7 +2415,8 @@ bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
     return ahead && local.height() == height_before;
 }
 
-bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed, bool* ahead) const {
+bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, bool* failed, bool* ahead,
+                            const std::function<void()>& between) const {
     auto height = local.height();
     if (!height) return false;
     if (*height >= head) return true;
@@ -2490,6 +2507,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     Confirmed confirmed;
     fault = true;
     if (!verify_local_chain(genesis, genesis_header, blocks, cert->block, [&](const Header& h, const Header* child, auto raw, auto paid) {
+            if (between) between();
             // The checkpoint precedes the tip. Execute the tip on a disposable fork before publishing.
             if (child) return vm.apply(h, child, raw, paid);
             auto probe = vm;
