@@ -170,7 +170,8 @@ struct Server {
             echoed = fixed<32>(read(in));
         } else if (kind == 3) target = fixed<64>(read(in));
         const auto wall = uint64_t(std::time(nullptr));
-        if (number(in) < wall) return;
+        const auto expiration = number(in);
+        if (expiration > INT64_MAX || expiration <= wall) return; // Unix seconds are signed.
 
         secp256k1_ecdsa_recoverable_signature sig;
         secp256k1_pubkey point;
