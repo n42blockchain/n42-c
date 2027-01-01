@@ -287,11 +287,12 @@ int main(int argc, char** argv) {
     voter.voter_key = unhex(genesis.at("config").at("hotstuff").at("validators").at(0).at("blsKey").as_string());
     CHECK(!voter.height() && !ProfileVoter(voter, genesis).recover() && !voter.initialize({}) && !follower.initialize({}));
     // An answer may be empty or end before its time. The third one is cut here after two blocks, the least that brings one
-    // forward. Only an answer that ends within a block is wrong. The last member gets the rest with three questions.
+    // forward. A peer may also refuse the next question, here with zero. Only an answer that ends within a block is wrong.
+    // The last member gets the rest with three questions.
     using Answers = std::vector<std::vector<uint64_t>>;
     unsigned turn = 0;
-    for (const Answers& answers : {Answers{{}}, {{7}, {}}, {{7, 8, 9, 10, 11}}, {{8, 9}}, {{8}, {9, 10}, {11}}}) {
-        const bool limited = ++turn == 3, broken = turn == 4, last = turn == 5;
+    for (const Answers& answers : {Answers{{}}, {{7}, {}}, {{7, 8, 9, 10, 11}}, {{8, 9}, {0}}, {{9, 10}}, {{9}, {10}, {11}}}) {
+        const bool limited = ++turn == 3, broken = turn == 5, last = turn == 6;
         int link[2];
         CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
         PeerSocket peer(link[0], follower.genesis), remote(link[1]);
@@ -326,6 +327,11 @@ int main(int argc, char** argv) {
             for (const auto& numbers : answers) {
                 Data bodies;
                 for (auto n : numbers) {
+                    if (!n) {
+                        bodies.push_back(3);
+                        chunk(bodies, Data{'b', 'u', 's', 'y'});
+                        continue;
+                    }
                     bodies.push_back(0);
                     append(bodies, Bytes(follower.genesis).first(4));
                     chunk(bodies, block(n));
@@ -343,7 +349,7 @@ int main(int argc, char** argv) {
         serving.join();
         for (int fd : link) close(fd);
         if (last) CHECK(caught && sent);
-        else CHECK(!caught && failed == broken && !peer.disconnected && follower.height() == (turn < 3 ? 6 : 7));
+        else CHECK(!caught && failed == broken && !peer.disconnected && follower.height() == (turn < 3 ? 6 : turn == 3 ? 7 : 8));
     }
     for (int again = 0; again < 2; ++again) {
         const auto tip = ProfileVoter(follower, genesis).recover();
