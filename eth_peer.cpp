@@ -6,7 +6,6 @@
 #include <boost/algorithm/hex.hpp>
 #include <charconv>
 #include <chrono>
-#include <deque>
 #include <fcntl.h>
 #include <list>
 #include <netinet/tcp.h>
@@ -281,7 +280,7 @@ struct EthPeers::State {
         bool packed = false;
         uint64_t asked = 0;
         Clock::time_point heard{};
-        std::deque<Hash> offered; // Transactions that it announced.
+        std::vector<EthEngine::Pooled> offered; // Transactions that it announced.
         explicit Peer(int fd) : socket(fd) {}
     };
     EthEngine& node;
@@ -510,10 +509,17 @@ struct EthPeers::State {
     // Asks for announced transactions that the pool lacks.
     void collect(Peer& peer) {
         Data hashes;
-        for (int i = 0; i < 16 && !peer.offered.empty(); ++i, peer.offered.pop_front())
-            if (!node.pooled(peer.offered.front())) append(hashes, rlp(peer.offered.front()));
-        if (hashes.empty()) return;
-        for (const auto& item : ask(peer, get_pooled, list(hashes))) take_transaction(peer, item);
+        size_t left = most_answer, count = 0;
+        for (const auto& one : peer.offered) {
+            if (one.size > left) break;
+            ++count;
+            if (node.pooled(one.hash)) continue;
+            append(hashes, rlp(one.hash));
+            left -= one.size;
+        }
+        if (!hashes.empty())
+            for (const auto& item : ask(peer, get_pooled, list(hashes))) take_transaction(peer, item);
+        peer.offered.erase(peer.offered.begin(), peer.offered.begin() + count);
     }
 
     // Answers a request, or drops what this node does not use.
@@ -528,9 +534,17 @@ struct EthPeers::State {
         }
         if (code == announced) {
             auto fields = need(message, true);
-            need(fields), need(fields, true); // Types and sizes.
+            auto types = need(fields);
+            auto sizes = need(fields, true);
             auto hashes = need(fields, true);
-            while (!hashes.empty()) if (const auto hash = fixed(hashes); peer.offered.size() < 4096) peer.offered.push_back(hash);
+            while (!hashes.empty()) {
+                if (types.empty() || sizes.empty()) refuse(peer);
+                const auto size = number(sizes);
+                const auto hash = fixed(hashes);
+                if (peer.offered.size() < 256 && size <= most_answer) peer.offered.push_back({hash, types.front(), size});
+                types = types.subspan(1);
+            }
+            if (!types.empty() || !sizes.empty() || !fields.empty() || !message.empty()) refuse(peer);
             return;
         }
         if (code == transactions) {
