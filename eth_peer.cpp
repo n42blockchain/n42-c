@@ -717,7 +717,8 @@ struct EthPeers::State {
     }
 };
 
-EthPeers::EthPeers(EthEngine& node, const std::string& address, std::optional<uint16_t> port, std::optional<uint16_t> discv4) : state(std::make_unique<State>(node)) {
+EthPeers::EthPeers(EthEngine& node, const std::string& address, std::optional<uint16_t> port,
+                   std::optional<uint16_t> discv4, std::optional<uint16_t> discv5) : state(std::make_unique<State>(node)) {
     sockaddr_in at{};
     at.sin_family = AF_INET;
     require(inet_pton(AF_INET, address.c_str(), &at.sin_addr) == 1, "devp2p needs an IPv4 address");
@@ -740,15 +741,16 @@ EthPeers::EthPeers(EthEngine& node, const std::string& address, std::optional<ui
             }
         });
     }
-    if (discv4) {
-        at.sin_port = htons(*discv4);
+    if (discv4 || discv5) {
+        require(!discv4 || !discv5 || discv4 == discv5, "discovery versions share a UDP port");
+        at.sin_port = htons(discv4 ? *discv4 : *discv5);
         state->udp = std::make_unique<Socket>(socket(AF_INET, SOCK_DGRAM, 0));
         const auto udp = state->udp->fd;
         require(udp >= 0 && !fcntl(udp, F_SETFD, FD_CLOEXEC) && !bind(udp, reinterpret_cast<sockaddr*>(&at), size) &&
                 !getsockname(udp, reinterpret_cast<sockaddr*>(&at), &size), "cannot bind discovery");
         state->discovery_port = ntohs(at.sin_port);
-        state->discovering = std::thread([s = state.get(), at, udp] {
-            discovery::serve(udp, at, s->port, curve(), s->secret.key, s->secret.shown, s->stopping);
+        state->discovering = std::thread([s = state.get(), at, udp, discv4, discv5] {
+            discovery::serve(udp, at, s->port, curve(), s->secret.key, s->secret.shown, bool(discv4), bool(discv5), s->stopping);
         });
     }
 }

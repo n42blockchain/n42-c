@@ -1,4 +1,4 @@
-#include "eth_discovery.hpp"
+#include "eth_discv5.hpp"
 #include <iostream>
 
 using namespace n42::discovery;
@@ -43,4 +43,36 @@ int main() {
     }
     CHECK(!shared.known({1, 1, {1}}, 17) && shared.known({1, 17, {17}}, 17) && shared.known(other, 17));
     CHECK(answer.size() > 1000 && answer.size() + 128 <= 1280);
+
+    using namespace n42::codec;
+    Table table;
+    const Hash secret{};
+    const Data record{0xc0};
+    V5 five(secp256k1_context_static, secret, {}, record, table);
+    // Masked discv5 message header with zero IV, nonce, sender and recipient public key.
+    Data packet(16);
+    append(packet, unhex("0xbc0aa308ccf790be71a22a54ae3ec9eab87790c4318c0fb476b2c02f37c047150934632cfc73dbccb9dc2e32f46744be857b02b86a0520"));
+    packet.resize(86);
+    CHECK(five.receive(packet, 1, 1, 0).empty());
+    packet.resize(91);
+    const auto challenge = five.receive(packet, 1, 1, 0);
+    CHECK(challenge.size() == 1 && challenge.front().size() == 63);
+    CHECK(five.receive(packet, 1, 1, 1) == challenge);
+    for (unsigned ip = 1; ip <= 4; ++ip) {
+        for (uint16_t port = 1; port <= 16; ++port) CHECK(five.receive(packet, ip, port, 1).size() == 1);
+        CHECK(five.receive(packet, ip, 17, 1).empty());
+    }
+    CHECK(five.receive(packet, 5, 1, 1).empty() && five.receive(packet, 5, 1, 3).size() == 1);
+    std::map<Source, unsigned> sessions;
+    for (unsigned i = 1; i <= 65; ++i) {
+        const Source from{i, 1, {}};
+        make_room(sessions, from, 64, [](const auto& p) { return p.second; });
+        sessions[from] = i;
+    }
+    CHECK(sessions.size() == 64 && sessions.begin()->first.ip == 2);
+    std::array<bool, 257> wanted{};
+    wanted.fill(true);
+    table.remember(one, record, 0);
+    CHECK(!table.known(one, 1) && table.records({}, wanted, 1) == record);
+    CHECK(table.records({}, wanted, 600).empty());
 }
