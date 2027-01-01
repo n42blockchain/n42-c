@@ -60,6 +60,107 @@ static std::string ask_rpc(Rpc& server, std::string_view request) {
 }
 #endif
 
+static size_t bytes_read() {
+    std::ifstream in("/proc/self/io");
+    std::string name;
+    size_t count = 0;
+    in >> name >> count;
+    return count;
+}
+
+// A peer asks for blocks by their hash or number.
+static bool test_recent(const fs::path& dir) {
+    fs::create_directory(dir);
+    RoundOne voter{dir, 1337, Hash{9}, Data(48, 7)};
+    auto save = [&](const std::string& name, Data bytes) {
+        append(bytes, keccak(bytes));
+        std::ofstream(dir / name, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    auto little = [](Data& out, uint64_t n) { for (int i = 0; i < 8; ++i) out.push_back(n >> (8 * i)); };
+    auto certificate = [&](uint64_t view, const Hash& hash) {
+        Data qc;
+        little(qc, view);
+        append(qc, Data{32, 0, 0, 0});
+        append(qc, hash);
+        append(qc, Data{96, 0, 0, 0});
+        qc.resize(qc.size() + 96);
+        append(qc, Data{3, 0, 0, 0, 1, 0, 1});
+        return qc;
+    };
+    constexpr size_t large = 1 << 20;
+    std::vector<Data> blocks(1);
+    std::vector<Hash> hashes(1, voter.genesis);
+    for (uint64_t n = 1; n <= 42; ++n) { // 40 are published, two more are saved.
+        constexpr int widths[] = {32, 32, 20, 32, 32, 32, 256, 0, 0, 0, 0, 0, 0, 32, 8, 0, 32, 0, 0, 32, 32, 0, 0, 32};
+        Data fields, extra{'N', '4', '2', 'H'};
+        little(extra, n);
+        if (n > 1) append(extra, certificate(n - 1, hashes.back()));
+        extra.resize(extra.size() + 96);
+        for (int i = 0; i < 24; ++i)
+            append(fields, !i ? rlp(hashes.back()) : i == 8 || i == 22 ? rlp(n) : i == 12 ? rlp(extra) : rlp(Data(widths[i])));
+        const auto header = list(fields);
+        auto block = header;
+        append(block, list(rlp(Data(large, n))));
+        append(block, Data{0xc0, 0xc0});
+        hashes.push_back(keccak(header));
+        blocks.push_back(list(block));
+        if (!block_header(blocks.back())) return false;
+    }
+    auto record = [&](uint64_t lock) {
+        Data out{'N', '4', '2', 'R', '1', 1}, head;
+        little(out, voter.chain_id);
+        append(out, voter.genesis);
+        append(out, voter.voter_key);
+        for (uint64_t view : {42, 0, 0, 42}) little(out, view);
+        append(out, Hash{});
+        append(out, rlp(certificate(lock, hashes[lock])));
+        little(head, 40);
+        append(head, hashes[40]);
+        append(out, rlp(head));
+        append(out, blocks[lock]);
+        return out;
+    };
+    auto decision = [&](uint64_t n) {
+        auto out = rlp(certificate(n, hashes[n]));
+        append(out, rlp(certificate(n, hashes[n])));
+        append(out, blocks[n]);
+        return out;
+    };
+    for (uint64_t n = 1; n <= 40; ++n) save("decision-" + std::to_string(n), decision(n));
+    save("round1", record(42));
+    save("prepare-41", record(41));
+    auto by_hash = [&](const Hash& hash, Bytes proposal = {}) { return voter.recent(0, &hash, proposal); };
+    for (uint64_t n : {40, 39, 9, 41, 42}) // The newest, up to 31 before it, and both that are saved only.
+        if (by_hash(hashes[n]) != blocks[n]) return false;
+    if (!by_hash(hashes[8]).empty() || voter.recent(8, nullptr, {}) != blocks[8] || !voter.recent(41, nullptr, {}).empty()) return false;
+    if (by_hash(hashes[8], blocks[8]) != blocks[8] || voter.recent(41, nullptr, blocks[41]) != blocks[41]) return false; // At hand.
+    auto from = bytes_read();
+    if (!by_hash(Hash{1}).empty() || bytes_read() - from > large) return false;
+    from = bytes_read();
+    if (by_hash(hashes[9]) != blocks[9] || bytes_read() - from > 2 * large) return false;
+    // What goes out is checked whole. A file that is cut or begins wrongly ends the search.
+    auto harm = [&](uint64_t n, auto change) {
+        const auto path = dir / ("decision-" + std::to_string(n));
+        auto bytes = decision(n);
+        append(bytes, keccak(bytes));
+        change(bytes);
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    harm(20, [](Data& b) { b[b.size() / 2] ^= 1; });
+    if (!by_hash(hashes[20]).empty() || by_hash(hashes[19]) != blocks[19]) return false;
+    harm(20, [](Data& b) { b.resize(b.size() - 1); });
+    if (!by_hash(hashes[19]).empty() || by_hash(hashes[21]) != blocks[21]) return false;
+    harm(20, [](Data& b) { b[400] ^= 1; });
+    if (!by_hash(hashes[20]).empty()) return false;
+    harm(20, [](Data& b) { b[3] ^= 1; });
+    if (!by_hash(hashes[20]).empty()) return false;
+    save("decision-20", decision(20));
+    fs::remove(dir / "prepare-41");
+    if (!by_hash(hashes[41]).empty() || by_hash(hashes[42]) != blocks[42]) return false;
+    fs::remove(dir / "decision-30"); // Such as below the block that a member started from.
+    return by_hash(hashes[31]) == blocks[31] && by_hash(hashes[29]).empty();
+}
+
 int main(int argc, char** argv) {
 #ifdef N42_WITH_VM
     {
@@ -96,6 +197,7 @@ int main(int argc, char** argv) {
 #endif
     auto dir = fs::temp_directory_path() / ("n42-vote-" + std::to_string(getpid()));
     CHECK(fs::create_directory(dir));
+    CHECK(test_recent(dir / "recent") && fs::remove_all(dir / "recent"));
     Hash seed{17};
     blst_scalar secret;
     blst_keygen(&secret, seed.data(), seed.size(), nullptr, 0);

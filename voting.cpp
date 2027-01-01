@@ -144,10 +144,39 @@ std::optional<Data> read_checked(const std::filesystem::path& path) {
     return bytes;
 }
 
-std::optional<Record> load(const RoundOne& voter, bool replay = false, uint64_t prepared = 0) {
+// What a saved file begins with: certificates and a block's header, not checked against the checksum. The block may be cut.
+struct Start {
+    Data bytes;
+    size_t length{}; // Of the whole file without its checksum.
+
+    explicit Start(const std::filesystem::path& path) : bytes(16 << 10) {
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        const auto size = static_cast<size_t>(file.tellg());
+        if (file && size > Hash{}.size() && size <= max_block + 2048) length = size - Hash{}.size();
+        bytes.resize(std::min(bytes.size(), length));
+        if (!file.seekg(0).read(reinterpret_cast<char*>(bytes.data()), bytes.size())) bytes.clear();
+    }
+
+    // Of the block that follows, if the file has its whole length.
+    std::optional<Header> header(Bytes rest) const {
+        if (rest.empty() || rest[0] < 0xc0) return {};
+        const size_t width = rest[0] > 0xf7 ? rest[0] - 0xf7 : 0;
+        if (width > 4 || rest.size() <= width) return {};
+        size_t size = width ? 0 : rest[0] - 0xc0;
+        for (size_t i = 1; i <= width; ++i) size = size * 256 + rest[i];
+        if (size != length - (bytes.size() - rest.size()) - 1 - width) return {};
+        rest = rest.subspan(1 + width);
+        auto fields = take(rest, true);
+        return fields ? decode_header(list(*fields)) : std::nullopt;
+    }
+};
+
+// With `start` only that much is read, and the record lacks the block.
+std::optional<Record> load(const RoundOne& voter, bool replay = false, uint64_t prepared = 0, bool start = false) {
     auto prefix = identity(voter);
     const auto base = prefix.size() + 4 * 8 + 32;
-    auto data = read_checked(journal(voter, prepared));
+    const auto begun = start ? std::optional<Start>(journal(voter, prepared)) : std::nullopt;
+    auto data = start ? std::optional(begun->bytes) : read_checked(journal(voter, prepared));
     if (!data || data->size() < base || !std::equal(prefix.begin(), prefix.end(), data->begin())) return {};
     Bytes bytes = *data;
     auto p = bytes.data() + prefix.size();
@@ -175,7 +204,7 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false, uint64_t 
         }
         if (tail.empty() || tail.size() > max_block) return {};
         record.lock = decode_qc(*qc);
-        auto h = block_header(tail);
+        auto h = start ? begun->header(tail) : block_header(tail);
         if (!record.lock || !h || !h->number || h->hash != record.lock->block || h->view > record.lock->view ||
             (void_views && void_views->contains(record.lock->view)) ||
             (record.phase == VotePhase::commit && record.marks.floor < record.lock->view) ||
@@ -186,7 +215,7 @@ std::optional<Record> load(const RoundOne& voter, bool replay = false, uint64_t 
         record.lock_height = h->number;
         record.lock_parent = h->parent;
         append(record.lock_qc, *qc);
-        append(record.block, tail);
+        if (!start) append(record.block, tail);
     } else if (record.marks.committed) return {};
     if (prepared && prepared != record.lock_height) return {};
     return record;
@@ -499,7 +528,11 @@ Hash RoundOne::rival_of(uint64_t number, const Certificate& commit) const {
 }
 
 Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
-    auto tip = height();
+    const auto tip = [&]() -> std::optional<uint64_t> {
+        DirectoryLock guard(directory);
+        const auto record = guard.acquire() ? load(*this, true, 0, true) : std::nullopt;
+        return record ? std::optional(record->height) : std::nullopt;
+    }();
     if (!tip) return {};
     if (!proposal.empty()) {
         auto h = block_header(proposal);
@@ -507,10 +540,20 @@ Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
             return {proposal.begin(), proposal.end()};
     }
     for (auto n = hash ? *tip : number; n && n <= *tip && (!hash || *tip - n < 32); --n) {
+        if (hash) {
+            const Start start(decision_path(*this, n));
+            Bytes rest = start.bytes;
+            const auto h = take(rest) && take(rest) ? start.header(rest) : std::nullopt;
+            if (!h || h->number != n) {
+                if (!start.bytes.empty()) node_log() << "Damaged decision-" << n << ", a search for a block ends there\n";
+                return {};
+            }
+            if (h->hash != *hash) continue;
+        }
         auto raw = decision_block(n);
         auto h = block_header(raw);
-        if (!h || h->number != n) return {};
-        if (!hash || h->hash == *hash) return raw;
+        if (!h || h->number != n || (hash && h->hash != *hash)) return {};
+        return raw;
     }
     // The QC returned by view_cert may refer to an unpublished block.
     return hash ? locked_block(*hash) : Data{};
@@ -520,14 +563,16 @@ Data RoundOne::recent(uint64_t number, const Hash* hash, Bytes proposal) const {
 Data RoundOne::locked_block(const Hash& hash) const {
     DirectoryLock guard(directory);
     if (!guard.acquire()) return {};
-    auto record = load(*this, true);
+    uint64_t prepared = 0;
+    auto record = load(*this, true, prepared, true);
     if (!record || !record->lock || record->tip == hash) return {};
     while (record->lock->block != hash) {
         if (record->lock_height <= record->height + 1) return {};
-        record = load(*this, true, record->lock_height - 1);
+        record = load(*this, true, prepared = record->lock_height - 1, true);
         if (!record) return {};
     }
-    return std::move(record->block);
+    record = load(*this, true, prepared);
+    return record && record->lock && record->lock->block == hash ? std::move(record->block) : Data{};
 }
 
 // Only the final block needs a CommitQC. Its hash commits the entire replayed ancestry.

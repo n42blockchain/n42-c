@@ -67,6 +67,9 @@ struct RoundOne {
         std::span<const Address> validators, uint64_t tenure, codec::Bytes leader_key,
         codec::Bytes proposal_signature, uint64_t now) const;
     std::optional<uint64_t> height() const;
+    // The block that a peer asks for: the proposal at hand, one of the last 32 by its hash, any by its number, or one
+    // that is saved but not published yet.
+    codec::Data recent(uint64_t number, const codec::Hash* hash, codec::Bytes proposal) const;
 private:
     friend class ProfileVoter;
     bool publish_range(uint64_t height, std::span<const codec::Data> blocks, const Certificate& cert,
@@ -78,7 +81,6 @@ private:
     codec::Data highest_qc() const;
     codec::Data decision_block(uint64_t number) const;
     codec::Hash rival_of(uint64_t number, const Certificate& commit) const;
-    codec::Data recent(uint64_t number, const codec::Hash* hash, codec::Bytes proposal) const;
     std::optional<uint64_t> lock_time() const;
     codec::Data locked_block(const codec::Hash& hash) const;
     codec::Data locked_block(std::optional<uint64_t> view, bool require_commit_vote) const;
