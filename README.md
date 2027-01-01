@@ -790,6 +790,8 @@ Hive runs `n42-c-eth` as a client, at Hive commit `28abc34d`. These groups ran w
 
 `consume-engine` and `consume-rlp` ran in parts by network, each case once. 92,051 cases of `consume-rlp` ran on Linux arm64, all others on Linux x86-64. Not run: `eels/consume-wirex` and `eels/execute-blobs`.
 
+At `4c7a329` Hive's `devp2p` passed `discv4` 16 of 16, `discv5` 11 of 11 and `eth` 27 of 27, with both versions of discovery on port 30303. Its `snap` and `snap2` groups fail, 10 cases, as the node doesn't offer that protocol. At the same commit `eels/consume-enginex` also compared the reason of each refusal, with a table of this node's texts added to the simulator: the 14,521 cases of the test functions that contain a refusal passed. The other cases and groups have not run that way yet.
+
 Amsterdam's blockchain cases without a block-level error also run the node's transfer path with contract fallback and its system calls. The runner prints the others as `import-only`, with counts by reason.
 
 | Native suite | Passed | Differences | Skipped |
