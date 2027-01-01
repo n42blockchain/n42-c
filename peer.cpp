@@ -418,6 +418,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     if (slot->mesh) {
         if ((flags & fin) || (gossip_in && gossip_in != stream)) return drop("gossip-stream");
         gossip_in = stream;
+        if (incoming.size() + bytes.size() > 2 << 20) skip_transactions();
         if (incoming.size() + bytes.size() > 2 << 20) return drop("gossip-buffer-full");
         append(incoming, bytes);
         if (!scan_controls()) return drop("gossip-control");
@@ -1100,6 +1101,37 @@ bool PeerSocket::scan_controls() {
         scanned = pos + n;
     }
     return true;
+}
+
+// While an answer is read, gossip only gathers. Transactions may be lost, votes and decisions not. Controls are applied.
+void PeerSocket::skip_transactions() {
+    Data kept(incoming.begin() + cursor, incoming.begin() + rpc_end);
+    const auto next = kept.size();
+    for (auto pos = rpc_end; pos < scanned;) {
+        const auto begin = pos;
+        const auto n = read_length([&](unsigned char& byte) { byte = incoming[pos++]; return true; }, 1 << 20);
+        Bytes rpc = Bytes(incoming).subspan(pos, n);
+        pos += n;
+        bool keep = false;
+        while (!rpc.empty() && !keep) {
+            unsigned char tag;
+            Bytes message, value;
+            if (!take_field(rpc, tag, message)) keep = true; // The reader ends the link for it.
+            else if (tag == 18) {
+                bool other = true;
+                while (!message.empty() && take_field(message, tag, value))
+                    if (tag == 34) other = !std::ranges::equal(value, tx_topic);
+                keep = other;
+            }
+        }
+        if (keep) append(kept, Bytes(incoming).subspan(begin, pos - begin));
+    }
+    const auto whole = kept.size();
+    append(kept, Bytes(incoming).subspan(scanned));
+    incoming = std::move(kept);
+    cursor = 0;
+    rpc_end = next;
+    scanned = whole;
 }
 
 PeerSocket::PeerSocket(int socket, const Hash& genesis) : fd(socket), gossip_genesis(genesis) {

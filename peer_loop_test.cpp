@@ -422,6 +422,31 @@ static int publication_order() {
     return 0;
 }
 
+// More transactions come beside an answer than the buffer holds. They go, and the votes and the link stay.
+static int transactions_beside_an_answer() {
+    Link link(true);
+    std::jthread peer([&] {
+        link.remote->send_all(frame(2, 0, publication(votes, Data{1})));
+        for (int i = 0; i < 40; ++i) {
+            link.remote->send_all(frame(2, 0, publication(transactions, Data(100'000, 5))));
+            if (i == 20) link.remote->send_all(frame(2, 0, publication(votes, Data{2})));
+        }
+        const auto split = publication(votes, Data{3}); // Its end comes after the answer.
+        link.remote->send_all(frame(2, 0, Bytes(split).first(9)));
+        link.remote->send_all(frame(3, 8, {}));
+        link.remote->send_all(frame(2, 0, Bytes(split).subspan(9)));
+    });
+    Link::End end{link};
+    bool refused = false;
+    CHECK(link.node->proposal_block(3, Hash{}, &refused, steady_clock::now() + 2s).empty() && refused && !link.node->disconnected);
+    for (unsigned char i = 1; i <= 3; ++i) {
+        link.node->deadline = steady_clock::now() + 1s;
+        const auto vote = link.node->next_publication(genesis);
+        CHECK(vote && vote->packet == Data{i});
+    }
+    return 0;
+}
+
 static int local_transaction() {
     Link on(true), off;
     const Data raw{2, 1, 2, 3};
@@ -804,7 +829,7 @@ int main() {
     }
     CHECK(BlockSpace::take(BlockSpace::limit));
     std::vector<std::future<int>> all;
-    for (auto* one : {publication_order, interruption, late_answer, statuses, slow_answers, slow_frame, split_frame, busy_lookup, lost_route, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {publication_order, interruption, late_answer, statuses, slow_answers, slow_frame, split_frame, busy_lookup, lost_route, transactions_beside_an_answer, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;

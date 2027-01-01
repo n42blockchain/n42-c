@@ -74,6 +74,7 @@ class PeerSocket {
     std::optional<codec::Hash> pending_push;
     uint32_t pending_stream{};
     size_t cursor{}, rpc_end{}, scanned{};
+    void skip_transactions();
     using Clock = std::chrono::steady_clock;
     static constexpr std::chrono::seconds frame_limit{5}; // For the rest of a record or frame that has begun.
     Clock::time_point retry[3]{}; // Consensus, decisions, transactions. Zero means active.
