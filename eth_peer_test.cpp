@@ -102,7 +102,7 @@ int main() try {
     const int udp = socket(AF_INET, SOCK_DGRAM, 0);
     check(udp >= 0 && !bind(udp, reinterpret_cast<const sockaddr*>(&to), sizeof to), "discovery off by default");
     close(udp);
-    EthPeers discovery(*full, "127.0.0.1", {}, 0);
+    EthPeers discovery(*full, "127.0.0.1", {}, 0, 0);
     check(discovery.enode().find(":0?discport=") != std::string::npos && !discovery.add(address), "discovery only");
     for (int i = 0; i < 40; ++i) {
         const int fd = socket(AF_INET, SOCK_STREAM, 0);

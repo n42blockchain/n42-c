@@ -55,6 +55,10 @@ int main() {
     packet.resize(86);
     CHECK(five.receive(packet, 1, 1, 0).empty());
     packet.resize(91);
+    // The v4 reply allowance and v5 challenges use the same address budget.
+    for (int i = 0; i < 39; ++i) CHECK(table.permit(9, false, 0));
+    CHECK(five.receive(packet, 9, 1, 0).size() == 1);
+    CHECK(!table.permit(9, false, 0) && five.receive(packet, 9, 1, 0).empty());
     const auto challenge = five.receive(packet, 1, 1, 0);
     CHECK(challenge.size() == 1 && challenge.front().size() == 63);
     CHECK(five.receive(packet, 1, 1, 1) == challenge);
