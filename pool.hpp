@@ -11,6 +11,7 @@ struct PoolLimits {
     bool blobs = false; // Whether blob transactions are taken, without the blobs.
     bool amsterdam = true; // Whether to check the least gas as Amsterdam has it. The caller checks that of another fork.
     uint64_t ahead = 64; // Distinct nonces from the account's next one.
+    uint64_t contiguous = 0; // A longer window only for a gapless run.
     // Bytes approximate memory use, which exceeds the encoded size.
     size_t count = 65'536, bytes = 256 << 20;
     // One sender from the account's next nonce, then including blocks that are not final.
@@ -21,6 +22,9 @@ struct PoolLimits {
     uint64_t amsterdam_from = 0; // Blocks before this time have Osaka's least gas.
     uint64_t falcon_from = UINT64_MAX; // The first block that may have Falcon transactions.
 };
+
+inline constexpr PoolLimits ethereum_pool{.gas = INT64_MAX, .blobs = true, .amsterdam = false,
+                                          .contiguous = 2048, .count_each = 2048, .count_each_in_all = 2048, .least_tip = 0};
 
 enum class PoolResult {
     added, too_long, known, invalid, no_chain, has_code, used_nonce, too_far_ahead, too_cheap, too_much_gas,
@@ -94,7 +98,8 @@ private:
         std::map<uint64_t, Entry> entries;
         uint64_t nonce{};
         size_t bytes{};
-        Use behind;
+        Use behind, active;
+        std::optional<Fee> reserved;
     };
     using Removed = std::pair<Entry, uint64_t>; // The entry and its sender's known account nonce.
 

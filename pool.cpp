@@ -42,7 +42,7 @@ PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee, uint64_
     if (account.has_code) return has_code;
     if (tx->nonce < account.nonce) return used_nonce;
     const auto ahead = tx->nonce - account.nonce;
-    if (ahead >= limits.ahead) return too_far_ahead;
+    if (ahead >= std::max(limits.ahead, limits.contiguous)) return too_far_ahead;
     if (tx->tip < limits.least_tip || tx->fee < base_fee * limits.least_fee / 100) return too_cheap;
 
     // The balance must cover the sender's whole queue. Lower nonces already ran in blocks that are not final.
@@ -55,11 +55,17 @@ PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee, uint64_
         const auto& entries = own->second.entries;
         if (auto old = entries.find(tx->nonce); old != entries.end() &&
             (!raised(old->second.tx.tip, tx->tip) || !raised(old->second.tx.fee, tx->fee))) return not_raised;
-        for (auto it = entries.lower_bound(account.nonce); it != entries.end(); ++it) {
+        const auto& queue = own->second;
+        if (queue.reserved && known_nonce == account.nonce && !queue.behind.count && ahead == queue.active.count) {
+            if (left < *queue.reserved) return balance;
+            left -= *queue.reserved;
+            before = ahead;
+        } else for (auto it = entries.lower_bound(account.nonce); it != entries.end(); ++it) {
             if (it->first != tx->nonce && !spend(left, it->second.tx)) return balance;
             before += it->first < tx->nonce;
         }
     }
+    if (ahead >= limits.ahead && before < ahead) return too_far_ahead;
     std::vector<Address> authorities;
     for (const auto& one : tx->authorizations) {
         const auto signer = recover_authority(one);
@@ -72,6 +78,7 @@ PoolResult Pool::add(Bytes raw, const State& state, const Fee& base_fee, uint64_
     std::vector<Removed> gone;
     if (auto old = remove(place)) gone.push_back(std::move(*old));
     insert({std::move(*tx), Data(raw.begin(), raw.end()), hash, place, size, next_age, std::move(authorities)}, account.nonce);
+    senders.at(*sender).reserved = account.balance - left;
     // An entry behind a gap may never run, whatever it offers.
     const bool gaps = before < ahead && (behind.count > limits.count / 2 || behind.bytes > limits.bytes / 2);
     const auto result = gaps ? gap : make_room(place, base_fee, gone);
@@ -95,18 +102,16 @@ PoolResult Pool::make_room(const Place& added, const Fee& base_fee, std::vector<
     };
     while (too_many(added.first))
         if (!drop_last(added.first)) return PoolResult::sender_full;
-    while (places.size() > limits.count || total.bytes > limits.bytes)
+    while (places.size() > limits.count || total.bytes > limits.bytes) {
+        if (limits.contiguous && senders.at(added.first).active.count > limits.ahead) return PoolResult::full;
         if (!drop_last(pays_least(base_fee))) return PoolResult::full;
+    }
     return PoolResult::added;
 }
 
 bool Pool::too_many(const Address& sender) const {
     const auto& queue = senders.at(sender);
-    Use use;
-    for (auto it = queue.entries.lower_bound(queue.nonce); it != queue.entries.end(); ++it) {
-        ++use.count;
-        use.bytes += it->second.bytes;
-    }
+    const auto use = queue.active;
     return use.count > limits.count_each || use.bytes > limits.bytes_each ||
            queue.entries.size() > limits.count_each_in_all || queue.bytes > limits.bytes_each_in_all;
 }
@@ -130,7 +135,10 @@ void Pool::insert(Entry entry, uint64_t nonce) {
     auto& queue = senders[place.first];
     queue.bytes += entry.bytes;
     by_tip.emplace(rank, &queue.entries.emplace(place.second, std::move(entry)).first->second);
-    count_gaps(queue, nonce);
+    if (queue.nonce == nonce && !queue.behind.count && place.second - nonce == queue.active.count) {
+        ++queue.active.count;
+        queue.active.bytes += queue.entries.at(place.second).bytes;
+    } else count_gaps(queue, nonce);
 }
 
 std::optional<Pool::Removed> Pool::remove(Place place) {
@@ -153,12 +161,16 @@ std::optional<Pool::Removed> Pool::remove(Place place) {
 }
 
 void Pool::count_gaps(Queue& queue, uint64_t nonce) {
+    queue.reserved.reset();
+    queue.active = {};
     queue.nonce = nonce;
     behind.count -= queue.behind.count;
     behind.bytes -= queue.behind.bytes;
     queue.behind = {};
     auto next = nonce;
     for (auto it = queue.entries.lower_bound(nonce); it != queue.entries.end(); ++it) {
+        ++queue.active.count;
+        queue.active.bytes += it->second.bytes;
         if (it->first == next) ++next;
         else {
             ++queue.behind.count;

@@ -221,7 +221,7 @@ static Data joined(Bytes a, const Data& b) {
 }
 
 EthEngine::EthEngine(Accounts accounts, const EthHeader& genesis, uint64_t id, EthSchedule schedule, Bytes raw, EthHistory forks)
-  : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), history(std::move(forks)), pool(id, PoolLimits{.gas = INT64_MAX, .blobs = true, .amsterdam = false, .least_tip = 0}) {
+  : chosen{genesis.hash, {}, {}}, origin(genesis.hash), chain(id), blobs(std::move(schedule)), history(std::move(forks)), pool(id, ethereum_pool) {
     blocks.emplace(genesis.hash, Block{genesis, std::make_shared<const Accounts>(std::move(accounts)), {}, query_block(genesis, list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0))).size(), {}, {}, history.at(genesis.number, genesis.time)),
         list(joined(raw, Data(genesis.withdrawals_root == Hash{} ? 2 : 3, 0xc0)))});
     drop_later_fields(*blocks.at(origin).body.shown, genesis, eth_rules(history.at(genesis.number, genesis.time)).layout);

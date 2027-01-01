@@ -105,6 +105,24 @@ int main() {
     auto pick = [&](const Pool& pool, uint64_t number = 2) { return pool.pick(state, number, base, usual.gas, room); };
     using List = std::vector<Data>;
 
+    { // Ethereum accepts a long run, but not a gap beyond the usual window.
+        auto limits = ethereum_pool;
+        limits.count = 2001;
+        Pool pool(chain, limits);
+        const auto other = make(1, {});
+        CHECK(pool.add(other, state, base) == added);
+        CHECK(pool.add(make(0, {.nonce = 64}), state, base) == too_far_ahead);
+        for (uint64_t i = 0; i < 2000; ++i)
+            CHECK(pool.add(make(0, {.nonce = i, .gas = 30'000}), state, base) == added);
+        CHECK(pool.next_nonce(who[0]) == 2000 && pool.find(keccak(other)));
+        CHECK(pool.add(make(0, {.nonce = 2000, .tip = 2 * gwei}), state, base) == full);
+        CHECK(pool.find(keccak(other)) && pool.next_nonce(who[0]) == 2000);
+        CHECK(pool.add(make(0, {.nonce = 2001}), state, base) == too_far_ahead);
+        CHECK(pool.add(make(0, {.nonce = 2000, .value = 500'000'000'000'000'000}), state, base) == balance);
+        CHECK(pool.erase(keccak(make(0, {.nonce = 99, .gas = 30'000}))));
+        CHECK(pool.add(make(0, {.nonce = 2000}), state, base) == too_far_ahead);
+    }
+
     { // Signature, chain and shape.
         Pool pool(chain, usual);
         auto good = make(0, {});
