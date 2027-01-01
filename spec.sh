@@ -19,7 +19,7 @@ if [ "${1-}" = --profile1 ]; then
     LC_ALL=C sort profile1.cases >profile1.sorted
     # 36 PREVRANDAO and 13 SLOTNUM differences. Pin their full names and differing fields.
     echo '436d71138fd2066a8e7c9585608e9273a430ee3becbd6f4c4b148b9016d2a470  profile1.sorted' | shasum -a 256 -c -
-    shasum -a 256 profile1.out
+    echo '3443d328f9a7576e9c75ec49fe22ff97f5c4a461ec713ec5bd5ed96dfc27849c  profile1.out' | shasum -a 256 -c -
     exit 0
 fi
 if [ "${1-}" != --native ]; then

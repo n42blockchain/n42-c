@@ -800,7 +800,7 @@ Amsterdam's blockchain cases without a block-level error also run the node's tra
 | Engine | 83,694 | 0 | 0 |
 | Engine reorg | 416 | 0 | 0 |
 
-Run `sh spec.sh build/vm --profile1` for the 30,027 Osaka and Amsterdam state cases without type 3. Each transaction runs with Profile 1 rules on chain 1, without block rewards or system calls. The command checks the known differences (36 with PREVRANDAO zero and 13 with the block number as SLOTNUM) and prints the SHA-256 of `profile1.out`. Each sorted line gives the case, post index, outcome, gas used and QMDB root. Direct `spec_test fixtures/state_tests --profile1` returns nonzero on differences.
+Run `sh spec.sh build/vm --profile1` for the 30,027 Osaka and Amsterdam state cases without type 3. Each transaction runs with Profile 1 rules on chain 1, without block rewards or system calls. The command checks the known differences (36 with PREVRANDAO zero and 13 with the block number as SLOTNUM) and verifies the SHA-256 of `profile1.out`. Each sorted line gives the case, post index, outcome, gas used and QMDB root. Direct `spec_test fixtures/state_tests --profile1` returns nonzero on differences.
 
 Direct `spec_test DIRECTORY --native` runs return nonzero on differences. The full `spec.sh` command checks the counts by reason in `spec_native.expected` and the SHA-256 of the sorted case IDs and reasons. A new difference fails the check even if another disappears. The build directory retains `native.summary` and `native.cases` for inspection.
 
