@@ -328,6 +328,16 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
     PeerStream reply(*this, stream);
     auto& matched = slot->matched;
     while (!bytes.empty()) {
+        if (slot->skip) {
+            const bool ended = bytes.front() == '\n';
+            bytes = bytes.subspan(1);
+            if (--slot->skip) continue;
+            if (!ended) return reject();
+            if (!reply.write(Data{3, 'n', 'a', '\n'})) return false;
+            matched = hello.size();
+            slot->mesh = slot->push = false;
+            continue;
+        }
         if (matched == hello.size()) slot->status = bytes.front() == status.front();
         if (gossip_genesis && matched == hello.size() && bytes.front() == push.front()) {
             if (std::ranges::any_of(slots, &Inbound::push)) return reject();
@@ -345,17 +355,15 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
                     slot->push ? push : slot->status ? status : slot->mesh ? mesh : identify;
         auto pos = first ? matched : matched - hello.size();
         if (pos == line.size()) break;
-        if (slot->mesh && pos == mesh.find('2') && bytes.front() == '3') slot->unsupported = true;
-        else if (bytes.front() != line[pos]) return reject();
-        bytes = bytes.subspan(1);
-        ++matched;
-        // Let a peer offering meshsub 1.3 retry 1.2 on this stream.
-        if (pos + 1 == line.size() && slot->unsupported) {
-            if (!reply.write(Data{3, 'n', 'a', '\n'})) return false;
-            matched = hello.size();
-            slot->mesh = slot->unsupported = false;
+        if (bytes.front() != line[pos]) {
+            // Another protocol, such as meshsub 1.3. The peer may propose the next one on this stream.
+            const size_t length = pos ? line[0] : bytes.front();
+            if (first || !length || length > 127 || ++slot->refusals > 4) return reject();
+            slot->skip = length + 1 - pos;
             continue;
         }
+        bytes = bytes.subspan(1);
+        ++matched;
         if (pos + 1 == line.size() && !reply.write({reinterpret_cast<const unsigned char*>(line.data()), line.size()}))
             return false;
     }
@@ -380,7 +388,7 @@ bool PeerSocket::respond(uint32_t stream, unsigned flags, Bytes bytes, uint32_t 
                                      answer_blocks(*this, slot->request, *gossip_genesis, slot->by_hash, slot->next_block, slot->left);
         if (response.empty()) return reject();
         if (slot->space) slot->space->shrink(response.capacity());
-        slot->credit -= matched;
+        slot->credit -= matched + 4 * slot->refusals;
         slot->request = std::move(response);
         slot->progress = now;
         return shared || flush_blocks(*slot, false);

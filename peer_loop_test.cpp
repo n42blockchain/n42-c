@@ -772,6 +772,61 @@ static int transfer_budget() {
     return 0;
 }
 
+// A protocol that the node lacks gets "na", and the stream stays for the next proposal. A stream has four of them.
+static int unknown_protocols() {
+    Link link;
+    const Link::End end{link};
+    const auto hello = line("/multistream/1.0.0"), na = line("na"), by_hash = line("/rpc/block_by_hash/1/ssz_snappy");
+    link.node->lookup = [](uint64_t, const Hash*) { return Data(100, 42); };
+    const timeval limit{2, 0};
+    CHECK(!setsockopt(link.fd[1], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit));
+    auto ask = [&](uint32_t stream, std::initializer_list<Data> lines, size_t piece) {
+        Data all = hello;
+        for (const auto& one : lines) add(all, one);
+        for (size_t at = 0; at < all.size(); at += piece)
+            link.remote->send_all(frame(stream, at ? 0 : 1, Bytes(all).subspan(at, std::min(piece, all.size() - at))));
+        link.run(100ms);
+    };
+    auto answers = [&](uint32_t stream, std::initializer_list<Data> lines) {
+        for (const auto& one : lines)
+            for (size_t at = 0; at < one.size();) {
+                const auto got = link.next();
+                if (!got || got->stream != stream) return false;
+                if (got->kind) continue;
+                if (got->body.size() > one.size() - at || !std::ranges::equal(got->body, Bytes(one).subspan(at, got->body.size()))) return false;
+                at += got->body.size();
+            }
+        return true;
+    };
+    auto reset = [&](uint32_t stream) {
+        for (;;) {
+            const auto got = link.next();
+            if (!got || got->stream != stream || !got->body.empty()) return false;
+            if (got->flags & 8) return true;
+        }
+    };
+    const auto ping = line("/ipfs/ping/1.0.0"), status = line("/rpc/status/2/ssz_snappy"), newer = line("/meshsub/1.3.0");
+    // Whole and in pieces: nothing in common, and equal up to the version.
+    uint32_t stream = 2;
+    for (size_t piece : {1000, 7}) {
+        ask(stream += 2, {ping, status, newer, line("ls"), by_hash}, piece);
+        CHECK(answers(stream, {hello, na, na, na, na, by_hash}));
+        link.remote->send_all(frame(stream, 4, Hash{}));
+        link.run(100ms);
+        const auto block = link.next();
+        CHECK(block && block->stream == stream && block->body.size() > 100);
+    }
+    ask(stream += 2, {ping, ping, ping, ping, ping}, 1000);
+    CHECK(answers(stream, {hello, na, na, na, na}) && reset(stream));
+    // Neither a line without its end nor one that is too long.
+    for (Data wrong : {Data{3, 'l', 's', 's'}, Data{0x80, 1}, Data{0}}) {
+        ask(stream += 2, {wrong}, 1000);
+        CHECK(answers(stream, {hello}) && reset(stream));
+    }
+    CHECK(!link.node->disconnected);
+    return 0;
+}
+
 int main() {
     {
         // The checksum by the CPU's instruction is the one of Boost, also for data that does not begin at a word.
@@ -829,7 +884,7 @@ int main() {
     }
     CHECK(BlockSpace::take(BlockSpace::limit));
     std::vector<std::future<int>> all;
-    for (auto* one : {publication_order, interruption, late_answer, statuses, slow_answers, slow_frame, split_frame, busy_lookup, lost_route, transactions_beside_an_answer, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
+    for (auto* one : {unknown_protocols, publication_order, interruption, late_answer, statuses, slow_answers, slow_frame, split_frame, busy_lookup, lost_route, transactions_beside_an_answer, local_transaction, gossip_window, stalled, busy, flood, turns}) all.push_back(std::async(std::launch::async, one));
     int failed = 0;
     for (auto& one : all) failed |= one.get();
     return failed;

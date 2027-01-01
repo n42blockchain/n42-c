@@ -96,8 +96,9 @@ class PeerSocket {
     bool send_gossip(codec::Bytes rpc);
     struct Inbound {
         uint32_t id{};
-        size_t matched{}, consumed{};
-        bool status{}, mesh{}, push{}, by_hash{}, range{}, cert{}, unsupported{};
+        size_t matched{}, consumed{}, skip{}; // The rest of a line that names an unknown protocol.
+        unsigned refusals{};
+        bool status{}, mesh{}, push{}, by_hash{}, range{}, cert{};
         codec::Data request;
         uint32_t credit{256 << 10};
         size_t sent{};
