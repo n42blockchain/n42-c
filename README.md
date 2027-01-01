@@ -783,7 +783,7 @@ Hive runs `n42-c-eth` as a client, at Hive commit `28abc34d`. These groups ran w
 | `ethereum/rpc-compat`, execution-apis `074c220c` | 471 | 0 |
 | `ethereum/sync`, from n42-c to n42-c | 2 | 0 |
 | `eels/consume-engine` | 83,694 | 0 |
-| `eels/consume-enginex` | 83,702 | 0 |
+| `eels/consume-enginex` | 83,694 | 0 |
 | `eels/consume-rlp` | 104,901 | 0 |
 | `eels/consume-reorg` | 416 | 0 |
 | `eels/consume-sync` | 18 | 0 |
