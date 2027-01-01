@@ -60,9 +60,11 @@ int main() {
     CHECK(five.receive(packet, 1, 1, 1) == challenge);
     for (unsigned ip = 1; ip <= 4; ++ip) {
         for (uint16_t port = 1; port <= 16; ++port) CHECK(five.receive(packet, ip, port, 1).size() == 1);
-        CHECK(five.receive(packet, ip, 17, 1).empty());
+        CHECK(five.receive(packet, ip, 17, 1).size() == 1);
     }
-    CHECK(five.receive(packet, 5, 1, 1).empty() && five.receive(packet, 5, 1, 3).size() == 1);
+    CHECK(five.receive(packet, 1, 1, 1) != challenge);
+    const auto next = five.receive(packet, 5, 1, 1);
+    CHECK(next.size() == 1 && five.receive(packet, 5, 1, 3) != next);
     std::map<Source, unsigned> sessions;
     for (unsigned i = 1; i <= 65; ++i) {
         const Source from{i, 1, {}};

@@ -237,10 +237,7 @@ std::vector<Data> V5::receive(Bytes packet, uint32_t ip, uint16_t port, uint64_t
     std::erase_if(pending, [&](const auto& p) { return p.second.until <= now; });
     auto found = pending.find(from);
     if (found == pending.end()) {
-        if (pending.size() >= 64) return {};
-        unsigned count = 0;
-        for (auto it = pending.lower_bound({ip, 0, {}}); it != pending.end() && it->first.ip == ip; ++it)
-            if (++count == 16) return {};
+        make_room(pending, from, 64, [](const auto& p) { return p.second.until; });
         // WHOAREYOU echoes the request nonce. Sequence zero asks for the full signed record.
         head.resize(63);
         if (RAND_bytes(head.data(), 16) != 1 || RAND_bytes(head.data() + 39, 16) != 1) return {};
