@@ -133,15 +133,17 @@ struct Server {
         return out;
     }
 
-    void identify(sockaddr_in address, const Key& id) {
+    void identify(sockaddr_in address, uint16_t tcp, const Key& id) {
         const auto ip = ip_bytes(address.sin_addr.s_addr), port = rlp(ntohs(address.sin_port));
-        local = list(fields({ip, port, port}));
+        local = list(fields({ip, port, rlp(tcp)}));
         Data compressed{static_cast<unsigned char>(2 + (id.back() & 1))};
         append(compressed, Bytes(id).first(32));
         auto text = [](std::string_view s) { return rlp(Bytes(reinterpret_cast<const unsigned char*>(s.data()), s.size())); };
         auto info = fields({rlp(1), text("id"), text("v4")});
         if (address.sin_addr.s_addr) append(info, fields({text("ip"), ip}));
-        append(info, fields({text("secp256k1"), rlp(compressed), text("tcp"), port, text("udp"), port}));
+        append(info, fields({text("secp256k1"), rlp(compressed)}));
+        if (tcp) append(info, fields({text("tcp"), rlp(tcp)}));
+        append(info, fields({text("udp"), port}));
         const auto signature = sign(keccak(list(info)));
         record = list(fields({rlp(Bytes(signature).first(64)), info}));
     }
@@ -195,7 +197,7 @@ struct Server {
             if (out.size() <= 1280) sendto(fd, out.data(), out.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&source), sizeof source);
         };
         if (kind == 1) {
-            const auto remote = list(fields({ip_bytes(from.ip), rlp(from.port), rlp(tcp)}));
+            const auto remote = list(fields({ip_bytes(from.ip), rlp(from.port), rlp(0)}));
             reply(2, fields({remote, rlp(token), expires, rlp(1)}));
             if (!known && table.permit(from.ip, true, now)) {
                 std::array<unsigned char, 16> nonce;
@@ -208,10 +210,10 @@ struct Server {
 };
 }
 
-void serve(int fd, sockaddr_in local, const secp256k1_context* curve, const Hash& key, const Key& id,
+void serve(int fd, sockaddr_in local, uint16_t tcp, const secp256k1_context* curve, const Hash& key, const Key& id,
            const std::atomic<bool>& stopping) {
     Server server{fd, curve, key, {}, {}, {}};
-    server.identify(local, id);
+    server.identify(local, tcp, id);
     pollfd socket{fd, POLLIN, 0};
     while (!stopping) {
         if (poll(&socket, 1, 200) <= 0) continue;

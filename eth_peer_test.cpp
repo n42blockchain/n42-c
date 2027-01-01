@@ -88,7 +88,7 @@ int main() try {
     const auto fork = full->network().fork;
     check(full->same_forks(fork) && full->same_forks({fork.hash, 5000}) && !full->same_forks({fork.hash, 7}) && !full->same_forks({{1, 2, 3, 4}, 0}), "forks");
 
-    EthPeers a(*full, "127.0.0.1", 0, true), b(*empty, "127.0.0.1", 0), c(*other, "127.0.0.1", 0);
+    EthPeers a(*full, "127.0.0.1", 0), b(*empty, "127.0.0.1", 0), c(*other, "127.0.0.1", 0);
     const auto address = a.enode();
     for (const std::string& bad : {std::string("enode://"), address.substr(8), address.substr(0, address.rfind(':')), address + "x",
                                    "enode://" + std::string(128, 'g') + "@127.0.0.1:1", address.substr(0, 137) + "localhost:1"})
@@ -100,12 +100,10 @@ int main() try {
     to.sin_port = htons(std::stoi(address.substr(address.rfind(':') + 1)));
     inet_pton(AF_INET, "127.0.0.1", &to.sin_addr);
     const int udp = socket(AF_INET, SOCK_DGRAM, 0);
-    check(udp >= 0 && bind(udp, reinterpret_cast<const sockaddr*>(&to), sizeof to) < 0 && errno == EADDRINUSE, "discovery port");
-    const auto other_address = b.enode();
-    auto other_port = to;
-    other_port.sin_port = htons(std::stoi(other_address.substr(other_address.rfind(':') + 1)));
-    check(!bind(udp, reinterpret_cast<const sockaddr*>(&other_port), sizeof other_port), "discovery off by default");
+    check(udp >= 0 && !bind(udp, reinterpret_cast<const sockaddr*>(&to), sizeof to), "discovery off by default");
     close(udp);
+    EthPeers discovery(*full, "127.0.0.1", {}, 0);
+    check(discovery.enode().find(":0?discport=") != std::string::npos && !discovery.add(address), "discovery only");
     for (int i = 0; i < 40; ++i) {
         const int fd = socket(AF_INET, SOCK_STREAM, 0);
         check(!connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof to), "connect");

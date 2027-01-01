@@ -29,7 +29,7 @@ static uint16_t port(std::string_view text) {
 // An Ethereum execution client. It shares no directory, port or key with n42-c, and keeps everything in memory.
 int main(int argc, char** argv) try {
     if (argc < 6) {
-        std::cerr << "Usage: n42-c-eth GENESIS JWT_SECRET_FILE ADDRESS ENGINE_PORT RPC_PORT [--p2p=PORT [--discv4]] [--open-admin] [BLOCKS_FILE...]\n";
+        std::cerr << "Usage: n42-c-eth GENESIS JWT_SECRET_FILE ADDRESS ENGINE_PORT RPC_PORT [--p2p=PORT] [--discv4=PORT] [--open-admin] [BLOCKS_FILE...]\n";
         return 2;
     }
     const auto document = parse_genesis_json(read_file(argv[1]));
@@ -51,17 +51,15 @@ int main(int argc, char** argv) try {
     pthread_sigmask(SIG_BLOCK, &ends, nullptr);
     EthEngine node(std::move(genesis.accounts), genesis.header, genesis.chain, std::move(genesis.blobs), genesis.raw, genesis.history);
     node.check_blobs = check_blobs;
-    std::optional<uint16_t> p2p;
-    bool discv4 = false;
+    std::optional<uint16_t> p2p, discv4;
     int i = 6;
     for (; i < argc && std::string_view(argv[i]).starts_with("--"); ++i) {
         const std::string_view option = argv[i];
         if (option.starts_with("--p2p=")) p2p = port(option.substr(6));
-        else if (option == "--discv4") discv4 = true;
+        else if (option.starts_with("--discv4=")) discv4 = port(option.substr(9));
         else if (option == "--open-admin") node.open_admin = true;
         else throw std::invalid_argument("unknown option " + std::string(option));
     }
-    if (discv4 && !p2p) throw std::invalid_argument("--discv4 needs --p2p");
     for (; i < argc; ++i) {
         const auto text = read_file(argv[i]);
         codec::Bytes left(reinterpret_cast<const unsigned char*>(text.data()), text.size());
@@ -75,11 +73,11 @@ int main(int argc, char** argv) try {
         }
     }
     std::unique_ptr<EthPeers> peers;
-    if (p2p) {
+    if (p2p || discv4) {
         // Neither the seal of proof of work nor the origin of ommers is checked.
-        if (genesis.history.at(genesis.header.number, genesis.header.time) < EVMC_PARIS) throw std::invalid_argument("devp2p needs proof of stake from genesis on");
-        peers = std::make_unique<EthPeers>(node, argv[3], *p2p, discv4);
-        node.peers = [&](std::string_view method, const boost::json::array& params) -> boost::json::value {
+        if (p2p && genesis.history.at(genesis.header.number, genesis.header.time) < EVMC_PARIS) throw std::invalid_argument("devp2p needs proof of stake from genesis on");
+        peers = std::make_unique<EthPeers>(node, argv[3], p2p, discv4);
+        if (p2p) node.peers = [&](std::string_view method, const boost::json::array& params) -> boost::json::value {
             if (method == "admin_addPeer") return params.size() == 1 && params[0].is_string() && peers->add(params[0].get_string());
             char digits[20]{"0x"};
             return {std::string_view(digits, std::to_chars(digits + 2, std::end(digits), peers->count(), 16).ptr)};

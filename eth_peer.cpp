@@ -288,7 +288,7 @@ struct EthPeers::State {
     const Secret secret;
     std::unique_ptr<Socket> listener, udp;
     std::string address;
-    uint16_t port{};
+    uint16_t port{}, discovery_port{};
     std::atomic<bool> stopping{};
     mutable std::mutex mutex;
     std::list<Peer> peers;
@@ -717,35 +717,40 @@ struct EthPeers::State {
     }
 };
 
-EthPeers::EthPeers(EthEngine& node, const std::string& address, uint16_t port, bool discv4) : state(std::make_unique<State>(node)) {
+EthPeers::EthPeers(EthEngine& node, const std::string& address, std::optional<uint16_t> port, std::optional<uint16_t> discv4) : state(std::make_unique<State>(node)) {
     sockaddr_in at{};
     at.sin_family = AF_INET;
-    at.sin_port = htons(port);
     require(inet_pton(AF_INET, address.c_str(), &at.sin_addr) == 1, "devp2p needs an IPv4 address");
-    const int fd = peer_socket(), on = 1;
-    require(fd >= 0, "socket");
-    state->listener = std::make_unique<Socket>(fd);
-    socklen_t size = sizeof at;
-    require(!setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) && !bind(fd, reinterpret_cast<sockaddr*>(&at), size) &&
-            !listen(fd, 16) && !getsockname(fd, reinterpret_cast<sockaddr*>(&at), &size), "cannot listen for devp2p");
     state->address = address;
-    state->port = ntohs(at.sin_port);
-    if (discv4) {
-        state->udp = std::make_unique<Socket>(socket(AF_INET, SOCK_DGRAM, 0));
-        const auto udp = state->udp->fd;
-        require(udp >= 0 && !fcntl(udp, F_SETFD, FD_CLOEXEC) && !bind(udp, reinterpret_cast<sockaddr*>(&at), size), "cannot bind discovery");
-        state->discovering = std::thread([s = state.get(), at, udp] {
-            discovery::serve(udp, at, curve(), s->secret.key, s->secret.shown, s->stopping);
+    socklen_t size = sizeof at;
+    if (port) {
+        at.sin_port = htons(*port);
+        const int fd = peer_socket(), on = 1;
+        require(fd >= 0, "socket");
+        state->listener = std::make_unique<Socket>(fd);
+        require(!setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) && !bind(fd, reinterpret_cast<sockaddr*>(&at), size) &&
+                !listen(fd, 16) && !getsockname(fd, reinterpret_cast<sockaddr*>(&at), &size), "cannot listen for devp2p");
+        state->port = ntohs(at.sin_port);
+        state->accepting = std::thread([s = state.get()] {
+            while (!s->stopping) {
+                if (!s->listener->wait(POLLIN, Clock::now() + 200ms)) continue;
+                const int one = peer_socket(s->listener->fd);
+                if (one >= 0) s->start(one);
+                else std::this_thread::sleep_for(100ms); // Without a free file descriptor.
+            }
         });
     }
-    state->accepting = std::thread([s = state.get()] {
-        while (!s->stopping) {
-            if (!s->listener->wait(POLLIN, Clock::now() + 200ms)) continue;
-            const int one = peer_socket(s->listener->fd);
-            if (one >= 0) s->start(one);
-            else std::this_thread::sleep_for(100ms); // Without a free file descriptor.
-        }
-    });
+    if (discv4) {
+        at.sin_port = htons(*discv4);
+        state->udp = std::make_unique<Socket>(socket(AF_INET, SOCK_DGRAM, 0));
+        const auto udp = state->udp->fd;
+        require(udp >= 0 && !fcntl(udp, F_SETFD, FD_CLOEXEC) && !bind(udp, reinterpret_cast<sockaddr*>(&at), size) &&
+                !getsockname(udp, reinterpret_cast<sockaddr*>(&at), &size), "cannot bind discovery");
+        state->discovery_port = ntohs(at.sin_port);
+        state->discovering = std::thread([s = state.get(), at, udp] {
+            discovery::serve(udp, at, s->port, curve(), s->secret.key, s->secret.shown, s->stopping);
+        });
+    }
 }
 
 EthPeers::~EthPeers() = default;
@@ -753,10 +758,13 @@ EthPeers::~EthPeers() = default;
 std::string EthPeers::enode() const {
     std::string key;
     boost::algorithm::hex_lower(state->secret.shown, std::back_inserter(key));
-    return "enode://" + key + "@" + state->address + ":" + std::to_string(state->port);
+    auto url = "enode://" + key + "@" + state->address + ":" + std::to_string(state->port);
+    if (state->udp && state->discovery_port != state->port) url += "?discport=" + std::to_string(state->discovery_port);
+    return url;
 }
 
 bool EthPeers::add(std::string_view enode) {
+    if (!state->listener) return false;
     constexpr std::string_view scheme = "enode://";
     if (!enode.starts_with(scheme) || enode.size() < scheme.size() + 129 || enode[scheme.size() + 128] != '@') return false;
     PublicKey id;

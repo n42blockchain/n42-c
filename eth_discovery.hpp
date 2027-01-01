@@ -31,6 +31,6 @@ public:
     codec::Data neighbors(const Endpoint& from, const Key& target, uint64_t now) const;
 };
 
-void serve(int fd, sockaddr_in local, const secp256k1_context* curve, const codec::Hash& key, const Key& id,
+void serve(int fd, sockaddr_in local, uint16_t tcp, const secp256k1_context* curve, const codec::Hash& key, const Key& id,
            const std::atomic<bool>& stopping);
 }
