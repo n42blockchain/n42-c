@@ -37,6 +37,9 @@ public:
         codec::Hash hash;
         unsigned char type;
         uint64_t size; // As peers get it.
+        bool matches(unsigned char kind, uint64_t bytes) const {
+            return type == kind && (size > bytes ? size - bytes : bytes - size) <= 8; // Envelope accounting varies.
+        }
     };
 
 private:

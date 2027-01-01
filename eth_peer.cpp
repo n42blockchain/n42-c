@@ -512,7 +512,7 @@ struct EthPeers::State {
         std::erase_if(peer.offered, [&](const auto& one) { return node.pooled(one.hash).has_value(); });
         size_t left = most_answer, count = 0;
         for (const auto& one : peer.offered) {
-            if (one.size > left) break;
+            if (count == 256 || one.size > left) break;
             ++count;
             append(hashes, rlp(one.hash));
             left -= one.size;
@@ -520,10 +520,11 @@ struct EthPeers::State {
         if (!hashes.empty()) {
             const auto reply = ask(peer, get_pooled, list(hashes));
             const auto asked = std::span(peer.offered).first(count);
-            // A complete reply is in request order. Check lengths before verifying any blob proofs.
+            // A complete reply is in request order. Check announcements before verifying any blob proofs.
             if (reply.size() == count) for (size_t i = 0; i < count; ++i) {
                 Bytes item = reply[i];
-                if (take(item, false).value_or(item).size() != asked[i].size) refuse(peer);
+                const auto typed = take(item, false);
+                if (!asked[i].matches(typed && !typed->empty() ? typed->front() : 0, typed ? typed->size() : item.size())) refuse(peer);
             }
             for (const auto& item : reply) take_transaction(peer, item, asked);
         }
@@ -549,7 +550,7 @@ struct EthPeers::State {
                 if (types.empty() || sizes.empty()) refuse(peer);
                 const auto size = number(sizes);
                 const auto hash = fixed(hashes);
-                if (peer.offered.size() < 256 && size <= most_answer) peer.offered.push_back({hash, types.front(), size});
+                if (peer.offered.size() < 4096 && size <= most_answer) peer.offered.push_back({hash, types.front(), size});
                 types = types.subspan(1);
             }
             if (!types.empty() || !sizes.empty() || !fields.empty() || !message.empty()) refuse(peer);

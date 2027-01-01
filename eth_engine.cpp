@@ -1201,13 +1201,15 @@ Hash EthEngine::add_transaction(Data raw, std::span<const Pooled> asked) {
     constexpr size_t most_blobs = 6, most_sidecars = 1024; // Of one transaction (EIP-7594), and less than 1 GiB of them.
     const auto size = raw.size();
     std::optional<BlobSidecar> sidecar;
-    const bool with_blobs = !raw.empty() && raw.front() == 3;
+    const auto type = !raw.empty() && raw.front() < 0xc0 ? raw.front() : uint8_t(0);
+    const auto matches = [&](const Pooled& one) { return one.matches(type, size); };
+    if (!asked.empty() && std::ranges::none_of(asked, matches)) throw EngineError{-32000, wrong_announcement};
+    const bool with_blobs = type == 3;
     if (with_blobs) sidecar = split_blobs(raw);
     const auto hash = keccak(raw);
-    const auto type = !raw.empty() && raw.front() < 0xc0 ? raw.front() : uint8_t(0);
     if (!asked.empty()) {
         const auto it = std::ranges::find(asked, hash, &Pooled::hash);
-        if (it == asked.end() || it->type != type || it->size != size) throw EngineError{-32000, wrong_announcement};
+        if (it == asked.end() || !matches(*it)) throw EngineError{-32000, wrong_announcement};
     }
     const auto tx = decode_transaction(raw, chain, INT64_MAX, true);
     const auto sender = tx ? recover_sender(*tx) : std::nullopt;

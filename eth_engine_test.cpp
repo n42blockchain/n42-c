@@ -80,9 +80,11 @@ int main() try {
     const auto raw = creation(9);
     EthEngine::Pooled asked[]{{codec::keccak(raw), 2, raw.size()}};
     check(node.offer(raw, asked), "matching announcement");
-    ++asked[0].size;
-    check(!node.offer(raw, asked), "wrong announced size");
-    --asked[0].size;
+    for (int delta : {-10, -9, -8, 8, 9, 10}) {
+        asked[0].size = raw.size() + delta;
+        check(node.offer(raw, asked) == (std::abs(delta) <= 8), "announcement size tolerance");
+    }
+    asked[0].size = raw.size();
     asked[0].type = 3;
     check(!node.offer(raw, asked), "wrong announced type");
 
