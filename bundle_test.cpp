@@ -295,6 +295,9 @@ int main(int argc, char** argv) {
         const bool limited = ++turn == 3, broken = turn == 5, last = turn == 6;
         int link[2];
         CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+        // On macOS shutting down the reader may leave the reply blocked in send.
+        const timeval limit{5, 0};
+        CHECK(!setsockopt(link[1], SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit));
         PeerSocket peer(link[0], follower.genesis), remote(link[1]);
         auto line = [](std::string_view protocol) {
             Data out{static_cast<unsigned char>(protocol.size() + 1)};
@@ -359,6 +362,9 @@ int main(int argc, char** argv) {
     {
         int link[2];
         CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
+        // The test reads the answer only after the sender has finished.
+        const int space = 256 << 10;
+        CHECK(!setsockopt(link[0], SOL_SOCKET, SO_SNDBUF, &space, sizeof space));
         PeerSocket peer(link[0], follower.genesis);
         const ProfileVoter service(follower, genesis);
         service.serve(peer);
