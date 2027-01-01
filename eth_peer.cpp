@@ -517,9 +517,16 @@ struct EthPeers::State {
             append(hashes, rlp(one.hash));
             left -= one.size;
         }
-        if (!hashes.empty())
-            for (const auto& item : ask(peer, get_pooled, list(hashes)))
-                take_transaction(peer, item, std::span(peer.offered).first(count));
+        if (!hashes.empty()) {
+            const auto reply = ask(peer, get_pooled, list(hashes));
+            const auto asked = std::span(peer.offered).first(count);
+            // A complete reply is in request order. Check lengths before verifying any blob proofs.
+            if (reply.size() == count) for (size_t i = 0; i < count; ++i) {
+                Bytes item = reply[i];
+                if (take(item, false).value_or(item).size() != asked[i].size) refuse(peer);
+            }
+            for (const auto& item : reply) take_transaction(peer, item, asked);
+        }
         peer.offered.erase(peer.offered.begin(), peer.offered.begin() + count);
     }
 
