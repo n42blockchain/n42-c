@@ -34,10 +34,13 @@ int main() {
     CHECK(!peers.known({1, 2, {1}}, 43221) && peers.known({257, 2, {1, 1}}, 43221));
     const auto answer = peers.neighbors({2, 2, {2}}, {}, 43221);
     Table shared;
+    const Endpoint other{2, 1, {1}};
+    CHECK(shared.challenge(other, 4, {5}, 0) && shared.prove(other, {5}, 0));
     for (uint16_t port = 1; port <= 17; ++port) {
         const Endpoint peer{1, port, {static_cast<unsigned char>(port)}};
-        CHECK(shared.challenge(peer, 4, {5}, 0));
-        CHECK(shared.prove(peer, {5}, 0) == (port <= 16));
+        CHECK(shared.challenge(peer, 4, {5}, port));
+        CHECK(shared.prove(peer, {5}, port));
     }
+    CHECK(!shared.known({1, 1, {1}}, 17) && shared.known({1, 17, {17}}, 17) && shared.known(other, 17));
     CHECK(answer.size() > 1000 && answer.size() + 128 <= 1280);
 }

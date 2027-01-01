@@ -42,10 +42,12 @@ bool Table::prove(const Endpoint& from, const Hash& token, uint64_t now) {
     pending.erase(it);
     std::erase_if(nodes, [&](const auto& p) { return p.second.until <= now; });
     if (!nodes.contains(from)) {
-        unsigned count = 0;
-        for (auto p = nodes.lower_bound({from.ip, 0, {}}); p != nodes.end() && p->first.ip == from.ip; ++p)
-            if (++count == 16) return false;
-        if (nodes.size() == 256) nodes.erase(std::ranges::min_element(nodes, {}, [](const auto& p) { return p.second.until; }));
+        const auto first = nodes.lower_bound({from.ip, 0, {}});
+        auto last = first;
+        while (last != nodes.end() && last->first.ip == from.ip) ++last;
+        const auto expiry = [](const auto& p) { return p.second.until; };
+        if (std::distance(first, last) == 16) nodes.erase(std::ranges::min_element(first, last, {}, expiry));
+        else if (nodes.size() == 256) nodes.erase(std::ranges::min_element(nodes, {}, expiry));
     }
     nodes[from] = {now + 12 * 3600, tcp};
     return true;
