@@ -1,3 +1,4 @@
+#include "eth_discovery.hpp"
 #include "eth_peer.hpp"
 #include "peer.hpp"
 #include <algorithm>
@@ -285,18 +286,19 @@ struct EthPeers::State {
     };
     EthEngine& node;
     const Secret secret;
-    std::unique_ptr<Socket> listener;
+    std::unique_ptr<Socket> listener, udp;
     std::string address;
     uint16_t port{};
     std::atomic<bool> stopping{};
     mutable std::mutex mutex;
     std::list<Peer> peers;
     std::mutex fetching; // One peer fetches at a time.
-    std::thread accepting;
+    std::thread accepting, discovering;
 
     explicit State(EthEngine& engine) : node(engine) {}
     ~State() {
         stopping = true;
+        if (discovering.joinable()) discovering.join();
         if (accepting.joinable()) accepting.join();
         // Nothing adds a peer any more, and their threads may still take the lock.
         for (auto& peer : peers) shutdown(peer.socket.fd, SHUT_RDWR);
@@ -715,7 +717,7 @@ struct EthPeers::State {
     }
 };
 
-EthPeers::EthPeers(EthEngine& node, const std::string& address, uint16_t port) : state(std::make_unique<State>(node)) {
+EthPeers::EthPeers(EthEngine& node, const std::string& address, uint16_t port, bool discv4) : state(std::make_unique<State>(node)) {
     sockaddr_in at{};
     at.sin_family = AF_INET;
     at.sin_port = htons(port);
@@ -728,6 +730,14 @@ EthPeers::EthPeers(EthEngine& node, const std::string& address, uint16_t port) :
             !listen(fd, 16) && !getsockname(fd, reinterpret_cast<sockaddr*>(&at), &size), "cannot listen for devp2p");
     state->address = address;
     state->port = ntohs(at.sin_port);
+    if (discv4) {
+        state->udp = std::make_unique<Socket>(socket(AF_INET, SOCK_DGRAM, 0));
+        const auto udp = state->udp->fd;
+        require(udp >= 0 && !fcntl(udp, F_SETFD, FD_CLOEXEC) && !bind(udp, reinterpret_cast<sockaddr*>(&at), size), "cannot bind discovery");
+        state->discovering = std::thread([s = state.get(), at, udp] {
+            discovery::serve(udp, at, curve(), s->secret.key, s->secret.shown, s->stopping);
+        });
+    }
     state->accepting = std::thread([s = state.get()] {
         while (!s->stopping) {
             if (!s->listener->wait(POLLIN, Clock::now() + 200ms)) continue;

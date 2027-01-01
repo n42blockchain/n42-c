@@ -16,7 +16,7 @@ class EthPeers {
 
 public:
     // With a new key. Port 0 takes a free one. Throws std::exception when it cannot listen.
-    EthPeers(EthEngine& node, const std::string& address, uint16_t port);
+    EthPeers(EthEngine& node, const std::string& address, uint16_t port, bool discv4 = false);
     ~EthPeers(); // Ends all connections.
     // With the address that it listens on.
     std::string enode() const;
