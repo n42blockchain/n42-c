@@ -22,6 +22,7 @@
 #include <csignal>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <random>
 #include <secp256k1_recovery.h>
 #include <sys/ioctl.h>
@@ -362,6 +363,148 @@ int main(int, char** argv) {
     // first decision leaves.
     CHECK(shared.execution_count().blocks == 4);
     CHECK(shared.execution_count().reused >= 9);
+
+    // What a voter without execution has checked for its Vote serves its CommitVote and the decision. In every case the
+    // answers and all files are those of a voter that checks each time.
+    {
+        auto list = transfers(2, 62);
+        list.erase(list.begin()); // The first sender has used this nonce.
+        const auto block = plain.build_block(view, proof, now + 8, list, sign).value(),
+                   rival = plain.build_block(view, proof, now + 8, {}, sign).value();
+        const auto hash = block_header(block)->hash;
+        auto forged = block;
+        forged[forged.size() - 60] ^= 1;
+        CHECK(rival != block && forged != block && block_header(forged)->hash == hash);
+        auto bare = [&](unsigned char kind, const Hash& id, Bytes qc, uint64_t at, Bytes signature = {}) {
+            Data out(13);
+            auto field = [&](Bytes bytes) {
+                for (int i = 0; i < 4; ++i) out.push_back(bytes.size() >> (8 * i));
+                append(out, bytes);
+            };
+            out[0] = kind;
+            out[5] = at;
+            field(id);
+            field(qc);
+            if (kind == 1) {
+                append(out, Data(4)); // The leader's index.
+                field(signature);
+                field({});
+                field(Hash{});
+            }
+            out[1] = out.size() - 5;
+            out[2] = (out.size() - 5) >> 8;
+            return out;
+        };
+        using Seat = std::unique_ptr<ProfileVoter>;
+        struct Step { std::function<std::string(Seat&)> run; bool reused{}; };
+        const RoundOne* node = nullptr;
+        auto fresh = [&] {
+            auto voter = std::make_unique<ProfileVoter>(*node, genesis);
+            voter->vote_unexecuted(2);
+            return voter;
+        };
+        // Without a body the voter asks for it, or takes the one that it got for the proposal.
+        auto deliver = [&](Data message, const Data& body, bool reused = false) {
+            return Step{[&, message, body](Seat& voter) {
+                const auto result = voter->handle_consensus(message, body, view, now + 8, sign, [&](const Hash& id) { return id == hash ? block : rival; });
+                return result ? std::to_string(result->view) + ' ' + hex(result->vote) : "refused";
+            }, reused};
+        };
+        auto propose = [&](const Data& body) { return deliver(bare(1, block_header(body)->hash, proof, view, proposal(body, view)), body); };
+        const auto prepare = certificate(VotePhase::prepare, hash, view), commit = certificate(VotePhase::commit, hash, view);
+        auto prepared = [&](bool reused, const Data& body) { return deliver(bare(4, hash, prepare, view), body, reused); };
+        auto decide = [&](bool reused, const Data& body) { return deliver(bare(7, hash, commit, view), body, reused); };
+        auto damaged = commit;
+        damaged.back() ^= 1;
+        const Step timeout{[&](Seat& voter) { return hex(voter->reserve_timeout(view).value().message); }},
+            restart{[&](Seat& voter) { voter = fresh(); return std::string("again"); }},
+            outside{[&](Seat&) { return hex(fresh()->reserve_timeout(view).value().message); }};
+        auto failing = [&](Step step) {
+            return Step{[step](Seat& voter) {
+                setenv("N42_TEST_FAIL_DIR_SYNC", "round1", 1);
+                auto text = step.run(voter);
+                unsetenv("N42_TEST_FAIL_DIR_SYNC");
+                return text;
+            }, step.reused};
+        };
+        const auto first = propose(block);
+        const std::vector<std::vector<Step>> cases{
+            {first, prepared(true, block), decide(true, block)},
+            {deliver(bare(1, hash, proof, view, proposal(block, view)), {}),
+             deliver(bare(1, block_header(rival)->hash, proof, view, proposal(rival, view)), {}), prepared(false, {}), decide(false, {})},
+            {deliver(bare(1, hash, proof, view, proposal(block, view)), {}), prepared(true, {}), decide(true, {})},
+            {deliver(bare(1, hash, proof, view, proposal(block, view)), {}), restart, prepared(false, {}), decide(false, {})},
+            {first, prepared(false, forged), prepared(false, block), decide(false, forged), decide(false, block)},
+            {first, prepared(true, block), decide(false, forged), decide(false, block)},
+            {first, propose(rival), prepared(false, block), decide(false, block)},
+            {first, first, prepared(false, block), decide(false, block)},
+            {first, timeout, prepared(false, block), decide(false, block)},
+            {first, prepared(true, block), timeout, decide(false, block)},
+            {first, outside, prepared(false, block), decide(false, block)}, // Its record changes behind its back.
+            {first, prepared(true, block), outside, decide(false, block)},
+            {first, decide(false, block), prepared(false, block)}, // The view ends before its CommitVote.
+            {first, restart, prepared(false, block), decide(false, block)},
+            {first, prepared(true, block), restart, decide(false, block)},
+            {first, prepared(true, block), deliver(bare(7, hash, damaged, view), block), decide(true, block)},
+            {first, failing(prepared(true, block)), prepared(false, block), decide(false, block)},
+            {first, prepared(true, block), failing(decide(true, block)), decide(false, block)}};
+        auto files = [](const fs::path& dir) {
+            std::map<std::string, std::string> all;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                std::ifstream in(entry.path(), std::ios::binary);
+                all[entry.path().filename().string()] = std::string(std::istreambuf_iterator<char>(in), {});
+            }
+            return all;
+        };
+        // A leader proposes the block again in a later view, with its own copy of it and then with that of the caller.
+        {
+            const RoundOne seat{root / "again", chain, zero.hash, own};
+            fs::copy(trusting_seat.directory, seat.directory);
+            ProfileVoter leader(seat, genesis);
+            leader.share_executions(2);
+            int ends[2];
+            CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
+            PeerSocket link(ends[0], zero.hash), member(ends[1], zero.hash);
+            NoiseIdentity caller, receiver;
+            auto joined = std::async(std::launch::async, [&] { return link.noise(caller.public_key(), receiver, true) && link.subscribe(1); });
+            CHECK(member.noise(receiver.public_key(), caller) && member.subscribe(1) && joined.get());
+            for (uint64_t at : {view, view + 1}) {
+                auto copy = std::make_unique<Data>(block);
+                CHECK(leader.propose_peers(std::array{std::ref(link)}, *copy, at, proof, now + 8, sign));
+                copy.reset();
+                CHECK(leader.reserve_commit(at, certificate(VotePhase::prepare, hash, at), block));
+            }
+            for (int end : ends) close(end);
+        }
+        for (size_t n = 0; n < cases.size(); ++n) {
+            std::array<std::vector<std::string>, 2> answers;
+            std::array<std::vector<std::map<std::string, std::string>>, 2> disks;
+            std::array<std::vector<size_t>, 2> lookups; // A full check looks its block up again.
+            for (bool keeps : {false, true}) {
+                const RoundOne seat{root / ("round-" + std::to_string(n) + (keeps ? "-kept" : "-full")), chain, zero.hash, own};
+                fs::copy(trusting_seat.directory, seat.directory);
+                node = &seat;
+                if (keeps) CHECK(!setenv("N42_REUSE_REPLAY", "1", 1));
+                auto voter = fresh();
+                for (const auto& step : cases[n]) {
+                    const auto before = voter->execution_count().borrowed;
+                    answers[keeps].push_back(step.run(voter));
+                    disks[keeps].push_back(files(seat.directory));
+                    const auto after = voter->execution_count().borrowed;
+                    lookups[keeps].push_back(after < before ? 0 : after - before); // A restart begins at zero.
+                }
+                CHECK(!unsetenv("N42_REUSE_REPLAY"));
+            }
+            for (size_t i = 0; i < cases[n].size(); ++i) {
+                const bool reused = cases[n][i].reused;
+                if (answers[0][i] == answers[1][i] && disks[0][i] == disks[1][i] && lookups[1][i] == (reused ? 0 : lookups[0][i]) &&
+                    (!reused || lookups[0][i])) continue;
+                std::cerr << "Case " << n << " step " << i + 1 << ' ' << answers[0][i].substr(0, 40) << " | " << answers[1][i].substr(0, 40)
+                          << (disks[0][i] == disks[1][i] ? "" : ", files differ") << ", lookups " << lookups[0][i] << ' ' << lookups[1][i] << '\n';
+                CHECK(false);
+            }
+        }
+    }
 
     // Another branch at the same height: its state must not be that of the block that it replaces.
     now += 8;

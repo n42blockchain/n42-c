@@ -1,6 +1,7 @@
 #pragma once
 #include "header.hpp"
 #include "codec.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <functional>
 #include <sstream>
@@ -19,6 +20,11 @@ struct TimeoutVote {
     codec::Data message, high_qc;
     bool high_qc_finalized = false;
 };
+
+// Two views of one allocation need no look at the bytes.
+inline bool same_bytes(codec::Bytes a, codec::Bytes b) {
+    return a.size() == b.size() && (a.data() == b.data() || std::ranges::equal(a, b));
+}
 
 struct RoundOne {
     std::filesystem::path directory;
@@ -51,11 +57,12 @@ struct RoundOne {
     };
     std::shared_ptr<Bodies> bodies{};
     bool sync_body(codec::Bytes block) const;
+    bool sync_body(std::shared_ptr<const codec::Data> block) const; // Keeps the block without a copy.
 
     std::optional<codec::Data> reserve_commit(uint64_t current, codec::Bytes prepare_qc,
         codec::Bytes block, std::span<const codec::Data> keys) const;
     std::optional<uint64_t> enter_commit(uint64_t current, codec::Bytes commit, codec::Bytes block,
-        std::span<const codec::Data> keys) const;
+        std::span<const codec::Data> keys, ReplayCheck* check = nullptr) const;
     std::optional<uint64_t> enter_prepare(uint64_t current, codec::Bytes prepare_qc, codec::Bytes block,
         std::span<const codec::Data> keys) const;
     std::optional<uint64_t> enter_timeout(uint64_t current, codec::Bytes tc,

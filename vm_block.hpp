@@ -63,7 +63,9 @@ private:
     mutable std::shared_ptr<Saving> saving; // Of the confirmed state.
     // A relay of the same proposal or its PrepareQC may not serve the body.
     mutable codec::Hash proposal_hash{};
-    mutable codec::Data proposal_body;
+    mutable std::shared_ptr<const codec::Data> proposal_body;
+    mutable std::shared_ptr<const codec::Data> arrived; // The block of a proposal while reserve_round works on it, which handles no message.
+    codec::Bytes proposed() const { return proposal_body ? codec::Bytes(*proposal_body) : codec::Bytes{}; }
     mutable codec::Data latest_tc;
     std::optional<uint64_t> adopt_timeout(uint64_t current, codec::Bytes tc,
         const std::function<codec::Data(const codec::Hash&)>& lookup, uint64_t scheduled = 0) const;
@@ -93,6 +95,9 @@ private:
     std::shared_ptr<Feed> feed;
     struct RoundCheck;
     mutable std::weak_ptr<RoundCheck> round_check;
+    // What a seat of vote_unexecuted has checked for its Vote, until the Decide of that view or the next full replay.
+    // It copies nothing: it holds the shared body of that one block, and of its parent for the lock from before.
+    mutable std::shared_ptr<RoundCheck> vote_check;
     mutable std::optional<RoundOne::ReplayCheck> tip_check;
     size_t feed_limit{}; // Transactions in a block.
     struct Fed;
