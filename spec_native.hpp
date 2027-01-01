@@ -39,8 +39,9 @@ inline auto root(const Accounts& accounts) {
         out.nonce = a.nonce;
         out.balance = word(a.balance);
         out.code.assign(a.code.begin(), a.code.end());
-        for (auto& [k, v] : a.storage)
+        a.storage.each([&](const codec::Hash& k, const codec::Hash& v) {
             out.storage[std::bit_cast<evmc::bytes32>(k)] = std::bit_cast<evmc::bytes32>(v);
+        });
     }
     return eth::mpt_hash(result);
 }
