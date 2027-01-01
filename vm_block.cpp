@@ -141,15 +141,15 @@ static SenderState sender_state(const Accounts& accounts, const Address& sender)
 
 struct ProfileVoter::Confirmed {
     uint64_t height{}, snapshot{};
-    Accounts accounts;
+    Accounts after; // Only on the way to `remember`: what a replay gave, all accounts or a fork of the confirmed ones.
     StateTree tree;
+    ConfirmedAccounts accounts{};
     std::vector<std::pair<Address, SenderState>> senders{};
     struct Applied {
         Accounts after; // Only the entries count, its base moves on.
         std::vector<Receipt> receipts;
     };
     std::optional<Applied> applied{};
-    std::optional<Accounts> changed{}; // Since the last save began.
     // What followed the last blocks on top of this state. The hash of a block names its parent, its transactions and the
     // state root before it, so it stands for all that an execution depends on. The states borrow this one.
     struct Executed {
@@ -178,7 +178,7 @@ struct ProfileVoter::Confirmed {
         executed.clear();
         if (!old) return;
         Executed one{next, accounts.fork(), tree.fork(), old->result};
-        for (const auto& [key, before] : undo(accounts, old->accounts)) {
+        for (const auto& [key, before] : undo(accounts.fork(), old->accounts)) {
             const auto& now = old->accounts.at(key);
             auto& account = one.accounts[key];
             account.nonce = now.nonce;
@@ -398,7 +398,7 @@ Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> sto
         queries->rpc.decided = queries->target = cached->height;
         // The confirmed state is the one before the last decided block.
         queries->height = cached->height - 1;
-        queries->vm.accounts = cached->accounts;
+        queries->vm.accounts = cached->accounts.copy();
         queries->vm.state = cached->tree;
         queries->vm.state.drop_hashes();
     }
@@ -432,12 +432,17 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (cached) {
         if (cached.use_count() > 1) cached = std::make_shared<Confirmed>(*cached);
         confirmed.tree.commit_to(cached->tree);
-        if (!cached->tree.follows()) cached->changed.reset();
-        if (cached->changed) Accounts(confirmed.accounts).commit_to(*cached->changed);
-        confirmed.accounts.commit_to(cached->accounts);
+        const auto waited = cached->accounts.waiting();
+        cached->accounts.commit(confirmed.after);
+        constexpr size_t many = 1'000'000;
+        if (waited < many && cached->accounts.waiting() >= many)
+            node_log() << "More than " << many << " changed accounts wait for the end of a save\n";
         cached->height = confirmed.height;
         cached->moved(confirmed.block);
-    } else cached = std::make_shared<Confirmed>(std::move(confirmed));
+    } else {
+        cached = std::make_shared<Confirmed>(std::move(confirmed));
+        cached->accounts = ConfirmedAccounts(std::exchange(cached->after, {}));
+    }
     auto& current = *cached;
     if (saving) saving->collect(current.tree);
     // Scale the interval with live state, bounded to limit restart work.
@@ -445,7 +450,8 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!current.snapshot || (current.snapshot == 1 && current.height > 1) ||
         current.height - current.snapshot >= interval) {
         if (!saving) saving = std::make_shared<StateSaver>();
-        if (saving->begin(local.directory / "confirmed.chk", current.height, current.accounts, current.tree, &current.changed))
+        // After a long save, first the accounts that changed beside it move down.
+        if (auto all = current.accounts.lend(); all && saving->begin(local.directory / "confirmed.chk", current.height, std::move(all), current.tree))
             current.snapshot = current.height;
     }
     return true;
@@ -473,8 +479,8 @@ std::optional<Certificate> ProfileVoter::history(RoundOne& voter, ReplayVM& vm, 
     if (!cached) {
         uint64_t start{};
         if (auto state = read_validator_state(voter.directory / "confirmed.chk", start))
-            cached = std::make_shared<Confirmed>(Confirmed{start, start,
-                std::move(state->accounts), std::move(state->tree)});
+            cached = std::make_shared<Confirmed>(Confirmed{start, start, {}, std::move(state->tree),
+                                                           ConfirmedAccounts(std::move(state->accounts))});
     }
     if (cached) {
         auto tip = voter.recover(keys, proof, persisted_view, cached->height, high);
@@ -2495,7 +2501,7 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
             [&](const Certificate& qc) { return names_older(qc, *block_header(blocks.front())); })) return false;
     fault = false;
     confirmed.height = last->number;
-    confirmed.accounts = std::move(vm.accounts);
+    confirmed.after = std::move(vm.accounts);
     confirmed.tree = std::move(vm.state);
     return local.publish_range(*height, std::span(blocks).subspan(prefix), *cert, proof) &&
            remember(std::move(confirmed)) && last->number == head;

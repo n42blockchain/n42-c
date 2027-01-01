@@ -126,41 +126,28 @@ bool StateSaver::collect(StateTree& tree) {
     return true;
 }
 
-bool StateSaver::begin(const fs::path& path, uint64_t height, const Accounts& accounts, StateTree& tree,
-                       std::optional<Accounts>* changed) {
+bool StateSaver::begin(const fs::path& path, uint64_t height, std::shared_ptr<const Accounts> accounts, StateTree& tree) {
     if (!collect(tree)) return false;
     auto last = std::exchange(kept, {});
     auto failed = [=] {
         node_log() << "Cannot save the state of height " << height << " to " << path.filename().string()
                    << ", a restart uses the one before\n";
     };
-    const bool keep = changed, goes_on = keep && last.good && *changed && tree.follows();
+    const bool goes_on = last.good && tree.follows();
     try {
-        std::future<Accounts> whole; // The caller waits for both copies.
-        if (!goes_on) whole = std::async(std::launch::async, [&] { return Accounts(accounts); });
         auto lent = tree.lend(goes_on ? &last.tree : nullptr);
-        auto entries = goes_on ? std::move(**changed) : whole.get();
-        if (keep) {
-            changed->emplace();
-            node_log() << "Saving the state of height " << height << ", accounts " << (goes_on ? "changed=" : "whole=") << entries.size() << '\n';
-        }
-        running = std::async(std::launch::async, [=, last = std::move(last), entries = std::move(entries),
-                                                  lent = std::move(lent)]() mutable {
-            Kept now{std::move(lent), {}, false};
+        node_log() << "Saving the state of height " << height << ", accounts=" << accounts->size()
+                   << (goes_on ? " tree=changed\n" : " tree=whole\n");
+        running = std::async(std::launch::async, [=, last = std::move(last), lent = std::move(lent)]() mutable {
+            Kept now{std::move(lent), false};
             try {
-                if (goes_on) {
-                    now.accounts = std::move(last.accounts);
-                    entries.commit_to(now.accounts);
-                } else now.accounts = std::move(entries);
                 last = {};
-                entries = {};
-                now.good = save_validator_state(path, height, now.accounts, now.tree);
+                now.good = save_validator_state(path, height, *accounts, now.tree);
                 if (!now.good) failed();
             } catch (const std::exception&) {
                 failed();
                 now.tree = {};
             }
-            if (!keep || !now.good) now.accounts = {}; // The future would keep it until the next save.
 #ifdef __GLIBC__
             malloc_trim(0);
 #endif
@@ -168,7 +155,6 @@ bool StateSaver::begin(const fs::path& path, uint64_t height, const Accounts& ac
         });
     } catch (const std::exception&) {
         failed();
-        if (keep) changed->reset();
     }
     return true;
 }

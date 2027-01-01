@@ -3,6 +3,8 @@
 #include "state.hpp"
 #include <boost/json/object.hpp>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 
@@ -40,28 +42,43 @@ public:
 };
 
 // The slots of a contract. Zero means absent. Those of a fork hold only what it wrote, zeros too, and read the others in
-// the confirmed account below. So a copy and a commit cost what was written, whatever the contract holds.
+// the accounts below, two levels at most. So a copy and a commit cost what was written, whatever the contract holds.
 class Slots {
     using Map = std::map<codec::Hash, codec::Hash>;
     Map own;
-    const Map* below{}; // It must live only while slots are read that this fork didn't write.
+    const Slots* below{}; // It must live only while slots are read that this fork didn't write.
+
+    // All slots in order, until one is enough. Tells whether it was.
+    bool walk(const auto& enough) const {
+        std::array<std::pair<Map::const_iterator, Map::const_iterator>, 3> levels; // The newest first.
+        size_t count = 0;
+        for (const auto* one = this; one; one = one->below) levels.at(count++) = {one->own.begin(), one->own.end()};
+        for (;;) {
+            const Map::value_type* next = nullptr;
+            for (size_t i = 0; i < count; ++i)
+                if (const auto& [at, end] = levels[i]; at != end && (!next || at->first < next->first)) next = &*at;
+            if (!next) return false;
+            for (size_t i = 0; i < count; ++i)
+                if (auto& [at, end] = levels[i]; at != end && at->first == next->first) ++at;
+            if (next->second != codec::Hash{} && enough(next->first, next->second)) return true;
+        }
+    }
 
 public:
     Slots fork() const {
-        if (below) return *this;
         Slots result;
-        result.below = &own;
+        result.below = this;
         return result;
     }
     const codec::Hash& get(const codec::Hash& slot) const {
         static const codec::Hash none{};
-        for (const auto* map : {&own, below})
-            if (map) if (const auto it = map->find(slot); it != map->end()) return it->second;
+        for (const auto* one = this; one; one = one->below)
+            if (const auto it = one->own.find(slot); it != one->own.end()) return it->second;
         return none;
     }
     codec::Hash& operator[](const codec::Hash& slot) {
         const auto [it, added] = own.try_emplace(slot);
-        if (added && below) if (const auto old = below->find(slot); old != below->end()) it->second = old->second;
+        if (added && below) it->second = below->get(slot);
         return it->second;
     }
     void erase(const codec::Hash& slot) {
@@ -72,26 +89,13 @@ public:
     bool contains(const codec::Hash& slot) const { return get(slot) != codec::Hash{}; }
     // Only what was written in a fork, null when it stands for all slots.
     const Map* written() const { return below ? &own : nullptr; }
-    // All slots in order.
-    void each(const auto& visit) const {
-        static const Map none;
-        const auto& rest = below ? *below : none;
-        for (auto it = own.begin(), old = rest.begin(); it != own.end() || old != rest.end();) {
-            const bool mine = old == rest.end() || (it != own.end() && it->first <= old->first);
-            if (mine && old != rest.end() && it->first == old->first) ++old;
-            const auto& [slot, value] = *(mine ? it++ : old++);
-            if (value != codec::Hash{}) visit(slot, value);
-        }
-    }
+    void each(const auto& visit) const { walk([&](const auto& slot, const auto& value) { visit(slot, value); return false; }); }
     size_t size() const {
         size_t count = 0;
         each([&](const auto&, const auto&) { ++count; });
         return count;
     }
-    bool empty() const {
-        auto any = [](const Map& map) { return std::ranges::any_of(map, [](const auto& slot) { return slot.second != codec::Hash{}; }); };
-        return !any(own) && (!below || (own.empty() ? !any(*below) : !size()));
-    }
+    bool empty() const { return !walk([](const auto&, const auto&) { return true; }); }
     // Reads nothing below, which may be gone or belong to another thread.
     void commit_to(Slots& target) && {
         if (!below) target = std::move(*this);
@@ -127,15 +131,31 @@ using Undo = std::map<Address, AccountUndo>;
 class Accounts {
     using Map = std::map<Address, Account>;
     mutable Map entries;
-    const Map* base{};
+    const Accounts* base{};
     std::function<std::optional<Account>(const Address&)> source;
     std::vector<const Undo*> undone;
+
+    // Loads nothing.
+    const Account* peek(const Address& key) const {
+        const auto it = entries.find(key);
+        return it != entries.end() ? &it->second : base ? base->peek(key) : nullptr;
+    }
+
+    static void commit(Map::value_type& entry, Map& target) {
+        auto& [key, value] = entry;
+        const auto [it, added] = target.try_emplace(key);
+        auto& now = it->second;
+        if (!added) std::move(value.storage).commit_to(now.storage);
+        else now.storage = std::move(value.storage);
+        now.nonce = value.nonce;
+        now.balance = value.balance;
+        now.code = std::move(value.code);
+    }
 
     auto lookup(const Address& key) const {
         auto it = entries.find(key);
         if (it == entries.end() && base) {
-            auto saved = base->find(key);
-            if (saved != base->end()) it = entries.emplace(key, saved->second.fork()).first;
+            if (const auto* saved = base->peek(key)) it = entries.emplace(key, saved->fork()).first;
             for (const auto* block : undone) {
                 const auto old = block->find(key);
                 if (old == block->end()) continue;
@@ -162,7 +182,7 @@ public:
     explicit Accounts(std::function<std::optional<Account>(const Address&)> get) : source(std::move(get)) {}
     Accounts fork() const & {
         Accounts result;
-        result.base = &entries;
+        result.base = this;
         return result;
     }
     // A fork of the state before the given blocks, newest first, which must outlive it.
@@ -173,14 +193,13 @@ public:
     }
     bool is_fork() const { return base || source; }
     void commit_to(Accounts& target) {
-        for (auto& [key, value] : entries) {
-            const auto [it, added] = target.entries.try_emplace(key);
-            auto& now = it->second;
-            if (!added) std::move(value.storage).commit_to(now.storage);
-            else now.storage = std::move(value.storage);
-            now.nonce = value.nonce;
-            now.balance = value.balance;
-            now.code = std::move(value.code);
+        for (auto& entry : entries) commit(entry, target.entries);
+    }
+    // As many as that leave this fork for the accounts below. What it reads stays the same.
+    void move_to(Accounts& target, size_t count) {
+        for (; count && !entries.empty(); --count) {
+            commit(*entries.begin(), target.entries);
+            entries.erase(entries.begin());
         }
     }
     auto find(const Address& key) { return lookup(key); }
@@ -199,6 +218,42 @@ public:
     auto try_emplace(const Address& key) { return entries.try_emplace(key); }
     void emplace(const Address& key, const Account& value) { entries.emplace(key, value); }
     void insert_or_assign(const Address& key, Account&& value) { entries.insert_or_assign(key, std::move(value)); }
+};
+
+// The confirmed accounts. While someone else reads the saved ones, such as a save, they stay as they are, and what the
+// blocks change gathers in a fork above them. Each commit ends all forks. Only the end of a reader may come from another
+// thread, all calls come from one.
+class ConfirmedAccounts {
+    struct Saved : Accounts {
+        std::atomic<size_t> readers{};
+        explicit Saved(Accounts all) : Accounts(std::move(all)) {}
+    };
+    std::shared_ptr<Saved> saved;
+    Accounts newer;
+
+public:
+    explicit ConfirmedAccounts(Accounts all = {}) : saved(std::make_shared<Saved>(std::move(all))), newer(saved->fork()) {}
+    Accounts fork() const { return newer.size() ? newer.fork() : saved->fork(); }
+    // A commit also moves some of the newer accounts down, not all at once.
+    void commit(Accounts& block, size_t some = 4096) {
+        // The count of owners orders nothing between threads. That of the readers does: what they read was before.
+        const bool alone = !saved->readers.load(std::memory_order_acquire) && saved.use_count() == 1;
+        if (alone && !newer.size()) return block.commit_to(*saved);
+        block.commit_to(newer);
+        if (alone) newer.move_to(*saved, std::max(some, 2 * block.size()));
+    }
+    size_t waiting() const { return newer.size(); }
+    // To read beside the commits. Null while the saved ones aren't the newest.
+    std::shared_ptr<const Accounts> lend() const {
+        if (newer.size()) return {};
+        saved->readers.fetch_add(1, std::memory_order_relaxed);
+        return {saved.get(), [own = saved](const Accounts*) { own->readers.fetch_sub(1, std::memory_order_release); }};
+    }
+    Accounts copy() const {
+        Accounts all = *saved;
+        Accounts(newer).commit_to(all);
+        return all;
+    }
 };
 std::optional<Accounts> read_accounts(const boost::json::object& alloc);
 boost::json::object write_accounts(const Accounts& accounts);

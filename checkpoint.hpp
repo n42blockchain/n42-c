@@ -21,10 +21,9 @@ PublishResult save_headers(const std::filesystem::path& path, std::string_view h
 bool save_validator_state(const std::filesystem::path& path, uint64_t height, const Accounts& accounts, StateTree& state);
 // Writes confirmed states beside the voting, one at a time. Its end waits for the one that runs.
 struct StateSaver {
-    // What the last save held. The next one brings it up to date instead of copying the whole state.
+    // The tree of the last save. The next one brings it up to date instead of copying the whole tree.
     struct Kept {
         StateTree tree;
-        Accounts accounts;
         bool good{};
     };
     std::future<Kept> running{};
@@ -34,10 +33,8 @@ struct StateSaver {
     // Once a save has ended, the tree takes over the short list that it left, and the long one goes. False while it runs.
     // An undo of the tree from before is void after it.
     bool collect(StateTree& tree);
-    // False while another one runs. `changed` holds each account that a commit has changed since the last begin(), or
-    // nothing if that isn't known. Without the pointer every save copies the whole state and nothing is kept.
-    bool begin(const std::filesystem::path& path, uint64_t height, const Accounts& accounts, StateTree& tree,
-               std::optional<Accounts>* changed = nullptr);
+    // False while another one runs. The save reads the accounts themselves, so they must not change before it ends.
+    bool begin(const std::filesystem::path& path, uint64_t height, std::shared_ptr<const Accounts> accounts, StateTree& tree);
 };
 // The caller must match the resulting state root to the certified header at height. Throws at the old form with batches.
 std::optional<Checkpoint> read_validator_state(const std::filesystem::path& path, uint64_t& height);

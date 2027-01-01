@@ -4,6 +4,7 @@
 #include <iostream>
 #include <random>
 #include <sstream>
+#include <thread>
 
 using namespace n42;
 using namespace n42::codec;
@@ -96,18 +97,22 @@ static bool test_forks() {
     if (!changes(base, copy).empty() || !undo(base, copy).empty()) return false; // The committed fork still tells the same.
 
     // Blocks at random on a confirmed state, against plain copies: a fork of each block goes on from the one before, side
-    // blocks are dropped, and the oldest one is committed while the next ones stand. A list of changes is kept as for a save.
+    // blocks are dropped, and the oldest one is committed while the next ones stand. A list of changes is kept apart.
+    // The confirmed state is also kept with someone reading it now and then, as a save does.
     std::mt19937 random(1);
+    unsigned half = 0; // Times that only a part had moved down.
     for (int round = 0; round < 40; ++round) {
         Accounts state, saved;
         State plain;
-        const std::array<Address, 3> all{big, fresh, gone};
+        const std::array<Address, 8> all{big, fresh, gone, Address{4}, Address{5}, Address{6}, Address{7}, Address{8}};
         for (const auto& address : {big, gone}) {
             plain[address].nonce = state[address].nonce = 1;
             for (unsigned char i = 0; i < 12; ++i) plain[address].slots[Hash{i}] = state[address].storage[Hash{i}] = Hash{1, i};
         }
         saved = state;
-        Accounts changed;
+        ConfirmedAccounts confirmed(state);
+        std::shared_ptr<const Accounts> reader;
+        Accounts changed, read;
         struct Block { Accounts after; State plain; };
         std::vector<Block> open;
         for (int step = 0; step < 60; ++step) {
@@ -115,7 +120,7 @@ static bool test_forks() {
                 const Block start = open.empty() ? Block{state.fork(), plain} : open.back();
                 auto next = start;
                 for (auto n = random() % 6; n; --n) {
-                    const auto& address = all[random() % 3];
+                    const auto& address = all[random() % all.size()];
                     const Hash slot{static_cast<unsigned char>(random() % 14)}, value{static_cast<unsigned char>(random() % 3)};
                     if (random() % 8 == 0) {
                         next.after[address] = {};
@@ -149,6 +154,39 @@ static bool test_forks() {
             if (random() % 4 == 0) continue; // A side block.
             open.push_back(std::move(next));
             if (open.size() < 3) continue;
+            {
+                // The same block on forks of the confirmed state, and the next ones on top of it.
+                auto one = confirmed.fork();
+                for (const auto& [address, before] : undo(state, open.front().after)) {
+                    const auto& now = open.front().after.at(address);
+                    auto& account = one[address];
+                    if (now.storage.written()) for (const auto& [slot, value] : *now.storage.written()) {
+                        if (value == Hash{} && random() % 2) account.storage.erase(slot);
+                        else account.storage[slot] = value;
+                    } else account.storage = now.storage;
+                    account.nonce = now.nonce;
+                    account.code = now.code;
+                }
+                if (changes(confirmed.fork(), one) != wanted_changes(plain, open.front().plain)) return false;
+                confirmed.commit(one, 1);
+                half += confirmed.waiting() && !reader;
+                if (const auto whole = confirmed.copy(); changes(whole, {}) != wanted_changes(open.front().plain, {})) return false;
+                const auto view = confirmed.fork();
+                for (const auto& address : all) {
+                    const auto it = open.front().plain.find(address);
+                    const Plain want = it == open.front().plain.end() ? Plain{} : it->second;
+                    const auto found = view.find(address);
+                    std::map<Hash, Hash> slots;
+                    if (found != view.end()) found->second.storage.each([&](const Hash& slot, const Hash& value) { slots.emplace(slot, value); });
+                    auto wanted = want.slots;
+                    std::erase_if(wanted, [](const auto& slot) { return slot.second == Hash{}; });
+                    if (slots != wanted || (found != view.end() ? found->second.nonce : 0) != want.nonce ||
+                        (found != view.end() && found->second.storage.empty() != wanted.empty())) return false;
+                }
+                if (reader && !changes(read, *reader).empty()) return false; // Nobody changes what is read.
+                if (reader && random() % 6 == 0) reader.reset();
+                else if (!reader && random() % 3 == 0 && (reader = confirmed.lend())) read = *reader;
+            }
             auto first = open.front().after;
             auto noted = first;
             noted.commit_to(changed);
@@ -163,6 +201,34 @@ static bool test_forks() {
                 if (!changes(state, saved).empty() || !changes(saved, state).empty()) return false;
             }
         }
+    }
+    return half > 20;
+}
+
+// A reader on another thread, as a save is: nothing may change what it reads, before its last look and its end.
+static bool test_reader() {
+    ConfirmedAccounts confirmed;
+    auto block = [&](uint64_t nonce) {
+        auto one = confirmed.fork();
+        for (unsigned char i = 0; i < 20; ++i) {
+            one[Address{i}].nonce = nonce;
+            one[Address{i}].storage[Hash{1}] = Hash{static_cast<unsigned char>(nonce)};
+        }
+        confirmed.commit(one, 1);
+    };
+    block(1);
+    for (uint64_t nonce = 2; nonce < 200; ++nonce) {
+        auto reader = confirmed.lend();
+        if (!reader) return false;
+        bool same = true;
+        std::jthread thread([&, reader = std::move(reader)]() mutable {
+            for (const auto& [address, account] : *reader)
+                same = same && account.nonce == nonce - 1 && account.storage.get(Hash{1})[0] == static_cast<unsigned char>(nonce - 1);
+            reader.reset();
+        });
+        do block(nonce); while (confirmed.waiting()); // Goes on without a join, so only the end of the reader orders them.
+        thread.join();
+        if (!same) return false;
     }
     return true;
 }
@@ -259,7 +325,7 @@ int main(int argc, char** argv) {
     if (changes(old, Accounts{{{}, Account{}}}) != deleted) return 1;
     cleared[{}].storage[{}] = {};
     if (!changes(cleared, Accounts{{{}, Account{1, {}, {}, {}}}}).empty()) return 1;
-    if (!test_forks()) {
+    if (!test_forks() || !test_reader()) {
         std::cerr << "forks and their slots\n";
         return 1;
     }

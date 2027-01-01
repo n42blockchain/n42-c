@@ -66,6 +66,27 @@
         CHECK(saved_in(file) == 41 && ProfileVoter(one, chain).recover()->block == hashes[41]);
     }
     {
+        // Killed after a save, when the next decisions have moved down what had changed beside it.
+        const auto one = begin("save-moved");
+        const auto file = one.directory / "confirmed.chk", hold = one.directory / "confirmed.chk.hold";
+        CHECK(fresh(one, 1, 1));
+        std::ofstream(hold).put('1');
+        const auto child = fork();
+        if (!child) {
+            setenv("N42_TEST_HOLD_WRITE", "confirmed.chk", 1);
+            const ProfileVoter voter(one, chain);
+            bool ok = enter(voter, 2, 20) && fs::remove(hold);
+            for (int i = 0; i < 5000 && (parts(one) || saved_in(file) != 2); ++i) usleep(1000);
+            ok = ok && enter(voter, 21, 23) && voter.recover()->block == hashes[23];
+            if (ok) kill(getpid(), SIGKILL);
+            _exit(1);
+        }
+        int status = 0;
+        CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+        CHECK(saved_in(file) == 2 && !parts(one) && ProfileVoter(one, chain).recover()->block == hashes[23]);
+        CHECK(fresh(one, 24, 24) && ProfileVoter(one, chain).recover()->block == hashes[24]);
+    }
+    {
         // Nothing can replace a directory, so each save fails. The voter goes on and tries again at the next turn.
         const auto one = begin("save-failed");
         CHECK(fs::create_directory(one.directory / "confirmed.chk"));

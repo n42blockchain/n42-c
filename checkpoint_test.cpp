@@ -20,12 +20,11 @@ static std::string text(const fs::path& path) {
     return all.str();
 }
 
-// A saver that goes on from its last save writes the same file as one that copies the whole state.
+// A save beside the blocks writes the same file as one that nothing disturbs.
 struct Seat {
     fs::path dir;
-    Accounts accounts;
+    ConfirmedAccounts accounts;
     StateTree tree{true};
-    std::optional<Accounts> changed;
     StateSaver saver;
     uint64_t height = 1;
 
@@ -38,19 +37,26 @@ struct Seat {
         auto next = tree.fork();
         next.apply(changes(known, staged));
         next.commit_to(tree);
-        if (!tree.follows()) changed.reset();
-        if (changed) for (const auto& [address, account] : std::as_const(staged)) (*changed)[address] = account;
-        staged.commit_to(accounts);
+        accounts.commit(staged, 1);
         ++height;
         saver.collect(tree);
+    }
+    // What changed beside the last save moves down first, as with the next blocks.
+    bool begin(const fs::path& path) {
+        saver.collect(tree);
+        Accounts none;
+        for (int i = 0; i < 9 && accounts.waiting(); ++i) accounts.commit(none);
+        auto all = accounts.lend();
+        return all && saver.begin(path, height, std::move(all), tree);
     }
     // Between the start of the save and its end comes what `beside` does.
     bool save(const fs::path& name = "seat", const std::function<void()>& beside = {}) {
         auto own = tree;
         const auto path = dir / name;
-        if (!save_validator_state(dir / "whole", height, accounts, own)) return false;
+        const auto whole = accounts.copy();
+        if (!save_validator_state(dir / "whole", height, whole, own)) return false;
         const auto expected = text(dir / "whole");
-        if (!saver.begin(path, height, accounts, tree, &changed)) return false;
+        if (!begin(path)) return false;
         if (beside) beside();
         saver.running.wait();
         return fs::is_regular_file(path) && text(path) == expected;
@@ -72,7 +78,16 @@ static bool saves(const fs::path& dir) {
     for (int i = 0; i < 3000; ++i) many[{1, static_cast<unsigned char>(i >> 8), static_cast<unsigned char>(i)}] = account(i + 1, i % 200);
     const Address one{1, 0, 7}, other{1, 1, 9};
     seat.block(many);
-    CHECK(!seat.changed && seat.save() && seat.changed);
+    CHECK(seat.save());
+    { // While a save reads them the saved accounts stay, and the blocks gather above. Then each block moves some down.
+        auto reader = seat.accounts.lend();
+        CHECK(reader && reader->size() == 3000);
+        for (int i = 0; i < 40; ++i) seat.block({{Address{2, static_cast<unsigned char>(i)}, account(i + 1, 3)}});
+        CHECK(seat.accounts.waiting() == 40 && !seat.accounts.lend() && reader->size() == 3000);
+        reader.reset();
+        seat.block({{one, account(4, 4)}});
+        CHECK(seat.accounts.waiting() == 39 && !seat.accounts.lend() && seat.save() && !seat.accounts.waiting());
+    }
     // A key changes, goes and comes again between two saves, and once more while the second is written.
     for (auto nonce : {5, 0, 6, 0, 7}) seat.block({{one, account(nonce, nonce)}});
     CHECK(seat.save("seat", [&] { for (auto nonce : {8, 0, 9}) seat.block({{one, account(nonce, nonce)}, {other, {}}}); }));
@@ -88,7 +103,7 @@ static bool saves(const fs::path& dir) {
     for (bool good : {true, false}) { // One that fails without its accounts leaves a list all the same.
         std::promise<StateSaver::Kept> held;
         seat.saver.running = held.get_future();
-        StateSaver::Kept made{seat.tree.lend(), {}, good};
+        StateSaver::Kept made{seat.tree.lend(), good};
         (void)made.tree.snapshot();
         for (int i = 0; i < 40; ++i) seat.block({{one, account(i + 70, i + 1)}});
         const auto grown = seat.tree.hashes();
@@ -96,23 +111,20 @@ static bool saves(const fs::path& dir) {
         held.set_value(std::move(made));
         seat.block({{one, account(61, 1)}});
         CHECK(seat.saver.kept.good == good && seat.tree.hashes() <= grown + 1);
-        seat.saver.kept.good = false; // It has no accounts to go on from.
+        seat.saver.kept.good = false;
         CHECK(seat.save());
     }
     CHECK(seat.save());
     // A state that has changed on another way than by a block must not be saved as if nothing were wrong.
     const auto before = text(dir / "seat");
-    auto kept = seat.accounts;
-    seat.accounts[one].balance += 1;
-    CHECK(seat.saver.begin(dir / "seat", seat.height, seat.accounts, seat.tree, &seat.changed));
-    seat.saver.running.wait();
-    CHECK(text(dir / "seat") == before); // It has saved what the blocks gave.
-    (*seat.changed)[one] = seat.accounts[one];
-    CHECK(seat.saver.begin(dir / "seat", seat.height, seat.accounts, seat.tree, &seat.changed));
+    auto kept = seat.accounts.copy(), wrong = kept;
+    wrong[one].balance += 1;
+    seat.accounts = ConfirmedAccounts(std::move(wrong));
+    CHECK(seat.begin(dir / "seat"));
     seat.saver.running.wait();
     CHECK(text(dir / "seat") == before); // The accounts and the tree part: refused.
-    seat.accounts = std::move(kept);
-    CHECK(seat.save()); // By a whole copy.
+    seat.accounts = ConfirmedAccounts(std::move(kept));
+    CHECK(seat.save());
     // A save that fails before its list is up to date, and one that fails at the end.
     seat.block({{other, account(77, 3)}});
     CHECK(!seat.save("none/seat"));
@@ -125,9 +137,9 @@ static bool saves(const fs::path& dir) {
     CHECK(seat.save() && seat.save());
     fs::remove(dir / "taken");
     // A block that is taken back: between two saves, beside one, and begun before one and ended after it.
-    auto next = seat.accounts;
+    auto next = seat.accounts.copy();
     next[one] = account(90, 6);
-    const auto batch = changes(seat.accounts, next);
+    const auto batch = changes(seat.accounts.copy(), next);
     bool back = false;
     auto undo = seat.tree.apply_reversible(batch);
     CHECK(seat.tree.rollback(std::move(undo)) && seat.save());
@@ -135,21 +147,22 @@ static bool saves(const fs::path& dir) {
     seat.block({{other, account(91, 2)}});
     CHECK(seat.save());
     seat.saver = {}; // Taking the last list back would void the undo.
-    next = seat.accounts;
+    const auto old = seat.accounts.copy();
+    next = old;
     next[one] = account(90, 6);
-    undo = seat.tree.apply_reversible(changes(seat.accounts, next));
-    std::swap(seat.accounts, next);
+    undo = seat.tree.apply_reversible(changes(old, next));
+    seat.accounts = ConfirmedAccounts(next);
     CHECK(seat.save("seat", [&] { back = seat.tree.rollback(std::move(undo)); }) && back);
-    std::swap(seat.accounts, next);
+    seat.accounts = ConfirmedAccounts(old);
     seat.block({{other, account(92, 3)}});
     CHECK(seat.save());
     seat.block({{one, account(93)}});
     CHECK(seat.save());
     // A change that comes to the tree without a block.
-    next = seat.accounts;
+    next = seat.accounts.copy();
     next[one] = account(94, 7);
-    seat.tree.apply(changes(seat.accounts, next));
-    seat.accounts = next;
+    seat.tree.apply(changes(seat.accounts.copy(), next));
+    seat.accounts = ConfirmedAccounts(next);
     CHECK(!seat.tree.follows() && seat.save());
     // A restart, then blocks, saves and failures at random. Some have more changes than there are keys.
     std::mt19937 random(42);
@@ -159,9 +172,8 @@ static bool saves(const fs::path& dir) {
             uint64_t height{};
             auto start = read_validator_state(dir / "seat", height);
             CHECK(start && start->tree.root() == seat.tree.root());
-            seat.accounts = std::move(start->accounts);
+            seat.accounts = ConfirmedAccounts(std::move(start->accounts));
             seat.tree = std::move(start->tree);
-            seat.changed.reset();
             seat.saver = {};
         }
         auto some = [&](int blocks, int keys) {
