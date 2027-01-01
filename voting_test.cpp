@@ -304,6 +304,8 @@ int main(int argc, char** argv) {
         ProfileVoter faulty(a, g);
         unsigned stops = 0;
         auto& ahead = faulty.enable_rpc({}, [&] { ++stops; });
+        ProfileVoter misled(a, g);
+        auto& checking = misled.enable_rpc({}, [] {});
         auto query = [](Rpc& server, std::string method, std::string params) {
             return boost::json::parse(ask_rpc(server, R"({"jsonrpc":"2.0","id":1,"method":")" + method +
                 R"(","params":)" + params + "}")).at("result");
@@ -2256,6 +2258,26 @@ int main(int argc, char** argv) {
             CHECK(faulty.recover().value().block == h.hash);
             for (int i = 0; view == 1 && i < 5000 && ahead.ready; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             CHECK(stops == (view > 1)); // The next decision stops it.
+            if (view == 2) {
+                // The index executes both blocks itself. The second header is changed after the voter has checked it.
+                const auto file = a.directory / "decision-2";
+                std::ifstream in(file, std::ios::binary);
+                const Data whole{std::istreambuf_iterator<char>(in), {}};
+                Data wrong(whole.begin(), whole.end() - 32);
+                std::ranges::search(wrong, h.state_root).begin()[2 * 33] ^= 1; // The receipts root.
+                append(wrong, keccak(wrong));
+                auto write = [&](const Data& bytes) {
+                    std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                };
+                {
+                    std::lock_guard guard(*checking.lock); // The index stays at the first block meanwhile.
+                    CHECK(misled.recover().value().block == h.hash);
+                    write(wrong);
+                }
+                for (int i = 0; i < 5000 && checking.ready && checking.newest < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                CHECK(!checking.ready && checking.newest == 1);
+                write(whole);
+            }
             CHECK(query(rpc, "eth_getBlockByNumber", R"(["latest",false])").at("hash") == boost::json::value(hex(h.hash)));
             CHECK(!rpc_pool.size() && balance(rpc, "0x0") == initial_balance);
             if (view == 2) {

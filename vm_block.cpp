@@ -207,6 +207,7 @@ struct ProfileVoter::Queries {
     Pool* pool;
     std::function<void()> stop;
     uint64_t height{}; // Of the index, which its worker moves.
+    std::optional<BlockResult> own; // Of the last block, if the worker executed it. The next header names it.
     std::map<Address, SenderState> senders; // Changed for the pool since the index last reached the voter.
     const size_t window;
     // All below is under this mutex, which no query takes. The threads are last, so that they end first.
@@ -317,6 +318,11 @@ struct ProfileVoter::Queries {
         auto block = rpc_block(local.decision_block(height + 1));
         if (!block || block->header.number != height + 1 || block->header.state_root != vm.state.root())
             throw std::runtime_error("Cannot load final RPC block");
+        if (const auto* reason = own ? mismatch(block->header, *own) : nullptr) {
+            log_failure(block->header, reason);
+            throw std::runtime_error("Cannot index final RPC block");
+        }
+        own.reset();
         auto after = vm.accounts.fork();
         if (known) {
             after = std::move(known->after);
@@ -326,7 +332,8 @@ struct ProfileVoter::Queries {
             auto result = execute_block(after, vm.state, block->header, vm.chain_id, vm.forks,
                                         block->transactions, block->rewards);
             if (!result) throw std::runtime_error("Cannot execute final RPC block");
-            block->receipts = std::move(result->receipts);
+            block->receipts = result->receipts;
+            own = std::move(result);
         }
         block->undo = undo(vm.accounts, after);
         {
