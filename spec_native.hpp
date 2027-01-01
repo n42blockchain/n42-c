@@ -455,8 +455,7 @@ struct Reorg {
                         (want.contains("code") && account.code.bytes() != codec::unhex(want.at("code").get<std::string>())))
                         throw std::runtime_error("reorg-state " + address);
                     if (want.contains("storage")) for (const auto& [slot, value] : want.at("storage").items()) {
-                        const auto held = account.storage.find(hash_of(slot));
-                        if ((held == account.storage.end() ? codec::Hash{} : held->second) != hash_of(value))
+                        if (account.storage.get(hash_of(slot)) != hash_of(value))
                             throw std::runtime_error("reorg-storage " + address);
                     }
                 }

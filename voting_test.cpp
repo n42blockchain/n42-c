@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
         TransferGas spent;
         auto reverted = execute_contract(failed, spent, h, 1144, raw);
         CHECK(reverted && !reverted->success && reverted->logs.empty() && spent.paid == tx->gas);
-        CHECK(failed.at(*sender).nonce == 1 && failed.at(*tx->to).storage.at(Hash{}).back() == 7);
+        CHECK(failed.at(*sender).nonce == 1 && failed.at(*tx->to).storage.get(Hash{}).back() == 7);
         TransferGas gas;
         auto receipt = execute_contract(accounts, gas, h, 1144, raw);
         CHECK(receipt && receipt->success && receipt->cumulative_gas == 35'858);
@@ -4026,7 +4026,7 @@ int main(int argc, char** argv) {
                 Hash slot{}, value{};
                 slot.back() = 1;
                 value.back() = 2;
-                CHECK(authority.storage.at(slot) == value);
+                CHECK(authority.storage.get(slot) == value);
             }
             used = result->used;
             receipts = receipts_root(result->receipts);

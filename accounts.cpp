@@ -13,8 +13,7 @@ boost::json::object write_accounts(const Accounts& accounts) {
         if (a.balance) account["balance"] = "0x" + a.balance.str(0, std::ios_base::hex);
         if (!a.code.empty()) account["code"] = hex_text(a.code);
         boost::json::object storage;
-        for (const auto& [key, value] : a.storage)
-            if (value != Hash{}) storage[hex_text(key)] = hex_text(value);
+        a.storage.each([&](const Hash& key, const Hash& value) { storage[hex_text(key)] = hex_text(value); });
         if (!storage.empty()) account["storage"] = std::move(storage);
     }
     return alloc;
@@ -44,23 +43,26 @@ static Hash slot_key(const Address& address, const Hash& slot) {
     return StateTree::key(key);
 }
 
+static const Account none;
+
+// Visits each slot that differs, with its old and its new value.
+static void changed_slots(const Slots& old, const Slots& now, const auto& visit) {
+    auto one = [&](const Hash& slot, const Hash& to) { if (const auto& from = old.get(slot); from != to) visit(slot, from, to); };
+    if (const auto* written = now.written(); written && &old != &none.storage) {
+        for (const auto& [slot, to] : *written) one(slot, to);
+        return;
+    }
+    now.each(one);
+    old.each([&](const Hash& slot, const Hash& from) { if (!now.contains(slot)) visit(slot, from, Hash{}); });
+}
+
 StateTree::Batch changes(const Accounts& before, const Accounts& after) {
     StateTree::Batch batch;
-    const Account empty;
     auto diff = [&](const Address& address, const Account& old, const Account& now) {
         const auto start = batch.size();
-        // Walk the two ordered slot maps once.
-        auto prior = old.storage.begin();
-        auto current = now.storage.begin();
-        while (prior != old.storage.end() || current != now.storage.end()) {
-            const auto& key = current == now.storage.end() ? prior->first :
-                prior == old.storage.end() ? current->first : std::min(prior->first, current->first);
-            const auto from = prior != old.storage.end() && prior->first == key ? (prior++)->second : Hash{};
-            const auto to = current != now.storage.end() && current->first == key ? (current++)->second : Hash{};
-            if (from == to) continue;
-            if (to == Hash{}) batch.emplace(slot_key(address, key), std::nullopt);
-            else batch.emplace(slot_key(address, key), Data(to.begin(), to.end()));
-        }
+        changed_slots(old.storage, now.storage, [&](const Hash& slot, const Hash&, const Hash& to) {
+            batch.emplace(slot_key(address, slot), to == Hash{} ? std::nullopt : std::optional(Data(to.begin(), to.end())));
+        });
         // V3 rewrites the account leaf even when only a slot changed.
         if (batch.size() == start && old.balance == now.balance &&
             old.nonce == now.nonce && old.code == now.code) return;
@@ -69,10 +71,10 @@ StateTree::Batch changes(const Accounts& before, const Accounts& after) {
     };
     for (const auto& [address, account] : after) {
         auto it = before.find(address);
-        diff(address, it == before.end() ? empty : it->second, account.empty() ? empty : account);
+        diff(address, it == before.end() ? none : it->second, account.empty() ? none : account);
     }
     for (const auto& [address, account] : before)
-        if (!after.contains(address)) diff(address, account, empty);
+        if (!after.contains(address)) diff(address, account, none);
     return batch;
 }
 
@@ -85,25 +87,19 @@ StateTree::Total leaves(const Accounts& accounts) {
 
 Undo undo(const Accounts& before, const Accounts& after, bool empties) {
     Undo out;
-    const Account empty;
     auto diff = [&](const Address& address, const Account& old, const Account& now) {
         std::map<Hash, Hash> slots;
-        for (const auto& [slot, value] : old.storage) {
-            const auto it = now.storage.find(slot);
-            if (it == now.storage.end() || it->second != value) slots.emplace(slot, value);
-        }
-        for (const auto& [slot, value] : now.storage)
-            if (!old.storage.contains(slot)) slots.emplace(slot, Hash{});
+        changed_slots(old.storage, now.storage, [&](const Hash& slot, const Hash& from, const Hash&) { slots.emplace(slot, from); });
         if (!slots.empty() || old.nonce != now.nonce || old.balance != now.balance || old.code != now.code)
             out.emplace(address, AccountUndo{old.nonce, old.balance, old.code, std::move(slots)});
     };
     for (const auto& [address, account] : after) {
         const auto it = before.find(address);
-        diff(address, it == before.end() ? empty : it->second, account);
+        diff(address, it == before.end() ? none : it->second, account);
     }
     if (!after.is_fork()) for (const auto& [address, account] : before) {
         if (after.contains(address)) continue;
-        diff(address, account, empty);
+        diff(address, account, none);
         if (empties) out.try_emplace(address);
     }
     if (empties) for (const auto& [address, account] : after)

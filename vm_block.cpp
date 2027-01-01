@@ -178,7 +178,15 @@ struct ProfileVoter::Confirmed {
         executed.clear();
         if (!old) return;
         Executed one{next, accounts.fork(), tree.fork(), old->result};
-        for (const auto& [key, before] : undo(accounts, old->accounts)) one.accounts.insert_or_assign(key, Account(old->accounts.at(key)));
+        for (const auto& [key, before] : undo(accounts, old->accounts)) {
+            const auto& now = old->accounts.at(key);
+            auto& account = one.accounts[key];
+            account.nonce = now.nonce;
+            account.balance = now.balance;
+            account.code = now.code;
+            // Not those that are confirmed now, or they would add up from block to block.
+            for (const auto& [slot, value] : before.storage) account.storage[slot] = now.storage.get(slot);
+        }
         one.state.apply(changes(accounts.fork(), one.accounts));
         if (one.state.root() == old->state.root()) keep(std::make_shared<const Executed>(std::move(one)));
     }
@@ -418,8 +426,7 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
         if (cached.use_count() > 1) cached = std::make_shared<Confirmed>(*cached);
         confirmed.tree.commit_to(cached->tree);
         if (!cached->tree.follows()) cached->changed.reset();
-        if (cached->changed)
-            for (const auto& [address, account] : std::as_const(confirmed.accounts)) (*cached->changed)[address] = account;
+        if (cached->changed) Accounts(confirmed.accounts).commit_to(*cached->changed);
         confirmed.accounts.commit_to(cached->accounts);
         cached->height = confirmed.height;
         cached->moved(confirmed.block);

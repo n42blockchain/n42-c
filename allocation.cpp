@@ -58,7 +58,9 @@ std::optional<Accounts> read_accounts(const json::object& alloc) try {
         if (!a.contains("storage")) continue;
         for (const auto& [slot, v] : a.at("storage").as_object()) {
             auto val = word(v.as_string());
-            if (account.empty() || val == Hash{} || !account.storage.emplace(word(slot), val).second) return {};
+            auto& held = account.storage[word(slot)];
+            if (account.empty() || val == Hash{} || held != Hash{}) return {};
+            held = val;
         }
     }
     accounts.drop_empty();

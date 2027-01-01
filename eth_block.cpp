@@ -21,8 +21,7 @@ static Data integer(Bytes value) {
 
 static std::vector<std::pair<Hash, Data>> storage_leaves(const Account& account) {
     std::vector<std::pair<Hash, Data>> slots;
-    for (const auto& [slot, value] : account.storage)
-        if (value != Hash{}) slots.emplace_back(keccak(slot), integer(value));
+    account.storage.each([&](const Hash& slot, const Hash& value) { slots.emplace_back(keccak(slot), integer(value)); });
     return slots;
 }
 

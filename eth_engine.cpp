@@ -867,9 +867,9 @@ std::optional<json::value> EthEngine::more(std::string_view method, const json::
             };
             json::array slots;
             for (size_t i = 0; i < keys.size(); ++i) {
-                const auto held = account.storage.find(keys[i]);
-                Fee value = 0;
-                if (held != account.storage.end()) import_bits(value, held->second.begin(), held->second.end());
+                const auto& held = account.storage.get(keys[i]);
+                Fee value;
+                import_bits(value, held.begin(), held.end());
                 slots.push_back({{"key", hex(keys[i])}, {"value", text(value)}, {"proof", nodes(proof.slots[i])}});
             }
             return json::object{{"address", hex(address)}, {"accountProof", nodes(proof.account)}, {"balance", text(account.balance)},

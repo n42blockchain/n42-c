@@ -25,7 +25,8 @@ struct WorldView : evmone::state::StateView, evmone::state::BlockHashes {
         auto it = world.find(std::bit_cast<Address>(addr));
         if (it == world.end() || (!empties && it->second.empty())) return {};
         const auto& a = it->second;
-        return Account{a.nonce, word(a.balance), std::bit_cast<evmc::bytes32>(a.code.hash()), !a.storage.empty()};
+        // Slots are only asked of an account without nonce and code.
+        return Account{a.nonce, word(a.balance), std::bit_cast<evmc::bytes32>(a.code.hash()), !a.nonce && a.code.empty() && !a.storage.empty()};
     }
 
     evmc::bytes get_account_code(const evmc::address& addr) const noexcept override {
@@ -37,8 +38,7 @@ struct WorldView : evmone::state::StateView, evmone::state::BlockHashes {
     evmc::bytes32 get_storage(const evmc::address& addr, const evmc::bytes32& key) const noexcept override {
         auto it = world.find(std::bit_cast<Address>(addr));
         if (it == world.end()) return {};
-        auto slot = it->second.storage.find(std::bit_cast<codec::Hash>(key));
-        return slot == it->second.storage.end() ? evmc::bytes32{} : std::bit_cast<evmc::bytes32>(slot->second);
+        return std::bit_cast<evmc::bytes32>(it->second.storage.get(std::bit_cast<codec::Hash>(key)));
     }
 
     evmc::bytes32 get_block_hash(int64_t number) const noexcept override {

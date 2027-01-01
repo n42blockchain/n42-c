@@ -2,6 +2,7 @@
 #include "header.hpp"
 #include "state.hpp"
 #include <boost/json/object.hpp>
+#include <algorithm>
 #include <functional>
 #include <memory>
 
@@ -38,13 +39,77 @@ public:
     bool operator==(const Code& other) const { return hash() == other.hash(); }
 };
 
+// The slots of a contract. Zero means absent. Those of a fork hold only what it wrote, zeros too, and read the others in
+// the confirmed account below. So a copy and a commit cost what was written, whatever the contract holds.
+class Slots {
+    using Map = std::map<codec::Hash, codec::Hash>;
+    Map own;
+    const Map* below{}; // It must live only while slots are read that this fork didn't write.
+
+public:
+    Slots fork() const {
+        if (below) return *this;
+        Slots result;
+        result.below = &own;
+        return result;
+    }
+    const codec::Hash& get(const codec::Hash& slot) const {
+        static const codec::Hash none{};
+        for (const auto* map : {&own, below})
+            if (map) if (const auto it = map->find(slot); it != map->end()) return it->second;
+        return none;
+    }
+    codec::Hash& operator[](const codec::Hash& slot) {
+        const auto [it, added] = own.try_emplace(slot);
+        if (added && below) if (const auto old = below->find(slot); old != below->end()) it->second = old->second;
+        return it->second;
+    }
+    void erase(const codec::Hash& slot) {
+        if (below) own[slot] = {};
+        else own.erase(slot);
+    }
+    void clear() { *this = {}; }
+    bool contains(const codec::Hash& slot) const { return get(slot) != codec::Hash{}; }
+    // Only what was written in a fork, null when it stands for all slots.
+    const Map* written() const { return below ? &own : nullptr; }
+    // All slots in order.
+    void each(const auto& visit) const {
+        static const Map none;
+        const auto& rest = below ? *below : none;
+        for (auto it = own.begin(), old = rest.begin(); it != own.end() || old != rest.end();) {
+            const bool mine = old == rest.end() || (it != own.end() && it->first <= old->first);
+            if (mine && old != rest.end() && it->first == old->first) ++old;
+            const auto& [slot, value] = *(mine ? it++ : old++);
+            if (value != codec::Hash{}) visit(slot, value);
+        }
+    }
+    size_t size() const {
+        size_t count = 0;
+        each([&](const auto&, const auto&) { ++count; });
+        return count;
+    }
+    bool empty() const {
+        auto any = [](const Map& map) { return std::ranges::any_of(map, [](const auto& slot) { return slot.second != codec::Hash{}; }); };
+        return !any(own) && (!below || (own.empty() ? !any(*below) : !size()));
+    }
+    // Reads nothing below, which may be gone or belong to another thread.
+    void commit_to(Slots& target) && {
+        if (!below) target = std::move(*this);
+        else for (const auto& [slot, value] : own) {
+            if (value == codec::Hash{}) target.erase(slot);
+            else target.own.insert_or_assign(slot, value);
+        }
+    }
+};
+
 struct Account {
     uint64_t nonce{};
     Fee balance{};
     Code code;
-    std::map<codec::Hash, codec::Hash> storage;
+    Slots storage;
 
     bool empty() const { return !nonce && !balance && code.empty(); }
+    Account fork() const { return {nonce, balance, code, storage.fork()}; }
 };
 
 // What an account was before a block changed it, with the old values of the changed slots. Zero means absent.
@@ -70,7 +135,7 @@ class Accounts {
         auto it = entries.find(key);
         if (it == entries.end() && base) {
             auto saved = base->find(key);
-            if (saved != base->end()) it = entries.insert(*saved).first;
+            if (saved != base->end()) it = entries.emplace(key, saved->second.fork()).first;
             for (const auto* block : undone) {
                 const auto old = block->find(key);
                 if (old == block->end()) continue;
@@ -108,7 +173,15 @@ public:
     }
     bool is_fork() const { return base || source; }
     void commit_to(Accounts& target) {
-        for (auto& [key, value] : entries) target.entries.insert_or_assign(key, std::move(value));
+        for (auto& [key, value] : entries) {
+            const auto [it, added] = target.entries.try_emplace(key);
+            auto& now = it->second;
+            if (!added) std::move(value.storage).commit_to(now.storage);
+            else now.storage = std::move(value.storage);
+            now.nonce = value.nonce;
+            now.balance = value.balance;
+            now.code = std::move(value.code);
+        }
     }
     auto find(const Address& key) { return lookup(key); }
     Map::const_iterator find(const Address& key) const { return lookup(key); }

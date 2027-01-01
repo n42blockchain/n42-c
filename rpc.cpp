@@ -525,7 +525,7 @@ struct Rpc::View : CallView {
         read(address, [&](const auto& now, const auto& old) {
             for (const auto* change : old)
                 if (const auto it = change->storage.find(slot); it != change->storage.end()) return void(value = it->second);
-            if (const auto it = now.storage.find(slot); it != now.storage.end()) value = it->second;
+            value = now.storage.get(slot);
         });
         return std::bit_cast<evmc::bytes32>(value);
     }
@@ -852,9 +852,7 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         return number(std::max(nonce, next.value_or(0)));
     }
     if (method == "eth_getStorageAt") {
-        const auto& storage = account(2).storage;
-        const auto it = storage.find(word32(param(params, 1)));
-        return hex(it == storage.end() ? Hash{} : it->second);
+        return hex(account(2).storage.get(word32(param(params, 1))));
     }
     auto named = [&]() -> const json::value& {
         const auto& name = param(params, 0);
@@ -1020,7 +1018,7 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
                 for (const auto& slot : slots.get_array()) {
                     if (++asked > 1024) bad("too many slots");
                     const auto key = word32(slot);
-                    const auto held = it == then.end() ? codec::Hash{} : it->second.storage.contains(key) ? it->second.storage.at(key) : codec::Hash{};
+                    const auto held = it == then.end() ? codec::Hash{} : it->second.storage.get(key);
                     values.push_back(hex(held));
                 }
             }

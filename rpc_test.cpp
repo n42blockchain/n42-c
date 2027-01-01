@@ -78,7 +78,7 @@ static int calls() {
     const auto word = "0x" + std::string(62, '0') + "11";
     CHECK(result(rpc, "eth_call", params(R"("to":")" + two + R"(","data":")" + word + "\"")) == json::value(nine));
     CHECK(result(rpc, "eth_call", params(R"("from":")" + three + R"(","to":")" + two + "\"")) == json::value(nine));
-    CHECK(accounts.at(at(2)).storage.at(Hash{}).back() == 9 && accounts.at(at(1)).nonce == 3);
+    CHECK(accounts.at(at(2)).storage.get(Hash{}).back() == 9 && accounts.at(at(1)).nonce == 3);
     auto reverted = ask(rpc, "eth_call", params(R"("to":")" + three + "\""));
     CHECK(reverted.at("error").at("code") == 3 && reverted.at("error").at("data") == forty_two);
     CHECK(code(rpc, "eth_estimateGas", params(R"("to":")" + three + "\"")) == 3);
@@ -201,7 +201,7 @@ static int calls() {
             const auto gas = integer(result(past, "eth_estimateGas", R"([{"to":")" + two + "\"}," + height + "]"));
             CHECK((gas > 100'000) == !n);
         }
-        CHECK(now.at(at(2)).storage.at(Hash{}).back() == 3 && !now.at(at(2)).storage.contains([] { Hash v{}; v.back() = 1; return v; }()));
+        CHECK(now.at(at(2)).storage.get(Hash{}).back() == 3 && !now.at(at(2)).storage.contains([] { Hash v{}; v.back() = 1; return v; }()));
     }
 
     // A change doesn't wait for a batch or an estimate.
@@ -288,7 +288,7 @@ static int calls_between_blocks() {
             auto next = i % 3 ? first : Accounts{};
             for (auto& [address, account] : next) {
                 ++account.nonce, account.code = Data{0xfe, i};
-                for (auto& [slot, value] : account.storage) value[0] = i;
+                Slots(account.storage).each([&](const Hash& slot, const Hash&) { account.storage[slot][0] = i; });
             }
             auto changed = undo(now, next);
             std::this_thread::sleep_for(std::chrono::microseconds(100 * (i % 7)));
@@ -454,7 +454,7 @@ int main(int argc, char** argv) {
         for (const auto& state : states)
             for (const auto& [address, account] : state) {
                 auto& slots = known[address];
-                for (const auto& [slot, value] : account.storage) slots.insert(slot);
+                account.storage.each([&](const Hash& slot, const Hash&) { slots.insert(slot); });
             }
         size_t differ = 0;
         for (size_t height = 0; height < states.size(); ++height) {
@@ -472,8 +472,7 @@ int main(int argc, char** argv) {
                 CHECK(result(rpc, "eth_getCode", params) == json::value(hex(then.code)));
                 differ += then.nonce != now.nonce || then.balance != now.balance || then.code != now.code;
                 for (const auto& slot : slots) {
-                    const auto it = then.storage.find(slot);
-                    const auto value = it == then.storage.end() ? Hash{} : it->second;
+                    const auto value = then.storage.get(slot);
                     CHECK(result(rpc, "eth_getStorageAt", "[\"" + hex(address) + "\",\"" + hex(slot) + "\"," + at) == json::value(hex(value)));
                 }
             }

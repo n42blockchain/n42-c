@@ -2,6 +2,7 @@
 #include "allocation.hpp"
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <sstream>
 
 using namespace n42;
@@ -14,6 +15,156 @@ static std::array<unsigned char, N> fixed(const std::string& text) {
     std::array<unsigned char, N> result;
     std::ranges::copy(bytes, result.begin());
     return result;
+}
+
+// An account as a plain copy of all its slots, to compare with.
+struct Plain {
+    uint64_t nonce{};
+    bool code{};
+    std::map<Hash, Hash> slots;
+};
+using State = std::map<Address, Plain>;
+
+static StateTree::Batch wanted_changes(const State& before, const State& after) {
+    auto whole = [](const State& state) {
+        Accounts all;
+        for (const auto& [address, one] : state) {
+            auto& account = all[address];
+            account.nonce = one.nonce;
+            if (one.code) account.code = {1};
+            for (const auto& [slot, value] : one.slots) account.storage[slot] = value;
+        }
+        return all;
+    };
+    return changes(whole(before), whole(after));
+}
+
+// Forks hold the slots that they write and read the others below.
+static bool test_forks() {
+    const Address big{1}, fresh{2}, gone{3};
+    Accounts base;
+    base[big].nonce = base[gone].nonce = 1;
+    for (unsigned i = 0; i < 1000; ++i) base[big].storage[Hash{static_cast<unsigned char>(i), static_cast<unsigned char>(i >> 8)}] = Hash{1};
+    auto at = [](const Accounts& state, const Address& address, const Hash& slot) { return &state.at(address).storage.get(slot); };
+    auto fork = base.fork();
+    fork[big].storage[Hash{5}] = Hash{9};
+    fork[big].storage.erase(Hash{6});
+    fork[big].storage[Hash{7}] = {};
+    const auto copy = fork; // As each execution and each kept block makes one.
+    for (const auto* one : {&std::as_const(fork), &copy}) {
+        if (at(*one, big, Hash{8}) != at(base, big, Hash{8})) return false; // The same place, so not copied.
+        if (*at(*one, big, Hash{5}) != Hash{9} || *at(*one, big, Hash{6}) != Hash{} || *at(*one, big, Hash{7}) != Hash{} ||
+            one->at(big).storage.contains(Hash{6}) || one->at(big).storage.size() != 998 || changes(base, *one).size() != 4) return false;
+    }
+    if (*at(base, big, Hash{5}) != Hash{1} || *at(base, big, Hash{6}) != Hash{1}) return false;
+    size_t seen = 0;
+    bool sorted = true;
+    Hash last{};
+    copy.at(big).storage.each([&](const Hash& slot, const Hash& value) {
+        sorted = sorted && (!seen++ || last < slot) && value != Hash{};
+        last = slot;
+    });
+    if (seen != 998 || !sorted) return false;
+    const auto old = undo(base, copy);
+    if (old.size() != 1 || old.at(big).storage.size() != 3 || old.at(big).storage.at(Hash{6}) != Hash{1}) return false;
+    if (changes({}, copy) != changes({}, [&] { auto whole = base; Accounts(copy).commit_to(whole); return whole; }())) return false;
+    { // A list of changes outlives the state that they were made on.
+        auto state = std::make_unique<Accounts>(base);
+        auto first = state->fork(), second = state->fork();
+        first[big].storage[Hash{5}] = Hash{3};
+        second[big].storage[Hash{6}] = Hash{4};
+        second[big].storage.erase(Hash{7});
+        Accounts list, saved = *state;
+        state.reset();
+        first.commit_to(list);
+        second.commit_to(list);
+        list.commit_to(saved);
+        if (*at(saved, big, Hash{5}) != Hash{3} || *at(saved, big, Hash{6}) != Hash{4} || saved.at(big).storage.size() != 999) return false;
+    }
+    // Destroyed and made again: nothing of before shows.
+    fork[big] = {};
+    if (*at(fork, big, Hash{8}) != Hash{} || !fork.at(big).storage.empty() || changes(base, fork).size() != 1001) return false;
+    fork[big].nonce = 1;
+    fork[big].storage[Hash{8}] = Hash{2};
+    const auto again = fork;
+    if (*at(again, big, Hash{5}) != Hash{} || again.at(big).storage.size() != 1 || changes(base, again).size() != 1001 ||
+        undo(base, again).at(big).storage.size() != 1000) return false;
+    const auto* kept = at(base, big, Hash{9});
+    auto one = copy;
+    one.commit_to(base);
+    if (at(base, big, Hash{9}) != kept || base.at(big).storage.size() != 998 || *at(base, big, Hash{5}) != Hash{9}) return false;
+    if (!changes(base, copy).empty() || !undo(base, copy).empty()) return false; // The committed fork still tells the same.
+
+    // Blocks at random on a confirmed state, against plain copies: a fork of each block goes on from the one before, side
+    // blocks are dropped, and the oldest one is committed while the next ones stand. A list of changes is kept as for a save.
+    std::mt19937 random(1);
+    for (int round = 0; round < 40; ++round) {
+        Accounts state, saved;
+        State plain;
+        const std::array<Address, 3> all{big, fresh, gone};
+        for (const auto& address : {big, gone}) {
+            plain[address].nonce = state[address].nonce = 1;
+            for (unsigned char i = 0; i < 12; ++i) plain[address].slots[Hash{i}] = state[address].storage[Hash{i}] = Hash{1, i};
+        }
+        saved = state;
+        Accounts changed;
+        struct Block { Accounts after; State plain; };
+        std::vector<Block> open;
+        for (int step = 0; step < 60; ++step) {
+            auto execute = [&] {
+                const Block start = open.empty() ? Block{state.fork(), plain} : open.back();
+                auto next = start;
+                for (auto n = random() % 6; n; --n) {
+                    const auto& address = all[random() % 3];
+                    const Hash slot{static_cast<unsigned char>(random() % 14)}, value{static_cast<unsigned char>(random() % 3)};
+                    if (random() % 8 == 0) {
+                        next.after[address] = {};
+                        next.plain[address] = {};
+                    } else if (random() % 8 == 0) next.after.contains(address); // Only looked at.
+                    else {
+                        auto& account = next.after[address];
+                        account.nonce = ++next.plain[address].nonce;
+                        account.code = {1};
+                        next.plain[address].code = true;
+                        if (value == Hash{} && random() % 2) account.storage.erase(slot);
+                        else account.storage[slot] = value;
+                        next.plain[address].slots[slot] = value;
+                    }
+                }
+                return std::pair{start, next};
+            };
+            auto [start, next] = execute();
+            if (changes(start.after, next.after) != wanted_changes(start.plain, next.plain)) return false;
+            if (changes(state, next.after) != wanted_changes(plain, next.plain)) return false;
+            // The undo data gives the state before, of a whole state and so of the next ones.
+            {
+                auto whole = state;
+                auto after = next.after;
+                const auto undone = undo(whole, after);
+                after.commit_to(whole);
+                const auto past = whole.before({&undone});
+                for (const auto& address : all) past.contains(address);
+                if (!changes(state, past).empty()) return false;
+            }
+            if (random() % 4 == 0) continue; // A side block.
+            open.push_back(std::move(next));
+            if (open.size() < 3) continue;
+            auto first = open.front().after;
+            auto noted = first;
+            noted.commit_to(changed);
+            first.commit_to(state);
+            plain = open.front().plain;
+            open.erase(open.begin());
+            if (!wanted_changes(plain, {}).empty() && changes(state, {}) != wanted_changes(plain, {})) return false;
+            for (const auto& later : open) if (changes(state, later.after) != wanted_changes(plain, later.plain)) return false;
+            if (random() % 5 == 0) { // A save begins.
+                changed.commit_to(saved);
+                changed = {};
+                if (!changes(state, saved).empty() || !changes(saved, state).empty()) return false;
+            }
+        }
+    }
+    return true;
 }
 
 int main(int argc, char** argv) {
@@ -80,7 +231,7 @@ int main(int argc, char** argv) {
     if (old.at({}).nonce != 1 || old.contains(Address{1}) || changes(touched, staged).size() != 2) return 1;
     auto merged = old;
     staged.commit_to(merged);
-    if (merged.at({}).nonce != 2 || merged.at(Address{1}).balance != 3 || merged.at({}).storage != old.at({}).storage) return 1;
+    if (merged.at({}).nonce != 2 || merged.at(Address{1}).balance != 3 || merged.at({}).storage.get({}) != Hash{1}) return 1;
     // Undone changes give the state before them, for an account of its own block and for one that was new.
     {
         const auto first = undo(old, staged);
@@ -108,6 +259,10 @@ int main(int argc, char** argv) {
     if (changes(old, Accounts{{{}, Account{}}}) != deleted) return 1;
     cleared[{}].storage[{}] = {};
     if (!changes(cleared, Accounts{{{}, Account{1, {}, {}, {}}}}).empty()) return 1;
+    if (!test_forks()) {
+        std::cerr << "forks and their slots\n";
+        return 1;
+    }
     // The hash follows the code, also of a moved one.
     Code code{1, 2}, copy = code;
     const auto first = code.hash();

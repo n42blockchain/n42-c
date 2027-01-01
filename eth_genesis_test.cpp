@@ -229,7 +229,7 @@ int main(int argc, char** argv) {
     const auto& [address, account] = *genesis.accounts.begin();
     if (genesis.chain != 1 || genesis.header.time != 10 || genesis.header.limit != 30'000'000 || genesis.blobs.size() != 2 ||
         genesis.blobs[0].max != 9 || genesis.blobs[1].since != 20 || address.back() != 0xaa || account.nonce != 1 ||
-        account.balance != 16 || account.code.size() != 1 || account.storage.size() != 1 || account.storage.begin()->second.back() != 3) return 1;
+        account.balance != 16 || account.code.size() != 1 || account.storage.size() != 1 || account.storage.get([] { codec::Hash slot{}; slot.back() = 2; return slot; }()).back() != 3) return 1;
     // go-ethereum writes null for what a genesis lacks.
     if (read_eth_genesis(parse_genesis_json(with("\"gasLimit\"", "\"baseFeePerGas\":null,\"mixHash\":null,\"gasLimit\"")).value()).header.hash != genesis.header.hash) return 1;
     // Unlike other blocks, that of a network with a history of signers has more extra data than 32 bytes.

@@ -121,7 +121,7 @@ static bool host_calls() {
     // System calls pay zero gas price while BASEFEE stays visible.
     accounts[history].code = unhex("0x3a5f5548600155");
     if (!run_system_calls(accounts, h, 1) || accounts[history].storage.size() != 1 ||
-        accounts[history].storage.begin()->second.back() != 7) return false;
+        accounts[history].storage.get(std::bit_cast<Hash>(evmc::bytes32{1})).back() != 7) return false;
     accounts[std::bit_cast<Address>(created)].balance = 11;
     accounts[std::bit_cast<Address>(from)].balance = 10;
     accounts[std::bit_cast<Address>(reader)].code = unhex("0x6029405f5260205ff3");

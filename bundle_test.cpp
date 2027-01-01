@@ -104,7 +104,7 @@ static Made make(const object& genesis, const boost::json::array& chain, uint64_
         }
         if (!account.storage.empty()) {
             object values;
-            for (const auto& [slot, v] : account.storage) values[hex(slot)] = hex(v);
+            account.storage.each([&](const Hash& slot, const Hash& v) { values[hex(slot)] = hex(v); });
             storage += values.size();
             row["storage"] = std::move(values);
         }
