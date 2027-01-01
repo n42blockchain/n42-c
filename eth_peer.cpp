@@ -48,7 +48,7 @@ constexpr size_t most_peers = 16, most_strangers = 12, most_message = 10 << 20, 
 constexpr uint64_t most_items = 1024;
 // Message numbers. Those of eth follow the 16 of the base protocol.
 enum : uint64_t { hello, disconnect, ping, pong, status = 16, transactions = 18, get_headers = 19, headers, get_bodies, bodies,
-                  announced = 24, get_pooled = 25, pooled, get_receipts = 31, receipts, block_range };
+                  announced = 24, get_pooled = 25, pooled, get_receipts = 31, receipts, block_range, get_access };
 
 void require(bool ok, const char* what = "devp2p") {
     if (!ok) throw std::runtime_error(what);
@@ -258,19 +258,25 @@ struct Socket {
 };
 }
 
-Data eth_receipt_reply(EthEngine& node, Bytes hashes, size_t limit) {
+Data eth_receipt_reply(EthEngine& node, Bytes hashes, size_t limit, std::optional<uint64_t> first) {
     Data items;
+    bool more = false;
     for (size_t i = 0; !hashes.empty() && i < most_items && items.size() < limit; ++i) {
-        auto block = node.peer_receipts(fixed(hashes));
+        auto block = node.peer_receipts(fixed(hashes), i ? 0 : first.value_or(0), limit - items.size(), first ? &more : nullptr);
         if (!block) break;
         append(items, *block);
+        if (more) break;
     }
-    return list(items);
+    Data out;
+    if (first) append(out, rlp(uint64_t(more)));
+    append(out, list(items));
+    return out;
 }
 
 struct EthPeers::State {
     struct Peer {
         Socket socket;
+        uint64_t version{};
         std::optional<PublicKey> wanted; // Whom this node dialed.
         std::optional<sockaddr_in> to;
         PublicKey id{};
@@ -438,11 +444,11 @@ struct EthPeers::State {
         return {code, peer.packed ? unpack(in) : Data(in.begin(), in.end())};
     }
 
-    Data own_status() const {
+    Data own_status(uint64_t version) const {
         const auto now = node.network();
         auto fork = rlp(now.fork.hash);
         append(fork, rlp(now.fork.next));
-        auto out = rlp(uint64_t(69));
+        auto out = rlp(version);
         append(out, rlp(now.chain));
         append(out, rlp(now.genesis));
         append(out, list(fork));
@@ -453,11 +459,15 @@ struct EthPeers::State {
     }
 
     void greet(Peer& peer, Clock::time_point until) {
-        auto protocol = rlp(Data{'e', 't', 'h'});
-        append(protocol, rlp(uint64_t(69)));
+        Data protocols;
+        for (uint64_t version : {69, 70, 71}) {
+            auto protocol = rlp(Data{'e', 't', 'h'});
+            append(protocol, rlp(version));
+            append(protocols, list(protocol));
+        }
         auto fields = rlp(uint64_t(5));
         append(fields, rlp(Data{'n', '4', '2', '-', 'c'}));
-        append(fields, list(list(protocol)));
+        append(fields, list(protocols));
         append(fields, rlp(uint64_t(0)));
         append(fields, rlp(secret.shown));
         write(peer, hello, list(fields));
@@ -468,17 +478,18 @@ struct EthPeers::State {
         require(number(theirs) >= 5, "hello");
         need(theirs);
         auto offers = need(theirs, true);
-        bool speaks = false;
         while (!offers.empty()) {
             auto one = need(offers, true);
             const auto name = need(one);
-            speaks |= std::ranges::equal(name, std::string_view("eth")) && number(one) == 69;
+            const auto version = number(one);
+            if (std::ranges::equal(name, std::string_view("eth")) && version >= 69 && version <= 71)
+                peer.version = std::max(peer.version, version);
         }
-        require(speaks, "no common protocol");
+        require(peer.version, "no common protocol");
         number(theirs);
         require(fixed<64>(theirs) == peer.id, "hello");
         peer.packed = true;
-        write(peer, status, own_status());
+        write(peer, status, own_status(peer.version));
         for (;;) {
             const auto [kind, text] = read(peer, until);
             if (kind == ping) write(peer, pong, list({}));
@@ -490,7 +501,7 @@ struct EthPeers::State {
             Bytes rest = text;
             auto values = need(rest, true);
             const auto now = node.network();
-            require(number(values) == 69 && number(values) == now.chain && fixed(values) == now.genesis, "another network");
+            require(number(values) == peer.version && number(values) == now.chain && fixed(values) == now.genesis, "another network");
             auto fork = need(values, true);
             const auto hash = fixed<4>(fork);
             require(node.same_forks({hash, number(fork)}), "other forks");
@@ -563,7 +574,7 @@ struct EthPeers::State {
             while (!items.empty()) take_transaction(peer, next_item(items));
             return;
         }
-        if (code != get_headers && code != get_bodies && code != get_pooled && code != get_receipts) return;
+        if (code != get_headers && code != get_bodies && code != get_pooled && code != get_receipts && !(code == get_access && peer.version >= 71)) return;
         auto fields = need(message, true);
         auto out = rlp(number(fields));
         std::vector<Data> found;
@@ -581,17 +592,19 @@ struct EthPeers::State {
                 found = node.headers(number(in), amount, skip, backward);
             }
         } else if (code == get_receipts) {
-            append(out, eth_receipt_reply(node, need(fields, true), most_answer));
+            std::optional<uint64_t> first;
+            if (peer.version >= 70) first = number(fields);
+            append(out, eth_receipt_reply(node, need(fields, true), most_answer, first));
             return write(peer, receipts, list(out));
         } else {
             auto hashes = need(fields, true);
             size_t size = 0;
             for (uint64_t i = 0; !hashes.empty() && i < most_items && size < most_answer; ++i) {
                 const auto hash = fixed(hashes);
-                auto one = code == get_bodies ? node.body(hash) : node.pooled(hash);
+                auto one = code == get_access ? node.access_list(hash) : code == get_bodies ? node.body(hash) : node.pooled(hash);
                 if (!one) continue;
                 size += one->size();
-                found.push_back(code == get_bodies || one->front() >= 0xc0 ? std::move(*one) : rlp(*one));
+                found.push_back(code != get_pooled || one->front() >= 0xc0 ? std::move(*one) : rlp(*one));
             }
         }
         Data items;

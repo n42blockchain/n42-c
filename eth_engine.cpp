@@ -357,14 +357,26 @@ std::vector<Data> EthEngine::headers(const Hash& from, uint64_t amount, uint64_t
     return out;
 }
 
-std::optional<Data> EthEngine::peer_receipts(const Hash& hash) {
+Data EthEngine::access_list(const Hash& hash) {
+    std::lock_guard lock(mutex);
+    const auto it = blocks.find(hash);
+    return it == blocks.end() || it->second.access.empty() ? Data{0x80} : it->second.access;
+}
+
+std::optional<Data> EthEngine::peer_receipts(const Hash& hash, uint64_t first, size_t limit, bool* more) {
     std::lock_guard lock(mutex);
     const auto it = blocks.find(hash);
     if (it == blocks.end()) return {};
     const auto& b = it->second.body;
     Data items;
-    for (size_t i = 0; i < b.receipts.size(); ++i)
-        append(items, eth_peer_receipt(b.receipts[i], b.transactions[i], b.roots.empty() ? nullptr : &b.roots[i]));
+    for (size_t i = first; i < b.receipts.size(); ++i) {
+        auto receipt = eth_peer_receipt(b.receipts[i], b.transactions[i], b.roots.empty() ? nullptr : &b.roots[i]);
+        if (more && !items.empty() && items.size() + receipt.size() > limit) {
+            *more = true;
+            break;
+        }
+        append(items, receipt);
+    }
     return list(items);
 }
 
@@ -546,6 +558,7 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
         return status("INVALID", &parent.hash, reason);
     }
     const auto revision = history.at(header->number, header->time);
+    auto access = std::move(body.access_list);
     auto stored = query_block(*header, raw.size(), std::move(body), undo(*before, *state, !history.numbers.empty()), revision,
                               eth_blob_fee(blobs, *header));
     drop_later_fields(*stored.shown, *header, eth_rules(revision).layout);
@@ -562,7 +575,14 @@ json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Byt
         }
     }
     stored.rules.deposits = history.deposits;
-    blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before, !history.numbers.empty()), std::move(stored), Data(raw.begin(), raw.end())});
+    blocks.emplace(hash, Block{*header, nullptr, undo(*state, *before, !history.numbers.empty()), std::move(stored), Data(raw.begin(), raw.end()), std::move(access)});
+    if (!blocks.at(hash).access.empty()) {
+        with_access.push_back(hash);
+        if (with_access.size() > 1024) {
+            blocks.at(with_access.front()).access = Data{};
+            with_access.pop_front();
+        }
+    }
     keep(hash, std::move(state));
     refused.erase(hash); // A file may have had its header with another body.
     return status("VALID", &hash);

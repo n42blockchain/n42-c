@@ -35,6 +35,8 @@ static void receipts_test() {
 
     call(*node, "eth_sendRawTransaction", {text_of(creation(9))});
     const auto hash = extend(*node, genesis, 1, "0x1");
+    const auto bal = node->access_list(hash_of(hash));
+    check(keccak(bal) == node->canonical(1)->access_hash && node->access_list({}) == Data{0x80}, "access list or missing");
     request = rlp(hash_of(hash));
     append(request, empty);
     const auto one = reply(request, 1);
@@ -53,6 +55,19 @@ static void receipts_test() {
     append(raw, list(payload));
     const auto header = read_eth_header(node->headers(1, 1, 0, false).at(0), EthFork::Amsterdam).value();
     check(fields.empty() && transaction_root({&raw, 1}) == header.receipts_root, "receipt root");
+    const auto two = small_node();
+    for (auto size : {8, 9}) call(*two, "eth_sendRawTransaction", {text_of(creation(size))});
+    request = rlp(hash_of(extend(*two, genesis, 1, "0x1")));
+    const auto start = eth_receipt_reply(*two, request, 1, 0);
+    const auto end = eth_receipt_reply(*two, request, 1, 1);
+    check(start.front() == 1 && end.front() == 0x80, "last block incomplete only on first part");
+    Data joined;
+    for (auto part : {Bytes(start), Bytes(end)}) {
+        part = part.subspan(1);
+        auto group = take(part, true).value();
+        append(joined, take(group, true).value());
+    }
+    check(list(list(joined)) == eth_receipt_reply(*two, request, 1024), "parts give the complete receipts");
     check(eth_peer_receipt({true, 21000, {}}, Data{0xc0}, nullptr) == Data{0xc6, 0x80, 1, 0x82, 0x52, 8, 0xc0}, "legacy receipt");
 }
 
@@ -61,6 +76,9 @@ int main() try {
     const auto full = small_node(), empty = small_node(), other = small_node(2);
     std::vector<json::value> hashes{root_of(small_genesis())};
     for (unsigned i = 1; i <= 1100; ++i) hashes.push_back(extend(*full, hashes.back(), i, "0x1")); // More than one answer holds.
+
+    check(full->access_list(hash_of(hashes[1])) == codec::Data{0x80}, "old access list");
+    check(codec::keccak(full->access_list(hash_of(hashes.back()))) == full->canonical(1100)->access_hash, "recent access list");
 
     // Headers by number and by hash, both ways, with gaps, and never beyond the chain.
     auto numbers = [](const std::vector<codec::Data>& raw) {

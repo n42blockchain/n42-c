@@ -356,12 +356,17 @@ std::optional<EthHeader> import_eth_block(Accounts& accounts, const EthHeader& p
     if (run->gas_used() != h->used) return fail("gas used");
     if (run->requests_hash != h->requests_hash) return fail("requests hash");
     if (fork.layout >= EthFork::Amsterdam && run->list.exceeds_gas_limit(h->limit)) return fail("access list size");
-    if (fork.layout >= EthFork::Amsterdam && std::bit_cast<Hash>(run->list.hash()) != h->access_hash) return fail("access list hash");
+    Data access;
+    if (fork.layout >= EthFork::Amsterdam) {
+        const auto encoded = run->list.rlp_encode();
+        access.assign(encoded.begin(), encoded.end());
+        if (keccak(access) != h->access_hash) return fail("access list hash");
+    }
     if (!std::ranges::equal(logs_bloom(run->receipts), h->bloom)) return fail("logs bloom");
     if (eth_receipts_root(run->receipts, transactions, run->roots) != h->receipts_root) return fail("receipts root");
     if (eth_state_root(run->staged, past) != h->state_root) return fail("state root");
     accounts = std::move(run->staged);
-    if (body) *body = {std::move(transactions), std::move(items), std::move(run->receipts), std::move(run->roots)};
+    if (body) *body = {std::move(transactions), std::move(items), std::move(run->receipts), std::move(access), std::move(run->roots)};
     return h;
 }
 
