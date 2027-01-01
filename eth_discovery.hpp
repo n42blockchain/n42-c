@@ -21,7 +21,7 @@ class Table {
     std::map<Endpoint, Node> nodes;
     std::map<uint32_t, unsigned> sent;
     unsigned replies{}, probes{};
-    uint64_t second{};
+    uint64_t window{};
 
 public:
     bool permit(uint32_t ip, bool challenge, uint64_t now);

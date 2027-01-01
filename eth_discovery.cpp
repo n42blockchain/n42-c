@@ -12,14 +12,14 @@ namespace n42::discovery {
 using namespace codec;
 
 bool Table::permit(uint32_t ip, bool challenge, uint64_t now) {
-    if (second != now) {
-        second = now;
+    if (window != now / 10) {
+        window = now / 10;
         sent.clear();
         replies = probes = 0;
     }
-    if (auto it = sent.find(ip); it != sent.end() && it->second >= 4) return false;
+    if (auto it = sent.find(ip); it != sent.end() && it->second >= 40) return false;
     auto& used = challenge ? probes : replies;
-    if (used >= 32) return false;
+    if (used >= 320) return false;
     ++sent[ip];
     ++used;
     return true;
@@ -32,7 +32,7 @@ bool Table::known(const Endpoint& from, uint64_t now) const {
 
 bool Table::challenge(const Endpoint& from, uint16_t tcp, const Hash& token, uint64_t now) {
     std::erase_if(pending, [&](const auto& p) { return p.second.until <= now; });
-    return pending.size() < 64 && pending.emplace(from, Challenge{token, now + 20, tcp}).second;
+    return pending.size() < 640 && pending.emplace(from, Challenge{token, now + 20, tcp}).second;
 }
 
 bool Table::prove(const Endpoint& from, const Hash& token, uint64_t now) {
@@ -41,7 +41,12 @@ bool Table::prove(const Endpoint& from, const Hash& token, uint64_t now) {
     const auto tcp = it->second.tcp;
     pending.erase(it);
     std::erase_if(nodes, [&](const auto& p) { return p.second.until <= now; });
-    if (nodes.size() == 256 && !nodes.contains(from)) return false;
+    if (!nodes.contains(from)) {
+        unsigned count = 0;
+        for (auto p = nodes.lower_bound({from.ip, 0, {}}); p != nodes.end() && p->first.ip == from.ip; ++p)
+            if (++count == 16) return false;
+        if (nodes.size() == 256) nodes.erase(std::ranges::min_element(nodes, {}, [](const auto& p) { return p.second.until; }));
+    }
     nodes[from] = {now + 12 * 3600, tcp};
     return true;
 }
