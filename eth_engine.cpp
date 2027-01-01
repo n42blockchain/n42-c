@@ -1194,14 +1194,21 @@ json::value EthEngine::get_blobs(const json::array& params, int version) {
     return out;
 }
 
+static constexpr const char* wrong_announcement = "wrong transaction announcement";
 static constexpr const char* wrong_blobs = "missing or invalid blobs";
 
-Hash EthEngine::add_transaction(Data raw) {
+Hash EthEngine::add_transaction(Data raw, std::span<const Pooled> asked) {
     constexpr size_t most_blobs = 6, most_sidecars = 1024; // Of one transaction (EIP-7594), and less than 1 GiB of them.
     const auto size = raw.size();
     std::optional<BlobSidecar> sidecar;
     const bool with_blobs = !raw.empty() && raw.front() == 3;
     if (with_blobs) sidecar = split_blobs(raw);
+    const auto hash = keccak(raw);
+    const auto type = !raw.empty() && raw.front() < 0xc0 ? raw.front() : uint8_t(0);
+    if (!asked.empty()) {
+        const auto it = std::ranges::find(asked, hash, &Pooled::hash);
+        if (it == asked.end() || it->type != type || it->size != size) throw EngineError{-32000, wrong_announcement};
+    }
     const auto tx = decode_transaction(raw, chain, INT64_MAX, true);
     const auto sender = tx ? recover_sender(*tx) : std::nullopt;
     if (with_blobs) {
@@ -1219,18 +1226,17 @@ Hash EthEngine::add_transaction(Data raw) {
     if (!fee) throw EngineError{-32603, "base fee"};
     const auto result = pool.add(raw, [&](const Address& a) { return eth_sender(queries->accounts, a); }, *fee);
     if (result != PoolResult::added) throw EngineError{-32000, pool_reasons[static_cast<size_t>(result)]};
-    const auto hash = keccak(raw);
     if (sidecar) sidecars.emplace(hash, std::move(*sidecar));
     std::erase_if(sidecars, [&](const auto& item) { return !pool.find(item.first); }); // One may have made room.
-    sent.push_back({hash, raw.front() < 0xc0 ? raw.front() : uint8_t(0), size});
+    sent.push_back({hash, type, size});
     if (sent.size() > 4096) sent.pop_front(), ++sent_before;
     return hash;
 }
 
-bool EthEngine::offer(Bytes transaction) {
-    if (!transaction.empty() && transaction.front() != 3 && pooled(keccak(transaction))) return true; // Several peers send the same.
-    try { add_transaction({transaction.begin(), transaction.end()}); }
-    catch (const EngineError& e) { return e.text != wrong_blobs; }
+bool EthEngine::offer(Bytes transaction, std::span<const Pooled> asked) {
+    if (asked.empty() && !transaction.empty() && transaction.front() != 3 && pooled(keccak(transaction))) return true; // Several peers send the same.
+    try { add_transaction({transaction.begin(), transaction.end()}, asked); }
+    catch (const EngineError& e) { return e.text != wrong_blobs && e.text != wrong_announcement; }
     return true;
 }
 

@@ -77,6 +77,14 @@ int main() try {
 
     const auto made = small_node();
     auto& node = *made;
+    const auto raw = creation(9);
+    EthEngine::Pooled asked[]{{codec::keccak(raw), 2, raw.size()}};
+    check(node.offer(raw, asked), "matching announcement");
+    ++asked[0].size;
+    check(!node.offer(raw, asked), "wrong announced size");
+    --asked[0].size;
+    asked[0].type = 3;
+    check(!node.offer(raw, asked), "wrong announced type");
 
     std::vector<json::value> hashes{root_of(small_genesis())};
     std::vector<std::weak_ptr<const Accounts>> states;

@@ -92,7 +92,7 @@ private:
     boost::json::array simulate(const boost::json::array& params, EthHeader parent);
     boost::json::array get_bodies(const boost::json::array& params, std::string_view method);
     boost::json::value get_blobs(const boost::json::array& params, int version);
-    codec::Hash add_transaction(codec::Data raw); // A blob transaction comes with its blobs. Throws EngineError.
+    codec::Hash add_transaction(codec::Data raw, std::span<const Pooled> asked = {}); // A blob transaction comes with its blobs. Throws EngineError.
     // Runs a block after a known parent and keeps it.
     boost::json::object add_block(const EthHeader& parent, const codec::Hash& hash, codec::Bytes raw);
     // Of a known block. Made again from the changes when it is not kept.
@@ -132,7 +132,7 @@ public:
     // What the pool still has of the transactions after the first `seen`, which becomes the number of all so far.
     std::vector<Pooled> pooled(uint64_t& seen);
     std::optional<codec::Data> pooled(const codec::Hash& hash); // With its blobs.
-    bool offer(codec::Bytes transaction); // Of a peer, for the pool. False for wrong blobs, which no honest peer has.
+    bool offer(codec::Bytes transaction, std::span<const Pooled> asked = {}); // False for wrong blobs or announcements.
     bool knows(const codec::Hash& hash);
     std::optional<EthHeader> header(codec::Bytes raw) const { return history.read(raw); } // With the fields of its fork.
     std::optional<codec::Hash> wanted();

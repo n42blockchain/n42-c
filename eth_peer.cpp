@@ -501,24 +501,25 @@ struct EthPeers::State {
         throw std::runtime_error("protocol violation");
     }
 
-    void take_transaction(Peer& peer, Bytes item) {
+    void take_transaction(Peer& peer, Bytes item, std::span<const EthEngine::Pooled> asked = {}) {
         const auto typed = take(item, false);
-        if (!node.offer(typed ? *typed : item)) refuse(peer);
+        if (!node.offer(typed ? *typed : item, asked)) refuse(peer);
     }
 
     // Asks for announced transactions that the pool lacks.
     void collect(Peer& peer) {
         Data hashes;
+        std::erase_if(peer.offered, [&](const auto& one) { return node.pooled(one.hash).has_value(); });
         size_t left = most_answer, count = 0;
         for (const auto& one : peer.offered) {
             if (one.size > left) break;
             ++count;
-            if (node.pooled(one.hash)) continue;
             append(hashes, rlp(one.hash));
             left -= one.size;
         }
         if (!hashes.empty())
-            for (const auto& item : ask(peer, get_pooled, list(hashes))) take_transaction(peer, item);
+            for (const auto& item : ask(peer, get_pooled, list(hashes)))
+                take_transaction(peer, item, std::span(peer.offered).first(count));
         peer.offered.erase(peer.offered.begin(), peer.offered.begin() + count);
     }
 
