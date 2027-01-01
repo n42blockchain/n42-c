@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: sh spec.sh <configured VM build directory> [--native]
+# Usage: sh spec.sh <configured VM build directory> [--native|--profile1]
 set -eu
 build=${1:?Expected a configured VM build directory}
 shift
@@ -13,6 +13,15 @@ if [ ! -f fixtures.tar.gz ]; then
 fi
 echo '46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24  fixtures.tar.gz' | shasum -a 256 -c -
 ulimit -s 65520
+if [ "${1-}" = --profile1 ]; then
+    tar -xzf fixtures.tar.gz fixtures/state_tests/for_osaka fixtures/state_tests/for_amsterdam
+    ./spec_test fixtures/state_tests --profile1 >profile1.out 2>profile1.cases || [ "$?" -eq 1 ]
+    LC_ALL=C sort profile1.cases >profile1.sorted
+    # 36 PREVRANDAO and 13 SLOTNUM differences. Pin their full names and differing fields.
+    echo '436d71138fd2066a8e7c9585608e9273a430ee3becbd6f4c4b148b9016d2a470  profile1.sorted' | shasum -a 256 -c -
+    shasum -a 256 profile1.out
+    exit 0
+fi
 if [ "${1-}" != --native ]; then
     tar -xzf fixtures.tar.gz fixtures/blockchain_tests/for_amsterdam fixtures/state_tests/for_amsterdam
     status=0

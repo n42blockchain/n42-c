@@ -10,12 +10,18 @@ using namespace evmone::test;
 
 int main(int argc, char** argv) {
     bool profile = argc == 3 && std::string_view(argv[2]) == "--native";
-    if (argc != 2 && !profile) return 2;
+    const bool own = argc == 3 && std::string_view(argv[2]) == "--profile1";
+    if (argc != 2 && !profile && !own) return 2;
+    std::vector<std::string> lines;
     evmc::VM vm{evmc_create_evmone()};
     size_t passed = 0, failed = 0, skipped = 0, valid = 0, invalid = 0;
     std::map<std::string, size_t> exclusions, partial;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(argv[1])) {
         if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+        if (own) {
+            auto path = entry.path().lexically_relative(argv[1]);
+            if (*path.begin() != "for_osaka" && *path.begin() != "for_amsterdam") continue;
+        }
         std::ifstream input(entry.path());
         const auto tests = json::json::parse(input);
         for (const auto& [id, test] : tests.items()) {
@@ -25,7 +31,9 @@ int main(int argc, char** argv) {
                 std::cerr << failure << '\n';
             }};
             try {
-                if (test.contains("steps")) {
+                if (own) {
+                    ok = native::profile1(make_state_test(id, test), test, lines);
+                } else if (test.contains("steps")) {
                     if (!profile) throw UnsupportedTestFeature("engine");
                     native::reorg(test);
                 } else if (test.contains("engineNewPayloads")) {
@@ -69,6 +77,12 @@ int main(int argc, char** argv) {
             if (ok) ++passed;
             else ++failed;
         }
+    }
+    if (own) {
+        std::ranges::sort(lines);
+        for (const auto& line : lines) std::cout << line << '\n';
+        std::cerr << "cases=" << lines.size() << " failed=" << failed << " skipped=" << skipped << '\n';
+        return failed || skipped || lines.size() != 30027;
     }
     for (auto& [reason, count] : exclusions) std::cout << "skipped=" << count << " reason=" << reason << '\n';
     for (auto& [reason, count] : partial) std::cout << "import-only=" << count << " reason=" << reason << '\n';
