@@ -286,8 +286,12 @@ int main(int argc, char** argv) {
     auto voter = follower;
     voter.voter_key = unhex(genesis.at("config").at("hotstuff").at("validators").at(0).at("blsKey").as_string());
     CHECK(!voter.height() && !ProfileVoter(voter, genesis).recover() && !voter.initialize({}) && !follower.initialize({}));
-    // The first answer is cut after two blocks, the least that brings one forward. The next question gets the rest.
-    for (uint64_t start : {7, 8}) {
+    // An answer may be empty or end before its time. The third one is cut here after two blocks, the least that brings one
+    // forward. Only an answer that ends within a block is wrong. The last member gets the rest with three questions.
+    using Answers = std::vector<std::vector<uint64_t>>;
+    unsigned turn = 0;
+    for (const Answers& answers : {Answers{{}}, {{7}, {}}, {{7, 8, 9, 10, 11}}, {{8, 9}}, {{8}, {9, 10}, {11}}}) {
+        const bool limited = ++turn == 3, broken = turn == 4, last = turn == 5;
         int link[2];
         CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, link));
         PeerSocket peer(link[0], follower.genesis), remote(link[1]);
@@ -307,12 +311,7 @@ int main(int argc, char** argv) {
             for (; data.size() > 60000; data = data.subspan(60000)) if (!send(0, data.first(60000))) return false;
             return send(4, data);
         };
-        Data bodies, answer{0}, message(37);
-        for (uint64_t n = start; n <= 11; ++n) {
-            bodies.push_back(0);
-            append(bodies, Bytes(follower.genesis).first(4));
-            chunk(bodies, block(n));
-        }
+        Data answer{0}, message(37);
         // The next block holds the certificate of the last one.
         const auto extra = block_header(block(12)).value().extra;
         const auto proof = Bytes(extra).subspan(12, extra.size() - 108);
@@ -322,16 +321,29 @@ int main(int argc, char** argv) {
         chunk(answer, message);
         uint32_t id = 5;
         bool sent = false, caught = false;
-        std::jthread serving([&] { sent = reply(7, "/rpc/bodies_by_range/1/ssz_snappy", bodies) && reply(9, "/rpc/view_cert/1/ssz_snappy", answer); });
+        std::jthread serving([&] {
+            unsigned char stream = 5;
+            for (const auto& numbers : answers) {
+                Data bodies;
+                for (auto n : numbers) {
+                    bodies.push_back(0);
+                    append(bodies, Bytes(follower.genesis).first(4));
+                    chunk(bodies, block(n));
+                }
+                if (broken) bodies.resize(bodies.size() - 1);
+                if (!reply(stream += 2, "/rpc/bodies_by_range/1/ssz_snappy", bodies)) return;
+            }
+            sent = reply(stream += 2, "/rpc/view_cert/1/ssz_snappy", answer);
+        });
         ProfileVoter reader(follower, genesis);
-        if (start == 7) reader.range_limit = 1;
+        if (limited) reader.range_limit = 1;
         bool failed = false;
         caught = reader.catch_up(peer, id, 11, &failed);
         if (!caught) shutdown(link[0], SHUT_RDWR);
         serving.join();
         for (int fd : link) close(fd);
-        if (start == 7) CHECK(!caught && !failed && !peer.disconnected && follower.height() == 7);
-        else CHECK(caught && sent);
+        if (last) CHECK(caught && sent);
+        else CHECK(!caught && failed == broken && !peer.disconnected && follower.height() == (turn < 3 ? 6 : 7));
     }
     for (int again = 0; again < 2; ++again) {
         const auto tip = ProfileVoter(follower, genesis).recover();

@@ -2393,14 +2393,21 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     auto count = std::min<uint64_t>(head - *height, local.voter_key.empty() ? 64 : 256);
     bool ignored;
     auto& fault = failed ? *failed : ignored; // Of the peer, not of this node.
-    PeerStream range(peer, stream += 2);
+    std::optional<PeerStream> range;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    uint64_t asked = 0;
+    unsigned questions = 0;
+    auto ask = [&] {
+        ++questions;
+        return range.emplace(peer, stream += 2).request_range(*height + 1 + asked, count - asked, until);
+    };
     // A peer that refuses is honest. Only silence and wrong data count.
     auto stopped = [&] {
-        fault = !range.was_refused() || range.was_silent();
+        fault = !range->was_refused() || range->was_silent();
         return false;
     };
     // One answer has bounds in time and memory. The next question asks for the blocks beyond them.
-    if (!range.request_range(*height + 1, count, std::chrono::steady_clock::now() + std::chrono::seconds(30))) return stopped();
+    if (!ask()) return stopped();
     std::vector<Data> blocks;
     auto voter = local;
     ReplayVM vm(local.chain_id, forks);
@@ -2413,18 +2420,25 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     bool cut = false;
     for (uint64_t i = 0; i < count; ++i) {
         // The last of two blocks certifies the others.
-        if (bytes > range_limit && i >= 2) range.abandon();
-        auto block = range.was_silent() ? Data{} : range.read_body(local.genesis);
-        if ((cut = range.was_silent()) && i >= 2) {
+        if (bytes > range_limit && i >= 2) range->abandon();
+        // A peer may end an answer at a bound of its own. Then ask it for the rest, but not too often in one second.
+        bool over = !range->was_silent() && range->finished();
+        if (over && i > asked && questions < 6) {
+            asked = i;
+            over = ask() && range->finished();
+        }
+        auto block = over || range->was_silent() ? Data{} : range->read_body(local.genesis);
+        if ((cut = over || range->was_silent() || range->was_refused()) && i >= 2) {
             count = i;
             break;
         }
+        if (over) return false; // Too little to prove a block, and no fault.
         bytes += block.size();
         auto h = block_header(block);
         if (!h || h->number != *height + i + 1 || h->view <= tip->view) return stopped();
         blocks.push_back(std::move(block));
     }
-    if (!cut && !range.finished()) return stopped();
+    if (!cut && !range->finished()) return stopped();
     // The proof can be for a newer block, or come from another peer.
     auto newest = count == head - *height ? PeerStream(peer, stream += 2).newest_proof() : ViewProof{};
     auto proof = std::move(newest.bytes);
