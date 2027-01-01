@@ -54,7 +54,7 @@ EthProof eth_proof(const Accounts& accounts, const Address& address, std::span<c
     return out;
 }
 
-Data eth_receipt(const Receipt& receipt, Bytes transaction, const Hash* root) {
+static Data receipt_logs(const Receipt& receipt) {
     Data logs;
     for (const auto& log : receipt.logs) {
         Data topics;
@@ -64,10 +64,22 @@ Data eth_receipt(const Receipt& receipt, Bytes transaction, const Hash* root) {
         append(entry, rlp(log.data));
         append(logs, list(entry));
     }
+    return list(logs);
+}
+
+Data eth_peer_receipt(const Receipt& receipt, Bytes transaction, const Hash* root) {
+    auto fields = rlp(transaction.front() < 0xc0 ? transaction.front() : 0);
+    append(fields, root ? rlp(*root) : rlp(receipt.success));
+    append(fields, rlp(receipt.cumulative_gas));
+    append(fields, receipt_logs(receipt));
+    return list(fields);
+}
+
+Data eth_receipt(const Receipt& receipt, Bytes transaction, const Hash* root) {
     auto fields = root ? rlp(*root) : rlp(receipt.success);
     append(fields, rlp(receipt.cumulative_gas));
     append(fields, rlp(logs_bloom({&receipt, 1})));
-    append(fields, list(logs));
+    append(fields, receipt_logs(receipt));
     Data out;
     if (transaction.front() < 0xc0) out.push_back(transaction.front());
     append(out, list(fields));

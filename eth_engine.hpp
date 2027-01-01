@@ -127,6 +127,7 @@ public:
     bool same_forks(const Forks& other); // Whether a peer with these can be on this network.
     std::vector<codec::Data> headers(const codec::Hash& from, uint64_t amount, uint64_t skip, bool backward);
     std::vector<codec::Data> headers(uint64_t from, uint64_t amount, uint64_t skip, bool backward);
+    std::optional<codec::Data> peer_receipts(const codec::Hash& hash);
     std::optional<codec::Data> body(const codec::Hash& hash); // The lists after the header, as one list.
     // What the pool still has of the transactions after the first `seen`, which becomes the number of all so far.
     std::vector<Pooled> pooled(uint64_t& seen);
