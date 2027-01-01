@@ -60,6 +60,7 @@ struct EthBody {
     std::vector<codec::Data> transactions;
     std::vector<codec::Data> withdrawals; // Encoded items.
     std::vector<Receipt> receipts;
+    codec::Data access_list{};
     std::vector<codec::Hash> roots; // After each transaction, before Byzantium.
 };
 // eth/69 includes the transaction type and omits the bloom.

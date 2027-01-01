@@ -75,6 +75,7 @@ inline EthGenesis small_genesis(uint64_t chain = 1) {
         // The contracts that every block calls at its end.
         {"alloc", {{"00000961ef480eb55e80d19ad83579a64c007002", stop}, {"0000bbddc7ce488642fb579f8b00f3a590007251", stop},
                    {"0000bff46984e3725691fa540a8c7589300d8282", stop}, {"000064d678505ad48f8ccb093bc65613800e8282", stop},
+                   {sender_of(creation(8)).substr(2), json::object{{"balance", "0xde0b6b3a7640000"}}},
                    {sender_of(creation(9)).substr(2), json::object{{"balance", "0xde0b6b3a7640000"}}}}}});
 }
 

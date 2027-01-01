@@ -4,10 +4,10 @@
 #include <string>
 
 namespace n42 {
-// RLP list of complete receipt lists, stopping at the first unavailable block.
-codec::Data eth_receipt_reply(EthEngine& node, codec::Bytes hashes, size_t limit);
+// From eth/70 the incomplete flag precedes the list of receipt lists.
+codec::Data eth_receipt_reply(EthEngine& node, codec::Bytes hashes, size_t limit, std::optional<uint64_t> first = {});
 
-// Other execution clients over devp2p: RLPx with eth/69, on IPv4. It serves headers, bodies and receipts, fetches the blocks
+// Other execution clients over devp2p: RLPx with eth/69–71, on IPv4. It serves headers, bodies and receipts, fetches the blocks
 // that the consensus client asked for and this node lacks, and shares the transactions of the pool. It takes no blocks
 // that a peer announces.
 class EthPeers {

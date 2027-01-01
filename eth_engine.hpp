@@ -48,8 +48,9 @@ private:
         std::shared_ptr<const Accounts> state; // Null when it is not kept.
         Undo changes; // From the state of the parent to this one.
         RpcBlock body;
-        codec::Data raw;
+        codec::Data raw, access{};
     };
+    std::deque<codec::Hash> with_access;
     StateLock mutex;
     std::map<codec::Hash, Block> blocks;
     std::map<codec::Hash, codec::Hash> refused; // With the newest valid ancestor.
@@ -130,7 +131,8 @@ public:
     bool same_forks(const Forks& other); // Whether a peer with these can be on this network.
     std::vector<codec::Data> headers(const codec::Hash& from, uint64_t amount, uint64_t skip, bool backward);
     std::vector<codec::Data> headers(uint64_t from, uint64_t amount, uint64_t skip, bool backward);
-    std::optional<codec::Data> peer_receipts(const codec::Hash& hash);
+    codec::Data access_list(const codec::Hash& hash);
+    std::optional<codec::Data> peer_receipts(const codec::Hash& hash, uint64_t first = 0, size_t limit = SIZE_MAX, bool* more = nullptr);
     std::optional<codec::Data> body(const codec::Hash& hash); // The lists after the header, as one list.
     // What the pool still has of the transactions after the first `seen`, which becomes the number of all so far.
     std::vector<Pooled> pooled(uint64_t& seen);
