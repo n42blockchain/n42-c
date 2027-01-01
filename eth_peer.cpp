@@ -414,7 +414,8 @@ struct EthPeers::State {
         const auto sealed = peer.sending(frame);
         append(out, sealed);
         append(out, peer.sent.body(sealed));
-        peer.socket.write(out, Clock::now() + 30s);
+        if (code == disconnect) send(peer.socket.fd, out.data(), out.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+        else peer.socket.write(out, Clock::now() + 30s);
     }
 
     static std::pair<uint64_t, Data> read(Peer& peer, Clock::time_point until) {
@@ -496,9 +497,14 @@ struct EthPeers::State {
         }
     }
 
-    void take_transaction(Bytes item) {
+    static void refuse(Peer& peer) {
+        write(peer, disconnect, list(Data{0x10})); // Subprotocol error.
+        throw std::runtime_error("protocol violation");
+    }
+
+    void take_transaction(Peer& peer, Bytes item) {
         const auto typed = take(item, false);
-        require(node.offer(typed ? *typed : item), "blobs");
+        if (!node.offer(typed ? *typed : item)) refuse(peer);
     }
 
     // Asks for announced transactions that the pool lacks.
@@ -507,7 +513,7 @@ struct EthPeers::State {
         for (int i = 0; i < 16 && !peer.offered.empty(); ++i, peer.offered.pop_front())
             if (!node.pooled(peer.offered.front())) append(hashes, rlp(peer.offered.front()));
         if (hashes.empty()) return;
-        for (const auto& item : ask(peer, get_pooled, list(hashes))) take_transaction(item);
+        for (const auto& item : ask(peer, get_pooled, list(hashes))) take_transaction(peer, item);
     }
 
     // Answers a request, or drops what this node does not use.
@@ -523,7 +529,7 @@ struct EthPeers::State {
         }
         if (code == transactions) {
             auto items = need(message, true);
-            while (!items.empty()) take_transaction(next_item(items));
+            while (!items.empty()) take_transaction(peer, next_item(items));
             return;
         }
         if (code != get_headers && code != get_bodies && code != get_pooled && code != get_receipts) return;
