@@ -180,16 +180,15 @@ std::vector<Data> V5::receive(Bytes packet, uint32_t ip, uint16_t port, uint64_t
     auto session = sessions.find(from);
     Data plain;
     if (first) {
-        auto it = pending.find(from);
-        if (it == pending.end() || it->second.until <= now) return {};
+        auto challenge = pending.extract(from);
+        if (challenge.empty() || challenge.mapped().until <= now) return {};
         head.assign(packet.begin(), packet.begin() + 39 + auth);
         check(mask(head, id));
         Session next{};
         next.until = now + 600;
-        next.keys = handshake(curve, secret, id, from, it->second.header, Bytes(head).subspan(39), next.identity, next.record);
+        next.keys = handshake(curve, secret, id, from, challenge.mapped().header, Bytes(head).subspan(39), next.identity, next.record);
         plain = message(next.keys, head, packet.subspan(head.size()), false);
         if (plain.empty()) return {};
-        pending.erase(it);
         make_room(sessions, from, 64, [](const auto& p) { return p.second.until; });
         session = sessions.insert_or_assign(from, std::move(next)).first;
     } else if (session != sessions.end()) {
