@@ -1,6 +1,7 @@
-#include "eth_discovery.hpp"
+#include "eth_discv5.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <bit>
 #include <chrono>
 #include <ctime>
 #include <openssl/rand.h>
@@ -40,17 +41,35 @@ bool Table::prove(const Endpoint& from, const Hash& token, uint64_t now) {
     if (it == pending.end() || it->second.until <= now || it->second.token != token) return false;
     const auto tcp = it->second.tcp;
     pending.erase(it);
-    std::erase_if(nodes, [&](const auto& p) { return p.second.until <= now; });
-    if (!nodes.contains(from)) {
-        const auto first = nodes.lower_bound({from.ip, 0, {}});
-        auto last = first;
-        while (last != nodes.end() && last->first.ip == from.ip) ++last;
-        const auto expiry = [](const auto& p) { return p.second.until; };
-        if (std::distance(first, last) == 16) nodes.erase(std::ranges::min_element(first, last, {}, expiry));
-        else if (nodes.size() == 256) nodes.erase(std::ranges::min_element(nodes, {}, expiry));
-    }
-    nodes[from] = {now + 12 * 3600, tcp};
+    auto& peer = slot(from, now);
+    peer.until = now + 12 * 3600;
+    peer.tcp = tcp;
     return true;
+}
+
+Table::Node& Table::slot(const Endpoint& from, uint64_t now) {
+    std::erase_if(nodes, [&](const auto& p) { return p.second.expiry() <= now; });
+    make_room(nodes, from, 256, [](const auto& p) { return p.second.expiry(); });
+    return nodes[from];
+}
+
+void Table::remember(const Endpoint& from, Data record, uint64_t now) {
+    auto& peer = slot(from, now);
+    peer.v5_until = now + 600;
+    peer.record = std::move(record);
+}
+
+Data Table::records(const Hash& local, const std::array<bool, 257>& distances, uint64_t now) const {
+    Data out;
+    for (const auto& [peer, node] : nodes) {
+        if (node.v5_until <= now) continue;
+        const auto id = keccak(peer.id);
+        const auto [a, b] = std::ranges::mismatch(id, local);
+        if (a == id.end()) continue;
+        const auto d = 8 * (id.end() - a - 1) + std::bit_width(unsigned(*a ^ *b));
+        if (distances[d] && out.size() + node.record.size() <= 850) append(out, node.record);
+    }
+    return out;
 }
 
 namespace {
@@ -214,9 +233,10 @@ struct Server {
 }
 
 void serve(int fd, sockaddr_in local, uint16_t tcp, const secp256k1_context* curve, const Hash& key, const Key& id,
-           const std::atomic<bool>& stopping) {
+           bool v4, bool v5, const std::atomic<bool>& stopping) {
     Server server{fd, curve, key, {}, {}, {}};
     server.identify(local, tcp, id);
+    V5 five(curve, key, id, server.record, server.table);
     pollfd socket{fd, POLLIN, 0};
     while (!stopping) {
         if (poll(&socket, 1, 200) <= 0) continue;
@@ -224,7 +244,17 @@ void serve(int fd, sockaddr_in local, uint16_t tcp, const secp256k1_context* cur
         sockaddr_in source{};
         socklen_t size = sizeof source;
         const auto n = recvfrom(fd, buffer, sizeof buffer, MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&source), &size);
-        if (n > 0) try { server.receive(Bytes(buffer, n), source); } catch (Invalid&) {}
+        if (n <= 0) continue;
+        const Bytes packet(buffer, n);
+        if (v5) {
+            using namespace std::chrono;
+            const auto now = duration_cast<seconds>(steady_clock::now().time_since_epoch()).count();
+            const auto replies = five.receive(packet, source.sin_addr.s_addr, ntohs(source.sin_port), now);
+            for (const auto& out : replies)
+                if (out.size() <= 1280) sendto(fd, out.data(), out.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&source), size);
+            if (!replies.empty()) continue;
+        }
+        if (v4) try { server.receive(packet, source); } catch (Invalid&) {}
     }
 }
 }
