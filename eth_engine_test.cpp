@@ -1,4 +1,5 @@
 #include "eth_node_test.hpp"
+#include "trie.hpp"
 #include <iostream>
 
 // From Shanghai to Cancun: each fork has calls and fields of its own.
@@ -124,9 +125,38 @@ int main() try {
     check(with(good) == std::pair<json::value, json::value>{"VALID", sent[0].at("blockHash")}, "right list");
     const auto entry = "94" + std::string(40, '1');
     for (const auto& list : {std::string("0x"), std::string("0x80"), std::string("0xc1"), good + "00", good.substr(0, good.size() - 2), "0xd5" + entry, "0xd6d5" + entry,
-                             "0xdad9" + entry + "c0c0c0c0", "0xdcdb" + entry + "c0c0c0c0c0c0", "0xdcdb" + entry + "c0c0c1c0c0c0", "0xdddc" + entry + "c0c0c2c101c0c0"})
+                             "0xdad9" + entry + "c0c0c0c0", "0xdcdb" + entry + "c0c0c0c0c0c0", "0xdcdb" + entry + "c0c0c1c0c0c0", "0xdddc" + entry + "c0c0c2c101c0c0",
+                             // A place beyond 4 bytes, a nonce beyond 8, and a number with a zero in front.
+                             "0xe3e2" + entry + "c0c0c8c785010101010101c0c0", "0xe7e6" + entry + "c0c0c0cccb0189" + "010101010101010101" + "c0", "0xdedd" + entry + "c0c0c3c20100c0c0"})
         for (bool known : {true, false}) check(with(list, known) == std::pair<json::value, json::value>{"INVALID", nullptr}, "unreadable list");
     check(with("0xdbda" + entry + "c0c0c0c0c0") == std::pair<json::value, json::value>{"INVALID", parent}, "wrong list");
+    check(with("0xe2e1" + entry + "c0c0c7c6840101010101c0c0") == std::pair<json::value, json::value>{"INVALID", parent}, "the last place of 4 bytes");
+    // So it is with a transaction.
+    const auto carrying = [&](const codec::Data& transaction) {
+        auto h = last;
+        h.tx_root = transaction_root({&transaction, 1});
+        auto params = sent;
+        auto& payload = params[0].as_object();
+        payload["transactions"] = json::array(1, json::value(text_of(transaction)));
+        payload["blockHash"] = text_of(codec::keccak(write_eth_header(h, EthFork::Amsterdam)));
+        const auto got = call(node, "engine_newPayloadV5", params);
+        check(got.at("status") == "INVALID", "bad transaction");
+        return got.at("latestValidHash");
+    };
+    const auto spelled = [](uint64_t chain, size_t r) {
+        codec::Data fields;
+        for (uint64_t n : {chain, uint64_t(0), uint64_t(1), uint64_t(2'000'000'000), uint64_t(2'000'000)}) codec::append(fields, codec::rlp(n));
+        for (size_t size : {20, 0, 0}) codec::append(fields, codec::rlp(codec::Data(size)));
+        codec::append(fields, codec::list(codec::Bytes{}));
+        codec::append(fields, codec::rlp(uint64_t(0)));
+        for (size_t size : {r, size_t(1)}) codec::append(fields, codec::rlp(codec::Data(size, 1)));
+        codec::Data out{2};
+        codec::append(out, codec::list(fields));
+        return out;
+    };
+    for (const auto& raw : {codec::Data{}, codec::Data{2}, codec::Data{2, 0xc0}, codec::Data{9, 0xc0}, spelled(1, 33)})
+        check(carrying(raw) == nullptr, "transaction that can't be decoded");
+    for (const auto& raw : {spelled(1, 32), spelled(2, 1)}) check(carrying(raw) == parent, "transaction that breaks a rule");
     check(with("0xdbda" + entry + "c0c0c0c0c0", false) == std::pair<json::value, json::value>{"SYNCING", nullptr}, "unknown parent");
     return 0;
 } catch (const std::exception& e) {

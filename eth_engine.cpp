@@ -140,14 +140,19 @@ static std::string_view access_list_fault(Bytes in) {
         while (items && !items->empty()) if (!item(*items)) return false;
         return items.has_value();
     };
-    auto word = [](Bytes& from) { return take(from).has_value(); };
-    auto change = [&](Bytes& from) { // Its place in the block, and the new value.
-        auto pair = take(from, true);
-        return pair && word(*pair) && word(*pair) && pair->empty();
+    auto number = [](Bytes& from, size_t width = 32) {
+        const auto one = take(from);
+        return one && one->size() <= width && (one->empty() || one->front());
+    };
+    auto change = [&](size_t width) { // Its place in the block, and the new value. Code has no width.
+        return [&number, width](Bytes& from) {
+            auto pair = take(from, true);
+            return pair && number(*pair, 4) && (width ? number(*pair, width) : take(*pair).has_value()) && pair->empty();
+        };
     };
     auto slot = [&](Bytes& from) {
         auto one = take(from, true);
-        return one && word(*one) && each(*one, change) && one->empty();
+        return one && number(*one) && each(*one, change(32)) && one->empty();
     };
     const bool formed = each(in, [&](Bytes& from) {
         auto one = take(from, true);
@@ -155,8 +160,8 @@ static std::string_view access_list_fault(Bytes in) {
         if (!address || address->size() != 20) return false;
         if (!last.empty() && !std::ranges::lexicographical_compare(last, *address)) ordered = false;
         last = *address;
-        return each(*one, slot) && each(*one, word) && each(*one, change) && each(*one, change) &&
-               each(*one, change) && one->empty();
+        return each(*one, slot) && each(*one, [&](Bytes& key) { return number(key); }) && each(*one, change(32)) && each(*one, change(8)) &&
+               each(*one, change(0)) && one->empty();
     }) && in.empty();
     return !formed ? "access list form" : !ordered ? "access list order" : "";
 }
@@ -542,7 +547,13 @@ json::object EthEngine::new_payload(const json::array& params, int version) {
         waiting = {hash, parent, std::move(block)};
         return status("SYNCING");
     }
-    return add_block(before->second.header, hash, block);
+    auto answer = add_block(before->second.header, hash, block);
+    // One that can't be decoded, other than one that breaks a rule, says nothing about the parent.
+    if (answer.at("status") == "INVALID" && std::ranges::any_of(transactions, [&](const Data& raw) {
+            std::string_view rule;
+            return !decode_transaction(raw, chain, UINT64_MAX, true, &rule, transaction_rules(revision)) && rule.empty();
+        })) answer["latestValidHash"] = nullptr;
+    return answer;
 }
 
 json::object EthEngine::add_block(const EthHeader& parent, const Hash& hash, Bytes raw) {
