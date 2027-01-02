@@ -154,8 +154,9 @@ fork digest and fork-choice head, never the download cursor.
 When the digest changes the follower leaves the old topics and joins the
 new ones on the same meshsub stream. With a mainnet Fulu checkpoint,
 the follower uses the response fork digest to decode blocks, columns and
-envelopes across the Gloas boundary. It does not upgrade the checkpoint
-state or enable stateful Gloas payload validation.
+envelopes across the Gloas boundary. In the fork choice each block keeps to the rules
+of its slot, and a state is upgraded when it goes over the boundary. The runner
+`crossing` drives the 66 transition cases through it.
 It logs when all 128 pending slots are occupied.
 After 64 rounds it drops unresolved targets without marking them invalid.
 An inbound frame that began before the end of an idle read has five more

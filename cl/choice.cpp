@@ -51,9 +51,33 @@ std::array<unsigned char, 4> Choice::fork_digest(uint64_t epoch) const {
 }
 
 const Schema& Choice::response_types(std::array<unsigned char, 4> digest) const {
-    if (gloas || types.network.gloas_epoch == UINT64_MAX || digest != fork_digest(types.network.gloas_epoch)) return types;
-    static const Schema later[]{schema(false, true), schema(true, true)};
-    return later[slots == 8];
+    return later && digest == fork_digest(types.network.gloas_epoch) ? *later : types;
+}
+
+std::shared_ptr<const Schema> Choice::next_rules(const Schema& types) {
+    const auto epoch = types.network.gloas_epoch;
+    const auto slots = types.at("ProposerLookahead").limit / 2;
+    if (types.at("BeaconState").progressive || epoch > UINT64_MAX / slots) return {};
+    auto next = std::make_shared<Schema>(schema(slots == 8, true));
+    next->network = types.network;
+    return next;
+}
+
+bool Choice::advance(Value& state, uint64_t to) const {
+    auto at = get(state.children[2]);
+    if (!modern(at) && modern(to)) {
+        if (at < fork_slot && !advance_slots(types, state, fork_slot - at)) return false;
+        upgrade(*later, state);
+        at = fork_slot;
+    }
+    return at == to || advance_slots(rules(to), state, to - at);
+}
+
+// The state of the head, for the keys and the fork versions that hold at the slot.
+Value& Choice::signer(uint64_t at) {
+    const auto id = head().id;
+    auto& entry = blocks.at(id);
+    return modern(at) && !modern(entry.slot) ? checkpoint({fork_slot / slots, id}) : entry.state;
 }
 
 Data Choice::local_status(uint64_t now) {
@@ -117,15 +141,16 @@ Value& Choice::checkpoint(Checkpoint cp) {
     if (b.slot >= cp.epoch * slots) return b.state;
     if (!advanced.contains(cp)) {
         auto state = b.state;
-        if (!advance_slots(types, state, cp.epoch * slots - b.slot)) throw std::invalid_argument("checkpoint");
+        if (!advance(state, cp.epoch * slots)) throw std::invalid_argument("checkpoint");
         advanced.emplace(cp, std::move(state));
     }
     return advanced.at(cp);
 }
 
 void Choice::update(Checkpoint j, Checkpoint f) {
-    if (j.epoch > justified.epoch) justified = j;
-    if (f.epoch > finalized.epoch) finalized = f;
+    // A state can name blocks from before the anchor.
+    if (j.epoch > justified.epoch && blocks.contains(j.id)) justified = j;
+    if (f.epoch > finalized.epoch && blocks.contains(f.id)) finalized = f;
 }
 
 Verdict Choice::preference(const Value& input, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch, ForkVersion version) {
@@ -280,6 +305,8 @@ Verdict Choice::column_gossip(const Value& input, uint64_t now, uint64_t skew, u
     auto index = group ? subnet : get(c[0]);
     auto size = c[1].children.size();
     const Data* bits = group ? &c[0].bytes : nullptr;
+    const bool gloas = group ? this->gloas : c.size() == 5; // Five fields in Gloas, six in Fulu.
+    const auto& types = gloas && later ? *later : this->types;
     bool has_header = !gloas && (!group || !c[3].children.empty());
     if (bits) {
         size_t count = 0;
@@ -299,8 +326,9 @@ Verdict Choice::column_gossip(const Value& input, uint64_t now, uint64_t skew, u
         if (blocks_without_state.contains(id)) return Verdict::reject;
         if (!blocks.contains(id)) return Verdict::ignore;
         auto& block = blocks.at(id);
+        if (at != block.slot || !modern(at)) return Verdict::reject;
         auto& blobs = block.state.children[43].children[10];
-        if (at != block.slot || !batch.add(index, blobs, c[1], c[2], bits) || !batch.valid()) return Verdict::reject;
+        if ( !batch.add(index, blobs, c[1], c[2], bits) || !batch.valid()) return Verdict::reject;
         if (!group) gloas_columns.emplace(id, index);
         return Verdict::valid;
     }
@@ -325,6 +353,7 @@ Verdict Choice::column_gossip(const Value& input, uint64_t now, uint64_t skew, u
     }
     if (has_header && (blobs.children.empty() || blobs.children.size() > max_blobs(at))) return Verdict::reject;
     if (future(at) || at <= finalized.epoch * slots) return Verdict::ignore;
+    if (modern(at)) return Verdict::reject;
     if (has_header) {
         auto parent = hash(h[2]);
         if (blocks_without_state.contains(parent)) return Verdict::reject;
@@ -347,15 +376,18 @@ bool Choice::block(const Value& signed_block, const Engine& engine, std::span<co
     auto& block = signed_block.children[0];
     auto& b = block.children;
     auto& body = b[4].children;
+    const auto at = get(b[0]);
+    const bool gloas = modern(at);
+    const auto& types = rules(at);
     auto id = root(types.at("BeaconBlock"), block);
     if (blocks.contains(id)) return true;
     Node parent{hash(b[2])};
-    auto at = get(b[0]);
     if (!blocks.contains(parent.id) || at > slot() || at <= finalized.epoch * slots ||
         ancestor(parent, finalized.epoch * slots).id != finalized.id ||
         (at/slots >= disable_slashings && !body[4].children.empty())) return false;
     auto& previous = blocks.at(parent.id);
-    if (gloas) {
+    const bool crossing = gloas && !modern(previous.slot);
+    if (gloas && !crossing) { // A block from before the fork has its payload in itself.
         parent.status = body[10].children[0].children[0].bytes == previous.state.children[43].children[2].bytes
                       ? full : empty;
         if (parent.status == full && !previous.verified) return false;
@@ -364,7 +396,8 @@ bool Choice::block(const Value& signed_block, const Engine& engine, std::span<co
         verify_columns(types, id, columns, nullptr, samples) != Verdict::valid) return false;
     auto state = previous.state;
     Votes changes;
-    if (!apply_block(types, state, signed_block, engine, changes, false,
+    if (crossing && !advance(state, fork_slot)) return false;
+    if (!apply_block(types, state, signed_block, engine, changes, crossing,
                      [&](const Value& att) { return valid_vote(att); }, max_blobs(at))) return false;
     auto elapsed = (time - genesis) % duration;
     bool first = boost == Hash{} && slot() == at && elapsed * (gloas ? 4 : 3) < duration;
@@ -377,14 +410,14 @@ bool Choice::block(const Value& signed_block, const Engine& engine, std::span<co
     process_epoch_step(types, state, "justification_and_finalization");
     auto pulled = point(s[19]), final = point(s[20]);
     std::move(saved.begin(), saved.end(), s.begin()+17);
-    std::vector<int> unseen(previous.presence.size(), -1);
+    std::vector<int> unseen(gloas ? types.at("PayloadTimelinessCommittee").limit : 0, -1);
     blocks.emplace(id, Entry{std::move(state), parent, at, get(b[1]), pulled.epoch,
                              slot() == at && elapsed * 4 < duration * 3, false, unseen, unseen, slot() != at || elapsed * 4 >= duration});
     votes.accept(changes, gloas ? 1 : slots);
     if (gloas) for (auto& a : body[11].children) {
         auto& data = a.children[1];
         auto& target = blocks.at(hash(data.children[0]));
-        if (get(data.children[1]) != target.slot) continue;
+        if (get(data.children[1]) != target.slot || !modern(target.slot)) continue;
         auto& ptc = target.state.children[45].children[slots + target.slot % slots];
         target.notify(data, ptc, a.children[0], true);
     }
@@ -432,9 +465,10 @@ void Choice::judge(const Hash& id, PayloadStatus status, std::optional<Hash> lat
 bool Choice::sync_block(const Value& signed_block, PayloadStatus status, std::optional<Hash> latest_valid,
                         std::span<const Value> columns) {
     auto& message = signed_block.children[0];
+    if (modern(get(message.children[0]))) return false;
     auto id = root(types.at("BeaconBlock"), message);
     auto parent = hash(message.children[2]);
-    if (gloas || !blocks.contains(parent) || (payload_validity.contains(parent) && !payload_validity.at(parent)))
+    if (!blocks.contains(parent) || (payload_validity.contains(parent) && !payload_validity.at(parent)))
         return false;
     if (status == PayloadStatus::invalid) {
         invalidate(id, parent, latest_valid);
@@ -454,7 +488,8 @@ bool Choice::valid_vote(const Value& att) const {
     if (at/slots != target.epoch || at >= slot() ||
         !blocks.contains(id) || !blocks.contains(target.id) || blocks.at(id).slot > at ||
         ancestor({id}, target.epoch * slots).id != target.id) return false;
-    if (gloas && (index > 1 || (index && (blocks.at(id).slot == at || !blocks.at(id).verified)))) return false;
+    const auto& entry = blocks.at(id);
+    if (modern(at) && (index > 1 || (index && (entry.slot == at || (modern(entry.slot) && !entry.verified))))) return false;
     return true;
 }
 
@@ -464,20 +499,23 @@ bool Choice::attestation(const Value& att) {
     auto epoch = slot()/slots;
     if (target.epoch > epoch || epoch - target.epoch > 1 || !valid_vote(att)) return false;
     std::vector<size_t> voters;
-    if (!verify_vote(types, checkpoint(target), att, voters)) return false;
+    auto& state = checkpoint(target);
+    if (!verify_vote(rules_of(state), state, att, voters)) return false;
     Votes::Message vote{get(d[0]), hash(d[2]), get(d[1]) == 1};
-    for (auto i : voters) votes.record(i, vote, gloas ? 1 : slots);
+    for (auto i : voters) votes.record(i, vote, modern(vote.slot) ? 1 : slots);
     return true;
 }
 
 bool Choice::slashing(const Value& proof) {
-    return process_attester_slashing(types, blocks.at(justified.id).state, proof, votes, false);
+    auto& state = blocks.at(justified.id).state;
+    return process_attester_slashing(rules_of(state), state, proof, votes, false);
 }
 
 bool Choice::envelope(const Value& signed_payload, const Engine& engine, std::span<const Value> columns) {
     auto id = hash(signed_payload.children[0].children[3]);
-    if (!gloas || !blocks.contains(id)) return false;
+    if (!blocks.contains(id) || !modern(blocks.at(id).slot)) return false;
     auto& state = blocks.at(id).state;
+    const auto& types = rules_of(state);
     auto& bid = state.children[43];
     // Only test vectors may leave samples empty to skip the availability check.
     if (!samples.empty() && !bid.children[10].children.empty() &&
@@ -514,7 +552,7 @@ Verdict Choice::attestation_gossip(const Value& input, uint64_t now, uint64_t sk
     auto target = point(d[4]);
     auto key = std::pair{target.epoch, get(subnet ? a[1] : input.children[0].children[0])};
     if (subnet && attester_epochs.contains(key)) return Verdict::ignore;
-    if (index > unsigned(gloas)) return Verdict::reject;
+    if (index > unsigned(modern(at))) return Verdict::reject;
     std::pair<Hash, Data> cache;
     if (!subnet) {
         int committees = 0;
@@ -534,12 +572,13 @@ Verdict Choice::attestation_gossip(const Value& input, uint64_t now, uint64_t sk
         now > (genesis + (epoch + 2) * slots * duration) * 1000 + skew) return Verdict::ignore;
     if (target.epoch != epoch) return Verdict::reject;
     std::vector<size_t> voters;
-    if (!verify_vote(types, checkpoint({epoch, id}), att, voters, subnet, subnet ? nullptr : &input) ||
+    auto& state = checkpoint({epoch, id});
+    if (!verify_vote(rules_of(state), state, att, voters, subnet, subnet ? nullptr : &input) ||
         ancestor({id}, epoch * slots).id != target.id) return Verdict::reject;
     if (ancestor({id}, finalized.epoch * slots).id != finalized.id) return Verdict::ignore;
     if (index) {
         if (blocks.at(id).slot == at) return Verdict::reject;
-        if (!blocks.at(id).verified || !payload_validity.contains(id)) return Verdict::ignore;
+        if ((modern(blocks.at(id).slot) && !blocks.at(id).verified) || !payload_validity.contains(id)) return Verdict::ignore;
         if (!payload_validity.at(id)) return Verdict::reject;
     }
     if (subnet) attester_epochs.insert(key);
@@ -554,6 +593,8 @@ Verdict Choice::block_gossip(const Value& input, uint64_t now, uint64_t skew) {
     auto& b = input.children[0].children;
     auto& body = b[4].children;
     auto at = get(b[0]), proposer = get(b[1]);
+    const bool gloas = modern(at);
+    const auto& types = rules(at);
     if (proposer_slots.contains({at, proposer})) return Verdict::ignore;
     if (at / slots >= disable_slashings && !body[4].children.empty()) return Verdict::reject;
     if (now + skew < genesis * 1000 || at > (now + skew - genesis * 1000) / (duration * 1000) ||
@@ -563,19 +604,21 @@ Verdict Choice::block_gossip(const Value& input, uint64_t now, uint64_t skew) {
         return !gloas && payload_validity.contains(id) ? Verdict::ignore : Verdict::reject;
     if (!blocks.contains(id) || (!gloas && payload_validity.contains(id) && !payload_validity.at(id)))
         return Verdict::ignore;
-    if (!verify_block_signature(types, blocks.at(head().id).state, input)) return Verdict::reject;
+    if (!verify_block_signature(types, signer(at), input)) return Verdict::reject;
     auto& parent = blocks.at(id);
     if (gloas) {
         auto& bid = body[10].children[0].children;
-        bool builds_full = bid[0].bytes == parent.state.children[43].children[2].bytes;
-        if (builds_full && !parent.verified) return Verdict::ignore;
+        const bool whole = !modern(parent.slot);
+        const auto& last = whole ? parent.state.children[24].children[12].bytes : parent.state.children[43].children[2].bytes;
+        bool builds_full = bid[0].bytes == last;
+        if (builds_full && !whole && !parent.verified) return Verdict::ignore;
         if (bid[10].children.size() > max_blobs(at) || bid[1].bytes != b[2].bytes ||
-            (!builds_full && bid[0].bytes != parent.state.children[24].bytes)) return Verdict::reject;
+            (!builds_full && (whole || bid[0].bytes != parent.state.children[24].bytes))) return Verdict::reject;
     } else if (get(body[9].children[9]) != genesis + at * duration || body[11].children.size() > max_blobs(at))
         return Verdict::reject;
     if (at <= parent.slot || ancestor({id}, finalized.epoch * slots).id != finalized.id) return Verdict::reject;
     auto state = parent.state;
-    if (!advance_slots(types, state, at - parent.slot) || proposer_index(types, state) != proposer) return Verdict::reject;
+    if (!advance(state, at) || proposer_index(types, state) != proposer) return Verdict::reject;
     proposer_slots.emplace(at, proposer);
     return Verdict::valid;
 }
@@ -643,10 +686,13 @@ Verdict Choice::envelope_gossip(const Value& input) {
     if (blocks_without_state.contains(id)) return Verdict::reject;
     if (!blocks.contains(id) || get(p[18]) < finalized.epoch * slots) return Verdict::ignore;
     auto& block = blocks.at(id);
+    if (!modern(block.slot)) return Verdict::reject;
+    const auto& types = rules_of(block.state);
     auto limit = get(block.state.children[43].children[5]);
     for (auto parent = block.parent; blocks.contains(parent.id); parent = blocks.at(parent.id).parent) {
-        if (parent.status != full) continue;
-        limit = get(blocks.at(parent.id).state.children[43].children[5]);
+        const auto& before = blocks.at(parent.id);
+        if (modern(before.slot) && parent.status != full) continue;
+        limit = get(modern(before.slot) ? before.state.children[43].children[5] : before.state.children[24].children[7]);
         if (limit >= 1024) limit += limit / 1024 - 1;
         break;
     }
@@ -666,10 +712,11 @@ Verdict Choice::payload_gossip(const Value& message, uint64_t time_ms, uint64_t 
     auto id = hash(data[0]);
     if (blocks_without_state.contains(id)) return Verdict::reject;
     if (!blocks.contains(id) || blocks.at(id).slot != at) return Verdict::ignore;
+    if (!modern(at)) return Verdict::reject;
     auto& state = blocks.at(id).state;
     auto& ptc = state.children[45].children[slots + at % slots];
     for (size_t i = 0; i < ptc.bytes.size()/8; ++i) if (get(ptc, i) == index) {
-        if (!verify_payload_vote(types, state, message)) return Verdict::reject;
+        if (!verify_payload_vote(rules_of(state), state, message)) return Verdict::reject;
         payload_voters.emplace(at, index);
         return Verdict::valid;
     }
@@ -682,7 +729,7 @@ bool Choice::payload_vote(const Value& message) {
     if (!blocks.contains(id)) return false;
     auto& b = blocks.at(id);
     if (b.slot != get(data.children[1])) return true;
-    if (b.slot != slot() || !verify_payload_vote(types, b.state, message)) return false;
+    if (b.slot != slot() || !modern(b.slot) || !verify_payload_vote(rules_of(b.state), b.state, message)) return false;
     auto& ptc = b.state.children[45].children[slots + b.slot % slots];
     return b.notify(data, ptc, message.children[0], false);
 }
@@ -709,7 +756,7 @@ Choice::Node Choice::head(std::map<Node, uint64_t>* leaves) {
         auto& msg = votes.latest.at(i);
         if (!blocks.contains(msg.root) || (payload_validity.contains(msg.root) && !payload_validity.at(msg.root))) continue;
         Node n{msg.root};
-        if (gloas && blocks.at(msg.root).slot < msg.slot) n.status = msg.payload ? full : empty;
+        if (const auto at = blocks.at(msg.root).slot; modern(at) && at < msg.slot) n.status = msg.payload ? full : empty;
         support(n, balance);
     }
     auto committee = std::max<uint64_t>(total, 1000000000) / slots;
@@ -717,8 +764,8 @@ Choice::Node Choice::head(std::map<Node, uint64_t>* leaves) {
         auto& b = blocks.at(boost);
         auto& parent = blocks.at(b.parent.id);
         bool apply = true;
-        if (gloas && parent.slot + 1 == b.slot &&
-            scores[{b.parent.id}] + equivocating_balance(types, parent.state, state, votes) < committee * 20 / 100) {
+        if (modern(parent.slot) && parent.slot + 1 == b.slot &&
+            scores[{b.parent.id}] + equivocating_balance(rules_of(parent.state), parent.state, state, votes) < committee * 20 / 100) {
             for (auto& [id, other] : blocks)
                 if (id != b.parent.id && other.ptc_timely && other.slot == parent.slot &&
                     other.proposer == parent.proposer) apply = false;
@@ -741,7 +788,7 @@ Choice::Node Choice::head(std::map<Node, uint64_t>* leaves) {
     std::map<Node, std::vector<Node>> children;
     for (auto& [id, b] : blocks) {
         children[b.parent].push_back({id});
-        if (gloas) {
+        if (modern(b.slot)) {
             children[{id}].push_back({id, empty});
             if (b.verified) children[{id}].push_back({id, full});
         }
@@ -762,7 +809,7 @@ Choice::Node Choice::head(std::map<Node, uint64_t>* leaves) {
         return true;
     };
     Node result{justified.id};
-    if (!viable(viable, result) && gloas) return {justified.id, empty};
+    if (!viable(viable, result) && modern(blocks.at(justified.id).slot)) return {justified.id, empty};
     while (!children[result].empty()) result = std::ranges::max(children[result], {}, rank);
     return result;
 }

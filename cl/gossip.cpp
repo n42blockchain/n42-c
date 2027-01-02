@@ -50,7 +50,8 @@ Verdict Gossip::check(std::string_view topic, Bytes packet, uint64_t now) {
     if (seen.size() == 4096) seen.clear();
     if (!seen.insert(gossip_id(topic, valid ? Bytes(raw) : packet, valid)).second) return Verdict::ignore;
     if (!valid) return Verdict::reject;
-    auto load = [&](const char* type) { return decode(store.types.at(type), raw); };
+    const auto& types = store.response_types(digest);
+    auto load = [&](const char* type) { return decode(types.at(type), raw); };
     constexpr uint64_t skew = 500;
     std::string_view name;
     auto pass = [&](Verdict verdict, Value& value) {
@@ -68,11 +69,16 @@ Verdict Gossip::check(std::string_view topic, Bytes packet, uint64_t now) {
             auto vote = load("SignedAggregateAndProof");
             return pass(store.attestation_gossip(vote, now, skew, {}), vote);
         }
-        if (!store.gloas && (name == "execution_payload" || name == "payload_attestation_message"))
+        if (!types.at("BeaconState").progressive && (name == "execution_payload" || name == "payload_attestation_message"))
             return Verdict::ignore;
-        if (name == "execution_payload") return store.envelope_gossip(load("SignedExecutionPayloadEnvelope"));
-        if (name == "payload_attestation_message")
-            return store.payload_gossip(load("PayloadAttestationMessage"), now, skew, store.types.network.gloas_epoch == UINT64_MAX ? 0 : store.types.network.gloas_epoch);
+        if (name == "execution_payload") {
+            auto envelope = load("SignedExecutionPayloadEnvelope");
+            return pass(store.envelope_gossip(envelope), envelope);
+        }
+        if (name == "payload_attestation_message") {
+            auto vote = load("PayloadAttestationMessage");
+            return pass(store.payload_gossip(vote, now, skew, store.fork_slot / store.slots), vote);
+        }
         constexpr std::string_view column = "data_column_sidecar_";
         if (name.starts_with(column)) {
             auto subnet = std::stoul(std::string(name.substr(column.size())));
@@ -83,7 +89,8 @@ Verdict Gossip::check(std::string_view topic, Bytes packet, uint64_t now) {
         auto kind = OperationGossip::Kind(op - operation_topics);
         const char* types[]{"ProposerSlashing", "AttesterSlashing", "SignedVoluntaryExit", "SignedBLSToExecutionChange"};
         auto operation = load(types[kind]);
-        auto verdict = operations.check(store.types, store.blocks.at(store.head().id).state, operation,
+        auto& state = store.blocks.at(store.head().id).state;
+        auto verdict = operations.check(store.rules_of(state), state, operation,
                                         kind, now, store.duration * 1000, skew, store.disable_slashings);
         return kind == OperationGossip::attester ? pass(verdict, operation) : verdict;
     } catch (const std::invalid_argument&) {

@@ -104,6 +104,58 @@ void check(Choice& store, Y checks) {
 }
 }
 
+static Value zero(const Type& t) {
+    Value out;
+    if (t.kind == container) for (auto* part : t.fields) out.children.push_back(zero(*part));
+    else if (t.fixed) out = decode(t, Data(t.fixed));
+    return out;
+}
+
+// The chains of the transition cases, from Fulu blocks to Gloas blocks in one fork choice.
+bool crossing(const Schema& gloas, const fs::path& dir) {
+    Document doc(read(dir / "meta.yaml"));
+    Y meta{&doc.doc, yaml_document_get_root_node(&doc.doc)};
+    auto types = schema(gloas.at("ProposerLookahead").limit == 16, false);
+    types.network.gloas_epoch = meta["fork_epoch"].number();
+    auto state = decode(types.at("BeaconState"), unpack(dir / "pre.ssz_snappy"));
+    // Only the header of the block under the state is known. Its body makes no difference here.
+    auto header = state.children[4];
+    auto sum = root(types.at("BeaconState"), state);
+    const Value sum_value{{sum.begin(), sum.end()}, {}};
+    if (std::ranges::all_of(header.children[3].bytes, [](auto b) { return !b; })) header.children[3] = sum_value;
+    Value body;
+    for (auto* f : types.at("BeaconBlockBody").fields) body.children.push_back(zero(*f));
+    auto& h = header.children;
+    Choice store(types, state, {{}, {state.children[2], h[1], h[2], sum_value, body}}, UINT64_MAX);
+    const auto id = root(types.at("BeaconBlockHeader"), header);
+    auto entry = store.blocks.extract(store.anchor);
+    entry.key() = store.anchor = id;
+    entry.mapped().slot = get(h[0]); // The state can be some empty slots further.
+    store.blocks.insert(std::move(entry));
+    // Checkpoints of the state that the case has no blocks for.
+    store.justified = store.best_justified = {get(state.children[19].children[0]), id};
+    store.finalized = store.best_finalized = {get(state.children[20].children[0]), id};
+    const bool refused = !fs::exists(dir / "post.ssz_snappy");
+    const auto count = meta["blocks_count"].number();
+    auto last = store.anchor;
+    for (size_t i = 0; i < count; ++i) {
+        const auto first = meta["fork_block"] ? meta["fork_block"].number() + 1 : 0;
+        const auto& rules = i < first ? types : gloas;
+        auto block = decode(rules.at("SignedBeaconBlock"), unpack(dir / ("blocks_" + std::to_string(i) + ".ssz_snappy")));
+        const auto at = get(block.children[0].children[0]);
+        if (store.modern(at) != (i >= first)) throw std::runtime_error("fork of block " + std::to_string(i));
+        store.tick(store.genesis + at * store.duration);
+        store.blocks.at(last).verified = true; // The cases have no envelopes.
+        if (!store.block(block, [](const Value&) { return true; })) {
+            if (refused && i + 1 == count) return true;
+            throw std::runtime_error("refused block " + std::to_string(i) + " slot " + std::to_string(at));
+        }
+        last = root(rules.at("BeaconBlock"), block.children[0]);
+        if (store.head().id != last) throw std::runtime_error("head after block " + std::to_string(i));
+    }
+    return !refused && encode(store.rules_of(store.blocks.at(last).state).at("BeaconState"), store.blocks.at(last).state) == unpack(dir / "post.ssz_snappy");
+}
+
 bool choice(const Schema&, const fs::path&, bool prune);
 bool choice(const Schema& types, const fs::path& dir) { return choice(types, dir, false); }
 bool pruned_choice(const Schema& types, const fs::path& dir) { return choice(types, dir, true); }

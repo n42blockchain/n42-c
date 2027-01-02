@@ -1,5 +1,6 @@
 #pragma once
 #include "epoch.hpp"
+#include <memory>
 
 namespace n42::cl {
 // Both presets assign one column per custody group.
@@ -35,6 +36,12 @@ struct Choice {
     const Schema& types;
     size_t slots = types.at("ProposerLookahead").limit / 2;
     bool gloas = types.at("BeaconState").progressive;
+    // The rules from the Gloas epoch on, when a Fulu network has one. Each block keeps to those of its slot.
+    std::shared_ptr<const Schema> later = next_rules(types);
+    uint64_t fork_slot = gloas ? 0 : later ? types.network.gloas_epoch * slots : UINT64_MAX;
+    bool modern(uint64_t slot) const { return slot >= fork_slot; }
+    const Schema& rules(uint64_t slot) const { return gloas || !modern(slot) ? types : *later; }
+    const Schema& rules_of(const Value& state) const { return rules(get(state.children[2])); }
     uint64_t duration = slots == 8 ? 6 : 12;
     uint64_t genesis, time, disable_slashings;
     Hash anchor, boost{};
@@ -93,7 +100,11 @@ struct Choice {
     bool payload_vote(const Value&);
     Node head(std::map<Node, uint64_t>* leaves = nullptr);
 
+    bool advance(Value& state, uint64_t slot) const; // Over the fork too.
+
 private:
+    static std::shared_ptr<const Schema> next_rules(const Schema&);
+    Value& signer(uint64_t slot);
     void mark_valid(Hash);
     void invalidate(const Hash& id, const Hash& parent, std::optional<Hash> latest_valid);
     bool valid_vote(const Value&) const;
@@ -110,7 +121,7 @@ struct Gossip {
     OperationGossip operations;
     std::vector<std::string> topics;
     std::set<MessageId> seen;
-    std::function<void(std::string_view name, Value)> accepted; // Gets the valid blocks, votes and attester slashings.
+    std::function<void(std::string_view name, Value)> accepted; // Gets the valid blocks, envelopes, votes and attester slashings.
     Gossip(Choice&, std::array<unsigned char, 4> digest);
     Verdict check(std::string_view topic, Bytes packet, uint64_t time_ms);
 };
