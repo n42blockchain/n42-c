@@ -346,8 +346,9 @@ struct ProfileVoter::Queries {
         last.clear();
         for (const auto& [key, old] : *block->undo) last.push_back(key);
         {
+            auto receipts = encode_receipts(block->receipts); // The voter takes this mutex too.
             std::lock_guard guard(pending);
-            unwritten.emplace(height + 1, encode_receipts(block->receipts));
+            unwritten.emplace(height + 1, std::move(receipts));
             if (unwritten.size() > 64) { // The disk hangs. After a restart the history begins above it.
                 node_log() << "Dropped the unsaved receipts of height " << unwritten.begin()->first << '\n';
                 unwritten.erase(unwritten.begin());
