@@ -149,7 +149,8 @@ void n42::cl::follow(std::string_view peers, Choice& store, const Execution& eng
         live.columns = {};
         for (int wait = 0; wait < 6; ++wait) {
             if (stopping) return;
-            live.step(std::time(nullptr));
+            try { live.step(std::time(nullptr)); }
+            catch (const std::exception& e) { std::cout << e.what() << std::endl; }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
     }

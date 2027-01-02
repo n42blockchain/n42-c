@@ -52,13 +52,15 @@ void Live::hear() {
         // No answer says nothing about the payload. Ask again later.
         std::cout << e.what() << std::endl;
         next_call = Clock::now() + seconds(2);
+        failed = done.payload;
     }
 }
 
 void Live::ask() {
     const auto now = Clock::now();
     if (call || now < next_call) return;
-    if (!unasked.empty()) {
+    std::erase_if(unasked, [&](auto& b) { return store.payload_validity.contains(b.first.second); }); // The head's answer covers it.
+    if (!unasked.empty() && !std::exchange(failed, false)) {
         const auto& [block, signed_block] = *unasked.begin();
         call = Call{block, true, {}, std::async(std::launch::async, [this, b = signed_block] {
             const auto& body = b.children[0].children[4].children;
@@ -66,7 +68,7 @@ void Live::ask() {
         })};
         return;
     }
-    // The same head once more in each slot, until it is known to be valid and as long as it is the head.
+    // The same head once more in each slot.
     if (head == Hash{} || (told == head && now < next_choice)) return;
     call = Call{{0, head}, false, head, std::async(std::launch::async,
         [this, h = payload_hash(head), s = payload_hash(store.justified.id), f = payload_hash(store.finalized.id)] {
@@ -113,7 +115,12 @@ void Live::step(uint64_t unix_seconds) {
     // A vote counts from the next slot on. One for a block that is still missing has one more slot.
     std::erase_if(votes, [&](const Value& v) {
         const auto at = get(v.children[1].children[0]);
-        return at < store.slot() && (store.attestation(v) || at + 2 < store.slot());
+        if (at >= store.slot()) return false;
+        try {
+            return store.attestation(v) || at + 2 < store.slot();
+        } catch (const std::exception&) {
+            return true; // It would throw again.
+        }
     });
     if (unasked.size() > 1024) unasked.erase(unasked.begin()); // The head's answer covers it.
     store.prune();

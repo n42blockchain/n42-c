@@ -24,6 +24,7 @@ private:
     struct Call { Slot block; bool payload; Hash head; std::future<Execution::Answer> answer; };
     std::optional<Call> call;
     Clock::time_point next_call{}, next_choice{};
+    bool failed{}; // The last payload got no answer. The head has its turn before the next try.
     Hash told{}; // The head that the execution client has heard of last.
     std::string shown;
 

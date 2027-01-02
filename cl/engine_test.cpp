@@ -149,7 +149,7 @@ int main(int argc, char** argv) try {
     // A chain of the fork choice vectors, and an execution client that answers late, wrongly or not at all.
     if (argc != 2) return 1;
     const std::filesystem::path dir = argv[1] + std::string("/minimal/fulu/fork_choice/get_head/pyspec_tests/chain_no_attestations");
-    const auto types = schema(true, false);
+    auto types = schema(true, false);
     const auto load = [&](const char* type, const char* name) { return decode(types.at(type), unpack(dir / name)); };
     std::map<uint64_t, Value> chain;
     for (const auto& entry : std::filesystem::directory_iterator(dir))
@@ -162,7 +162,7 @@ int main(int argc, char** argv) try {
     const auto id = [&](const Value& block) { return root(types.at("BeaconBlock"), block.children[0]); };
     const auto first = id(chain.begin()->second), second = id(chain.rbegin()->second);
 
-    std::atomic<int> payloads, choices, mode; // 0 waits, 1 fails, 2 accepts, 3 refuses.
+    std::atomic<int> payloads, choices, mode; // 0 waits, 1 fails, 2 accepts, 3 refuses, 4 accepts heads and fails for payloads.
     std::atomic<bool> leave;
     const std::string anchor_hash = [&] {
         const auto state = load("BeaconState", "anchor_state.ssz_snappy");
@@ -175,12 +175,12 @@ int main(int argc, char** argv) try {
         const bool payload = call.at("method").as_string().starts_with("engine_newPayload");
         ++(payload ? payloads : choices);
         if (mode == 0) while (!leave && mode == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        if (mode < 2) return std::string(R"({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"INVALID"}})");
-        const std::string state = mode == 2 ? R"({"status":"VALID","latestValidHash":null})" :
+        if (mode < 2 || (mode == 4 && payload)) return std::string(R"({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"INVALID"}})");
+        const std::string state = mode != 3 ? R"({"status":"VALID","latestValidHash":null})" :
             R"({"status":"INVALID","latestValidHash":")" + anchor_hash + "\"}";
         return answer(payload ? state : R"({"payloadStatus":)" + state + "}");
     }, 0, "127.0.0.1", limits);
-    for (int last : {2, 3}) {
+    for (int last : {2, 3, 4}) {
         mode = payloads = choices = 0;
         const auto anchor = load("BeaconBlock", "anchor_block.ssz_snappy");
         Choice store(types, load("BeaconState", "anchor_state.ssz_snappy"), anchor, UINT64_MAX);
@@ -211,16 +211,28 @@ int main(int argc, char** argv) try {
         CHECK(run([&] { return payloads >= 2; }));
         mode = 1;
         CHECK(run([&] { return payloads >= 3; }));
-        CHECK(live.head == second && store.payload_validity.empty() && choices <= 1); // One about the anchor, before the blocks came.
+        CHECK(live.head == second && store.payload_validity.empty());
+        choices = 0;
         mode = last;
-        if (last == 2) {
-            CHECK(run([&] { return choices >= 2 && store.payload_validity.size() == 2; }));
+        if (last != 3) {
+            CHECK(run([&] { return choices >= 1 && store.payload_validity.size() == 2; }));
             CHECK(live.head == second && store.payload_validity.at(first) && store.payload_validity.at(second));
         } else {
             CHECK(run([&] { return store.payload_validity.size() == 2; }));
             CHECK(live.head == start && !store.payload_validity.at(first) && !store.payload_validity.at(second));
         }
         CHECK(served);
+        if (last == 4) { // The last round. A vote that can't be checked goes, and the program stays.
+            auto vote = zero(types.at("Attestation"));
+            auto& data = vote.children[1].children;
+            data[0].bytes[0] = 2;
+            data[2].bytes.assign(second.begin(), second.end());
+            data[4].children[1].bytes.assign(start.begin(), start.end());
+            live.vote(vote);
+            const auto type = types.extract("AttestationData");
+            CHECK(throws([&] { store.attestation(vote); }));
+            live.step(now);
+        }
     }
     leave = true;
     std::cout << "live ok\n";
