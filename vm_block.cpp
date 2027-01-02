@@ -439,9 +439,11 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     // The index is one block ahead of the confirmed state, and level with it once this decision is in.
     std::unique_lock<StateLock> still;
     const bool idle = !queries || queries->idle(still), level = idle && (!queries || queries->height + 1 == confirmed.height);
+    Accounts now; // Stays under `confirmed.after` until that is counted.
     if (queries && idle && !level && cached) {
         cached->accounts.settle();
-        confirmed.after = cached->accounts.fork().adopt(std::move(confirmed.after)); // What it was above may have moved.
+        now = cached->accounts.fork();
+        confirmed.after = now.adopt(std::move(confirmed.after)); // What it was above may have moved.
         if (!cached->accounts.waiting()) queries->spent = cached->accounts.shrink(queries->below, queries->vm.accounts, &queries->last);
     }
     // Decision files are the durable suffix. A failed or cut save leaves the previous one usable.
