@@ -23,7 +23,7 @@ static std::string text(const fs::path& path) {
 // A save beside the blocks writes the same file as one that nothing disturbs.
 struct Seat {
     fs::path dir;
-    ConfirmedAccounts accounts;
+    ConfirmedAccounts accounts{};
     StateTree tree{true};
     StateSaver saver;
     uint64_t height = 1;
