@@ -272,7 +272,7 @@ Verdict Choice::column_gossip(const Value& input, uint64_t now, uint64_t skew, u
         auto at = get(group ? group->children[1] : c[3]);
         if (!group && gloas_columns.contains({id, index})) return Verdict::ignore;
         if (!group && index % 128 != subnet) return Verdict::reject;
-        if (!group && future(at)) return Verdict::ignore;
+        if (!group && (future(at) || at <= finalized.epoch * slots)) return Verdict::ignore;
         if (blocks_without_state.contains(id)) return Verdict::reject;
         if (!blocks.contains(id)) return Verdict::ignore;
         auto& block = blocks.at(id);
