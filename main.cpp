@@ -309,7 +309,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     std::atomic<uint64_t> shown_view = 0, shown_peers = 0; // For the metrics.
     std::optional<HttpServer> server;
     if (port) {
-        auto& rpc = voter.enable_rpc(limits, [&] { server.reset(); relay_lock = nullptr; });
+        auto& rpc = voter.enable_rpc(limits);
         relay_lock = rpc.pool_lock;
         if (!follow) rpc.publish = [&](codec::Bytes raw) {
             // Called under the pool lock. The pool already owns the bytes.

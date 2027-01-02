@@ -99,7 +99,7 @@ public:
     // Throws on invalid trusted genesis or signer configuration.
     ProfileVoter(RoundOne voter, const boost::json::object& config, Pool* pool = nullptr);
     // Stop all users of the returned reference before the index is discarded.
-    Rpc& enable_rpc(const RpcLimits& limits, std::function<void()> stop);
+    Rpc& enable_rpc(const RpcLimits& limits);
     void serve(PeerSocket& peer) const;
     std::optional<uint64_t> recover_view(std::span<const std::reference_wrapper<PeerSocket>> peers,
         uint32_t stream, uint64_t current) const;
@@ -139,6 +139,7 @@ public:
     bool behind() const { return behind_; }
     // Whether run_views started anew would lead this view, in which nothing is signed yet.
     bool can_reenter(uint64_t view) const;
+    size_t waiting_accounts() const; // Changed ones that the saved state doesn't have yet.
     size_t index_accounts() const; // Kept by the RPC index above those of the voter.
     uint64_t executions() const { return executions_; } // Blocks run by replays, those answered from memory not counted.
     // Pass zero to resume from disk. Stop at the current view when next(view, leading) returns no work.

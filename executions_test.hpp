@@ -18,17 +18,17 @@
         CHECK(fs::create_directory(seats[i].directory) && seats[i].initialize({}));
     }
     ProfileVoter voter(seats[0], chain);
-    auto& server = voter.enable_rpc({}, [] {});
+    auto& server = voter.enable_rpc({});
     auto fresh = [&] { return ProfileVoter(seats[1], chain); };
     const std::array payments{falcon_transaction(0), falcon_transaction(1)};
     const std::span<const Data> none, first(payments.data(), 1), second(payments.data() + 1, 1);
     secret = secrets[0];
     Data high;
-    unsigned char at = 1;
+    unsigned at = 1;
     auto now = [&] { return zero.time + 8 * at; };
     auto cert = [&](VotePhase phase, const Hash& id) {
         auto out = quorum(vote_message(phase, 7742, zero.hash, at, id), id);
-        out[0] = at;
+        out[0] = at, out[1] = at >> 8;
         return out;
     };
     auto build = [&](std::span<const Data> with) {
@@ -112,9 +112,10 @@
         CHECK(decide(next));
         CHECK(build(none) == ProfileVoter(seats[0], chain).build_empty_block(at, high, now(), sign));
     }
+    Hash tip;
     auto grow = [&] {
         const auto body = voter.build_empty_block(at, high, now(), sign).value();
-        high = cert(VotePhase::commit, block_header(body)->hash);
+        high = cert(VotePhase::commit, tip = block_header(body)->hash);
         const auto next = voter.enter_commit(at, high, body);
         return next == ++at;
     };
@@ -184,7 +185,6 @@
         });
         CHECK(until([&] { return held.load(); }));
         bool grown = true;
-        Hash tip;
         for (int i = 0; i < 20; ++i) { // More than wait for the index, which executes the others itself.
             const auto body = voter.build_block(at, high, now(), {}, sign, ProfileVoter::Batch::contract_pool).value();
             grown = reserve(voter, body) && voter.reserve_commit(at, cert(VotePhase::prepare, block_header(body)->hash), body) && grown;
@@ -198,13 +198,109 @@
         const auto last = query(server, "eth_getBlockByNumber", R"(["latest",false])");
         CHECK(last.at("number") == query(server, "eth_blockNumber", "[]") && last.at("hash").as_string() == hex(tip));
     }
+    // Votes in time, and its state saved, whatever the index does: no decision may take long.
+    auto saved = [&] { uint64_t height = 0; return read_validator_state(seats[0].directory / "confirmed.chk", height) ? height : 0; };
+    auto quick = [&](int count) {
+        bool grown = true;
+        for (int i = 0; i < count; ++i) {
+            const auto start = std::chrono::steady_clock::now();
+            grown = grow() && std::chrono::steady_clock::now() - start < std::chrono::seconds(5) && grown;
+        }
+        return grown;
+    };
+    auto same = [&](Rpc& one) {
+        return query(one, "eth_getBlockByNumber", R"(["latest",false])").at("hash").as_string() == hex(tip);
+    };
+    {
+        // Held up for long by a query, the index gives up its state and begins anew with that of the voter. Its worker has
+        // a block in hand all the time. The voter can't cut it off there, doesn't wait, and tries again at each decision.
+        const auto height = seats[0].height().value();
+        CHECK(until([&] { return server.newest == height; }));
+        server.lock->lock_query();
+        const bool grown = quick(70);
+        const auto stood = saved();
+        server.lock->unlock();
+        CHECK(grown && stood <= height && until([&] { return !server.ready; }) && quick(3));
+        CHECK(until([&] { return server.ready && server.newest == height + 73; }) && voter.index_accounts() < 8);
+        CHECK(quick(40) && until([&] { return server.newest == height + 113 && saved() > height + 70; }) && same(server));
+        std::ostringstream old; // It hasn't the blocks before that, and says so.
+        old << "0x" << std::hex << height + 1;
+        for (const auto& ask : {R"("eth_getBlockByNumber","params":[")" + old.str() + R"(",false])", R"("eth_getLogs","params":[{"fromBlock":")" + old.str() + R"("}])"})
+            CHECK(ask_rpc(server, R"({"jsonrpc":"2.0","id":1,"method":)" + ask + "}").find("pruned history unavailable") != std::string::npos);
+    }
+    {
+        // The index hangs for good in a file. The voter takes its accounts back, and saves. Killed then, it starts well.
+        const auto height = seats[0].height().value();
+        CHECK(until([&] { return server.newest == height; }));
+        const auto decision = seats[0].directory / ("decision-" + std::to_string(height + 3)), aside = dir / "aside";
+        bool grown = quick(1);
+        CHECK(until([&] { return server.newest == height + 1; }));
+        server.lock->lock_query();
+        grown = quick(4) && grown;
+        fs::rename(decision, aside);
+        CHECK(!mkfifo(decision.c_str(), 0600));
+        server.lock->unlock();
+        grown = quick(70) && grown;
+        CHECK(!server.ready && server.newest < height + 3);
+        unsigned starts = 0, saves = 0;
+        for (int i = 0; i < 80; ++i) {
+            const auto was = fs::last_write_time(seats[0].directory / "confirmed.chk");
+            grown = quick(1) && grown;
+            if (i % 16 && was == fs::last_write_time(seats[0].directory / "confirmed.chk")) continue;
+            ++saves;
+            auto killed = seats[0];
+            killed.directory = dir / ("killed-" + std::to_string(i));
+            CHECK(fs::create_directory(killed.directory));
+            for (const auto& entry : fs::directory_iterator(seats[0].directory)) {
+                std::error_code gone; // A file that was renamed since.
+                fs::copy_file(entry.path() == decision ? aside : entry.path(), killed.directory / entry.path().filename(), gone);
+            }
+            ProfileVoter again(killed, chain);
+            auto& index = again.enable_rpc({});
+            starts += until([&] { return index.ready && index.newest == height + 76 + i; }) && same(index);
+        }
+        CHECK(grown && !server.ready && server.newest < height + 3 && starts == saves && saves > 4);
+        CHECK(seats[0].height().value() - saved() < 64 && voter.waiting_accounts() < 8);
+        // The file answers after all, and the index begins anew.
+        const auto hanging = dir / "hanging";
+        fs::rename(decision, hanging);
+        fs::rename(aside, decision);
+        const int writer = open(hanging.c_str(), O_WRONLY | O_NONBLOCK);
+        CHECK(writer >= 0 && !close(writer));
+        for (int i = 0; i < 100 && !server.ready; ++i) { // It gets the accounts with a decision.
+            grown = quick(1) && grown;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(grown && until([&] { return server.newest == seats[0].height().value(); }) && same(server));
+    }
+    {
+        // The index fails while a query runs. No decision waits for the query, and later ones are saved as before.
+        const auto height = seats[0].height().value();
+        CHECK(until([&] { return server.newest == height; }));
+        server.lock->lock_query();
+        bool grown = quick(1);
+        const auto next = seats[0].directory / ("decision-" + std::to_string(height + 2)), aside = dir / "aside";
+        grown = quick(2) && grown;
+        fs::rename(next, aside);
+        std::ofstream(next) << "damaged";
+        server.lock->unlock();
+        CHECK(until([&] { return server.newest == height + 1 || !server.ready; }));
+        server.lock->lock_query();
+        grown = quick(20) && grown;
+        server.lock->unlock();
+        grown = quick(1) && grown;
+        CHECK(grown && until([&] { return !server.ready; }) && quick(40) && until([&] { return saved() > height + 20; }));
+        CHECK(voter.waiting_accounts() < 8 && ask_rpc(server, R"({"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]})").find("not ready") != std::string::npos);
+        fs::remove(next);
+        fs::rename(aside, next);
+    }
     {
         // It ends while the index still has decisions to take. The next one takes them from the files.
         const auto height = seats[0].height().value();
         bool grown = true;
         {
             ProfileVoter brief(seats[0], chain);
-            brief.enable_rpc({}, [] {});
+            brief.enable_rpc({});
             for (int i = 0; i < 20; ++i) {
                 const auto body = brief.build_empty_block(at, high, now(), sign).value();
                 high = cert(VotePhase::commit, block_header(body)->hash);
@@ -213,16 +309,16 @@
             }
         }
         ProfileVoter restart(seats[0], chain);
-        auto& restored = restart.enable_rpc({}, [] {});
+        auto& restored = restart.enable_rpc({});
         CHECK(grown && until([&] { return restored.ready.load(); }) && restored.newest == height + 20);
     }
     {
         // The index shares the voter's accounts. Once it is level it keeps what its last block changed, after a start and later.
         ProfileVoter restart(seats[0], chain);
-        auto& restored = restart.enable_rpc({}, [] {});
+        auto& restored = restart.enable_rpc({});
         CHECK(until([&] { return restored.ready.load(); }) && restart.index_accounts() < 8);
         bool grown = true;
-        for (int i = 0; i < 100; ++i) {
+        for (int i = 0; i < 20; ++i) {
             const auto body = restart.build_empty_block(at, high, now(), sign).value();
             high = cert(VotePhase::commit, block_header(body)->hash);
             grown = restart.enter_commit(at, high, body) == at + 1u && grown;

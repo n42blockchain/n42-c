@@ -265,7 +265,7 @@ public:
     // For an index, which starts with the newer accounts and keeps `below` as long as its fork.
     using Below = std::shared_ptr<const Accounts>;
     Below below() {
-        const Below hold(saved.get(), [own = saved](const Accounts*) {});
+        const Below hold(saved.get(), [own = saved](const Accounts*) mutable { own.reset(); }); // `index` would keep it.
         index = hold;
         return hold;
     }

@@ -94,7 +94,7 @@
     }
     Pool pending(7742, {.gas = zero.limit, .falcon_from = 2});
     ProfileVoter lead(seats[0], chain, &pending);
-    auto& server = lead.enable_rpc({}, [] {});
+    auto& server = lead.enable_rpc({});
     const std::array payments{falcon_transaction(0), falcon_transaction(1)};
     auto enabled = [&] { return query(server, "n42_getPQCapabilities", "[]").at("enabled").as_bool(); };
     auto send = [&](Bytes raw) {

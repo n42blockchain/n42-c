@@ -15,7 +15,7 @@
     }
     Pool pending(7742, {.gas = zero.limit, .falcon_from = 2});
     ProfileVoter lead(seats[0], chain, &pending);
-    auto& server = lead.enable_rpc({}, [] {});
+    auto& server = lead.enable_rpc({});
     using Batch = ProfileVoter::Batch;
     secret = secrets[0];
     const auto body = lead.build_block(1, {}, zero.time + 8, {}, sign, Batch::contract_pool).value();

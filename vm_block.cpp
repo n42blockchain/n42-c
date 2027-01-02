@@ -208,16 +208,20 @@ struct ProfileVoter::Queries {
     StateLock pool_lock; // Of the pool, only held for single operations.
     Rpc rpc;
     Pool* pool;
-    std::function<void()> stop;
     uint64_t height{}; // Of the index, which its worker moves.
     std::optional<BlockResult> own; // Of the last block, if the worker executed it. The next header names it.
-    bool compare{}; // The worker executed a block since the accounts were last those of the voter.
+    // The worker executed a block since the accounts were last those of the voter, and `spent` has to be as they are.
+    bool compare{}, check{};
+    std::atomic<unsigned> held_up{}; // Decisions in a row that the voter's saved accounts had to stay as they were.
+    static constexpr unsigned most_held_up = 64;
+    // Under `lock`: the worker uses the accounts, the index has given them up, and the worker waits for new ones.
+    bool reading{}, left{}, vacant{};
+    bool anew{}; // The worker has to fill the index first.
     std::map<Address, SenderState> senders; // Changed for the pool since the index last reached the voter.
     const size_t window;
     // All below is under this mutex, which no query takes. The threads are last, so that they end first.
     std::mutex pending;
     std::condition_variable_any more;
-    std::exception_ptr failure;
     uint64_t target{};
     // What the vote has executed already. A worker that is further behind executes those blocks itself.
     std::map<uint64_t, Confirmed::Applied> results;
@@ -295,32 +299,71 @@ struct ProfileVoter::Queries {
     }
 
     // Fills the index, then follows the decisions until the end.
-    void follow(const RoundOne& local, std::optional<RpcBlock> zero, std::stop_token cancel) {
+    void follow(const RoundOne& local, const RpcBlock& zero, std::stop_token cancel) {
         try {
-            if (zero) {
-                clean(local);
-                fill(local, std::move(*zero), cancel);
-            }
+            if (anew) clean(local);
             while (!cancel.stop_requested()) {
                 std::optional<Confirmed::Applied> known;
                 {
                     std::unique_lock guard(pending);
                     if (height == target) rpc.ready = true;
-                    if (!more.wait(guard, cancel, [&] { return height < target; })) return;
+                    if (!more.wait(guard, cancel, [&] { return height < target && !vacant; })) return;
                     results.erase(results.begin(), results.lower_bound(height + 1));
                     if (auto one = results.extract(height + 1)) known = std::move(one.mapped());
                 }
-                advance(local, std::move(known));
+                if (anew) fill(local, zero, cancel);
+                if (cancel.stop_requested()) return;
+                if (advance(local, std::move(known))) continue;
+                node_log() << "The RPC index at height " << height << " of " << rpc.decided << " starts anew\n";
+                clear();
             }
-        } catch (...) {
-            rpc.ready = false;
-            std::lock_guard guard(pending);
-            failure = std::current_exception();
+        } catch (const std::exception& error) { // The voter goes on, and queries hear that the index isn't ready.
+            node_log() << "Stopping RPC at height " << height << " reason=" << error.what() << '\n';
+            std::lock_guard guard(lock);
+            leave();
         }
     }
 
-    void advance(const RoundOne& local, std::optional<Confirmed::Applied> known) {
+    // Gives the accounts back to the voter. Called under the lock, and not while the worker uses them.
+    void leave() {
+        rpc.ready = false;
+        left = true;
+        below.reset();
+    }
+
+    // Before the worker uses the accounts. Not when they are gone, or had to stay as they were for too long.
+    bool enter() {
+        std::lock_guard guard(lock);
+        if (below && held_up >= most_held_up) leave();
+        return reading = !left;
+    }
+
+    // The voter gives an empty index its accounts at the next decision that it can.
+    void clear() {
+        own.reset();
+        compare = check = false;
+        anew = true;
+        std::lock_guard guard(lock);
+        vm.accounts = {};
+        spent = {};
+        rpc.clear();
+        vacant = true;
+    }
+
+    // From the accounts before the last decided block. Nothing waits above them.
+    void join(Confirmed& tip) {
+        std::lock_guard guard(pending);
+        height = tip.height - 1;
+        below = tip.accounts.below();
+        vm.accounts = tip.accounts.above();
+        left = vacant = false;
+        held_up = 0;
+    }
+
+    // False if the index has to start anew.
+    bool advance(const RoundOne& local, std::optional<Confirmed::Applied> known) {
         auto block = rpc_block(local.decision_block(height + 1));
+        if (!enter()) return false;
         if (!block || block->header.number != height + 1)
             throw std::runtime_error("Cannot load final RPC block");
         if (const auto* reason = own ? mismatch(block->header, *own) : nullptr) {
@@ -328,6 +371,8 @@ struct ProfileVoter::Queries {
             throw std::runtime_error("Cannot index final RPC block");
         }
         own.reset();
+        if (std::exchange(check, false) && !undo(*below, spent).empty())
+            throw std::runtime_error("The RPC index has other accounts than the voter");
         spent = {};
         auto after = vm.accounts.fork();
         if (known) {
@@ -362,6 +407,13 @@ struct ProfileVoter::Queries {
             work();
         };
         with_pool([&] {
+            if (anew) { // The pool may have taken transactions by the state before.
+                senders.clear();
+                for (const auto& one : pool->list(SIZE_MAX, SIZE_MAX)) {
+                    const auto* now = vm.accounts.peek(one.sender);
+                    senders[one.sender] = now ? SenderState{now->nonce, now->balance, !now->code.empty()} : SenderState{};
+                }
+            }
             Confirmed one;
             one.after_execution(after, pool);
             for (const auto& [sender, state] : one.senders) senders.insert_or_assign(sender, state);
@@ -369,6 +421,7 @@ struct ProfileVoter::Queries {
         after.commit_to(vm.accounts);
         if (!rpc.add(std::move(*block))) throw std::runtime_error("Cannot index final RPC block");
         ++height;
+        reading = anew = false;
         // The voter did this at the decision. A query may have added a transaction by the older state since then.
         // Behind the voter this state is an old one for the pool. The voter counts a decision before it tells the pool.
         with_pool([&] {
@@ -376,6 +429,7 @@ struct ProfileVoter::Queries {
             pool->advance(std::vector<std::pair<Address, SenderState>>(senders.begin(), senders.end()));
             senders.clear();
         });
+        return true;
     }
 
     // Whether the worker has nothing to do until the next publish(). Nobody reads the accounts then while `guard` lives.
@@ -388,7 +442,6 @@ struct ProfileVoter::Queries {
     void publish(Confirmed& tip) {
         {
             std::lock_guard guard(pending);
-            if (failure) std::rethrow_exception(failure);
             rpc.decided = target = tip.height;
             if (tip.applied) results.insert_or_assign(tip.height, std::move(*tip.applied));
             if (results.size() > 16) results.erase(results.begin());
@@ -398,28 +451,24 @@ struct ProfileVoter::Queries {
     }
 };
 
-Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> stop) {
+Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits) {
     if (!recover()) throw std::runtime_error("Cannot recover RPC state");
     queries = std::make_shared<Queries>(genesis, pending_pool, limits);
-    queries->stop = std::move(stop);
     queries->rpc.genesis_time = timing.genesis;
     queries->rpc.interval = timing.interval;
     RpcBlock zero{genesis_header, block_zero(genesis)->size(), {}, {}, {}};
     queries->writer = std::jthread([q = queries.get(), voter = local](std::stop_token stop) { q->write(voter, stop); });
     const bool filled = !cached || !cached->height;
     if (filled) {
-        if (!queries->rpc.add(std::move(zero))) throw std::runtime_error("Cannot index genesis");
+        if (!queries->rpc.add(zero)) throw std::runtime_error("Cannot index genesis");
     } else {
         queries->rpc.ready = false;
         queries->rpc.decided = queries->target = cached->height;
-        // The confirmed state is the one before the last decided block.
-        queries->height = cached->height - 1;
-        queries->below = cached->accounts.below();
-        queries->vm.accounts = cached->accounts.above();
+        queries->anew = true;
+        queries->join(*cached);
     }
-    queries->worker = std::jthread([q = queries.get(), voter = local, zero = filled ? std::nullopt : std::optional(std::move(zero))]
-                                   (std::stop_token stop) mutable {
-        on_deep_stack([&] { q->follow(voter, std::move(zero), stop); });
+    queries->worker = std::jthread([q = queries.get(), voter = local, zero = std::move(zero)](std::stop_token stop) {
+        on_deep_stack([&] { q->follow(voter, zero, stop); });
     });
     return queries->rpc;
 }
@@ -429,6 +478,8 @@ size_t ProfileVoter::index_accounts() const {
     std::lock_guard guard(queries->lock);
     return queries->vm.accounts.size();
 }
+
+size_t ProfileVoter::waiting_accounts() const { return cached ? cached->accounts.waiting() : 0; }
 
 bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!confirmed.height) return false;
@@ -440,6 +491,11 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     // The index is one block ahead of the confirmed state, and level with it once this decision is in.
     std::unique_lock<StateLock> still;
     const bool idle = !queries || queries->idle(still), level = idle && (!queries || queries->height + 1 == confirmed.height);
+    if (queries) {
+        queries->held_up = idle || (still && !queries->below) ? 0 : queries->held_up + 1;
+        if (still && !idle && !queries->reading && queries->held_up >= queries->most_held_up) queries->leave();
+    }
+    const bool free = level || (still && !queries->below);
     Accounts now; // Stays under `confirmed.after` until that is counted.
     if (queries && idle && !level && cached) {
         cached->accounts.settle();
@@ -451,7 +507,7 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (cached) {
         confirmed.tree.commit_to(cached->tree);
         const auto waited = cached->accounts.waiting();
-        cached->accounts.commit(confirmed.after, 4096, idle && level);
+        cached->accounts.commit(confirmed.after, 4096, free);
         constexpr size_t many = 1'000'000;
         if (waited < many && cached->accounts.waiting() >= many)
             node_log() << "More than " << many << " changed accounts wait for the end of a save\n";
@@ -461,23 +517,13 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
         cached = std::make_shared<Confirmed>(std::move(confirmed));
         cached->accounts = ConfirmedAccounts(std::exchange(cached->after, {}));
     }
-    bool same = true;
     if (queries && level && !cached->accounts.waiting()) {
         queries->spent = cached->accounts.shrink(queries->below, queries->vm.accounts);
-        same = !std::exchange(queries->compare, false) || undo(queries->vm.accounts, queries->spent).empty();
+        queries->check = std::exchange(queries->compare, false);
     }
+    if (still && queries->vacant && !cached->accounts.waiting()) queries->join(*cached);
     if (still) still.unlock();
-    if (queries) {
-        try {
-            if (!same) throw std::runtime_error("The index has other accounts than the voter");
-            queries->publish(told);
-        } catch (const std::exception& error) {
-            if (!queries->stop) throw; // Startup has not exposed the server yet.
-            node_log() << "Stopping RPC at height " << told.height << " reason=" << error.what() << '\n';
-            queries->stop();
-            queries.reset();
-        }
-    }
+    if (queries) queries->publish(told);
     if (pending_pool) {
         const auto guard = lock_pool();
         pending_pool->advance(told.senders);

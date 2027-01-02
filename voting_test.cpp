@@ -303,12 +303,11 @@ int main(int argc, char** argv) {
         CHECK(fs::create_directory(b.directory) && b.initialize({}));
         Pool rpc_pool(vm.chain_id, {parent.limit});
         ProfileVoter indexed(a, g, &rpc_pool);
-        auto& rpc = indexed.enable_rpc({}, [] {});
+        auto& rpc = indexed.enable_rpc({});
         ProfileVoter faulty(a, g);
-        unsigned stops = 0;
-        auto& ahead = faulty.enable_rpc({}, [&] { ++stops; });
+        auto& ahead = faulty.enable_rpc({});
         ProfileVoter misled(a, g);
-        auto& checking = misled.enable_rpc({}, [] {});
+        auto& checking = misled.enable_rpc({});
         auto query = [](Rpc& server, std::string method, std::string params) {
             return boost::json::parse(ask_rpc(server, R"({"jsonrpc":"2.0","id":1,"method":")" + method +
                 R"(","params":)" + params + "}")).at("result");
@@ -2276,7 +2275,7 @@ int main(int argc, char** argv) {
             CHECK(indexed.handle_gossip(encode_consensus_gossip(decide), lookup, view, h.time, {}));
             CHECK(faulty.recover().value().block == h.hash);
             for (int i = 0; view == 1 && i < 5000 && ahead.ready; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            CHECK(stops == (view > 1)); // The next decision stops it.
+            CHECK(!ahead.ready); // The voter goes on without it.
             if (view == 2) {
                 // The index executes both blocks itself. The second header is changed after the voter has checked it.
                 const auto file = a.directory / "decision-2";
@@ -2301,7 +2300,7 @@ int main(int argc, char** argv) {
             CHECK(!rpc_pool.size() && balance(rpc, "0x0") == initial_balance);
             if (view == 2) {
                 ProfileVoter restart(a, g);
-                auto& restored = restart.enable_rpc({}, [] {});
+                auto& restored = restart.enable_rpc({});
                 CHECK(ready(restored));
                 auto request = "[\"" + hex(keccak(transactions[0])) + "\"]";
                 CHECK(query(restored, "eth_getTransactionReceipt", request).at("blockNumber") == "0x1");
@@ -2314,7 +2313,7 @@ int main(int argc, char** argv) {
                 for (bool lost : {false, true}) {
                     if (lost) std::ofstream(file) << "invalid";
                     ProfileVoter restart(a, g);
-                    auto& restored = restart.enable_rpc({2, 1}, [] {});
+                    auto& restored = restart.enable_rpc({2, 1});
                     CHECK(ready(restored));
                     CHECK(query(restored, "eth_blockNumber", "[]") == "0x5");
                     CHECK(balance(restored, "latest") == balance(rpc, "latest"));
@@ -2340,7 +2339,7 @@ int main(int argc, char** argv) {
                 CHECK(fs::create_directory(old.directory / "receipts-5")); // A write that fails stops nothing.
                 for (int start = 0; start < 2; ++start) {
                     ProfileVoter upgraded(old, g);
-                    auto& restored = upgraded.enable_rpc({}, [] {});
+                    auto& restored = upgraded.enable_rpc({});
                     CHECK(ready(restored) && query(restored, "eth_blockNumber", "[]") == "0x5");
                     CHECK(query(restored, "eth_getBlockReceipts", "[\"0x5\"]") == query(rpc, "eth_getBlockReceipts", "[\"0x5\"]"));
                     CHECK(boost::json::parse(ask_rpc(restored, R"({"id":1,"method":"eth_getBlockByNumber","params":["0x4",false]})")).at("error").at("code") == 4444);
@@ -2354,7 +2353,7 @@ int main(int argc, char** argv) {
                 ProfileVoter restart(a, g);
                 CHECK(restart.recover());
                 fs::rename(third, backup);
-                auto& restored = restart.enable_rpc({6, 1}, [] {});
+                auto& restored = restart.enable_rpc({6, 1});
                 CHECK(ready(restored));
                 CHECK(query(restored, "eth_blockNumber", "[]") == "0x9");
                 CHECK(balance(restored, "latest") == balance(rpc, "latest"));

@@ -466,6 +466,8 @@ struct Rpc::View : CallView {
             return take(it == changed->end() ? none : it->second, std::vector<const AccountUndo*>{});
         }
         const Turn turn(rpc.lock);
+        if (!rpc.ready) lost = true;
+        if (lost) return;
         const auto& blocks = rpc.blocks;
         const auto first = blocks.front().header.number, last = blocks.back().header.number;
         // The oldest undo data goes first.
@@ -535,6 +537,8 @@ struct Rpc::View : CallView {
     evmc::bytes32 get_block_hash(int64_t number) const noexcept override {
         if (!hashes_below) return WorldView::get_block_hash(number);
         const Turn turn(rpc.lock);
+        if (!rpc.ready) lost = true;
+        if (lost) return {};
         const auto first = rpc.blocks.front().header.number;
         if (number < int64_t(first) || uint64_t(number) >= hashes_below || hashes_below - number > 256) return {};
         return std::bit_cast<evmc::bytes32>(rpc.blocks[number - first].header.hash);
@@ -616,6 +620,13 @@ bool Rpc::add(RpcBlock block) {
     return true;
 }
 
+void Rpc::clear() {
+    blocks.clear();
+    numbers.clear();
+    places.clear();
+    memory = 0;
+}
+
 std::string Rpc::answer(std::string_view request, RpcSession* session) {
     auto error = [](int code, std::string_view message) {
         return json::serialize(json::object{{"jsonrpc", "2.0"}, {"id", nullptr},
@@ -661,6 +672,7 @@ json::value Rpc::answer_one(const json::value& request, Budget& left, RpcSession
 
 // Final blocks have no newer candidates, so every tag names the newest one.
 std::optional<uint64_t> Rpc::height_of(const json::value* block) const {
+    if (!ready) failed("not ready"); // A call that runs for long comes here more than once.
     const auto latest = blocks.back().header.number;
     if (!block) return latest;
     if (const auto* fields = block->if_object()) {
@@ -787,6 +799,7 @@ json::value Rpc::trace(uint64_t height, std::optional<size_t> only, const json::
     for (size_t i = 0; i < end; ++i) {
         const auto raw = [&] {
             const Turn turn(lock);
+            if (!ready) failed("not ready");
             const auto first = blocks.front().header.number;
             if (height < first) throw Error{4444, "the block was pruned during the trace"};
             return blocks[height - first].transactions[i];
@@ -1525,6 +1538,7 @@ std::vector<std::string> RpcSession::news() {
     std::vector<std::string> out;
     size_t size = 0;
     const Turn turn(rpc.lock);
+    if (!rpc.ready) return out;
     for (auto& [id, wanted] : all) {
         auto tell = [&](json::value about) {
             out.push_back(json::serialize(json::object{{"jsonrpc", "2.0"}, {"method", "eth_subscription"},

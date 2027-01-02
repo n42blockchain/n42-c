@@ -69,7 +69,7 @@
         CHECK(fs::create_directory(seat.directory) && seat.initialize({}));
         Pool pool(7742, {.gas = zero.limit, .least_tip = 0});
         ProfileVoter lead(seat, paying, &pool);
-        auto& index = lead.enable_rpc({}, [] {});
+        auto& index = lead.enable_rpc({});
         secret = secrets[0];
         Data high;
         bool grown = true;

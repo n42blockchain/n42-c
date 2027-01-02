@@ -203,7 +203,7 @@
     Data high;
     {
         ProfileVoter lead(seats[0], later, &pending), other(seats[1], later);
-        auto& server = lead.enable_rpc({}, [] {});
+        auto& server = lead.enable_rpc({});
         auto ask = [&](std::string_view method, const std::string& params) {
             return boost::json::parse(ask_rpc(server, R"({"jsonrpc":"2.0","id":1,"method":")" + std::string(method) + R"(","params":)" + params + "}")).as_object();
         };
@@ -312,7 +312,7 @@
         // other one never served queries, so its history begins with that block.
         const bool served = &seat == &seats[0];
         ProfileVoter again(seat, later);
-        auto& server = again.enable_rpc({}, [] {});
+        auto& server = again.enable_rpc({});
         for (int i = 0; i < 5000 && !server.ready; ++i) usleep(1000);
         CHECK(server.ready && !rules(server, served ? 2 : 3));
         const auto now = history(server);

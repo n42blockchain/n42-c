@@ -101,6 +101,7 @@ public:
 
     // Start with genesis or a trusted final block, then add each final block once the accounts include it.
     bool add(RpcBlock block);
+    void clear(); // Any block may come next. Under the lock, and not while ready.
     std::string answer(std::string_view request, RpcSession* session = {});
 
     // Held for each call of a request, but while the EVM runs a call or a trace only for each read of the state. With
