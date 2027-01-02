@@ -329,6 +329,9 @@ int main(int argc, char** argv) {
     if (n42::decode_consensus_gossip(n42::encode_consensus_gossip(message)) != message) return 1;
     message.push_back(1);
     if (!n42::encode_consensus_gossip(message).empty()) return 1;
+    // jvm-libp2p ends its Noise identity with two empty fields, go-libp2p with its yamux offer. Nothing else is taken.
+    const Data blank{0x1a, 0, 0x22, 0}, muxer{0x22, 2, 0x12, 0}, more{0x1a, 0, 0x22, 0, 0};
+    if (!n42::noise_extras({}) || !n42::noise_extras(blank) || n42::noise_extras(muxer) || n42::noise_extras(more)) return 1;
     if (!transactions() || !early_reply() || !bad_record() || !slow_records()) return 1;
     for (bool shared : {false, true}) if (!inbound(false, shared) || !inbound(true, shared)) return 1;
     for (auto fault : {Fault::none, Fault::noise, Fault::chain, Fault::key}) if (!scripted(fault)) {

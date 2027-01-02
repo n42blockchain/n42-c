@@ -99,11 +99,7 @@ bool authenticated(Bytes pin, Bytes remote, Bytes payload) {
     auto rest = payload.subspan(prefix.size() + 1);
     if (!size || size >= 128 || size > rest.size()) return false;
     auto signature = rest.first(size);
-    // NoiseHandshakePayload.extensions (4), NoiseExtensions.stream_muxers (2).
-    // We send no early selection, so yamux still needs multistream negotiation.
-    constexpr std::string_view offer = "\x22\x0e\x12\x0c/yamux/1.0.0";
-    auto extra = rest.subspan(size);
-    if (!extra.empty() && !std::ranges::equal(extra, offer)) return false;
+    if (!noise_extras(rest.subspan(size))) return false;
     auto message = proof(remote);
     if (ed) {
         Key key(EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, pin.data(), pin.size()), EVP_PKEY_free);
@@ -170,6 +166,15 @@ std::string NoiseIdentity::peer_id() const {
     }
     digits += '1'; // The single leading zero byte.
     return {digits.rbegin(), digits.rend()};
+}
+
+// NoiseHandshakePayload.extensions (4), NoiseExtensions.stream_muxers (2).
+// We send no early selection, so yamux still needs multistream negotiation.
+bool noise_extras(Bytes extra) {
+    constexpr std::string_view offer = "\x22\x0e\x12\x0c/yamux/1.0.0";
+    // jvm-libp2p writes an empty data field (3) and empty extensions.
+    constexpr unsigned char nothing[]{0x1a, 0, 0x22, 0};
+    return extra.empty() || std::ranges::equal(extra, offer) || std::ranges::equal(extra, nothing);
 }
 
 bool PeerSocket::send_packet(Bytes bytes) {

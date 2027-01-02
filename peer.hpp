@@ -206,6 +206,9 @@ public:
     bool receive(std::span<unsigned char> bytes);
 };
 
+// What may follow the signature in a peer's Noise identity message.
+bool noise_extras(codec::Bytes extra);
+
 // The caller sets deadlines and closes the socket.
 std::optional<uint64_t> peer_status(PeerSocket& socket, const codec::Hash& genesis, uint64_t height, bool yamux = false);
 
