@@ -129,7 +129,7 @@ void Choice::update(Checkpoint j, Checkpoint f) {
     if (f.epoch > finalized.epoch) finalized = f;
 }
 
-Verdict Choice::preference(const Value& input, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch) {
+Verdict Choice::preference(const Value& input, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch, ForkVersion version) {
     auto& message = input.children[0];
     auto& p = message.children;
     auto id = hash(p[0]);
@@ -149,7 +149,7 @@ Verdict Choice::preference(const Value& input, uint64_t time_ms, uint64_t dispar
     auto& s = state.children;
     auto index = get(p[2]);
     if (get(s[37], proposal - start) != index || index >= s[11].children.size()) return Verdict::reject;
-    auto domain = proposer_domain({7, 0, 0, static_cast<unsigned char>(slots == 8)}, hash(s[1]));
+    auto domain = proposer_domain(version, hash(s[1]));
     domain[0] = 13;
     auto signing = pair(root(types.at("ProposerPreferences"), message), domain);
     if (!verify_bls_signature(s[11].children[index].children[0].bytes, signing, input.children[1].bytes))

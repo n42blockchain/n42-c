@@ -16,7 +16,10 @@ uint64_t equivocating_balance(const Schema&, Value&, const Value&, const Votes&)
 bool process_epoch_step(const Schema&, Value&, std::string_view);
 enum class Verdict { valid, ignore, reject };
 bool current_slot(uint64_t slot, uint64_t genesis_ms, uint64_t time_ms, uint64_t slot_ms, uint64_t disparity);
+using ForkVersion = std::array<unsigned char, 4>;
 struct SyncGossip {
+    std::optional<ForkVersion> next_version;
+    uint64_t next_epoch{};
     std::set<std::tuple<bool, uint64_t, uint64_t, uint64_t>> seen;
     std::map<std::tuple<uint64_t, Data, uint64_t>, std::vector<Data>> contributions;
     Verdict check(const Schema&, Value&, const Value&, bool aggregate, uint64_t subnet,

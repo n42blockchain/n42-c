@@ -71,7 +71,7 @@ struct Choice {
     std::set<std::pair<Hash, uint64_t>> seen_envelopes;
     Verdict envelope_gossip(const Value&);
     Verdict payload_gossip(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch);
-    Verdict preference(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch);
+    Verdict preference(const Value&, uint64_t time_ms, uint64_t disparity, uint64_t fork_epoch, ForkVersion version);
 
     Choice(const Schema&, Value state, const Value& block, uint64_t disable_slashings);
     uint64_t slot() const { return (time - genesis) / duration; }

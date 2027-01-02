@@ -795,11 +795,10 @@ Verdict SyncGossip::check(const Schema& types, Value& state, const Value& input,
     auto members = std::span(keys).subspan(subnet * size, size);
     auto& pubkey = e.validators[index].children[0].bytes;
     if (std::ranges::find(members, pubkey, &Value::bytes) == members.end()) return Verdict::reject;
-    // The schema is for the message slot. The head state may still have the previous fork.
-    Hash validators_root;
-    std::ranges::copy(e.s[1].bytes, validators_root.begin());
-    auto domain = proposer_domain({static_cast<unsigned char>(e.gloas ? 7 : 6), 0, 0, static_cast<unsigned char>(e.minimal)}, validators_root);
+    auto epoch = slot / e.slots;
     auto sign = [&](const Hash& object, unsigned char kind) {
+        if (!next_version || epoch < next_epoch) return e.signing(object, kind, epoch);
+        auto domain = proposer_domain(*next_version, root(types.at("Root"), e.s[1]));
         domain[0] = kind;
         return root(types.at("SigningData"), {{}, {bytes(object), bytes(domain)}});
     };

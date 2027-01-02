@@ -1,4 +1,6 @@
 #include "choice.hpp"
+#include "../beacon.hpp"
+#include <blst.h>
 #include "transport.hpp"
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -38,6 +40,13 @@ struct Y {
         return reinterpret_cast<const char*>(node->data.scalar.value);
     }
     uint64_t number() const { return std::stoull(text()); }
+    ForkVersion version() const {
+        auto bytes = unhex(text());
+        ForkVersion v;
+        if (bytes.size() != v.size()) throw std::invalid_argument("fork version");
+        std::ranges::copy(bytes, v.begin());
+        return v;
+    }
     Hash hash() const {
         auto bytes = unhex(text());
         Hash h;
@@ -245,7 +254,7 @@ bool networking(const Schema& types, const fs::path& dir) {
                     verdict = store.bid_gossip(input, now, skew, due);
                 } else if (envelope) verdict = store.envelope_gossip(input);
                 else if (payload) verdict = store.payload_gossip(input, now, skew, fork);
-                else verdict = store.preference(input, now, skew, fork);
+                else verdict = store.preference(input, now, skew, fork, cfg["GLOAS_FORK_VERSION"].version());
                 auto result = verdict == Verdict::valid ? "valid" : verdict == Verdict::ignore ? "ignore" : "reject";
                 if (msg["expected"].text() != result) return false;
             }
@@ -261,6 +270,12 @@ bool networking(const Schema& types, const fs::path& dir) {
                 if (!apply_block(types, state, block, [](const Value&) { return true; }, votes)) return false;
             }
             SyncGossip sync;
+            bool gloas = types.at("BeaconState").progressive;
+            auto version = cfg[gloas ? "GLOAS_FORK_VERSION" : "FULU_FORK_VERSION"].version();
+            if (!std::ranges::equal(version, state.children[3].children[1].bytes)) {
+                sync.next_version = version;
+                sync.next_epoch = cfg[gloas ? "GLOAS_FORK_EPOCH" : "FULU_FORK_EPOCH"].number();
+            }
             for (auto msg : meta["messages"].list()) {
                 auto input = decode(message, unpack(dir / (msg["message"].text() + ".ssz_snappy")));
                 auto verdict = sync.check(types, state, input, aggregate, aggregate ? 0 : msg["subnet_id"].number(),
@@ -296,6 +311,28 @@ bool networking(const Schema& types, const fs::path& dir) {
 }
 
 bool choice_regressions(const fs::path& tests) {
+    {
+        auto types = schema(true, true);
+        auto dir = tests / "minimal/gloas/networking/gossip_sync_committee_message/pyspec_tests/gossip_sync_committee_message__valid";
+        auto state = decode(types.at("BeaconState"), unpack(dir / "state.ssz_snappy"));
+        auto& s = state.children;
+        s[3].children[1].bytes = {0x80, 0, 0, 0};
+        // Validator zero signs a slot-zero message on a local network, with test scalar one.
+        auto& key = s[11].children[0].children[0].bytes;
+        blst_p1_compress(key.data(), blst_p1_generator());
+        s[22].children[0].children[0].bytes = key;
+        auto domain = n42::proposer_domain({0x80, 0, 0, 0}, root(types.at("Root"), s[1]));
+        domain[0] = 7;
+        auto signing = pair(Hash{}, domain);
+        static constexpr unsigned char dst[] = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+        blst_p2 signature;
+        blst_hash_to_g2(&signature, signing.data(), signing.size(), dst, sizeof(dst) - 1, nullptr, 0);
+        Value input{{}, {{Data(8)}, {Data(32)}, {Data(8)}, {Data(96)}}};
+        blst_p2_compress(input.children[3].bytes.data(), &signature);
+        if (SyncGossip{}.check(types, state, input, false, 0, 500, 6000, 500) != Verdict::valid)
+            throw std::runtime_error("local sync committee fork version");
+        std::cout << "local sync committee fork version passed\n";
+    }
     {
         using namespace std::chrono;
         int fd[2];
