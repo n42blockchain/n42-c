@@ -4,6 +4,7 @@
 #include "eth_genesis.hpp"
 #include "system_calls.hpp"
 #include "transaction.hpp"
+#include "vm_block.hpp"
 #include "world.hpp"
 #include <ranges>
 #include <set>
@@ -207,6 +208,84 @@ inline void transaction(const nlohmann::json& t) {
     }
 }
 
+inline std::vector<codec::Data> transactions(codec::Bytes block) {
+    auto fields = codec::take(block, true).value();
+    if (!codec::take(fields, true)) throw std::runtime_error("header");
+    std::vector<codec::Data> result;
+    for (auto txs = codec::take(fields, true).value(); !txs.empty();) {
+        auto bytes = txs;
+        if (txs.front() >= 0xc0) {
+            if (!codec::take(txs, true)) throw std::runtime_error("legacy");
+            bytes = bytes.first(bytes.size() - txs.size());
+        } else bytes = codec::take(txs).value();
+        result.emplace_back(bytes.begin(), bytes.end());
+    }
+    return result;
+}
+
+// Whole blocks with several transactions as an import of the own chain runs them, and once more with every transaction
+// as a contract call. Rewards, withdrawals, blob transactions and blocks that must be refused are not among them.
+inline bool profile1(const std::string& id, const nlohmann::json& source, std::vector<std::string>& lines, size_t& quick) {
+    bool several = false;
+    for (const auto& b : source.at("blocks")) {
+        if (b.contains("expectException") || !b.at("withdrawals").empty()) return true;
+        several |= b.at("transactions").size() > 1;
+        for (const auto& tx : b.at("transactions")) if (tx.at("type") == "0x03") return true;
+    }
+    if (!several || id.find("state_test") != std::string::npos) return true;
+    const auto t = test::make_blockchain_test(id, source);
+    const ForkTimes forks{.amsterdam = t.network == "Osaka" ? UINT64_MAX : 0};
+    const BlockRules rule{.osaka = t.network == "Osaka", .falcon = true};
+    auto accounts = load(t.pre_state);
+    StateTree tree;
+    tree.apply(changes({}, accounts));
+    bool ok = true;
+    for (size_t i = 0; i < t.test_blocks.size(); ++i) {
+        auto h = header(t.test_blocks[i].block_info);
+        h.evidence_root = {};
+        const auto raw = transactions(t.test_blocks[i].rlp);
+        auto plain = accounts;
+        TransferGas gas;
+        std::vector<Receipt> receipts;
+        codec::Hash requests{};
+        bool taken = false, accepted = run_system_calls(plain, h, 1, nullptr, {}, rule);
+        for (size_t n = 0; accepted && n < raw.size(); ++n) {
+            auto other = plain;
+            auto beside = gas;
+            taken |= !rule.osaka && execute_transfer(other, beside, h, 1, raw[n]);
+            auto r = execute_contract(plain, gas, h, 1, raw[n], nullptr, nullptr, rule);
+            if ((accepted = r.has_value())) receipts.push_back(std::move(*r));
+        }
+        accepted = accepted && run_system_calls(plain, h, 1, &requests, receipts, rule);
+        const auto before = accounts;
+        const auto done = execute_block(accounts, tree, h, 1, forks, raw, {});
+        quick += taken;
+        const auto key = id + " " + std::to_string(i);
+        std::string diff;
+        if (bool(done) != accepted || !changes(accepted ? plain : before, accounts).empty() ||
+            (done && (done->used != std::max(gas.regular, gas.state) || done->requests != requests ||
+                      receipts_root(done->receipts) != receipts_root(receipts)))) diff += " roads";
+        auto text = [](const codec::Hash& hash) { return " 0x" + evmc::hex(std::bit_cast<evmc::bytes32>(hash)); };
+        lines.push_back(key + (done ? " ok " : " refused ") + std::to_string(done ? done->used : 0) +
+                        text(receipts_root(done ? done->receipts : std::vector<Receipt>{})) + text(tree.root()));
+        if (!done) diff += " refused";
+        else if (const auto& b = source.at("blocks").at(i); b.contains("receipts")) {
+            const auto& expected = b.at("receipts");
+            if (expected.size() != raw.size()) diff += " count";
+            else for (size_t n = 0; n < raw.size(); ++n) {
+                if (done->receipts[n].success != expected[n].at("status").get<bool>()) diff += " status" + std::to_string(n);
+                if (done->receipts[n].cumulative_gas != test::from_json<uint64_t>(expected[n].at("cumulativeGasUsed"))) diff += " gas" + std::to_string(n);
+            }
+        }
+        if (!diff.empty()) {
+            std::cerr << key << diff << '\n';
+            ok = false;
+        }
+        if (!done) break;
+    }
+    return ok;
+}
+
 inline void run(const test::BlockchainTest& t) {
     if (!history(t.network).numbers.empty()) throw test::UnsupportedTestFeature("older fork");
     auto accounts = load(t.pre_state);
@@ -228,17 +307,8 @@ inline void run(const test::BlockchainTest& t) {
         TransferGas gas;
         std::vector<eth::TransactionReceipt> receipts;
         std::vector<Receipt> results;
-        codec::Bytes raw = b.rlp;
-        auto fields = codec::take(raw, true).value();
-        if (!codec::take(fields, true)) throw std::runtime_error("header");
-        auto txs = codec::take(fields, true).value();
         bool rejected = false;
-        while (!txs.empty()) {
-            auto bytes = txs;
-            if (txs.front() >= 0xc0) {
-                if (!codec::take(txs, true)) throw std::runtime_error("legacy");
-                bytes = bytes.first(bytes.size() - txs.size());
-            } else bytes = codec::take(txs).value();
+        for (const auto& bytes : transactions(b.rlp)) {
             auto r = execute(staged, gas, h, bi.chain_id, bytes, rule);
             if (!r) {
                 if (!invalid_tx) throw std::runtime_error("rejected");

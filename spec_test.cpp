@@ -13,6 +13,8 @@ int main(int argc, char** argv) {
     const bool own = argc == 3 && std::string_view(argv[2]) == "--profile1";
     if (argc != 2 && !profile && !own) return 2;
     std::vector<std::string> lines;
+    size_t quick = 0; // Blocks with a transaction on the short road for transfers.
+    bool blocks = false;
     evmc::VM vm{evmc_create_evmone()};
     size_t passed = 0, failed = 0, skipped = 0, valid = 0, invalid = 0;
     std::map<std::string, size_t> exclusions, partial;
@@ -32,7 +34,9 @@ int main(int argc, char** argv) {
             }};
             try {
                 if (own) {
-                    ok = native::profile1(make_state_test(id, test), test, lines);
+                    ok = test.contains("blocks") ? native::profile1(id, test, lines, quick)
+                                                 : native::profile1(make_state_test(id, test), test, lines);
+                    blocks |= test.contains("blocks");
                 } else if (test.contains("steps")) {
                     if (!profile) throw UnsupportedTestFeature("engine");
                     native::reorg(test);
@@ -82,7 +86,8 @@ int main(int argc, char** argv) {
         std::ranges::sort(lines);
         for (const auto& line : lines) std::cout << line << '\n';
         std::cerr << "cases=" << lines.size() << " failed=" << failed << " skipped=" << skipped << '\n';
-        return failed || skipped || lines.size() != 30027;
+        if (blocks) std::cerr << "short=" << quick << '\n';
+        return failed || skipped || lines.size() != (blocks ? 1783 : 30027);
     }
     for (auto& [reason, count] : exclusions) std::cout << "skipped=" << count << " reason=" << reason << '\n';
     for (auto& [reason, count] : partial) std::cout << "import-only=" << count << " reason=" << reason << '\n';

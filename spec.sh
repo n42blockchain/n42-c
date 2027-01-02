@@ -14,12 +14,15 @@ fi
 echo '46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24  fixtures.tar.gz' | shasum -a 256 -c -
 ulimit -s 65520
 if [ "${1-}" = --profile1 ]; then
-    tar -xzf fixtures.tar.gz fixtures/state_tests/for_osaka fixtures/state_tests/for_amsterdam
+    tar -xzf fixtures.tar.gz fixtures/state_tests/for_osaka fixtures/state_tests/for_amsterdam \
+        fixtures/blockchain_tests/for_osaka fixtures/blockchain_tests/for_amsterdam
     ./spec_test fixtures/state_tests --profile1 >profile1.out 2>profile1.cases || [ "$?" -eq 1 ]
     LC_ALL=C sort profile1.cases >profile1.sorted
     # 36 PREVRANDAO and 13 SLOTNUM differences. Pin their full names and differing fields.
     echo '436d71138fd2066a8e7c9585608e9273a430ee3becbd6f4c4b148b9016d2a470  profile1.sorted' | shasum -a 256 -c -
     echo '3443d328f9a7576e9c75ec49fe22ff97f5c4a461ec713ec5bd5ed96dfc27849c  profile1.out' | shasum -a 256 -c -
+    ./spec_test fixtures/blockchain_tests --profile1 >profile1.blocks
+    echo '3da321bbcde872030e87bccaa277d7055edeba74a6b15eca66f7e03987ecc56b  profile1.blocks' | shasum -a 256 -c -
     exit 0
 fi
 if [ "${1-}" != --native ]; then
