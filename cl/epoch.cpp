@@ -795,15 +795,22 @@ Verdict SyncGossip::check(const Schema& types, Value& state, const Value& input,
     auto members = std::span(keys).subspan(subnet * size, size);
     auto& pubkey = e.validators[index].children[0].bytes;
     if (std::ranges::find(members, pubkey, &Value::bytes) == members.end()) return Verdict::reject;
-    auto epoch = slot / e.slots;
-    auto signing = e.signing(root(types.at("Root"), m[1]), 7, epoch);
+    // The schema is for the message slot. The head state may still have the previous fork.
+    Hash validators_root;
+    std::ranges::copy(e.s[1].bytes, validators_root.begin());
+    auto domain = proposer_domain({static_cast<unsigned char>(e.gloas ? 7 : 6), 0, 0, static_cast<unsigned char>(e.minimal)}, validators_root);
+    auto sign = [&](const Hash& object, unsigned char kind) {
+        domain[0] = kind;
+        return root(types.at("SigningData"), {{}, {bytes(object), bytes(domain)}});
+    };
+    auto signing = sign(root(types.at("Root"), m[1]), 7);
     if (aggregate) {
         auto& selection = proof[2].bytes;
         if (load_little_u64(sha(selection).data()) % std::max<size_t>(1, size / 16)) return Verdict::reject;
         auto data = root(types.at("SyncAggregatorSelectionData"), {{}, {m[0], m[2]}});
         auto object = root(types.at("ContributionAndProof"), input.children[0]);
-        if (!verify_bls_signature(pubkey, e.signing(data, 8, epoch), selection) ||
-            !verify_bls_signature(pubkey, e.signing(object, 9, epoch), input.children[1].bytes)) return Verdict::reject;
+        if (!verify_bls_signature(pubkey, sign(data, 8), selection) ||
+            !verify_bls_signature(pubkey, sign(object, 9), input.children[1].bytes)) return Verdict::reject;
         Epoch::Indices voters;
         for (size_t i = 0; i < size; ++i) if (bit(m[3], i))
             voters.push_back(by_key(e.validators, members[i]) - e.validators.begin());
