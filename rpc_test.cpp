@@ -204,6 +204,27 @@ static int calls() {
         CHECK(now.at(at(2)).storage.get(Hash{}).back() == 3 && !now.at(at(2)).storage.contains([] { Hash v{}; v.back() = 1; return v; }()));
     }
 
+    {
+        // A voter never waits. After too many tries in vain the next query lets it in first, or waits out its patience.
+        for (const bool comes : {true, false}) {
+            StateLock one;
+            one.patience = std::chrono::milliseconds(comes ? 60'000 : 50);
+            one.lock_query();
+            for (int i = 0; i < 16; ++i) CHECK(!one.try_lock());
+            one.unlock();
+            std::atomic_bool in = false;
+            std::thread query([&] { one.lock_query(); in = true; one.unlock(); });
+            if (comes) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                const bool before = in, got = one.try_lock();
+                if (got) one.unlock();
+                query.join();
+                CHECK(!before && got);
+            } else query.join();
+            CHECK(in && one.try_lock());
+        }
+    }
+
     // A change doesn't wait for a batch or an estimate.
     StateLock lock;
     rpc.lock = &lock;

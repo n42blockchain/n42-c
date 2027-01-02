@@ -5,6 +5,7 @@
 #include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -39,14 +40,16 @@ struct RpcLimits {
 };
 
 // Shared by the node, which changes the accounts or the pool, and by queries. A change goes before all waiting
-// queries, so it waits for one of them at most.
+// queries, so it waits for one of them at most. The voter never waits. When it has come in vain too often, queries wait
+// until it has been in once, but not for ever, since the chain may stand still.
 class StateLock {
     std::mutex mutex;
     std::condition_variable freed;
-    unsigned changes{}; // Waiting ones.
+    unsigned changes{}, missed{}; // Changes that wait, and tries in vain since the last good one.
     bool held{};
 
 public:
+    std::chrono::milliseconds patience{10'000}; // Of a query with a voter that came in vain.
     void lock() {
         std::unique_lock guard(mutex);
         ++changes;
@@ -56,12 +59,18 @@ public:
     }
     void lock_query() {
         std::unique_lock guard(mutex);
-        freed.wait(guard, [&] { return !held && !changes; });
+        auto open = [&] { return !held && !changes; };
+        if (!freed.wait_for(guard, patience, [&] { return open() && missed < 16; })) {
+            missed = 0;
+            freed.wait(guard, open);
+        }
         held = true;
     }
     bool try_lock() {
         std::lock_guard guard(mutex);
-        return !held && (held = true);
+        if (held) return ++missed, false;
+        missed = 0;
+        return held = true;
     }
     void unlock() {
         std::lock_guard guard(mutex);
