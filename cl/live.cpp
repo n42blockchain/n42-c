@@ -91,7 +91,7 @@ void Live::step(uint64_t unix_seconds) {
         auto block = std::move(waiting.extract(it).mapped().block);
         std::vector<Value> data;
         if (store.blocks.contains(before) && !block.children[0].children[4].children[11].children.empty()) {
-            data = columns(id, block);
+            if (columns) data = columns(id, block);
             const auto verdict = verify_columns(store.types, id, data, nullptr, store.samples);
             if (verdict == Verdict::reject) throw std::runtime_error("invalid columns");
             if (verdict == Verdict::ignore) {

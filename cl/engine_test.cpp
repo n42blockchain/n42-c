@@ -184,8 +184,8 @@ int main(int argc, char** argv) try {
         Choice store(types, load("BeaconState", "anchor_state.ssz_snappy"), anchor, UINT64_MAX);
         const auto start = store.anchor;
         bool served = true;
-        Live live(store, Execution(slow.port(), *limits.secret, std::chrono::milliseconds(300)),
-                  [&](const Hash&, const Value&) { served = false; return std::vector<Value>{}; });
+        Live live(store, Execution(slow.port(), *limits.secret, std::chrono::milliseconds(300)));
+        live.columns = [&](const Hash&, const Value&) { served = false; return std::vector<Value>{}; };
         const auto now = store.genesis + 3 * store.duration;
         const auto run = [&](auto until) {
             const auto end = Live::Clock::now() + std::chrono::seconds(10);

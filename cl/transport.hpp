@@ -47,6 +47,8 @@ inline void refresh_topics(Gossip& gossip, codec::Bytes status, auto send) {
     send(gossip.topics, true);
 }
 
-// With an execution client the blocks are applied too, from a Fulu checkpoint.
-void dial(std::string_view addr, Choice& store, bool follow, const Execution* engine = nullptr);
+// With `live` the blocks are applied too, from a Fulu checkpoint.
+void dial(std::string_view addr, Choice& store, bool follow, Live* live = nullptr);
+// Keeps to one of the peers, separated by commas, and goes to the next one when it is lost. Returns after SIGINT or SIGTERM.
+void follow(std::string_view peers, Choice& store, const Execution& engine);
 }

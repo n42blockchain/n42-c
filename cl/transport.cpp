@@ -5,6 +5,8 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <charconv>
 #include <iostream>
+#include <ranges>
+#include <thread>
 #include <openssl/bn.h>
 
 using namespace n42::codec;
@@ -115,7 +117,9 @@ static void publications(n42::cl::Gossip& gossip, Data& data) {
 static volatile std::sig_atomic_t stopping;
 static void stop(int) { stopping = 1; }
 
-void n42::cl::dial(std::string_view addr, Choice& store, bool follow, const Execution* engine) {
+struct Peer { boost::asio::ip::tcp::endpoint at; Data pin; };
+
+static Peer parse(std::string_view addr) {
     using namespace boost::asio;
     auto take = [&](std::string_view prefix) {
         if (!addr.starts_with(prefix)) throw std::invalid_argument("expected /ip4/IP/tcp/PORT/p2p/ID");
@@ -131,13 +135,37 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow, const Exec
     if (ec != std::errc{} || end != text.data() + text.size() || !port) throw std::invalid_argument("port");
     auto pin = peer_key(take("/p2p/"));
     if (pin.empty() || !addr.empty()) throw std::invalid_argument("peer ID");
+    return {{host, port}, pin};
+}
+
+void n42::cl::follow(std::string_view peers, Choice& store, const Execution& engine) {
+    std::vector<std::string> list;
+    for (auto part : std::views::split(peers, ',')) parse(list.emplace_back(part.begin(), part.end()));
+    Live live(store, engine);
+    for (size_t i = 0;; ++i) {
+        // Nothing that a peer does ends the program.
+        try { dial(list[i % list.size()], store, true, &live); }
+        catch (const std::exception& e) { std::cout << "peer lost: " << e.what() << std::endl; }
+        live.columns = {};
+        for (int wait = 0; wait < 6; ++wait) {
+            if (stopping) return;
+            live.step(std::time(nullptr));
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+}
+
+void n42::cl::dial(std::string_view addr, Choice& store, bool follow, Live* live) {
+    using namespace boost::asio;
+    const auto [at_address, pin] = parse(addr);
     io_context io;
     ip::tcp::socket socket(io);
-    socket.connect({host, port});
+    socket.open(ip::tcp::v4());
     int fd = socket.native_handle();
     timeval timeout{5, 0};
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout)) throw std::runtime_error("timeout setup");
+    socket.connect(at_address); // Within the same timeout.
     n42::PeerSocket peer(fd);
     constexpr std::string_view status = "/eth2/beacon_chain/req/status/2/ssz_snappy";
     constexpr std::string_view ping = "/eth2/beacon_chain/req/ping/1/ssz_snappy";
@@ -429,15 +457,15 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow, const Exec
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);
     }
-    if (engine) {
+    if (live) {
         using namespace std::chrono;
-        Live live(store, *engine, [&](const Hash& id, const Value& block) {
+        live->columns = [&](const Hash& id, const Value& block) {
             return fetch_columns(get(block.children[0].children[0]), id);
-        });
+        };
         gossip.accepted = [&](std::string_view name, Value value) {
-            if (name == "beacon_block") live.add(std::move(value));
+            if (name == "beacon_block") live->add(std::move(value));
             else if (name == "attester_slashing") store.slashing(value);
-            else live.vote(std::move(value.children[0].children[1]));
+            else live->vote(std::move(value.children[0].children[1]));
         };
         auto fetch = [&](std::string_view protocol, Bytes query) {
             auto blocks = open(protocol, query);
@@ -449,33 +477,33 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow, const Exec
                 auto block = decode(store.types.at("SignedBeaconBlock"), bytes);
                 if (context != store.fork_digest(get(block.children[0].children[0]) / store.slots))
                     throw std::runtime_error("wrong fork context");
-                live.add(std::move(block));
+                live->add(std::move(block));
             }
             return received;
         };
         constexpr std::string_view by_root = "/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy";
         auto now = [] { return uint64_t(std::time(nullptr)); };
-        live.step(now());
+        live->step(now());
         uint64_t last = at; // The last slot that was asked for by range.
         auto poll = steady_clock::now() + seconds(store.duration);
         while (!stopping) {
             Hash id;
             std::ranges::copy(Bytes(remote).subspan(44, 32), id.begin());
             const auto head = load_little_u64(remote.data() + 76);
-            if (const auto missing = live.missing()) {
+            if (const auto missing = live->missing()) {
                 if (!fetch(by_root, *missing)) throw std::runtime_error("missing block by root");
-            } else if (!live.knows(id) && head > last + store.slots) {
+            } else if (!live->knows(id) && head > last + store.slots) {
                 Data range(24);
                 store_little_u64(range.data(), last + 1);
                 store_little_u64(range.data() + 8, std::min<uint64_t>(64, head - last));
                 range[16] = 1;
                 fetch("/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy", range);
                 last += std::min<uint64_t>(64, head - last);
-                live.step(now());
+                live->step(now());
                 continue;
-            } else if (!live.knows(id)) fetch(by_root, id);
-            live.step(now());
-            last = std::max(last, store.blocks.at(live.head).slot);
+            } else if (!live->knows(id)) fetch(by_root, id);
+            live->step(now());
+            last = std::max(last, store.blocks.at(live->head).slot);
             wait_peer(peer, next, inbound, steady_clock::now() + milliseconds(500));
             if (!stopping && steady_clock::now() >= poll) {
                 remote = exchange_status();

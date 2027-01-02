@@ -106,6 +106,9 @@ epoch, the finalized checkpoint, the payload hash and `valid` or `optimistic`.
 Blocks and states that the finalized block has decided are dropped. The runner `pruned`
 repeats the fork choice cases with that after every step.
 
+The multiaddr can then be a list separated by commas. The follower keeps to one peer and
+dials the next one three seconds after it is lost. SIGINT or SIGTERM ends it.
+
 `cl_engine_test /path/to/tests` checks the calls and the answers over HTTP and an
 execution client that is silent, fails, accepts or refuses.
 

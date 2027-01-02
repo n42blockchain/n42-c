@@ -68,7 +68,8 @@ int main(int argc, char** argv) try {
             std::reverse_copy(bytes.begin(), bytes.end(), node.begin());
         } else if (RAND_bytes(node.data(), node.size()) != 1) throw std::runtime_error("temporary node ID");
         store.samples = custody_groups(node, 8);
-        dial(argv[6], store, follow, engine ? &*engine : nullptr);
+        if (engine) n42::cl::follow(argv[6], store, *engine);
+        else dial(argv[6], store, follow);
     }
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

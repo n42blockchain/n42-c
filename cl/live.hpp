@@ -15,7 +15,6 @@ public:
 private:
     Choice& store;
     Execution engine;
-    Columns columns;
     using Slot = std::pair<uint64_t, Hash>;
     struct Waiting { Value block; Clock::time_point due{}; };
     std::map<Slot, Waiting> waiting;
@@ -34,8 +33,8 @@ private:
     void show();
 
 public:
-    Live(Choice& store, Execution engine, Columns columns)
-        : store(store), engine(std::move(engine)), columns(std::move(columns)) {}
+    Live(Choice& store, Execution engine) : store(store), engine(std::move(engine)) {}
+    Columns columns; // Of the peer that is connected.
     Hash head; // After the last step.
     void add(Value signed_block);
     void vote(Value attestation);
