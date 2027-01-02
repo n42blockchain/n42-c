@@ -33,6 +33,7 @@
 #include "genesis.hpp"
 #include "block_zero.hpp"
 #include <boost/algorithm/hex.hpp>
+#include <boost/endian/conversion.hpp>
 #include <boost/json.hpp>
 #endif
 #include <blst.h>
