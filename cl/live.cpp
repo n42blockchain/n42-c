@@ -47,6 +47,12 @@ void Live::add_envelope(Value envelope) {
     if (knows(id) && envelopes.size() < 128) envelopes.try_emplace(id, Waiting{std::move(envelope)});
 }
 
+void Live::lost() {
+    columns = {};
+    waiting.clear();
+    envelopes.clear();
+}
+
 void Live::vote(Value attestation) {
     if (votes.size() < 4096) votes.push_back(std::move(attestation));
 }

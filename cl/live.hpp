@@ -46,6 +46,7 @@ public:
     void add_early(Value signed_block); // Unchecked, from gossip: taken if only its parent or the parent's payload is missing.
     void add_envelope(Value signed_envelope); // For a block that is here or waits.
     void vote(Value attestation);
+    void lost(); // The peer. What it left unfinished may hang on nothing that exists, so the next one is asked anew.
     void step(uint64_t unix_seconds);
     bool knows(const Hash& id) const;
     bool full() const { return waiting.size() >= 128; }

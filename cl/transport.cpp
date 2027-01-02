@@ -146,7 +146,7 @@ void n42::cl::follow(std::string_view peers, Choice& store, const Execution& eng
         // Nothing that a peer does ends the program.
         try { dial(list[i % list.size()], store, true, &live); }
         catch (const std::exception& e) { std::cout << "peer lost: " << e.what() << std::endl; }
-        live.columns = {};
+        live.lost();
         for (int wait = 0; wait < 6; ++wait) {
             if (stopping) return;
             try { live.step(std::time(nullptr)); }

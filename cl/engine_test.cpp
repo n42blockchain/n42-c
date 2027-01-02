@@ -326,6 +326,23 @@ int main(int argc, char** argv) try {
         live.step(now); // Its payload, and what builds on it.
         CHECK(live.head == child);
     }
+    {
+        // A peer fills the room with blocks of invented parents and goes. The next one is honest.
+        Choice store(gloas, open("BeaconState", "anchor_state.ssz_snappy"), open("BeaconBlock", "anchor_block.ssz_snappy"), UINT64_MAX);
+        Live live(store, Execution(slow.port(), *limits.secret, std::chrono::milliseconds(300)));
+        const auto now = store.genesis + slot(blocks[1]) * store.duration;
+        live.step(now);
+        auto bad = blocks[0];
+        for (; !live.full(); ++bad.children[0].children[2].bytes[0], ++bad.children[0].children[1].bytes[0]) live.add_early(bad);
+        CHECK(live.missing() && live.missing() != base);
+        live.lost();
+        CHECK(!live.missing() && !live.full());
+        for (const auto& b : blocks) live.add(b);
+        live.add_envelope(envelope);
+        live.step(now);
+        live.step(now);
+        CHECK(live.head == child);
+    }
     leave = true;
     std::cout << "live ok\n";
 } catch (const std::exception& e) {
