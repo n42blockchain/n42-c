@@ -87,6 +87,13 @@ Run `build/cl/cl_test /path/to/tests sync` for the two Fulu optimistic sync
 cases. The runner replays the supplied execution responses and checks the
 head after a previously optimistic branch is invalidated.
 
+## Execution client
+
+`engine.cpp` sends payloads and the head to an execution client on 127.0.0.1 with
+`engine_newPayloadV4` and `engine_forkchoiceUpdatedV3` for Fulu, V5 and V4 for
+Gloas. Each call carries its own JWT and has eight seconds. The follower does not
+use it yet. `cl_engine_test` checks the calls and the answers over HTTP.
+
 ## Follower checkpoint
 
 Build the standalone checkpoint loader with `cmake --build build/cl --target cl_follower`.
