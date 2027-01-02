@@ -108,7 +108,8 @@ Blocks and states that the finalized block has decided are dropped. The runner `
 repeats the fork choice cases with that after every step.
 
 The multiaddr can then be a list separated by commas. The follower keeps to one peer and
-dials the next one three seconds after it is lost. SIGINT or SIGTERM ends it.
+dials the next one three seconds after it is lost. SIGINT or SIGTERM ends it. One peer at
+a time is a limit of today.
 
 `cl_engine_test /path/to/tests` checks the calls and the answers over HTTP and an
 execution client that is silent, fails, accepts or refuses.
