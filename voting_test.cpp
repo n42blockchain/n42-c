@@ -2461,7 +2461,11 @@ int main(int argc, char** argv) {
                         close(listener);
                         CHECK(parallel);
                     }
+#ifdef __APPLE__
+                    std::cerr << "Skipping the hung-link check on macOS: a closed receive window can outlast the TCP timeout.\n";
+#else
 #include "hung_link_test.hpp"
+#endif
                 }
                 if (view == 2) {
                     // The same key as text. Beside a process that holds the directory nothing starts.
