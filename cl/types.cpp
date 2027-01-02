@@ -281,21 +281,29 @@ Network read_network(std::istream& config, Network out) {
     const std::map<std::string_view, ForkVersion*> versions{{"GENESIS_FORK_VERSION", &out.genesis}, {"CAPELLA_FORK_VERSION", &out.capella},
                                                             {"FULU_FORK_VERSION", &out.fulu}, {"GLOAS_FORK_VERSION", &out.gloas}};
     std::map<uint64_t, size_t> schedule;
-    std::optional<uint64_t> electra, limit, epoch;
+    std::optional<uint64_t> electra, limit, epoch, blobs;
     bool listed = false;
+    auto end_item = [&] {
+        if (epoch.has_value() != blobs.has_value()) throw std::invalid_argument("network config: blob schedule");
+        if (epoch) schedule[*epoch] = *blobs;
+        epoch.reset();
+        blobs.reset();
+    };
     for (std::string line; std::getline(config, line);) {
         line.erase(std::min(line.find('#'), line.size()));
         std::istringstream words(line);
         std::string key, value;
         words >> key;
-        if (key == "-") words >> key;
-        else if (!line.empty() && line[0] != ' ' && !key.empty()) listed = key == "BLOB_SCHEDULE:";
+        if (key == "-") {
+            end_item();
+            words >> key;
+        } else if (!line.empty() && line[0] != ' ' && !key.empty()) listed = key == "BLOB_SCHEDULE:";
         if (key.empty() || key.back() != ':' || !(words >> value)) continue;
         key.pop_back();
         std::erase(value, '\'');
         std::erase(value, '"');
         if (listed && key == "EPOCH") epoch = number(value);
-        else if (listed && key == "MAX_BLOBS_PER_BLOCK" && epoch) schedule[*std::exchange(epoch, {})] = number(value);
+        else if (listed && key == "MAX_BLOBS_PER_BLOCK") blobs = number(value);
         else if (key == "GLOAS_FORK_EPOCH") out.gloas_epoch = number(value);
         else if (key == "ELECTRA_FORK_EPOCH") electra = number(value);
         else if (key == "MAX_BLOBS_PER_BLOCK_ELECTRA") limit = number(value);
@@ -305,6 +313,7 @@ Network read_network(std::istream& config, Network out) {
             std::ranges::copy(bytes, it->second->begin());
         }
     }
+    end_item();
     if (electra && limit) schedule.try_emplace(*electra, *limit);
     if (!schedule.empty()) out.blobs = std::move(schedule);
     return out;
