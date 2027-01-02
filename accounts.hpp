@@ -135,12 +135,6 @@ class Accounts {
     std::function<std::optional<Account>(const Address&)> source;
     std::vector<const Undo*> undone;
 
-    // Loads nothing.
-    const Account* peek(const Address& key) const {
-        const auto it = entries.find(key);
-        return it != entries.end() ? &it->second : base ? base->peek(key) : nullptr;
-    }
-
     static void commit(Map::value_type& entry, Map& target) {
         auto& [key, value] = entry;
         const auto [it, added] = target.try_emplace(key);
@@ -176,6 +170,11 @@ class Accounts {
     }
 
 public:
+    // Loads nothing, and knows nothing of `before` or of a function.
+    const Account* peek(const Address& key) const {
+        const auto it = entries.find(key);
+        return it != entries.end() ? &it->second : base ? base->peek(key) : nullptr;
+    }
     Accounts() = default;
     Accounts(std::initializer_list<Map::value_type> values) : entries(values) {}
     // A fork of accounts that the function gives when they are first asked for.
@@ -192,6 +191,20 @@ public:
         return result;
     }
     bool is_fork() const { return base || source; }
+    // What the block wrote in a fork of other accounts with the same state, as a fork of these.
+    Accounts adopt(Accounts&& block) const {
+        auto result = fork();
+        for (auto& [key, value] : block.entries) {
+            auto& now = result[key];
+            std::move(value.storage).commit_to(now.storage);
+            now.nonce = value.nonce;
+            now.balance = value.balance;
+            now.code = std::move(value.code);
+        }
+        return result;
+    }
+    // Takes over one entry of another fork of the same accounts, if it has one.
+    void take(Accounts& other, const Address& key) { if (auto one = other.entries.extract(key)) entries.insert(std::move(one)); }
     void commit_to(Accounts& target) {
         for (auto& entry : entries) commit(entry, target.entries);
     }
@@ -222,7 +235,8 @@ public:
 
 // The confirmed accounts. While someone else reads the saved ones, such as a save, they stay as they are, and what the
 // blocks change gathers in a fork above them. Each commit ends all forks. Only the end of a reader may come from another
-// thread, all calls come from one.
+// thread, all calls come from one. An index may keep a fork of its own over the saved ones. They then change only while
+// it has every change that the newer accounts have, and nobody reads through it.
 class ConfirmedAccounts {
     struct Saved : Accounts {
         std::atomic<size_t> readers{};
@@ -230,17 +244,40 @@ class ConfirmedAccounts {
     };
     std::shared_ptr<Saved> saved;
     Accounts newer;
+    std::weak_ptr<const Accounts> index; // Its hold of the saved ones.
+
+    bool alone() const {
+        // The count of owners orders nothing between threads. That of the readers does: what they read was before.
+        return !saved->readers.load(std::memory_order_acquire) && saved.use_count() == 1 + !index.expired();
+    }
 
 public:
     explicit ConfirmedAccounts(Accounts all = {}) : saved(std::make_shared<Saved>(std::move(all))), newer(saved->fork()) {}
     Accounts fork() const { return newer.size() ? newer.fork() : saved->fork(); }
-    // A commit also moves some of the newer accounts down, not all at once.
-    void commit(Accounts& block, size_t some = 4096) {
-        // The count of owners orders nothing between threads. That of the readers does: what they read was before.
-        const bool alone = !saved->readers.load(std::memory_order_acquire) && saved.use_count() == 1;
-        if (alone && !newer.size()) return block.commit_to(*saved);
+    // A commit also moves some of the newer accounts down, not all at once. Not if an index says no.
+    void commit(Accounts& block, size_t some = 4096, bool allowed = true) {
+        const bool still = allowed && alone();
+        if (still && !newer.size()) return block.commit_to(*saved);
         block.commit_to(newer);
-        if (alone) newer.move_to(*saved, std::max(some, 2 * block.size()));
+        if (still) newer.move_to(*saved, std::max(some, 2 * block.size()));
+    }
+    void settle(size_t some = 4096) { if (alone()) newer.move_to(*saved, some); }
+    // For an index, which starts with the newer accounts and keeps `below` as long as its fork.
+    using Below = std::shared_ptr<const Accounts>;
+    Below below() {
+        const Below hold(saved.get(), [own = saved](const Accounts*) {});
+        index = hold;
+        return hold;
+    }
+    const Accounts& above() const { return newer; }
+    // Nothing waits, and the index is at this state, or one block ahead and that block changed the accounts of `last`. It
+    // needs no more than those above the saved ones. Gives back its old fork, which may take long to free.
+    Accounts shrink(Below& hold, Accounts& all, const std::vector<Address>* last = nullptr) {
+        if (last && hold.get() != saved.get()) return {}; // A fork of other accounts.
+        auto old = std::exchange(all, saved->fork());
+        if (last) for (const auto& key : *last) all.take(old, key);
+        if (hold.get() != saved.get()) hold = below();
+        return old;
     }
     size_t waiting() const { return newer.size(); }
     // To read beside the commits. Null while the saved ones aren't the newest.

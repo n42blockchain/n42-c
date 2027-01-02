@@ -200,8 +200,11 @@ struct ProfileVoter::Confirmed {
 
 // RPC reads the state after the last decision. The voter checkpoint precedes that block.
 struct ProfileVoter::Queries {
+    ConfirmedAccounts::Below below; // The voter's accounts under those of the index, which are a fork then.
     ReplayVM vm;
-    StateLock lock; // Of the index and its state. The voter never takes it.
+    Accounts spent; // What the voter has taken over, for the worker to free.
+    std::vector<Address> last; // Changed by the last block.
+    StateLock lock; // Of the index and its state. The voter only tries to take it, and never waits.
     StateLock pool_lock; // Of the pool, only held for single operations.
     Rpc rpc;
     Pool* pool;
@@ -323,9 +326,10 @@ struct ProfileVoter::Queries {
             throw std::runtime_error("Cannot index final RPC block");
         }
         own.reset();
+        spent = {};
         auto after = vm.accounts.fork();
         if (known) {
-            after = std::move(known->after);
+            after = vm.accounts.adopt(std::move(known->after));
             vm.state.apply(changes(vm.accounts.fork(), after));
             block->receipts = std::move(known->receipts);
         } else {
@@ -335,7 +339,9 @@ struct ProfileVoter::Queries {
             block->receipts = result->receipts;
             own = std::move(result);
         }
-        block->undo = undo(vm.accounts, after);
+        block->undo = undo(vm.accounts.fork(), after);
+        last.clear();
+        for (const auto& [key, old] : *block->undo) last.push_back(key);
         {
             std::lock_guard guard(pending);
             unwritten.emplace(height + 1, encode_receipts(block->receipts));
@@ -368,6 +374,12 @@ struct ProfileVoter::Queries {
         });
     }
 
+    // Whether the worker has nothing to do until the next publish(). Nobody reads the accounts then while `guard` lives.
+    bool idle(std::unique_lock<StateLock>& guard) {
+        guard = std::unique_lock(lock, std::try_to_lock);
+        return guard && height == target;
+    }
+
     // Leaves a decision to the worker and doesn't wait for it.
     void publish(Confirmed& tip) {
         {
@@ -398,7 +410,8 @@ Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> sto
         queries->rpc.decided = queries->target = cached->height;
         // The confirmed state is the one before the last decided block.
         queries->height = cached->height - 1;
-        queries->vm.accounts = cached->accounts.copy();
+        queries->below = cached->accounts.below();
+        queries->vm.accounts = cached->accounts.above();
         queries->vm.state = cached->tree;
         queries->vm.state.drop_hashes();
     }
@@ -413,27 +426,24 @@ size_t ProfileVoter::index_hashes() const { return queries ? queries->vm.state.h
 
 bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!confirmed.height) return false;
-    if (queries) {
-        try {
-            queries->publish(confirmed);
-        } catch (const std::exception& error) {
-            if (!queries->stop) throw; // Startup has not exposed the server yet.
-            node_log() << "Stopping RPC at height " << confirmed.height << " reason=" << error.what() << '\n';
-            queries->stop();
-            queries.reset();
-        }
+    Confirmed told; // What the index and the pool hear of it.
+    told.height = confirmed.height;
+    told.applied = std::exchange(confirmed.applied, {});
+    told.senders = std::exchange(confirmed.senders, {});
+    if (cached && cached.use_count() > 1) cached = std::make_shared<Confirmed>(*cached);
+    // The index is one block ahead of the confirmed state, and level with it once this decision is in.
+    std::unique_lock<StateLock> still;
+    const bool idle = !queries || queries->idle(still), level = idle && (!queries || queries->height + 1 == confirmed.height);
+    if (queries && idle && !level && cached) {
+        cached->accounts.settle();
+        confirmed.after = cached->accounts.fork().adopt(std::move(confirmed.after)); // What it was above may have moved.
+        if (!cached->accounts.waiting()) queries->spent = cached->accounts.shrink(queries->below, queries->vm.accounts, &queries->last);
     }
-    if (pending_pool) {
-        const auto guard = lock_pool();
-        pending_pool->advance(confirmed.senders);
-    }
-    confirmed.senders.clear();
     // Decision files are the durable suffix. A failed or cut save leaves the previous one usable.
     if (cached) {
-        if (cached.use_count() > 1) cached = std::make_shared<Confirmed>(*cached);
         confirmed.tree.commit_to(cached->tree);
         const auto waited = cached->accounts.waiting();
-        cached->accounts.commit(confirmed.after);
+        cached->accounts.commit(confirmed.after, 4096, idle && level);
         constexpr size_t many = 1'000'000;
         if (waited < many && cached->accounts.waiting() >= many)
             node_log() << "More than " << many << " changed accounts wait for the end of a save\n";
@@ -442,6 +452,22 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
     } else {
         cached = std::make_shared<Confirmed>(std::move(confirmed));
         cached->accounts = ConfirmedAccounts(std::exchange(cached->after, {}));
+    }
+    if (queries && level && !cached->accounts.waiting()) queries->spent = cached->accounts.shrink(queries->below, queries->vm.accounts);
+    if (still) still.unlock();
+    if (queries) {
+        try {
+            queries->publish(told);
+        } catch (const std::exception& error) {
+            if (!queries->stop) throw; // Startup has not exposed the server yet.
+            node_log() << "Stopping RPC at height " << told.height << " reason=" << error.what() << '\n';
+            queries->stop();
+            queries.reset();
+        }
+    }
+    if (pending_pool) {
+        const auto guard = lock_pool();
+        pending_pool->advance(told.senders);
     }
     auto& current = *cached;
     if (saving) saving->collect(current.tree);

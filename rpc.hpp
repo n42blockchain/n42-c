@@ -59,6 +59,10 @@ public:
         freed.wait(guard, [&] { return !held && !changes; });
         held = true;
     }
+    bool try_lock() {
+        std::lock_guard guard(mutex);
+        return !held && (held = true);
+    }
     void unlock() {
         std::lock_guard guard(mutex);
         held = false;

@@ -98,9 +98,10 @@ static bool test_forks() {
 
     // Blocks at random on a confirmed state, against plain copies: a fork of each block goes on from the one before, side
     // blocks are dropped, and the oldest one is committed while the next ones stand. A list of changes is kept apart.
-    // The confirmed state is also kept with someone reading it now and then, as a save does.
+    // The confirmed state is also kept with someone reading it now and then, as a save does, and with an index above it,
+    // which is one block ahead or some behind.
     std::mt19937 random(1);
-    unsigned half = 0; // Times that only a part had moved down.
+    unsigned half = 0, shared = 0, behind = 0; // Times that only a part had moved down, and those of the index.
     for (int round = 0; round < 40; ++round) {
         Accounts state, saved;
         State plain;
@@ -114,6 +115,33 @@ static bool test_forks() {
         std::shared_ptr<const Accounts> reader;
         Accounts changed, read;
         struct Block { Accounts after; State plain; };
+        // Each block that the index still has to take, with its changes against the state before it.
+        struct Index { ConfirmedAccounts::Below below; Accounts all; std::vector<Address> last; State plain; } index;
+        index.below = confirmed.below();
+        index.all = confirmed.above();
+        index.plain = plain;
+        std::vector<State> todo;
+        auto follow = [&] {
+            const auto& next = todo.front();
+            auto after = index.all.fork();
+            index.last.clear();
+            for (const auto& address : all) {
+                const auto was = std::as_const(index.plain).find(address), now = next.find(address);
+                if (now == next.end() || (was != index.plain.end() && was->second.nonce == now->second.nonce &&
+                                          was->second.code == now->second.code && was->second.slots == now->second.slots)) continue;
+                index.last.push_back(address);
+                auto& account = after[address];
+                if (!now->second.nonce) account = {};
+                else if (was != index.plain.end())
+                    for (const auto& [slot, value] : was->second.slots) if (!now->second.slots.contains(slot)) account.storage.erase(slot);
+                account.nonce = now->second.nonce;
+                account.code = now->second.code ? Code{1} : Code{};
+                for (const auto& [slot, value] : now->second.slots) if (account.storage.get(slot) != value) account.storage[slot] = value;
+            }
+            after.commit_to(index.all);
+            index.plain = next;
+            todo.erase(todo.begin());
+        };
         std::vector<Block> open;
         for (int step = 0; step < 60; ++step) {
             auto execute = [&] {
@@ -168,7 +196,24 @@ static bool test_forks() {
                     account.code = now.code;
                 }
                 if (changes(confirmed.fork(), one) != wanted_changes(plain, open.front().plain)) return false;
-                confirmed.commit(one, 1);
+                todo.push_back(open.front().plain);
+                while (!todo.empty() && random() % 4) follow();
+                bool level = todo.empty();
+                if (level && random() % 4 == 0) { // One block ahead, and the next commit may bring more than that block.
+                    confirmed.settle(1);
+                    one = confirmed.fork().adopt(std::move(one));
+                    if (!confirmed.waiting()) confirmed.shrink(index.below, index.all, &index.last);
+                    level = false;
+                }
+                confirmed.commit(one, 1, level);
+                behind += !level;
+                if (level && !confirmed.waiting()) {
+                    confirmed.shrink(index.below, index.all);
+                    shared += !index.all.size();
+                }
+                auto seen = *index.below, above = index.all;
+                above.commit_to(seen);
+                if (changes({}, seen) != wanted_changes({}, index.plain)) return false;
                 half += confirmed.waiting() && !reader;
                 if (const auto whole = confirmed.copy(); changes(whole, {}) != wanted_changes(open.front().plain, {})) return false;
                 const auto view = confirmed.fork();
@@ -202,7 +247,7 @@ static bool test_forks() {
             }
         }
     }
-    return half > 20;
+    return half > 20 && shared > 20 && behind > 20;
 }
 
 // A reader on another thread, as a save is: nothing may change what it reads, before its last look and its end.

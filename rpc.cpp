@@ -477,17 +477,19 @@ struct Rpc::View : CallView {
             else if (const auto it = undo->find(address); it != undo->end()) old.push_back(&it->second);
         }
         if (lost) return;
-        const auto it = world.find(address);
-        take(it == world.end() ? none : it->second, old);
+        const auto* now = world.peek(address);
+        take(now ? *now : none, old);
     }
 
-    // With all its slots.
+    // With all its slots, for a reader without the lock.
     std::optional<n42::Account> account(const Address& address) const {
         n42::Account out;
         bool gone = false;
         read(std::bit_cast<evmc::address>(address), [&](const auto& now, const auto& old) {
             gone = old.empty() ? &now == &none : old[0]->none;
-            out = now;
+            out.nonce = now.nonce, out.balance = now.balance, out.code = now.code;
+            if (now.storage.written()) now.storage.each([&](const auto& slot, const auto& value) { out.storage[slot] = value; });
+            else out.storage = now.storage;
             if (!old.empty()) out.nonce = old[0]->nonce, out.balance = old[0]->balance, out.code = old[0]->code;
             for (const auto* change : old | std::views::reverse)
                 for (const auto& [slot, value] : change->storage) {
@@ -700,8 +702,8 @@ std::vector<const Undo*> Rpc::undone(uint64_t height) const {
 std::pair<const Header&, const Accounts&> Rpc::state(std::optional<uint64_t> height, Accounts& past) const {
     const auto& head = blocks.back().header;
     if (!height || *height > head.number) failed("unknown block");
-    if (*height == head.number) return {head, accounts};
-    past = accounts.before(undone(*height));
+    if (*height == head.number && !accounts.is_fork()) return {head, accounts};
+    past = accounts.before(undone(*height)); // What is read is loaded there and not in the accounts.
     return {blocks[*height - blocks.front().header.number].header, past};
 }
 
@@ -987,8 +989,8 @@ json::value Rpc::call(std::string_view method, const json::array& params, Budget
         const auto time = amsterdam_from ? next_slot(genesis_time, head.time, interval).value_or(UINT64_MAX) / 1000 : UINT64_MAX;
         std::optional<Turn> turn(std::in_place, pool_lock);
         const auto result = pool->add(raw, [&](const Address& address) {
-            const auto it = accounts.find(address);
-            return it == accounts.end() ? SenderState{} : SenderState{it->second.nonce, it->second.balance, !it->second.code.empty()};
+            const auto* now = accounts.peek(address);
+            return now ? SenderState{now->nonce, now->balance, !now->code.empty()} : SenderState{};
         }, *fee, head.number + 1, time);
         if (result == PoolResult::added && publish) publish(raw);
         turn.reset();
