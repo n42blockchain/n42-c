@@ -1,13 +1,13 @@
 # Ethereum consensus tests
 
 This standalone target checks SSZ and state transitions in memory. It does not start a node or connect
-to a network. The type table follows [consensus-specs v1.7.4](https://github.com/ethereum/consensus-specs/tree/v1.7.4/specs).
+to a network. The type table follows [consensus-specs v1.7.5](https://github.com/ethereum/consensus-specs/tree/v1.7.5/specs).
 The runner uses Snappy 1.2.2 for compressed vectors and libyaml for fork-choice
 steps. Install the libyaml headers and library (Homebrew `libyaml` or Debian
 `libyaml-dev`). The CL target reuses the repository's pinned c-kzg source and
 reads its trusted setup from the build tree for Fulu column proofs.
 
-Extract both [release archives](https://github.com/ethereum/consensus-specs/releases/tag/v1.7.4)
+Extract both [release archives](https://github.com/ethereum/consensus-specs/releases/tag/v1.7.5)
 (`minimal.tar.gz` and `mainnet.tar.gz`) into the same directory outside the
 source tree. From the repository root, with the node build dependencies installed:
 
@@ -71,7 +71,7 @@ byte for byte in 130 Electra-to-Fulu and Fulu-to-Gloas cases. Run
 `build/cl/cl_test /path/to/tests merkle_proof` to verify the eight Fulu
 commitment branches against their block body roots.
 
-Run `build/cl/cl_test /path/to/tests networking` for all 1,114 networking cases.
+Run `build/cl/cl_test /path/to/tests networking` for all 1,128 networking cases.
 Both presets have 128 custody groups and one column per group. The runner
 checks group selection, column indices and gossip decisions for beacon blocks,
 single and aggregated attestations, proposer and attester slashings, voluntary exits,
