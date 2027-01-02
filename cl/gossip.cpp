@@ -72,7 +72,7 @@ Verdict Gossip::check(std::string_view topic, Bytes packet, uint64_t now) {
             return Verdict::ignore;
         if (name == "execution_payload") return store.envelope_gossip(load("SignedExecutionPayloadEnvelope"));
         if (name == "payload_attestation_message")
-            return store.payload_gossip(load("PayloadAttestationMessage"), now, skew, store.slots == 8 ? 0 : mainnet_gloas_epoch);
+            return store.payload_gossip(load("PayloadAttestationMessage"), now, skew, store.types.network.gloas_epoch == UINT64_MAX ? 0 : store.types.network.gloas_epoch);
         constexpr std::string_view column = "data_column_sidecar_";
         if (name.starts_with(column)) {
             auto subnet = std::stoul(std::string(name.substr(column.size())));

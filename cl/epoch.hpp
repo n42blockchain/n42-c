@@ -16,7 +16,6 @@ uint64_t equivocating_balance(const Schema&, Value&, const Value&, const Votes&)
 bool process_epoch_step(const Schema&, Value&, std::string_view);
 enum class Verdict { valid, ignore, reject };
 bool current_slot(uint64_t slot, uint64_t genesis_ms, uint64_t time_ms, uint64_t slot_ms, uint64_t disparity);
-using ForkVersion = std::array<unsigned char, 4>;
 struct SyncGossip {
     std::optional<ForkVersion> next_version;
     uint64_t next_epoch{};
@@ -43,7 +42,7 @@ using Engine = std::function<bool(const Value&)>;
 bool process_execution_payload(const Schema&, Value&, const Value&, const Engine&, std::optional<size_t> limit = {});
 bool process_sync_aggregate(const Schema&, Value&, const Value&);
 bool process_payload_attestation(const Schema&, Value&, const Value&);
-size_t blob_limit(bool minimal, uint64_t epoch);
+std::pair<uint64_t, size_t> blob_rule(const std::map<uint64_t, size_t>& schedule, uint64_t epoch);
 Verdict validate_builder_bid(const Schema&, Value&, const Value&, uint64_t count, const Value* exits);
 bool process_execution_payload_bid(const Schema&, Value&, const Value&, std::optional<size_t> limit = {});
 bool process_parent_execution_payload(const Schema&, Value&, const Value&);

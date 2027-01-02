@@ -188,7 +188,7 @@ struct Epoch {
     }
 
     bool valid_deposit(const Values& d, unsigned char kind) const {
-        auto domain = proposer_domain({0, 0, 0, static_cast<unsigned char>(minimal)}, {});
+        auto domain = proposer_domain(types.network.genesis, {});
         domain[0] = kind;
         auto object = root(types.at("DepositMessage"), {{}, {d[0], d[1], d[2]}});
         auto signing = root(types.at("SigningData"), {{}, {bytes(object), bytes(domain)}});
@@ -453,7 +453,7 @@ static Verdict validate_exit(const Schema& types, Value& state, const Value& req
     if (e.pending(index)) return Verdict::ignore;
     Hash genesis;
     std::ranges::copy(e.s[1].bytes, genesis.begin());
-    auto domain = proposer_domain({3, 0, 0, static_cast<unsigned char>(e.minimal)}, genesis);
+    auto domain = proposer_domain(types.network.capella, genesis);
     domain[0] = 4; // Voluntary exits always use the Capella fork version.
     auto object = root(types.at("VoluntaryExit"), message);
     auto signing = root(types.at("SigningData"), {{}, {bytes(object), bytes(domain)}});
@@ -714,7 +714,7 @@ bool process_execution_payload(const Schema& types, Value& state, const Value& b
     auto& p = body.children[9].children;
     auto& mixes = s[13].children;
     if (p[0].bytes != s[24].children[12].bytes || p[5].bytes != mixes[e.now % mixes.size()].bytes ||
-        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > limit.value_or(blob_limit(e.minimal, e.now)) ||
+        get(p[9]) != get(s[0]) + get(s[2]) * (e.minimal ? 6 : 12) || body.children[11].children.size() > limit.value_or(blob_rule(types.network.blobs, e.now).second) ||
         !engine(body))
         return false;
     auto& header = s[24].children;
@@ -763,7 +763,7 @@ Verdict OperationGossip::check(const Schema& types, Value& state, const Value& i
         Votes votes;
         bool valid = kind == attester ? process_attester_slashing(types, copy, input, votes) :
                      kind == proposer ? process_proposer_slashing(types, copy, input) :
-                                        process_address_change(types, copy, input, {0, 0, 0, e.minimal});
+                                        process_address_change(types, copy, input, types.network.genesis);
         if (!valid) return Verdict::reject;
     }
     seen[kind].merge(indices);
@@ -865,8 +865,10 @@ bool process_payload_attestation(const Schema& types, Value& state, const Value&
     return e.verify_indices(voters, message, att.children[2]);
 }
 
-size_t blob_limit(bool minimal, uint64_t epoch) {
-    return minimal || epoch < 412672 ? 9 : epoch < 419072 ? 15 : 21;
+// The first epoch of the limit that holds in this one, and the limit.
+std::pair<uint64_t, size_t> blob_rule(const std::map<uint64_t, size_t>& schedule, uint64_t epoch) {
+    const auto it = schedule.upper_bound(epoch);
+    return it == schedule.begin() ? *it : *std::prev(it);
 }
 
 Verdict validate_builder_bid(const Schema& types, Value& state, const Value& signed_bid, uint64_t count, const Value* exits) {
@@ -892,7 +894,7 @@ bool process_execution_payload_bid(const Schema& types, Value& state, const Valu
     auto& signature = signed_bid.children[1];
     auto& b = bid.children;
     auto index = get(b[6]), slot = get(b[7]), value = get(b[8]);
-    if (!slot || slot != get(s[2]) || b[10].children.size() > limit.value_or(blob_limit(e.minimal, e.now)) ||
+    if (!slot || slot != get(s[2]) || b[10].children.size() > limit.value_or(blob_rule(types.network.blobs, e.now).second) ||
         b[0].bytes != s[24].bytes || b[2].bytes == b[0].bytes ||
         b[1].bytes != s[5].children[(slot - 1) % s[5].children.size()].bytes ||
         b[3].bytes != s[13].children[e.now % s[13].children.size()].bytes) return false;
@@ -1159,7 +1161,7 @@ bool apply_block(const Schema& types, Value& state, const Value& signed_block, c
     }
     for (auto& v : body[7].children) if (!process_voluntary_exit(types, state, v)) return false;
     for (auto& v : body[e.gloas ? 9 : 10].children)
-        if (!process_address_change(types, state, v, {0, 0, 0, static_cast<unsigned char>(e.minimal)})) return false;
+        if (!process_address_change(types, state, v, types.network.genesis)) return false;
     if (e.gloas) {
         for (auto& v : body[11].children) if (!process_payload_attestation(types, state, v)) return false;
     } else if (!process_requests(types, state, body[12])) return false;
@@ -1245,7 +1247,8 @@ void upgrade(const Schema& types, Value& state) {
     auto& s = state.children;
     s.resize(types.at("BeaconState").fields.size());
     Epoch e{types, s};
-    Value version{{static_cast<unsigned char>(e.gloas ? 7 : 6), 0, 0, static_cast<unsigned char>(e.minimal)}, {}};
+    const auto& next = e.gloas ? types.network.gloas : types.network.fulu;
+    Value version{{next.begin(), next.end()}, {}};
     s[3].children = {s[3].children[1], version, number(e.now)};
     if (!e.gloas) {
         s[37].bytes.resize(types.at("ProposerLookahead").fixed);

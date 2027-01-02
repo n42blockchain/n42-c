@@ -4,7 +4,6 @@
 namespace n42::cl {
 // Both presets assign one column per custody group.
 constexpr size_t custody_group_count = 128;
-constexpr uint64_t mainnet_gloas_epoch = 505600;
 std::set<size_t> custody_groups(Hash little_endian_node_id, size_t count);
 
 bool matches_envelope(const Schema&, const Hash& id, const Value& block, const Value& envelope);
@@ -49,7 +48,7 @@ struct Choice {
     std::set<std::pair<uint64_t, uint64_t>> attester_epochs, aggregator_epochs;
     std::map<std::pair<Hash, Data>, std::vector<Data>> aggregates;
     Verdict attestation_gossip(const Value&, uint64_t time_ms, uint64_t disparity, std::optional<uint64_t> subnet);
-    std::map<uint64_t, size_t> blob_schedule;
+    std::map<uint64_t, size_t> blob_schedule = types.network.blobs;
     size_t max_blobs(uint64_t at) const;
     std::set<size_t> samples;
     std::map<Hash, Value> column_headers;

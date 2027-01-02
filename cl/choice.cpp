@@ -36,15 +36,14 @@ static Choice::Checkpoint point(const Value& v) {
 std::array<unsigned char, 4> Choice::fork_digest(uint64_t epoch) const {
     using boost::endian::store_little_u64;
     const auto& state = blocks.at(anchor).state.children;
-    bool minimal = slots == 8;
-    auto limit = blob_limit(minimal, epoch);
+    const auto [since, limit] = blob_rule(blob_schedule, epoch);
     unsigned char params[16];
-    store_little_u64(params, minimal ? 0 : limit == 9 ? 364032 : limit == 15 ? 412672 : 419072);
+    store_little_u64(params, since);
     store_little_u64(params + 8, limit);
     Hash mask;
     SHA256(params, sizeof params, mask.data());
     auto version = state[3].children[1].bytes;
-    if (!minimal && epoch >= mainnet_gloas_epoch) version = {7, 0, 0, 0};
+    if (epoch >= types.network.gloas_epoch) version.assign(types.network.gloas.begin(), types.network.gloas.end());
     auto digest = pair(Hash{version[0], version[1], version[2], version[3]}, hash(state[1]));
     std::array<unsigned char, 4> result;
     for (size_t i = 0; i < 4; ++i) result[i] = digest[i] ^ mask[i];
@@ -52,9 +51,9 @@ std::array<unsigned char, 4> Choice::fork_digest(uint64_t epoch) const {
 }
 
 const Schema& Choice::response_types(std::array<unsigned char, 4> digest) const {
-    if (gloas || slots == 8 || digest != fork_digest(mainnet_gloas_epoch)) return types;
-    static const auto mainnet_gloas = schema(false, true);
-    return mainnet_gloas;
+    if (gloas || types.network.gloas_epoch == UINT64_MAX || digest != fork_digest(types.network.gloas_epoch)) return types;
+    static const Schema later[]{schema(false, true), schema(true, true)};
+    return later[slots == 8];
 }
 
 Data Choice::local_status(uint64_t now) {
@@ -247,8 +246,7 @@ bool matches_envelope(const Schema& types, const Hash& id, const Value& block, c
 }
 
 size_t Choice::max_blobs(uint64_t at) const {
-    auto it = blob_schedule.upper_bound(at / slots);
-    return it == blob_schedule.begin() ? blob_limit(slots == 8, at / slots) : std::prev(it)->second;
+    return blob_rule(blob_schedule, at / slots).second;
 }
 
 Verdict Choice::column_gossip(const Value& input, uint64_t now, uint64_t skew, uint64_t subnet,

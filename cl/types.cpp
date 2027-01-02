@@ -1,9 +1,17 @@
 #include "ssz.hpp"
+#include <algorithm>
+#include <charconv>
+#include <optional>
+#include <sstream>
+#include <utility>
 
 namespace n42::cl {
 // consensus-specs v1.7.4. Each entry refers only to earlier entries in this schema.
 Schema schema(bool minimal, bool gloas) {
     Schema types;
+    const unsigned char last = minimal;
+    types.network = {{0, 0, 0, last}, {3, 0, 0, last}, {6, 0, 0, last}, {7, 0, 0, last}, minimal ? UINT64_MAX : 505600,
+                     minimal ? std::map<uint64_t, size_t>{{0, 9}} : std::map<uint64_t, size_t>{{364032, 9}, {412672, 15}, {419072, 21}}};
     auto add = [&](const char* name, Type t) {
         if (t.kind == scalar || t.kind == boolean) t.fixed = t.limit;
         if (t.kind == bits) t.fixed = (t.limit + 7) / 8;
@@ -260,5 +268,45 @@ Schema schema(bool minimal, bool gloas) {
     auto BeaconBlock = add("BeaconBlock", Type{container, 0, {Slot, ValidatorIndex, Root, Root, BeaconBlockBody}});
     add("SignedBeaconBlock", Type{container, 0, {BeaconBlock, BLSSignature}});
     return types;
+}
+
+// The flat keys of a network's config.yaml, and the one list in it that is needed.
+Network read_network(std::istream& config, Network out) {
+    auto number = [](std::string_view text) {
+        uint64_t value{};
+        const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (ec != std::errc{} || end != text.data() + text.size()) throw std::invalid_argument("network config: number");
+        return value;
+    };
+    const std::map<std::string_view, ForkVersion*> versions{{"GENESIS_FORK_VERSION", &out.genesis}, {"CAPELLA_FORK_VERSION", &out.capella},
+                                                            {"FULU_FORK_VERSION", &out.fulu}, {"GLOAS_FORK_VERSION", &out.gloas}};
+    std::map<uint64_t, size_t> schedule;
+    std::optional<uint64_t> electra, limit, epoch;
+    bool listed = false;
+    for (std::string line; std::getline(config, line);) {
+        line.erase(std::min(line.find('#'), line.size()));
+        std::istringstream words(line);
+        std::string key, value;
+        words >> key;
+        if (key == "-") words >> key;
+        else if (!line.empty() && line[0] != ' ' && !key.empty()) listed = key == "BLOB_SCHEDULE:";
+        if (key.empty() || key.back() != ':' || !(words >> value)) continue;
+        key.pop_back();
+        std::erase(value, '\'');
+        std::erase(value, '"');
+        if (listed && key == "EPOCH") epoch = number(value);
+        else if (listed && key == "MAX_BLOBS_PER_BLOCK" && epoch) schedule[*std::exchange(epoch, {})] = number(value);
+        else if (key == "GLOAS_FORK_EPOCH") out.gloas_epoch = number(value);
+        else if (key == "ELECTRA_FORK_EPOCH") electra = number(value);
+        else if (key == "MAX_BLOBS_PER_BLOCK_ELECTRA") limit = number(value);
+        else if (const auto it = versions.find(key); it != versions.end()) {
+            const auto bytes = unhex(value);
+            if (bytes.size() != it->second->size()) throw std::invalid_argument("network config: fork version");
+            std::ranges::copy(bytes, it->second->begin());
+        }
+    }
+    if (electra && limit) schedule.try_emplace(*electra, *limit);
+    if (!schedule.empty()) out.blobs = std::move(schedule);
+    return out;
 }
 }

@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <snappy.h>
+#include <sstream>
 #include <thread>
 #include <openssl/sha.h>
 
@@ -126,6 +127,22 @@ int main(int argc, char** argv) try {
     CHECK(throws([&] { Execution(server.port(), other).forkchoice({}, {}, {}, false); }));
     CHECK(engine.forkchoice({}, {}, {}, false).status == S::valid);
     std::cout << "engine ok\n";
+
+    {
+        const auto base = schema(true, false).network;
+        std::istringstream text("PRESET_BASE: 'minimal'\nGENESIS_FORK_VERSION: 0x10000000\nFULU_FORK_VERSION: 0x70000000 # seven\n"
+            "GLOAS_FORK_VERSION: '0x80000000'\nELECTRA_FORK_EPOCH: 2\nGLOAS_FORK_EPOCH: 18446744073709551615\nMAX_BLOBS_PER_BLOCK: 6\n"
+            "MAX_BLOBS_PER_BLOCK_ELECTRA: 9\nBLOB_SCHEDULE:\n  # later\n  - EPOCH: 5\n    MAX_BLOBS_PER_BLOCK: 15\n\n  - EPOCH: 7\n"
+            "    MAX_BLOBS_PER_BLOCK: 21\nOTHER: []\n");
+        const auto net = read_network(text, base);
+        CHECK(net.genesis[0] == 0x10 && net.fulu[0] == 0x70 && net.gloas[0] == 0x80 && net.capella == base.capella);
+        CHECK(net.gloas_epoch == UINT64_MAX && net.blobs == (std::map<uint64_t, size_t>{{2, 9}, {5, 15}, {7, 21}}));
+        CHECK(blob_rule(net.blobs, 6) == std::pair(uint64_t(5), size_t(15)) && blob_rule(net.blobs, 0).second == 9);
+        for (std::string bad : {"GLOAS_FORK_EPOCH: soon\n", "FULU_FORK_VERSION: 0x70\n"}) {
+            std::istringstream in(bad);
+            CHECK(throws([&] { read_network(in, base); }));
+        }
+    }
 
     // A chain of the fork choice vectors, and an execution client that answers late, wrongly or not at all.
     if (argc != 2) return 1;

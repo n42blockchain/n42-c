@@ -93,6 +93,9 @@ head after a previously optimistic branch is invalidated.
 `engine_newPayloadV4` and `engine_forkchoiceUpdatedV3` for Fulu, V5 and V4 for
 Gloas. Each call carries its own JWT and has eight seconds.
 
+`--config NETWORK.yaml` in front of the preset reads the fork versions, the Gloas epoch
+and the blob limits of a network that has its own.
+
 With `--engine PORT,JWT_FILE --follow` the follower applies what it gets, from a Fulu
 checkpoint. Blocks from ranges, by root and from gossip enter the fork choice with
 their columns, optimistically, and aggregate votes one slot after their own. The

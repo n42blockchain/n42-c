@@ -9,6 +9,12 @@
 using namespace n42::cl;
 
 int main(int argc, char** argv) try {
+    const char* config = nullptr;
+    if (argc > 2 && std::string_view(argv[1]) == "--config") {
+        config = argv[2];
+        argv += 2;
+        argc -= 2;
+    }
     bool follow = argc > 1 && std::string_view(argv[argc - 1]) == "--follow";
     if (follow) --argc;
     std::optional<Execution> engine;
@@ -30,7 +36,7 @@ int main(int argc, char** argv) try {
         argc -= 2;
     }
     if (argc < (follow ? 7 : 6) || argc > 8) throw std::invalid_argument(
-        "usage: cl_follower minimal|mainnet fulu|gloas 0xBLOCK_ROOT state.ssz block.ssz [MULTIADDR [0xNODE_ID] [[--engine PORT,JWT_FILE] --follow]]\n"
+        "usage: cl_follower [--config NETWORK.yaml] minimal|mainnet fulu|gloas 0xBLOCK_ROOT state.ssz block.ssz [MULTIADDR [0xNODE_ID] [[--engine PORT,JWT_FILE] --follow]]\n"
         "The default random node ID is for sampling only. Advertised custody is fixed at 4 groups. No columns are served.");
     std::string_view preset = argv[1], fork = argv[2];
     if (preset != "minimal" && preset != "mainnet") throw std::invalid_argument("unknown preset");
@@ -38,6 +44,11 @@ int main(int argc, char** argv) try {
     if (engine && fork != "fulu") throw std::invalid_argument("--engine needs a Fulu checkpoint");
     auto trusted = unhex(argv[3]);
     auto types = schema(preset == "minimal", fork == "gloas");
+    if (config) {
+        std::ifstream in(config);
+        if (!in) throw std::runtime_error(config);
+        types.network = read_network(in, types.network);
+    }
     auto load = [&](const char* type, const char* path) {
         std::ifstream in(path, std::ios::binary);
         if (!in) throw std::runtime_error(path);
