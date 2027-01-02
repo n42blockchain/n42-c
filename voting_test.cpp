@@ -1344,15 +1344,23 @@ int main(int argc, char** argv) {
                     CHECK(!connect_peer(lost, lost_end, gone[1]));
                     std::vector<std::reference_wrapper<PeerSocket>> links(routes.begin(), routes.end());
                     links.push_back(std::ref(lost));
-                    unsigned signatures = 0;
+                    unsigned signatures = 0, entered = 0, asked = 0;
                     Hash last{};
                     auto next = [&](uint64_t current, bool leading) -> std::optional<ProfileVoter::Tick> {
                         if (!leading || current > 2) return {};
-                        if (current == 2 && (!remote.send_all(frame(0, 1, {}, 2)) || shutdown(gone[1], SHUT_RDWR))) return {};
-                        grid += ceil<duration<int64_t, std::ratio<8>>>(system_clock::now() - grid);
+                        if (current == 2 && !entered++) {
+                            if (!remote.send_all(frame(0, 1, {}, 2)) || shutdown(gone[1], SHUT_RDWR)) return {};
+                            grid += ceil<duration<int64_t, std::ratio<8>>>(system_clock::now() - grid);
+                        } else if (current == 1) grid += ceil<duration<int64_t, std::ratio<8>>>(system_clock::now() - grid);
+                        // New connections come without end, also while the votes are collected.
+                        client.interrupted = {};
+                        if (current == 2 && ProfileVoter(live, g).can_reenter(2)) client.interrupted = [&] {
+                            std::this_thread::sleep_for(milliseconds(50));
+                            return ++asked;
+                        };
                         return ProfileVoter::Tick{std::nullopt, {}, uint32_t(2 * current + 1)};
                     };
-                    auto stopped = ProfileVoter(live, g).run_views(links, 0, next, [&](Bytes bytes) {
+                    const auto timed_sign = [&](Bytes bytes) {
                         if (system_clock::now() < grid) return Data{};
                         if (signatures == 4) {
                             Data queued(65536);
@@ -1371,7 +1379,15 @@ int main(int argc, char** argv) {
                         }
                         secret = secrets[0];
                         return sign(bytes);
-                    });
+                    };
+                    std::optional<uint64_t> stopped;
+                    // As the node does it: without the lost connection, and again in the same view.
+                    while (!(stopped = ProfileVoter(live, g).run_views(links, 0, next, timed_sign)) && signatures == 4)
+                        std::erase_if(links, [](PeerSocket& peer) { return peer.disconnected; });
+                    client.interrupted = {};
+                    std::cerr << entered << " times in the view of one slot\n";
+                    CHECK(entered > 2 && asked > 2 && ProfileVoter(live, g).can_reenter(3) && !ProfileVoter(live, g).can_reenter(4));
+                    CHECK(system_clock::now() < grid + seconds(4)); // It led in that slot, not in the one after it.
                     std::cerr << "a connection ends before the slot, views led up to " << stopped.value_or(0) << '\n';
                     close(gone[0]);
                     close(gone[1]);

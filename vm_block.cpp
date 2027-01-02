@@ -1621,13 +1621,14 @@ std::optional<uint64_t> ProfileVoter::adopt_high(uint64_t current, const Certifi
 }
 
 static bool wait_until_slot(std::chrono::sys_time<std::chrono::milliseconds> boundary,
-    std::span<const std::reference_wrapper<PeerSocket>> peers, const Hash& hash) {
+    std::span<const std::reference_wrapper<PeerSocket>> peers, const Hash& hash, bool interruptible = false) {
     using namespace std::chrono;
     if (peers.empty()) return false;
     auto& timer = peers.front().get();
     const auto deadline = timer.deadline;
     auto links = connected(peers);
     const Uninterrupted whole{timer}; // The proposal at hand would be lost with the wait.
+    if (interruptible) timer.interrupted = whole.kept;
     while (system_clock::now() < boundary) {
         auto left = ceil<steady_clock::duration>(boundary - system_clock::now());
         auto now = steady_clock::now();
@@ -1635,7 +1636,7 @@ static bool wait_until_slot(std::chrono::sys_time<std::chrono::milliseconds> bou
         // Answer transport requests and leave gossip in the existing bounded queue.
         PeerSocket::next_from(peers, hash, [](const auto&) { return false; });
         timer.deadline = deadline;
-        if (steady_clock::now() >= deadline || (!timer.expired && !only_lost_one(peers, links))) return false;
+        if (steady_clock::now() >= deadline || (!timer.expired && (interruptible || !only_lost_one(peers, links)))) return false;
         timer.expired = false;
     }
     return true;
@@ -1840,7 +1841,15 @@ static std::optional<uint64_t> wait_for_slot(uint64_t genesis, uint64_t parent, 
     using namespace std::chrono;
     const auto due = next_slot(genesis, parent, interval);
     if (!due) return {};
-    if (!wait_until_slot(sys_time<milliseconds>{milliseconds(*due)}, peers, hash)) return {};
+    const sys_time<milliseconds> at{milliseconds(*due)};
+    // A leader that has signed nothing takes in a change of its connections and comes back to the same slot.
+    // In the last second it stays, however often they change.
+    if (!peers.empty()) {
+        auto& interrupted = peers.front().get().interrupted;
+        if (interrupted && !wait_until_slot(at - seconds(1), peers, hash, true)) return {};
+        interrupted = {};
+    }
+    if (!wait_until_slot(at, peers, hash)) return {};
     return *due / 1000;
 }
 
@@ -2524,6 +2533,12 @@ bool ProfileVoter::catch_up(PeerSocket& peer, uint32_t& stream, uint64_t head, b
     confirmed.tree = std::move(vm.state);
     return local.publish_range(*height, std::span(blocks).subspan(prefix), *cert, proof) &&
            remember(std::move(confirmed)) && last->number == head;
+}
+
+bool ProfileVoter::can_reenter(uint64_t view) const {
+    uint64_t saved;
+    const auto tip = recover_tip(saved);
+    return tip && tip->view + 1 == view && saved < view;
 }
 
 std::optional<Certificate> ProfileVoter::recover() const {

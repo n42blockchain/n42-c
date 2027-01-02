@@ -459,7 +459,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
     uint32_t stream = 5;
     uint64_t relay_view = 0;
     size_t messages = 0;
-    bool refresh_heads = false;
+    bool refresh_heads = false, led = false;
     for (;;) {
         if (stopping) {
             node_log() << "Stopping node at a round boundary\n";
@@ -540,15 +540,18 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             }
         };
         bool joined = false;
+        bool again = std::exchange(led, false) && !refresh_heads; // No peer may keep the leader from its slot.
         auto next = [&](uint64_t view, bool leading) -> std::optional<ProfileVoter::Tick> {
             check_clock();
-            // A new connection counts at once, not only in the next view. A leader keeps the view that it proposes in.
+            // A new connection counts at once, not only in the next view. A leader takes it in before it proposes.
             auto& interrupted = peers.front().get().interrupted;
             interrupted = {};
-            if (retry && !leading) interrupted = [&] { return joined = refresh(false); };
-            if (retry && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
+            led = retry && leading && voter.can_reenter(view);
+            if (retry && (!leading || led)) interrupted = [&] { return joined = refresh(false); };
+            const bool changes = retry && !std::exchange(again, false);
+            if (changes && std::ranges::any_of(peers, [](PeerSocket& p) { return p.disconnected; })) return {};
             shown_view = view;
-            if (stopping || record_unwritable || (stop && view >= stop) || stream == UINT32_MAX || (retry && refresh())) return {};
+            if (stopping || record_unwritable || (stop && view >= stop) || stream == UINT32_MAX || (changes && refresh())) return {};
             if (relay_view != view) {
                 relay_view = view;
                 messages = 0;
@@ -569,7 +572,7 @@ static int vote(int argc, char** argv, const boost::json::object& genesis, const
             while (PeerSocket::next_from(peers, hash, {})) {}
             timer.deadline = steady_clock::time_point::max();
             if (timer.expired && std::ranges::none_of(peers, [](PeerSocket& p) { return p.disconnected; })) continue;
-        } else if (!retry || voter.catch_up(sources, stream)) {
+        } else if (!retry || again || voter.catch_up(sources, stream)) {
             refresh_heads = false;
             if (relay_lock) peers.front().get().local_transactions = relay;
             auto stopped = voter.run_views(peers, 0, next, sign, !stop, &clock);
