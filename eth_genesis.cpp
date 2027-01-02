@@ -104,9 +104,15 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     std::map<std::string, uint64_t> times;
     for (const auto& [key, value] : config)
         if (key.ends_with("Time")) times[boost::to_lower_copy(std::string(key.substr(0, key.size() - 4)))] = small(value);
-    if (const auto* named = config.if_contains("blobSchedule")) for (const auto& [key, value] : named->as_object()) {
-        const auto time = times.find(boost::to_lower_copy(std::string(key)));
-        if (time == times.end()) continue;
+    std::map<std::string, json::value> schedule;
+    if (const auto* named = config.if_contains("blobSchedule"))
+        for (const auto& [key, value] : named->as_object()) schedule[boost::to_lower_copy(std::string(key))] = value;
+    // In the order of the forks, so that of those at the same time the newest one holds.
+    for (const auto* name : {"cancun", "prague", "osaka", "bpo1", "bpo2", "amsterdam", "bpo3", "bpo4", "bpo5"}) {
+        const auto time = times.find(name);
+        const auto named = schedule.find(name);
+        if (time == times.end() || named == schedule.end()) continue;
+        const auto& value = named->second;
         const auto& entry = value.as_object();
         const auto target = small(entry.at("target")), max = small(entry.at("max")), fraction = small(entry.at("baseFeeUpdateFraction"));
         if (max > UINT16_MAX || target > max || !fraction || fraction > UINT32_MAX) refuse("blob schedule");

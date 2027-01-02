@@ -230,6 +230,21 @@ int main(int argc, char** argv) {
     if (genesis.chain != 1 || genesis.header.time != 10 || genesis.header.limit != 30'000'000 || genesis.blobs.size() != 2 ||
         genesis.blobs[0].max != 9 || genesis.blobs[1].since != 20 || address.back() != 0xaa || account.nonce != 1 ||
         account.balance != 16 || account.code.size() != 1 || account.storage.size() != 1 || account.storage.get([] { codec::Hash slot{}; slot.back() = 2; return slot; }()).back() != 3) return 1;
+    // Of forks at the same time the newest one holds, in whatever order the file names them.
+    for (const auto* newest : {"prague", "osaka", "bpo1", "bpo2", "amsterdam", "bpo3", "bpo5"}) {
+        std::string times = "\"shanghaiTime\":0,", entries;
+        for (const std::string name : {"homestead", "eip150", "eip155", "eip158", "byzantium", "constantinople", "petersburg", "istanbul", "berlin", "london", "mergeNetsplit"}) times += "\"" + name + "Block\":0,";
+        for (const std::string name : {"amsterdam", "bpo1", "bpo2", "bpo3", "bpo4", "bpo5", "cancun", "osaka", "prague"}) { // As sorted by name.
+            const std::string_view order = "cancun prague osaka bpo1 bpo2 amsterdam bpo3 bpo4 bpo5";
+            if (order.find(name) > order.find(newest)) continue;
+            times += "\"" + name + "Time\":0,";
+            entries += "\"" + name + "\":{\"target\":1,\"max\":" + (name == newest ? "7" : "2") + ",\"baseFeeUpdateFraction\":1},";
+        }
+        entries.pop_back();
+        const auto many = read_eth_genesis(parse_genesis_json("{\"config\":{\"chainId\":1," + times + "\"blobSchedule\":{" + entries +
+            "}},\"gasLimit\":\"0x01c9c380\",\"difficulty\":\"0x00\",\"timestamp\":\"0x0a\",\"alloc\":{}}").value());
+        if (many.blobs.back().max != 7) return std::cerr << "blob schedule up to " << newest << '\n', 1;
+    }
     // go-ethereum writes null for what a genesis lacks.
     if (read_eth_genesis(parse_genesis_json(with("\"gasLimit\"", "\"baseFeePerGas\":null,\"mixHash\":null,\"gasLimit\"")).value()).header.hash != genesis.header.hash) return 1;
     // It also takes numbers as decimal text and no extra data as an empty text.
