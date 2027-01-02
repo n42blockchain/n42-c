@@ -41,7 +41,6 @@ int main(int argc, char** argv) try {
     std::string_view preset = argv[1], fork = argv[2];
     if (preset != "minimal" && preset != "mainnet") throw std::invalid_argument("unknown preset");
     if (fork != "fulu" && fork != "gloas") throw std::invalid_argument("unknown fork");
-    if (engine && fork != "fulu") throw std::invalid_argument("--engine needs a Fulu checkpoint");
     auto trusted = unhex(argv[3]);
     auto types = schema(preset == "minimal", fork == "gloas");
     if (config) {

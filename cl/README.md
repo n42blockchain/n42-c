@@ -96,9 +96,10 @@ Gloas. Each call carries its own JWT and has eight seconds.
 `--config NETWORK.yaml` in front of the preset reads the fork versions, the Gloas epoch
 and the blob limits of a network that has its own.
 
-With `--engine PORT,JWT_FILE --follow` the follower applies what it gets, from a Fulu
-checkpoint. Blocks from ranges, by root and from gossip enter the fork choice with
-their columns, optimistically, and aggregate votes one slot after their own. The
+With `--engine PORT,JWT_FILE --follow` the follower applies what it gets. Blocks from
+ranges, by root and from gossip enter the fork choice with their columns,
+optimistically, and aggregate votes one slot after their own. From Gloas on the payload
+and its columns come by themselves, and a block that builds on a payload waits for it. The
 payloads and then the head go to the execution client on a thread of their own, one
 call at a time. A call without a usable answer is repeated after two seconds and
 never counts as invalid. Each change prints one line with the head, the justified
