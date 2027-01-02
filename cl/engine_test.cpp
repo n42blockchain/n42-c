@@ -180,6 +180,24 @@ int main(int argc, char** argv) try {
             R"({"status":"INVALID","latestValidHash":")" + anchor_hash + "\"}";
         return answer(payload ? state : R"({"payloadStatus":)" + state + "}");
     }, 0, "127.0.0.1", limits);
+    {
+        types.network.gloas_epoch = 1000; // So that a far epoch has another digest.
+        // Started before the genesis of its chain: the clock stands at slot 0, and nothing is counted from below zero.
+        Choice store(types, load("BeaconState", "anchor_state.ssz_snappy"), load("BeaconBlock", "anchor_block.ssz_snappy"), UINT64_MAX);
+        store.genesis += 1000;
+        store.time += 1000;
+        const auto early = store.genesis - 100;
+        mode = 2;
+        Live live(store, Execution(slow.port(), *limits.secret, std::chrono::milliseconds(300)));
+        live.add(chain.begin()->second);
+        live.step(early);
+        CHECK(!store.slot() && live.head == store.anchor && !store.finalized.epoch);
+        CHECK(store.local_status(early) == store.local_status(store.genesis));
+        CHECK(store.block_gossip(chain.begin()->second, early * 1000, 500) == Verdict::ignore);
+        live.step(store.genesis + chain.begin()->first * store.duration);
+        CHECK(store.slot() == chain.begin()->first && live.head == first);
+        types.network.gloas_epoch = UINT64_MAX;
+    }
     for (int last : {2, 3, 4}) {
         mode = payloads = choices = 0;
         const auto anchor = load("BeaconBlock", "anchor_block.ssz_snappy");
