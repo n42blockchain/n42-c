@@ -115,7 +115,7 @@ static void publications(n42::cl::Gossip& gossip, Data& data) {
 static volatile std::sig_atomic_t stopping;
 static void stop(int) { stopping = 1; }
 
-void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
+void n42::cl::dial(std::string_view addr, Choice& store, bool follow, const Execution* engine) {
     using namespace boost::asio;
     auto take = [&](std::string_view prefix) {
         if (!addr.starts_with(prefix)) throw std::invalid_argument("expected /ip4/IP/tcp/PORT/p2p/ID");
@@ -348,6 +348,38 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
         start = at + 1;
         std::cout << "blocks checked by range count=" << received << " last=" << at << '\n';
     };
+    auto fetch_columns = [&](uint64_t at, const Hash& id) {
+        Data range(16);
+        store_little_u64(range.data(), at);
+        store_little_u64(range.data() + 8, 1);
+        auto missing = store.samples;
+        std::vector<Value> columns;
+        for (bool by_root : {false, true}) {
+            if (missing.empty()) break;
+            // SSZ offsets for a single variable-length identifier or a one-slot range.
+            Data query = by_root ? Data(40) : range;
+            if (by_root) {
+                query[0] = 4;
+                std::ranges::copy(id, query.begin() + 4);
+                query[36] = 36;
+            } else query.insert(query.end(), {20, 0, 0, 0});
+            for (auto index : missing) {
+                query.push_back(index);
+                query.resize(query.size() + 7);
+            }
+            auto rpc = open(by_root ? "/eth2/beacon_chain/req/data_column_sidecars_by_root/1/ssz_snappy" :
+                                  "/eth2/beacon_chain/req/data_column_sidecars_by_range/1/ssz_snappy", query);
+            while (!rpc.finished()) {
+                auto bytes = chunk(rpc);
+                if (bytes.empty()) break;
+                auto column = decode(store.response_types(context).at("DataColumnSidecar"), bytes);
+                if (context != store.fork_digest(at / store.slots) || !missing.erase(get(column.children[0])))
+                    throw std::runtime_error("unexpected column");
+                columns.push_back(std::move(column));
+            }
+        }
+        return columns;
+    };
     auto fetch_data = [&](uint64_t at, const Hash& id) {
         if (stopping) return false;
         auto fetch = [&](std::string_view protocol, Bytes body) {
@@ -386,32 +418,7 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
             if (!envelopes) std::cout << "payload pending slot=" << at << '\n';
         }
         if ((bid ? bid->children[10] : body[11]).children.empty()) return !bid || envelopes != 0;
-        auto missing = store.samples;
-        std::vector<Value> columns;
-        for (bool by_root : {false, true}) {
-            if (missing.empty()) break;
-            // SSZ offsets for a single variable-length identifier or a one-slot range.
-            Data query = by_root ? Data(40) : range;
-            if (by_root) {
-                query[0] = 4;
-                std::ranges::copy(id, query.begin() + 4);
-                query[36] = 36;
-            } else query.insert(query.end(), {20, 0, 0, 0});
-            for (auto index : missing) {
-                query.push_back(index);
-                query.resize(query.size() + 7);
-            }
-            auto rpc = open(by_root ? "/eth2/beacon_chain/req/data_column_sidecars_by_root/1/ssz_snappy" :
-                                  "/eth2/beacon_chain/req/data_column_sidecars_by_range/1/ssz_snappy", query);
-            while (!rpc.finished()) {
-                auto bytes = chunk(rpc);
-                if (bytes.empty()) break;
-                auto column = decode(types.at("DataColumnSidecar"), bytes);
-                if (context != store.fork_digest(at / store.slots) || !missing.erase(get(column.children[0])))
-                    throw std::runtime_error("unexpected column");
-                columns.push_back(std::move(column));
-            }
-        }
+        auto columns = fetch_columns(at, id);
         auto verdict = verify_columns(types, id, columns, bid, store.samples);
         if (verdict == Verdict::reject) throw std::runtime_error("invalid column response");
         std::cout << "slot=" << at << " samples=" << columns.size()
@@ -421,6 +428,63 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow) {
     if (follow) {
         std::signal(SIGINT, stop);
         std::signal(SIGTERM, stop);
+    }
+    if (engine) {
+        using namespace std::chrono;
+        Live live(store, *engine, [&](const Hash& id, const Value& block) {
+            return fetch_columns(get(block.children[0].children[0]), id);
+        });
+        gossip.accepted = [&](std::string_view name, Value value) {
+            if (name == "beacon_block") live.add(std::move(value));
+            else if (name == "attester_slashing") store.slashing(value);
+            else live.vote(std::move(value.children[0].children[1]));
+        };
+        auto fetch = [&](std::string_view protocol, Bytes query) {
+            auto blocks = open(protocol, query);
+            size_t received = 0;
+            while (!blocks.finished()) {
+                auto bytes = chunk(blocks);
+                if (bytes.empty()) break;
+                if (++received > 64) throw std::runtime_error("extra block");
+                auto block = decode(store.types.at("SignedBeaconBlock"), bytes);
+                if (context != store.fork_digest(get(block.children[0].children[0]) / store.slots))
+                    throw std::runtime_error("wrong fork context");
+                live.add(std::move(block));
+            }
+            return received;
+        };
+        constexpr std::string_view by_root = "/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy";
+        auto now = [] { return uint64_t(std::time(nullptr)); };
+        live.step(now());
+        uint64_t last = at; // The last slot that was asked for by range.
+        auto poll = steady_clock::now() + seconds(store.duration);
+        while (!stopping) {
+            Hash id;
+            std::ranges::copy(Bytes(remote).subspan(44, 32), id.begin());
+            const auto head = load_little_u64(remote.data() + 76);
+            if (const auto missing = live.missing()) {
+                if (!fetch(by_root, *missing)) throw std::runtime_error("missing block by root");
+            } else if (!live.knows(id) && head > last + store.slots) {
+                Data range(24);
+                store_little_u64(range.data(), last + 1);
+                store_little_u64(range.data() + 8, std::min<uint64_t>(64, head - last));
+                range[16] = 1;
+                fetch("/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy", range);
+                last += std::min<uint64_t>(64, head - last);
+                live.step(now());
+                continue;
+            } else if (!live.knows(id)) fetch(by_root, id);
+            live.step(now());
+            last = std::max(last, store.blocks.at(live.head).slot);
+            wait_peer(peer, next, inbound, steady_clock::now() + milliseconds(500));
+            if (!stopping && steady_clock::now() >= poll) {
+                remote = exchange_status();
+                poll = steady_clock::now() + seconds(store.duration);
+            }
+        }
+        gossip.accepted = {};
+        open(goodbye, Data{1,0,0,0,0,0,0,0});
+        return;
     }
     while (!stopping) {
         auto head = load_little_u64(remote.data() + 76);

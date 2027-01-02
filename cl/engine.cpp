@@ -66,7 +66,7 @@ json::object Execution::call(std::string_view method, json::array params) const 
     response.body_limit(1 << 20);
     auto done = asio::co_spawn(io, [&]() -> asio::awaitable<void> {
         beast::tcp_stream stream(io);
-        stream.expires_after(seconds(8)); // The time that the API gives newPayload.
+        stream.expires_after(limit);
         co_await stream.async_connect(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port), asio::use_awaitable);
         co_await http::async_write(stream, request, asio::use_awaitable);
         co_await http::async_read(stream, buffer, response, asio::use_awaitable);

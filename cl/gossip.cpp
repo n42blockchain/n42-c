@@ -52,12 +52,22 @@ Verdict Gossip::check(std::string_view topic, Bytes packet, uint64_t now) {
     if (!valid) return Verdict::reject;
     auto load = [&](const char* type) { return decode(store.types.at(type), raw); };
     constexpr uint64_t skew = 500;
+    std::string_view name;
+    auto pass = [&](Verdict verdict, Value& value) {
+        if (verdict == Verdict::valid && accepted) accepted(name, std::move(value));
+        return verdict;
+    };
     try {
         topic.remove_suffix(std::string_view("/ssz_snappy").size());
-        auto name = topic.substr(topic.rfind('/') + 1);
-        if (name == "beacon_block") return store.block_gossip(load("SignedBeaconBlock"), now, skew);
-        if (name == "beacon_aggregate_and_proof")
-            return store.attestation_gossip(load("SignedAggregateAndProof"), now, skew, {});
+        name = topic.substr(topic.rfind('/') + 1);
+        if (name == "beacon_block") {
+            auto block = load("SignedBeaconBlock");
+            return pass(store.block_gossip(block, now, skew), block);
+        }
+        if (name == "beacon_aggregate_and_proof") {
+            auto vote = load("SignedAggregateAndProof");
+            return pass(store.attestation_gossip(vote, now, skew, {}), vote);
+        }
         if (!store.gloas && (name == "execution_payload" || name == "payload_attestation_message"))
             return Verdict::ignore;
         if (name == "execution_payload") return store.envelope_gossip(load("SignedExecutionPayloadEnvelope"));
@@ -72,8 +82,10 @@ Verdict Gossip::check(std::string_view topic, Bytes packet, uint64_t now) {
         if (op == std::end(operation_topics)) return Verdict::ignore;
         auto kind = OperationGossip::Kind(op - operation_topics);
         const char* types[]{"ProposerSlashing", "AttesterSlashing", "SignedVoluntaryExit", "SignedBLSToExecutionChange"};
-        return operations.check(store.types, store.blocks.at(store.head().id).state, load(types[kind]),
-                                kind, now, store.duration * 1000, skew, store.disable_slashings);
+        auto operation = load(types[kind]);
+        auto verdict = operations.check(store.types, store.blocks.at(store.head().id).state, operation,
+                                        kind, now, store.duration * 1000, skew, store.disable_slashings);
+        return kind == OperationGossip::attester ? pass(verdict, operation) : verdict;
     } catch (const std::invalid_argument&) {
         return Verdict::reject;
     }

@@ -220,12 +220,6 @@ class PeerStream {
     friend class PeerSocket;
     std::chrono::steady_clock::time_point last; // A frame that has begun ends by the later one of both.
     bool bounded{}; // By the caller, which may also wait longer than usual for the next frame.
-    void limit(std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point grace) {
-        if (until == std::chrono::steady_clock::time_point::max()) return;
-        deadline = until;
-        last = grace;
-        bounded = true;
-    }
     bool receive(std::span<unsigned char> bytes);
     bool next_frame(bool await_credit = false);
     bool ask(std::string_view protocol, codec::Bytes request);
@@ -235,6 +229,12 @@ public:
     PeerStream(PeerSocket& connection, uint32_t stream = 0)
         : socket(connection), id(stream), deadline(connection.answers_until),
           last(std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(30))) {}
+    void limit(std::chrono::steady_clock::time_point until, std::chrono::steady_clock::time_point grace) {
+        if (until == std::chrono::steady_clock::time_point::max()) return;
+        deadline = until;
+        last = grace;
+        bounded = true;
+    }
     // The peer answered with a code or reset the stream, or the deadline passed. The connection can go on.
     bool was_refused() const { return refused; }
     bool was_silent() const { return silent; } // Only the deadline.

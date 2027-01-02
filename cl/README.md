@@ -91,8 +91,19 @@ head after a previously optimistic branch is invalidated.
 
 `engine.cpp` sends payloads and the head to an execution client on 127.0.0.1 with
 `engine_newPayloadV4` and `engine_forkchoiceUpdatedV3` for Fulu, V5 and V4 for
-Gloas. Each call carries its own JWT and has eight seconds. The follower does not
-use it yet. `cl_engine_test` checks the calls and the answers over HTTP.
+Gloas. Each call carries its own JWT and has eight seconds.
+
+With `--engine PORT,JWT_FILE --follow` the follower applies what it gets, from a Fulu
+checkpoint. Blocks from ranges, by root and from gossip enter the fork choice with
+their columns, optimistically, and aggregate votes one slot after their own. The
+payloads and then the head go to the execution client on a thread of their own, one
+call at a time. A call without a usable answer is repeated after two seconds and
+never counts as invalid. Each change prints one line with the head, the justified
+epoch, the finalized checkpoint, the payload hash and `valid` or `optimistic`.
+States of old blocks stay in memory.
+
+`cl_engine_test /path/to/tests` checks the calls and the answers over HTTP and an
+execution client that is silent, fails, accepts or refuses.
 
 ## Follower checkpoint
 
@@ -140,12 +151,11 @@ envelopes across the Gloas boundary. It does not upgrade the checkpoint
 state or enable stateful Gloas payload validation.
 It logs when all 128 pending slots are occupied.
 After 64 rounds it drops unresolved targets without marking them invalid.
-An inbound frame must finish by the idle read deadline. A large gossip
-frame (up to 256 KiB) arriving just before that deadline can disconnect
-the probe even when the peer is healthy.
+An inbound frame that began before the end of an idle read has five more
+seconds to finish.
 
 SIGINT or SIGTERM stops polling. A disconnect or conflicting head ends the
-run. The downloaded slot is local to this run. The follower does not execute
-blocks or advance fork choice. Use an isolated test network. The minimal
+run. The downloaded slot is local to this run. Without `--engine` the follower
+does not advance fork choice. Use an isolated test network. The minimal
 preset assumes Electra at genesis and the checkpoint fork is current.
 Mainnet uses the v1.7.4 fork and blob schedule.

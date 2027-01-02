@@ -1,6 +1,6 @@
 #pragma once
 #include "../peer.hpp"
-#include "choice.hpp"
+#include "live.hpp"
 #include <algorithm>
 #include <map>
 #include <string_view>
@@ -29,11 +29,9 @@ inline void retry_targets(std::map<uint64_t, Target>& targets, uint64_t round, a
 }
 
 inline void wait_peer(PeerSocket& peer, uint32_t& next, const auto& inbound, std::chrono::steady_clock::time_point until) {
-    auto previous = peer.answers_until;
-    peer.answers_until = until;
     PeerStream idle(peer, next);
     next += 2;
-    peer.answers_until = previous;
+    idle.limit(until, until + std::chrono::seconds(5)); // A frame that has begun may end after it.
     idle.on_inbound = inbound;
     unsigned char byte;
     if (idle.read({&byte, 1}) || peer.disconnected || (idle.was_refused() && !idle.was_silent()))
@@ -49,5 +47,6 @@ inline void refresh_topics(Gossip& gossip, codec::Bytes status, auto send) {
     send(gossip.topics, true);
 }
 
-void dial(std::string_view addr, Choice& store, bool follow);
+// With an execution client the blocks are applied too, from a Fulu checkpoint.
+void dial(std::string_view addr, Choice& store, bool follow, const Execution* engine = nullptr);
 }

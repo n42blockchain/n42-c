@@ -1,12 +1,24 @@
-#include "engine.hpp"
+#include "live.hpp"
 #include "../http.hpp"
 #include <boost/json.hpp>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <snappy.h>
+#include <thread>
 #include <openssl/sha.h>
 
 using namespace n42::cl;
 namespace json = boost::json;
 #define CHECK(x) do { if (!(x)) { std::cerr << __LINE__ << ": " #x "\n"; return 1; } } while (0)
+
+static Data unpack(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    const std::string packed(std::istreambuf_iterator<char>(in), {});
+    std::string raw;
+    if (!snappy::Uncompress(packed.data(), packed.size(), &raw)) throw std::runtime_error(path);
+    return {raw.begin(), raw.end()};
+}
 
 // The smallest value of a type.
 static Value zero(const Type& t) {
@@ -18,7 +30,7 @@ static Value zero(const Type& t) {
     return t.fixed ? decode(t, Data(t.fixed)) : Value{};
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     n42::HttpLimits limits;
     limits.secret.emplace().fill(7);
     json::value asked;
@@ -30,6 +42,24 @@ int main() try {
     const auto throws = [](auto&& f) { try { f(); return false; } catch (const std::exception&) { return true; } };
     const std::string zeros = "0x" + std::string(64, '0');
     const std::string ones = "0x" + std::string(64, '1');
+
+    // The place of a list is its EIP-7685 type. Every size is another one, so a new field in the middle shows.
+    for (bool gloas : {false, true}) {
+        const auto types = schema(true, gloas);
+        const auto& lists = types.at("ExecutionRequests").fields;
+        constexpr size_t sizes[]{192, 76, 116, 184, 68}; // Deposit, withdrawal, consolidation, builder deposit and exit.
+        CHECK(lists.size() == (gloas ? 5 : 3));
+        auto requests = zero(types.at("ExecutionRequests"));
+        for (size_t i = 0; i < lists.size(); ++i) requests.children[i].children.push_back(zero(*lists[i]->fields[0]));
+        reply = answer(R"({"status":"VALID"})");
+        engine.new_payload(types, zero(types.at("ExecutionPayload")), {}, {}, requests);
+        const auto& sent = asked.at("params").at(3).as_array();
+        CHECK(sent.size() == lists.size());
+        for (size_t i = 0; i < sent.size(); ++i) {
+            const auto bytes = unhex(sent[i].as_string());
+            CHECK(bytes.size() == 1 + sizes[i] && bytes[0] == i);
+        }
+    }
 
     for (bool gloas : {false, true}) {
         const auto types = schema(true, gloas);
@@ -96,6 +126,85 @@ int main() try {
     CHECK(throws([&] { Execution(server.port(), other).forkchoice({}, {}, {}, false); }));
     CHECK(engine.forkchoice({}, {}, {}, false).status == S::valid);
     std::cout << "engine ok\n";
+
+    // A chain of the fork choice vectors, and an execution client that answers late, wrongly or not at all.
+    if (argc != 2) return 1;
+    const std::filesystem::path dir = argv[1] + std::string("/minimal/fulu/fork_choice/get_head/pyspec_tests/chain_no_attestations");
+    const auto types = schema(true, false);
+    const auto load = [&](const char* type, const char* name) { return decode(types.at(type), unpack(dir / name)); };
+    std::map<uint64_t, Value> chain;
+    for (const auto& entry : std::filesystem::directory_iterator(dir))
+        if (entry.path().filename().string().starts_with("block_")) {
+            auto block = load("SignedBeaconBlock", entry.path().filename().c_str());
+            const auto at = get(block.children[0].children[0]);
+            chain[at] = std::move(block);
+        }
+    CHECK(chain.size() == 2);
+    const auto id = [&](const Value& block) { return root(types.at("BeaconBlock"), block.children[0]); };
+    const auto first = id(chain.begin()->second), second = id(chain.rbegin()->second);
+
+    std::atomic<int> payloads, choices, mode; // 0 waits, 1 fails, 2 accepts, 3 refuses.
+    std::atomic<bool> leave;
+    const std::string anchor_hash = [&] {
+        const auto state = load("BeaconState", "anchor_state.ssz_snappy");
+        std::string out = "0x";
+        for (auto b : state.children[24].children[12].bytes) { char t[3]; snprintf(t, 3, "%02x", b); out += t; }
+        return out;
+    }();
+    n42::HttpServer slow([&](std::string_view text) {
+        const auto call = json::parse(text);
+        const bool payload = call.at("method").as_string().starts_with("engine_newPayload");
+        ++(payload ? payloads : choices);
+        if (mode == 0) while (!leave && mode == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (mode < 2) return std::string(R"({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"INVALID"}})");
+        const std::string state = mode == 2 ? R"({"status":"VALID","latestValidHash":null})" :
+            R"({"status":"INVALID","latestValidHash":")" + anchor_hash + "\"}";
+        return answer(payload ? state : R"({"payloadStatus":)" + state + "}");
+    }, 0, "127.0.0.1", limits);
+    for (int last : {2, 3}) {
+        mode = payloads = choices = 0;
+        const auto anchor = load("BeaconBlock", "anchor_block.ssz_snappy");
+        Choice store(types, load("BeaconState", "anchor_state.ssz_snappy"), anchor, UINT64_MAX);
+        const auto start = store.anchor;
+        bool served = true;
+        Live live(store, Execution(slow.port(), *limits.secret, std::chrono::milliseconds(300)),
+                  [&](const Hash&, const Value&) { served = false; return std::vector<Value>{}; });
+        const auto now = store.genesis + 3 * store.duration;
+        const auto run = [&](auto until) {
+            const auto end = Live::Clock::now() + std::chrono::seconds(10);
+            while (!until()) {
+                const auto before = Live::Clock::now();
+                live.step(now);
+                // No call may hold up the thread that serves the peers.
+                if (Live::Clock::now() - before > std::chrono::milliseconds(200) || before > end) return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return true;
+        };
+        // The child comes first, and the block between is asked for.
+        live.add(chain.rbegin()->second);
+        live.step(now);
+        CHECK(live.head == start && live.missing() == first);
+        live.add(chain.begin()->second);
+        CHECK(run([&] { return payloads >= 1; }));
+        CHECK(live.head == second && !live.missing() && store.payload_validity.empty());
+        // Neither silence nor an error says "invalid". The same payload is asked again.
+        CHECK(run([&] { return payloads >= 2; }));
+        mode = 1;
+        CHECK(run([&] { return payloads >= 3; }));
+        CHECK(live.head == second && store.payload_validity.empty() && choices <= 1); // One about the anchor, before the blocks came.
+        mode = last;
+        if (last == 2) {
+            CHECK(run([&] { return choices >= 2 && store.payload_validity.size() == 2; }));
+            CHECK(live.head == second && store.payload_validity.at(first) && store.payload_validity.at(second));
+        } else {
+            CHECK(run([&] { return store.payload_validity.size() == 2; }));
+            CHECK(live.head == start && !store.payload_validity.at(first) && !store.payload_validity.at(second));
+        }
+        CHECK(served);
+    }
+    leave = true;
+    std::cout << "live ok\n";
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

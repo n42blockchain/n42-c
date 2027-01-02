@@ -84,7 +84,9 @@ struct Choice {
     // use verify_columns: keep and retry on ignore, drop the peer on reject.
     bool block(const Value&, const Engine&, std::span<const Value> columns = {});
     enum class PayloadStatus { syncing, valid, invalid };
-    bool sync_block(const Value&, PayloadStatus, std::optional<Hash> latest_valid);
+    bool sync_block(const Value&, PayloadStatus, std::optional<Hash> latest_valid, std::span<const Value> columns = {});
+    // What the execution client says of the payload of a block that is here.
+    void judge(const Hash& id, PayloadStatus, std::optional<Hash> latest_valid);
     bool envelope(const Value&, const Engine&, std::span<const Value> columns = {});
     bool attestation(const Value&);
     bool slashing(const Value&);
@@ -92,6 +94,8 @@ struct Choice {
     Node head(std::map<Node, uint64_t>* leaves = nullptr);
 
 private:
+    void mark_valid(Hash);
+    void invalidate(const Hash& id, const Hash& parent, std::optional<Hash> latest_valid);
     bool valid_vote(const Value&) const;
     Value& checkpoint(Checkpoint);
     Node ancestor(Node, uint64_t) const;
@@ -106,6 +110,7 @@ struct Gossip {
     OperationGossip operations;
     std::vector<std::string> topics;
     std::set<MessageId> seen;
+    std::function<void(std::string_view name, Value)> accepted; // Gets the valid blocks, votes and attester slashings.
     Gossip(Choice&, std::array<unsigned char, 4> digest);
     Verdict check(std::string_view topic, Bytes packet, uint64_t time_ms);
 };
