@@ -29,6 +29,16 @@ static Fee number(const json::value& value) {
     if (value.is_uint64()) return value.get_uint64();
     if (value.is_int64() && value.get_int64() >= 0) return value.get_int64();
     Fee out = 0;
+    // go-ethereum takes decimal text too.
+    if (value.is_string() && !value.get_string().empty() && !value.get_string().starts_with("0x")) {
+        for (char digit : value.get_string()) {
+            const unsigned add = static_cast<unsigned char>(digit) - '0';
+            if (add > 9) refuse("expected a number");
+            if (out > (std::numeric_limits<Fee>::max() - add) / 10) refuse("number too large");
+            out = out * 10 + add;
+        }
+        return out;
+    }
     for (auto byte : padded<32>(value)) out = (out << 8) | byte;
     return out;
 }
@@ -140,7 +150,7 @@ EthGenesis read_eth_genesis(const json::object& genesis) try {
     field(small(genesis.at("gasLimit")));
     field(amount("gasUsed"));
     field(h.time);
-    field(of("extraData") ? unhex(of("extraData")->as_string()) : Data{});
+    field(of("extraData") && *of("extraData") != "" ? unhex(of("extraData")->as_string()) : Data{});
     field(word("mixHash"));
     field(of("nonce") ? padded<8>(*of("nonce")) : std::array<unsigned char, 8>{});
     if (layout >= EthFork::London) field(amount("baseFeePerGas", 1'000'000'000));

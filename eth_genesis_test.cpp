@@ -232,6 +232,8 @@ int main(int argc, char** argv) {
         account.balance != 16 || account.code.size() != 1 || account.storage.size() != 1 || account.storage.get([] { codec::Hash slot{}; slot.back() = 2; return slot; }()).back() != 3) return 1;
     // go-ethereum writes null for what a genesis lacks.
     if (read_eth_genesis(parse_genesis_json(with("\"gasLimit\"", "\"baseFeePerGas\":null,\"mixHash\":null,\"gasLimit\"")).value()).header.hash != genesis.header.hash) return 1;
+    // It also takes numbers as decimal text and no extra data as an empty text.
+    if (read_eth_genesis(parse_genesis_json(with("\"0x0a\"", "\"10\",\"extraData\":\"\"")).value()).header.hash != genesis.header.hash) return 1;
     // Unlike other blocks, that of a network with a history of signers has more extra data than 32 bytes.
     if (read_eth_genesis(parse_genesis_json(with("\"gasLimit\"", "\"extraData\":\"0x" + std::string(234, '1') + "\",\"gasLimit\"")).value()).header.extra.size() != 117) return 1;
     // The first block may be one of proof of work on a network that has proof of stake after it.
@@ -259,6 +261,10 @@ int main(int argc, char** argv) {
     auto gap = later;
     gap.erase(gap.find("\"osakaTime\":0,"), 14);
     if (accepts(gap)) return 1;
+    const std::string largest = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    if (!accepts(with("\"0x0010\"", '"' + largest + '"'))) return 1;
+    for (const std::string& bad : {largest.substr(0, 77) + "6", std::string(), std::string("-1"), std::string("1a")})
+        if (accepts(with("\"0x0010\"", '"' + bad + '"'))) return 1;
     // Neither program takes the genesis of the other's chain.
     for (std::string name : {"n42Profile", "hotstuff", "consensus"})
         if (accepts(with("\"chainId\"", "\"" + name + "\":1,\"chainId\""))) return 1;
