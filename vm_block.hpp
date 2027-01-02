@@ -139,7 +139,7 @@ public:
     bool behind() const { return behind_; }
     // Whether run_views started anew would lead this view, in which nothing is signed yet.
     bool can_reenter(uint64_t view) const;
-    size_t index_hashes() const; // Kept by the tree of the RPC index, which makes no snapshot.
+    size_t index_accounts() const; // Kept by the RPC index above those of the voter.
     uint64_t executions() const { return executions_; } // Blocks run by replays, those answered from memory not counted.
     // Pass zero to resume from disk. Stop at the current view when next(view, leading) returns no work.
     std::optional<uint64_t> run_views(std::span<const std::reference_wrapper<PeerSocket>> peers,

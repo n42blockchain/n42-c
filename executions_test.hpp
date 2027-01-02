@@ -217,17 +217,18 @@
         CHECK(grown && until([&] { return restored.ready.load(); }) && restored.newest == height + 20);
     }
     {
-        // After a restart from a saved state the tree of the index keeps nothing for a snapshot, which it never makes.
+        // The index shares the voter's accounts. Once it is level it keeps what its last block changed, after a start and later.
         ProfileVoter restart(seats[0], chain);
         auto& restored = restart.enable_rpc({}, [] {});
-        CHECK(until([&] { return restored.ready.load(); }) && !restart.index_hashes());
+        CHECK(until([&] { return restored.ready.load(); }) && restart.index_accounts() < 8);
         bool grown = true;
         for (int i = 0; i < 100; ++i) {
             const auto body = restart.build_empty_block(at, high, now(), sign).value();
             high = cert(VotePhase::commit, block_header(body)->hash);
             grown = restart.enter_commit(at, high, body) == at + 1u && grown;
             ++at;
+            grown = until([&] { return restored.newest == seats[0].height().value(); }) && restart.index_accounts() < 8 && grown;
         }
-        CHECK(grown && until([&] { return restored.newest == seats[0].height().value(); }) && !restart.index_hashes());
+        CHECK(grown);
     }
 }

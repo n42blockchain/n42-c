@@ -211,6 +211,7 @@ struct ProfileVoter::Queries {
     std::function<void()> stop;
     uint64_t height{}; // Of the index, which its worker moves.
     std::optional<BlockResult> own; // Of the last block, if the worker executed it. The next header names it.
+    bool compare{}; // The worker executed a block since the accounts were last those of the voter.
     std::map<Address, SenderState> senders; // Changed for the pool since the index last reached the voter.
     const size_t window;
     // All below is under this mutex, which no query takes. The threads are last, so that they end first.
@@ -225,6 +226,7 @@ struct ProfileVoter::Queries {
 
     Queries(const boost::json::object& genesis, Pool* pool, const RpcLimits& limits)
         : vm(genesis), rpc(vm.chain_id, vm.accounts, pool, limits), pool(pool), window(limits.blocks) {
+        vm.state = {};
         rpc.amsterdam_from = vm.forks.amsterdam;
         rpc.falcon_from = falcon_from(genesis.at("config").as_object());
         rpc.lock = &lock;
@@ -319,7 +321,7 @@ struct ProfileVoter::Queries {
 
     void advance(const RoundOne& local, std::optional<Confirmed::Applied> known) {
         auto block = rpc_block(local.decision_block(height + 1));
-        if (!block || block->header.number != height + 1 || block->header.state_root != vm.state.root())
+        if (!block || block->header.number != height + 1)
             throw std::runtime_error("Cannot load final RPC block");
         if (const auto* reason = own ? mismatch(block->header, *own) : nullptr) {
             log_failure(block->header, reason);
@@ -330,14 +332,15 @@ struct ProfileVoter::Queries {
         auto after = vm.accounts.fork();
         if (known) {
             after = vm.accounts.adopt(std::move(known->after));
-            vm.state.apply(changes(vm.accounts.fork(), after));
             block->receipts = std::move(known->receipts);
         } else {
-            auto result = execute_block(after, vm.state, block->header, vm.chain_id, vm.forks,
+            StateTree none; // The voter has checked the state root.
+            auto result = execute_block(after, none, block->header, vm.chain_id, vm.forks,
                                         block->transactions, block->rewards);
             if (!result) throw std::runtime_error("Cannot execute final RPC block");
             block->receipts = result->receipts;
             own = std::move(result);
+            compare = true;
         }
         block->undo = undo(vm.accounts.fork(), after);
         last.clear();
@@ -412,8 +415,6 @@ Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> sto
         queries->height = cached->height - 1;
         queries->below = cached->accounts.below();
         queries->vm.accounts = cached->accounts.above();
-        queries->vm.state = cached->tree;
-        queries->vm.state.drop_hashes();
     }
     queries->worker = std::jthread([q = queries.get(), voter = local, zero = filled ? std::nullopt : std::optional(std::move(zero))]
                                    (std::stop_token stop) mutable {
@@ -422,7 +423,11 @@ Rpc& ProfileVoter::enable_rpc(const RpcLimits& limits, std::function<void()> sto
     return queries->rpc;
 }
 
-size_t ProfileVoter::index_hashes() const { return queries ? queries->vm.state.hashes() : 0; }
+size_t ProfileVoter::index_accounts() const {
+    if (!queries) return 0;
+    std::lock_guard guard(queries->lock);
+    return queries->vm.accounts.size();
+}
 
 bool ProfileVoter::remember(Confirmed&& confirmed) const {
     if (!confirmed.height) return false;
@@ -453,10 +458,15 @@ bool ProfileVoter::remember(Confirmed&& confirmed) const {
         cached = std::make_shared<Confirmed>(std::move(confirmed));
         cached->accounts = ConfirmedAccounts(std::exchange(cached->after, {}));
     }
-    if (queries && level && !cached->accounts.waiting()) queries->spent = cached->accounts.shrink(queries->below, queries->vm.accounts);
+    bool same = true;
+    if (queries && level && !cached->accounts.waiting()) {
+        queries->spent = cached->accounts.shrink(queries->below, queries->vm.accounts);
+        same = !std::exchange(queries->compare, false) || undo(queries->vm.accounts, queries->spent).empty();
+    }
     if (still) still.unlock();
     if (queries) {
         try {
+            if (!same) throw std::runtime_error("The index has other accounts than the voter");
             queries->publish(told);
         } catch (const std::exception& error) {
             if (!queries->stop) throw; // Startup has not exposed the server yet.
