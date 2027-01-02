@@ -227,7 +227,7 @@ int main(int argc, char** argv) {
         {"ssz_static", {7380, 9065, 300, 451}}, {"epoch_processing", {158, 176, 143, 158}},
         {"operations", {373, 460, 337, 419}}, {"rewards", {46, 46, 46, 46}},
         {"sanity", {103, 105, 91, 90}}, {"finality", {5, 5, 5, 5}},
-        {"sync", {1, 0, 1, 0}}, {"networking", {221, 337, 220, 336}}, {"transition", {31, 37, 25, 29}}, {"fork", {20, 47, 18, 45}}, {"merkle_proof", {4, 0, 4, 0}},
+        {"sync", {1, 0, 1, 0}}, {"networking", {223, 342, 222, 341}}, {"transition", {31, 37, 25, 29}}, {"fork", {20, 47, 18, 45}}, {"merkle_proof", {4, 0, 4, 0}},
         {"fork_choice", {74, 98, 43, 60}}, {"random", {16, 16, 16, 16}}, {"envelopes", {0, 15, 0, 15}}};
     if (!counts.contains(runner)) return 1;
     bool envelopes = runner == "envelopes";
