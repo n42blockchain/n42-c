@@ -43,6 +43,7 @@ struct Seat {
     }
     // What changed beside the last save moves down first, as with the next blocks.
     bool begin(const fs::path& path) {
+        if (saver.freeing.valid()) saver.freeing.wait();
         saver.collect(tree);
         Accounts none;
         for (int i = 0; i < 9 && accounts.waiting(); ++i) accounts.commit(none);
@@ -93,6 +94,17 @@ static bool saves(const fs::path& dir) {
     CHECK(seat.save("seat", [&] { for (auto nonce : {8, 0, 9}) seat.block({{one, account(nonce, nonce)}, {other, {}}}); }));
     CHECK(seat.save()); // With what came beside the last one.
     CHECK(seat.save()); // With nothing new.
+    { // The voter waits neither for a save nor for the memory of the one before to be given back.
+        CHECK(seat.begin(dir / "seat"));
+        seat.saver.running.wait();
+        std::promise<void> end;
+        seat.saver.freeing = std::async(std::launch::async, [&] { end.get_future().wait_for(std::chrono::seconds(20)); });
+        const auto start = std::chrono::steady_clock::now();
+        const bool collected = seat.saver.collect(seat.tree);
+        const bool waited = std::chrono::steady_clock::now() - start > std::chrono::seconds(10);
+        end.set_value();
+        CHECK(!collected && !waited && seat.save());
+    }
     // The next block takes over the short list of a save. It doesn't wait for the next save, nor for one that runs.
     for (int i = 0; i < 40; ++i) seat.block({{one, account(i + 10, i + 1)}});
     CHECK(seat.save()); // This one begins with a long list and leaves a short one.
@@ -109,6 +121,7 @@ static bool saves(const fs::path& dir) {
         const auto grown = seat.tree.hashes();
         CHECK(!seat.saver.collect(seat.tree) && grown >= left + 40);
         held.set_value(std::move(made));
+        if (seat.saver.freeing.valid()) seat.saver.freeing.wait();
         seat.block({{one, account(61, 1)}});
         CHECK(seat.saver.kept.good == good && seat.tree.hashes() <= grown + 1);
         seat.saver.kept.good = false;

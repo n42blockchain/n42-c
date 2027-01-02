@@ -118,6 +118,7 @@ bool save_validator_state(const fs::path& path, uint64_t height, const Accounts&
 bool StateSaver::collect(StateTree& tree) {
     if (!running.valid()) return true;
     if (running.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    if (freeing.valid() && freeing.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
     kept = running.get();
     kept.good = tree.shorten(std::move(kept.tree)) && kept.good;
     try { // A long list takes some 70 ms to free. The voter doesn't wait for that.

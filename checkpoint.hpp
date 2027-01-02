@@ -30,8 +30,8 @@ struct StateSaver {
     Kept kept{};
     std::future<void> freeing{};
 
-    // Once a save has ended, the tree takes over the short list that it left, and the long one goes. False while it runs.
-    // An undo of the tree from before is void after it.
+    // Once a save has ended, the tree takes over the short list that it left, and the long one goes. False while it runs,
+    // and while the long list of the save before goes. An undo of the tree from before is void after it.
     bool collect(StateTree& tree);
     // False while another one runs. The save reads the accounts themselves, so they must not change before it ends.
     bool begin(const std::filesystem::path& path, uint64_t height, std::shared_ptr<const Accounts> accounts, StateTree& tree);
