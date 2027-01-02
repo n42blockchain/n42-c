@@ -558,6 +558,11 @@ bool choice_regressions(const fs::path& tests) {
                 if (gossip.check(topic, packet, 6000) != Verdict::valid ||
                     gossip.check(topic, packet, 6000) != Verdict::ignore ||
                     gossip.check(topic, Data{255}, 6000) != Verdict::reject) return false;
+                // Whatever a message makes the checks throw, it is rejected.
+                Gossip other(store, gossip.digest);
+                auto type = types.extract("SignedBeaconBlock");
+                if (other.check(topic, packet, 6000) != Verdict::reject) return false;
+                types.insert(std::move(type));
                 std::cout << "beacon gossip passed\n";
             }
             auto id = root(types.at("BeaconBlock"), block.children[0]);

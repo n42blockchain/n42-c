@@ -94,7 +94,7 @@ Verdict Gossip::check(std::string_view topic, Bytes packet, uint64_t now) {
         auto verdict = operations.check(store.rules_of(state), state, operation,
                                         kind, now, store.duration * 1000, skew, store.disable_slashings);
         return kind == OperationGossip::attester ? pass(verdict, operation) : verdict;
-    } catch (const std::invalid_argument&) {
+    } catch (const std::logic_error&) {
         return Verdict::reject;
     }
 }
