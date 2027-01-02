@@ -164,6 +164,31 @@ void Choice::tick(uint64_t seconds) {
     if (slot()/slots > old/slots) update(best_justified, best_finalized);
 }
 
+void Choice::prune() {
+    if (finalized.id == anchor) return;
+    const auto at = blocks.at(finalized.id).slot;
+    std::set<Hash> gone;
+    for (auto& [id, entry] : blocks) if (entry.slot < at || ancestor({id}, at).id != finalized.id) gone.insert(id);
+    for (auto& id : gone) blocks.erase(id);
+    anchor = finalized.id;
+    if (!blocks.contains(best_justified.id)) best_justified = justified;
+    if (!blocks.contains(best_finalized.id)) best_finalized = finalized;
+    std::erase_if(advanced, [&](auto& e) { return e.first.epoch < finalized.epoch || !blocks.contains(e.first.id); });
+    auto unknown = [&](auto& e) { return !blocks.contains(e.first); };
+    std::erase_if(payload_validity, unknown);
+    std::erase_if(builder_exits, unknown);
+    std::erase_if(gloas_columns, unknown);
+    std::erase_if(seen_envelopes, unknown);
+    aggregates.clear(); // Only saves work for votes that come twice.
+    const auto first = finalized.epoch * slots;
+    auto old = [&](auto& e) { return std::get<0>(e) < first; };
+    std::erase_if(proposer_slots, old);
+    std::erase_if(fulu_columns, old);
+    auto old_epoch = [&](auto& e) { return e.first < finalized.epoch; };
+    std::erase_if(attester_epochs, old_epoch);
+    std::erase_if(aggregator_epochs, old_epoch);
+}
+
 static const KZGSettings& settings() {
     static const KZGSettings setup = [] {
         KZGSettings out{};

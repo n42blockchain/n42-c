@@ -103,7 +103,8 @@ payloads and then the head go to the execution client on a thread of their own, 
 call at a time. A call without a usable answer is repeated after two seconds and
 never counts as invalid. Each change prints one line with the head, the justified
 epoch, the finalized checkpoint, the payload hash and `valid` or `optimistic`.
-States of old blocks stay in memory.
+Blocks and states that the finalized block has decided are dropped. The runner `pruned`
+repeats the fork choice cases with that after every step.
 
 `cl_engine_test /path/to/tests` checks the calls and the answers over HTTP and an
 execution client that is silent, fails, accepts or refuses.

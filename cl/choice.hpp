@@ -79,6 +79,7 @@ struct Choice {
     Data local_status(uint64_t now);
     bool compatible(Bytes local, Bytes remote) const;
     void tick(uint64_t seconds);
+    void prune(); // Lets go of all that the finalized block has decided.
     // Neither block nor envelope distinguishes pending from invalid. Live importers must
     // use verify_columns: keep and retry on ignore, drop the peer on reject.
     bool block(const Value&, const Engine&, std::span<const Value> columns = {});

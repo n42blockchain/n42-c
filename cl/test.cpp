@@ -188,6 +188,7 @@ static bool check(const Schema& types, const fs::path& dir) {
 bool networking(const Schema&, const fs::path&);
 bool choice_regressions(const fs::path&);
 bool choice(const Schema&, const fs::path&);
+bool pruned_choice(const Schema&, const fs::path&);
 bool merkle_proof(const Schema&, const fs::path&);
 
 static bool fork_upgrade(const Schema& types, const fs::path& dir) {
@@ -228,14 +229,15 @@ int main(int argc, char** argv) {
         {"operations", {373, 460, 337, 419}}, {"rewards", {46, 46, 46, 46}},
         {"sanity", {103, 105, 91, 90}}, {"finality", {5, 5, 5, 5}},
         {"sync", {1, 0, 1, 0}}, {"networking", {223, 342, 222, 341}}, {"transition", {31, 37, 25, 29}}, {"fork", {20, 47, 18, 45}}, {"merkle_proof", {4, 0, 4, 0}},
-        {"fork_choice", {74, 98, 43, 60}}, {"random", {16, 16, 16, 16}}, {"envelopes", {0, 15, 0, 15}}};
+        {"fork_choice", {74, 98, 43, 60}}, {"random", {16, 16, 16, 16}}, {"pruned", {74, 98, 43, 60}}, {"envelopes", {0, 15, 0, 15}}};
     if (!counts.contains(runner)) return 1;
     bool envelopes = runner == "envelopes";
-    bool replay = runner == "fork_choice" || runner == "sync";
+    bool pruned = runner == "pruned"; // The fork choice cases again, with old blocks dropped after every step.
+    bool replay = pruned || runner == "fork_choice" || runner == "sync";
     auto file = runner == "networking" ? "meta.yaml" : runner == "merkle_proof" ? "object.ssz_snappy" :
                 envelopes || replay ? "steps.yaml" : runner == "ssz_static" ? "serialized.ssz_snappy" : "pre.ssz_snappy";
     auto run = runner == "networking" ? networking : runner == "fork" || runner == "transition" ? fork_upgrade : runner == "merkle_proof" ? merkle_proof :
-               replay ? choice : envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
+               pruned ? pruned_choice : replay ? choice : envelopes ? envelope : runner == "ssz_static" ? check : runner == "rewards" ? rewards : chain;
     int i = 0;
     bool ok = true;
     for (auto preset : {"minimal", "mainnet"}) for (auto fork : {"fulu", "gloas"}) {
@@ -244,7 +246,7 @@ int main(int argc, char** argv) {
         if (!total) continue;
         auto types = schema(minimal, gloas);
         int passed = 0, failed = 0;
-        auto path = fs::path(argv[1]) / preset / fork / (runner == "networking" ? "networking" : envelopes ? "fork_choice/on_execution_payload_envelope" : runner);
+        auto path = fs::path(argv[1]) / preset / fork / (runner == "networking" ? "networking" : envelopes ? "fork_choice/on_execution_payload_envelope" : pruned ? "fork_choice" : runner);
         if (fs::is_directory(path)) for (auto& entry : fs::recursive_directory_iterator(path)) {
             if (entry.path().filename() != file) continue;
             auto dir = entry.path().parent_path();

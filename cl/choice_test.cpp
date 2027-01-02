@@ -104,7 +104,11 @@ void check(Choice& store, Y checks) {
 }
 }
 
-bool choice(const Schema& types, const fs::path& dir) {
+bool choice(const Schema&, const fs::path&, bool prune);
+bool choice(const Schema& types, const fs::path& dir) { return choice(types, dir, false); }
+bool pruned_choice(const Schema& types, const fs::path& dir) { return choice(types, dir, true); }
+
+bool choice(const Schema& types, const fs::path& dir, bool prune) {
     auto load = [&](const char* name, std::string file) {
         return decode(types.at(name), unpack(dir / (file + ".ssz_snappy")));
     };
@@ -119,6 +123,7 @@ bool choice(const Schema& types, const fs::path& dir) {
     size_t i = 0;
     for (auto step : steps.list()) {
         ++i;
+        if (prune) store.prune();
         if (auto tick = step["tick"]) { store.tick(tick.number()); continue; }
         if (auto checks = step["checks"]) {
             check(store, checks);

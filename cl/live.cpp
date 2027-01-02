@@ -116,6 +116,7 @@ void Live::step(uint64_t unix_seconds) {
         return at < store.slot() && (store.attestation(v) || at + 2 < store.slot());
     });
     if (unasked.size() > 1024) unasked.erase(unasked.begin()); // The head's answer covers it.
+    store.prune();
     head = store.head().id;
     ask();
     show();
