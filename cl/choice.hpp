@@ -39,7 +39,7 @@ struct Choice {
     // The rules from the Gloas epoch on, when a Fulu network has one. Each block keeps to those of its slot.
     std::shared_ptr<const Schema> later = next_rules(types);
     uint64_t fork_slot = gloas ? 0 : later ? types.network.gloas_epoch * slots : UINT64_MAX;
-    bool modern(uint64_t slot) const { return slot >= fork_slot; }
+    bool modern(uint64_t slot) const { return gloas || (later && slot >= fork_slot); }
     const Schema& rules(uint64_t slot) const { return gloas || !modern(slot) ? types : *later; }
     const Schema& rules_of(const Value& state) const { return rules(get(state.children[2])); }
     uint64_t duration = slots == 8 ? 6 : 12;

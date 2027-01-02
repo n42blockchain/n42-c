@@ -548,6 +548,7 @@ bool choice_regressions(const fs::path& tests) {
         Y steps{&doc.doc, yaml_document_get_root_node(&doc.doc)};
         Choice store(types, load("BeaconState", "anchor_state"), load("BeaconBlock", "anchor_block"), UINT64_MAX);
         store.samples = custody_groups({}, 8);
+        if (store.modern(UINT64_MAX)) return false; // Without a Gloas epoch there is no slot of Gloas.
         Gossip gossip(store, store.fork_digest(0));
         for (auto step : steps.list()) if (auto file = step["block"]) {
             auto block = load("SignedBeaconBlock", file.text());
