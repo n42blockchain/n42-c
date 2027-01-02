@@ -33,12 +33,18 @@ void Live::add(Value block) {
     waiting[{at, id}] = {std::move(block)};
 }
 
+void Live::add_early(Value block) {
+    const auto at = slot_of(block);
+    if (!full() && at > store.finalized.epoch * store.slots && at <= store.slot() + 1 &&
+        (!store.blocks.contains(parent(block)) || lacks_payload(block))) add(std::move(block));
+}
+
 void Live::add_envelope(Value envelope) {
     Hash id;
     std::ranges::copy(envelope.children[0].children[3].bytes, id.begin());
     const auto block = store.blocks.find(id);
     if (block != store.blocks.end() && block->second.verified) return;
-    if (envelopes.size() < 128) envelopes.try_emplace(id, Waiting{std::move(envelope)});
+    if (knows(id) && envelopes.size() < 128) envelopes.try_emplace(id, Waiting{std::move(envelope)});
 }
 
 void Live::vote(Value attestation) {

@@ -56,6 +56,7 @@ Verdict Gossip::check(std::string_view topic, Bytes packet, uint64_t now) {
     std::string_view name;
     auto pass = [&](Verdict verdict, Value& value) {
         if (verdict == Verdict::valid && accepted) accepted(name, std::move(value));
+        if (verdict == Verdict::ignore && early && (name == "beacon_block" || name == "execution_payload")) early(name, std::move(value));
         return verdict;
     };
     try {

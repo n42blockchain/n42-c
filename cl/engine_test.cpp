@@ -308,6 +308,24 @@ int main(int argc, char** argv) try {
         live.step(store.genesis + slot(blocks[0]) * store.duration);
         CHECK(live.head == base && live.missing_envelope() == base && !live.needed(base) && !live.missing_envelope());
     }
+    {
+        // From gossip: a payload before its block was imported, and a block before its parent and the parent's payload.
+        Choice store(gloas, open("BeaconState", "anchor_state.ssz_snappy"), open("BeaconBlock", "anchor_block.ssz_snappy"), UINT64_MAX);
+        Live live(store, Execution(slow.port(), *limits.secret, std::chrono::milliseconds(300)));
+        const auto now = store.genesis + slot(blocks[1]) * store.duration;
+        live.add_early(blocks[1]); // Two slots ahead of the clock.
+        live.add_envelope(envelope); // Of no block that is known.
+        live.add_early(blocks[0]); // Nothing is missing under it, so gossip ignored it for another reason.
+        CHECK(!live.knows(base) && !live.knows(child));
+        live.step(now);
+        live.add_early(blocks[1]);
+        CHECK(live.knows(child) && live.missing() == base);
+        live.add(blocks[0]);
+        live.add_envelope(envelope);
+        live.step(now); // The block.
+        live.step(now); // Its payload, and what builds on it.
+        CHECK(live.head == child);
+    }
     leave = true;
     std::cout << "live ok\n";
 } catch (const std::exception& e) {

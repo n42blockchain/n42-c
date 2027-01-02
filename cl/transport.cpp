@@ -468,6 +468,9 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow, Live* live
             else if (name == "attester_slashing") store.slashing(value);
             else live->vote(std::move(value.children[0].children[1]));
         };
+        gossip.early = [&](std::string_view name, Value value) {
+            name == "beacon_block" ? live->add_early(std::move(value)) : live->add_envelope(std::move(value));
+        };
         auto fetch = [&](std::string_view protocol, Bytes query) {
             auto blocks = open(protocol, query);
             size_t received = 0;
@@ -520,7 +523,7 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow, Live* live
                 poll = steady_clock::now() + seconds(store.duration);
             }
         }
-        gossip.accepted = {};
+        gossip.accepted = gossip.early = {};
         open(goodbye, Data{1,0,0,0,0,0,0,0});
         return;
     }

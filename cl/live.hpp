@@ -43,7 +43,8 @@ public:
     Columns columns; // Of the peer that is connected.
     Hash head; // After the last step.
     void add(Value signed_block);
-    void add_envelope(Value signed_envelope);
+    void add_early(Value signed_block); // Unchecked, from gossip: taken if only its parent or the parent's payload is missing.
+    void add_envelope(Value signed_envelope); // For a block that is here or waits.
     void vote(Value attestation);
     void step(uint64_t unix_seconds);
     bool knows(const Hash& id) const;

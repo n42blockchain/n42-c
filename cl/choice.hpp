@@ -127,6 +127,7 @@ struct Gossip {
     std::vector<std::string> topics;
     std::set<MessageId> seen;
     std::function<void(std::string_view name, Value)> accepted; // Gets the valid blocks, envelopes, votes and attester slashings.
+    std::function<void(std::string_view name, Value)> early; // Gets ignored blocks and envelopes, which may only lack what is under them.
     Gossip(Choice&, std::array<unsigned char, 4> digest);
     Verdict check(std::string_view topic, Bytes packet, uint64_t time_ms);
 };
