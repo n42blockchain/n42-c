@@ -2397,7 +2397,8 @@ bool ProfileVoter::catch_up(std::span<Source> sources, uint32_t& stream) const {
         auto& timer = peers.front().get();
         const bool expired = timer.expired;
         const auto deadline = std::exchange(timer.deadline, steady_clock::now() + milliseconds(20));
-        PeerSocket::next_from(peers, local.genesis, [](const auto&) { return false; });
+        try { PeerSocket::next_from(peers, local.genesis, [](const auto&) { return false; }); }
+        catch (const std::exception&) {} // No memory for an answer. The catch-up goes on.
         timer.deadline = deadline;
         timer.expired = expired;
         due = steady_clock::now() + answer_every;
