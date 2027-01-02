@@ -306,7 +306,7 @@ struct ProfileVoter::Queries {
                 std::optional<Confirmed::Applied> known;
                 {
                     std::unique_lock guard(pending);
-                    if (height == target) rpc.ready = true;
+                    if (height == target && !anew) rpc.ready = true;
                     if (!more.wait(guard, cancel, [&] { return height < target && !vacant; })) return;
                     results.erase(results.begin(), results.lower_bound(height + 1));
                     if (auto one = results.extract(height + 1)) known = std::move(one.mapped());

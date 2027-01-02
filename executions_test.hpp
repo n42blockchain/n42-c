@@ -212,6 +212,14 @@
         return query(one, "eth_getBlockByNumber", R"(["latest",false])").at("hash").as_string() == hex(tip);
     };
     {
+        // The whole time the index has a block to answer with, or says that it isn't ready.
+        std::atomic<bool> empty{};
+        std::jthread asks([&](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                if (server.answer(R"({"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]})").find("no final block") != std::string::npos) empty = true;
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        });
         // Held up for long by a query, the index gives up its state and begins anew with that of the voter. Its worker has
         // a block in hand all the time. The voter can't cut it off there, doesn't wait, and tries again at each decision.
         const auto height = seats[0].height().value();
@@ -222,7 +230,8 @@
         server.lock->unlock();
         CHECK(grown && stood <= height && until([&] { return !server.ready; }) && quick(3));
         CHECK(until([&] { return server.ready && server.newest == height + 73; }) && voter.index_accounts() < 8);
-        CHECK(quick(40) && until([&] { return server.newest == height + 113 && saved() > height + 70; }) && same(server));
+        asks.request_stop(), asks.join();
+        CHECK(!empty && quick(40) && until([&] { return server.newest == height + 113 && saved() > height + 70; }) && same(server));
         std::ostringstream old; // It hasn't the blocks before that, and says so.
         old << "0x" << std::hex << height + 1;
         for (const auto& ask : {R"("eth_getBlockByNumber","params":[")" + old.str() + R"(",false])", R"("eth_getLogs","params":[{"fromBlock":")" + old.str() + R"("}])"})
