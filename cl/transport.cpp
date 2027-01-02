@@ -460,11 +460,11 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow, Live* live
     }
     if (live) {
         using namespace std::chrono;
-        live->columns = [&](const Hash& id, const Value& block) {
-            return fetch_columns(get(block.children[0].children[0]), id);
-        };
+        live->columns = fetch_columns;
         gossip.accepted = [&](std::string_view name, Value value) {
             if (name == "beacon_block") live->add(std::move(value));
+            else if (name == "execution_payload") live->add_envelope(std::move(value));
+            else if (name == "payload_attestation_message") store.payload_vote(value);
             else if (name == "attester_slashing") store.slashing(value);
             else live->vote(std::move(value.children[0].children[1]));
         };
@@ -475,7 +475,7 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow, Live* live
                 auto bytes = chunk(blocks);
                 if (bytes.empty()) break;
                 if (++received > 64) throw std::runtime_error("extra block");
-                auto block = decode(store.types.at("SignedBeaconBlock"), bytes);
+                auto block = decode(store.response_types(context).at("SignedBeaconBlock"), bytes);
                 if (context != store.fork_digest(get(block.children[0].children[0]) / store.slots))
                     throw std::runtime_error("wrong fork context");
                 live->add(std::move(block));
@@ -493,6 +493,15 @@ void n42::cl::dial(std::string_view addr, Choice& store, bool follow, Live* live
             const auto head = load_little_u64(remote.data() + 76);
             if (const auto missing = live->missing()) {
                 if (!fetch(by_root, *missing)) throw std::runtime_error("missing block by root");
+            } else if (const auto missing = live->missing_envelope()) {
+                auto rpc = open("/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy", *missing);
+                const auto bytes = chunk(rpc);
+                if (!rpc.finished() || (bytes.empty() && live->needed(*missing))) throw std::runtime_error("missing payload envelope");
+                if (!bytes.empty()) {
+                    auto envelope = decode(store.response_types(context).at("SignedExecutionPayloadEnvelope"), bytes);
+                    if (!std::ranges::equal(envelope.children[0].children[3].bytes, *missing)) throw std::runtime_error("unrelated payload envelope");
+                    live->add_envelope(std::move(envelope));
+                }
             } else if (!live->knows(id) && head > last + store.slots) {
                 Data range(24);
                 store_little_u64(range.data(), last + 1);

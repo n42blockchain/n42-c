@@ -164,7 +164,7 @@ int main(int argc, char** argv) try {
 
     std::atomic<int> payloads, choices, mode; // 0 waits, 1 fails, 2 accepts, 3 refuses, 4 accepts heads and fails for payloads.
     std::atomic<bool> leave;
-    const std::string anchor_hash = [&] {
+    std::string anchor_hash = [&] {
         const auto state = load("BeaconState", "anchor_state.ssz_snappy");
         std::string out = "0x";
         for (auto b : state.children[24].children[12].bytes) { char t[3]; snprintf(t, 3, "%02x", b); out += t; }
@@ -187,7 +187,7 @@ int main(int argc, char** argv) try {
         const auto start = store.anchor;
         bool served = true;
         Live live(store, Execution(slow.port(), *limits.secret, std::chrono::milliseconds(300)));
-        live.columns = [&](const Hash&, const Value&) { served = false; return std::vector<Value>{}; };
+        live.columns = [&](uint64_t, const Hash&) { served = false; return std::vector<Value>{}; };
         const auto now = store.genesis + 3 * store.duration;
         const auto run = [&](auto until) {
             const auto end = Live::Clock::now() + std::chrono::seconds(10);
@@ -233,6 +233,62 @@ int main(int argc, char** argv) try {
             CHECK(throws([&] { store.attestation(vote); }));
             live.step(now);
         }
+    }
+
+    // Gloas: the payload comes by itself, and the next block builds on it.
+    const auto gloas = schema(true, true);
+    const auto at = argv[1] + std::string("/minimal/gloas/fork_choice/on_block/pyspec_tests/on_block_parent_full_accepts_verified_payload");
+    std::vector<Value> blocks;
+    Value envelope;
+    for (const auto& entry : std::filesystem::directory_iterator(at)) {
+        const auto name = entry.path().filename().string();
+        if (name.starts_with("block_")) blocks.push_back(decode(gloas.at("SignedBeaconBlock"), unpack(entry.path())));
+        if (name.starts_with("execution_")) envelope = decode(gloas.at("SignedExecutionPayloadEnvelope"), unpack(entry.path()));
+    }
+    const auto slot = [](const Value& b) { return get(b.children[0].children[0]); };
+    std::ranges::sort(blocks, {}, slot);
+    CHECK(blocks.size() == 2 && !envelope.children.empty());
+    const auto base = root(gloas.at("BeaconBlock"), blocks[0].children[0]), child = root(gloas.at("BeaconBlock"), blocks[1].children[0]);
+    const auto open = [&](const char* type, const char* name) { return decode(gloas.at(type), unpack(std::filesystem::path(at) / name)); };
+    for (int last : {2, 3}) {
+        mode = 2;
+        payloads = choices = 0;
+        Choice store(gloas, open("BeaconState", "anchor_state.ssz_snappy"), open("BeaconBlock", "anchor_block.ssz_snappy"), UINT64_MAX);
+        anchor_hash = "0x" + std::string(64, '0');
+        Live live(store, Execution(slow.port(), *limits.secret, std::chrono::milliseconds(300)));
+        const auto now = store.genesis + slot(blocks[1]) * store.duration;
+        const auto run = [&](auto until) {
+            for (int i = 0; i < 2000 && !until(); ++i) {
+                live.step(now);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return until();
+        };
+        for (const auto& b : blocks) live.add(b);
+        // Without the payload the next block waits, the payload is asked for, and the head stands on the one before.
+        CHECK(run([&] { return choices >= 1; }));
+        CHECK(live.head == base && payloads == 0 && !live.missing() && live.missing_envelope() == base);
+        CHECK(store.payload_hash(store.head()) == store.payload_hash({store.anchor}));
+        CHECK(live.needed(base));
+        mode = last;
+        live.add_envelope(envelope);
+        CHECK(!live.missing_envelope());
+        live.step(now);
+        CHECK(live.head == child && store.blocks.at(base).verified);
+        CHECK(run([&] { return store.payload_validity.contains(base); }));
+        CHECK(payloads >= 1 && store.payload_validity.at(base) == (last == 2));
+        // A refused payload takes only what was built on it. Its block stays.
+        live.step(now);
+        CHECK(live.head == (last == 2 ? child : base));
+        if (last == 3) CHECK(store.head() == (Choice::Node{base, Choice::empty}) && store.invalid({child}) && !store.invalid({base}));
+    }
+    {
+        // The payload of the head is asked for once, and the peer may not have it.
+        Choice store(gloas, open("BeaconState", "anchor_state.ssz_snappy"), open("BeaconBlock", "anchor_block.ssz_snappy"), UINT64_MAX);
+        Live live(store, Execution(slow.port(), *limits.secret, std::chrono::milliseconds(300)));
+        live.add(blocks[0]);
+        live.step(store.genesis + slot(blocks[0]) * store.duration);
+        CHECK(live.head == base && live.missing_envelope() == base && !live.needed(base) && !live.missing_envelope());
     }
     leave = true;
     std::cout << "live ok\n";

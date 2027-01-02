@@ -51,7 +51,9 @@ struct Choice {
     Votes votes;
     std::map<std::pair<uint64_t, Hash>, Value> preferences;
     std::set<std::pair<uint64_t, uint64_t>> proposer_slots;
-    std::map<Hash, bool> payload_validity; // Absent while validation is pending.
+    // Of the payload of each block, absent while validation is pending. From Gloas on a block without its payload
+    // stays good, and only what was built on the payload falls with it.
+    std::map<Hash, bool> payload_validity;
     std::set<std::pair<uint64_t, uint64_t>> attester_epochs, aggregator_epochs;
     std::map<std::pair<Hash, Data>, std::vector<Data>> aggregates;
     Verdict attestation_gossip(const Value&, uint64_t time_ms, uint64_t disparity, std::optional<uint64_t> subnet);
@@ -101,6 +103,9 @@ struct Choice {
     Node head(std::map<Node, uint64_t>* leaves = nullptr);
 
     bool advance(Value& state, uint64_t slot) const; // Over the fork too.
+    Hash payload_block(Node) const; // The last block on the branch whose payload belongs to it.
+    Hash payload_hash(Node) const; // The execution block hash of that payload.
+    bool invalid(Node) const; // Stands on a payload that the execution client refused.
 
 private:
     static std::shared_ptr<const Schema> next_rules(const Schema&);
